@@ -2,7 +2,7 @@
 -- apps/animals/app.lua
 -- Author(s): Gabriel Mongefranco
 -- Created: 2026-08-28
--- Last Modified: 2026-10-04
+-- Last Modified: 2026-12-06
 -- Summary: The guess-the-animal game. Demonstrates multi-event atomic writes, recursive SQL, stored
 --          session state, and the HTMX/Alpine boundary.
 -- Notes: See README file for documentation and full license information.
@@ -42,7 +42,8 @@ end
 -- This is the one write a GET may cause, and it happens once per data folder: the three
 -- events are real rows in the log like any taught animal, which keeps "the tree is the
 -- event log" true from the first screen. Loading `sample/seed.jsonl` from the settings
--- page is only possible before this runs, because a seed fills an empty log or nothing.
+-- page is only possible before this runs, because a seed loads only while the app holds
+-- no records (`spec/app-contract.md §9`).
 local function ensure_tree()
   if tree.root_id() then return end
   pv.batch(function(tx) tree.plant(tx) end)

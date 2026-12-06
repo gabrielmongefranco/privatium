@@ -2,7 +2,7 @@
 // crates/privatium-core/src/app/mod.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-02
-// Last Modified: 2026-10-04
+// Last Modified: 2026-12-06
 // Summary: The app loader — the lifecycle of spec/app-contract.md §8 up to and including mount.
 //          Discovers app folders, refuses per app and loudly (§3.1), keeps sys_app as events
 //          (§3.4), and owns each app's log, store and — for Tier 1 — its Lua host. The node's
@@ -328,6 +328,34 @@ pub struct LoadReport {
     /// Everything surfaced to the owner.
     pub warnings: Vec<Warning>,
 }
+
+/// What [`Node::clear_app`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Cleared {
+    /// The app.
+    pub slug: String,
+    /// Records deleted, one tombstone each.
+    pub records: usize,
+    /// The batches written, in order, for `pv.on('append')` handlers. Empty when the
+    /// app held no record.
+    pub appended: Vec<Appended>,
+}
+
+/// What an app holds now, as the page that confirms **Clear data** shows it
+/// ([`Node::record_summary`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecordSummary {
+    /// Records the app holds, in every table.
+    pub records: usize,
+    /// The `ts` of the newest event in the app's log from any device, RFC 3339 in UTC.
+    /// `None` when the log holds no event.
+    pub last_changed: Option<String>,
+}
+
+/// An upper estimate of one tombstone line without its `app`, `tbl` and `id` values:
+/// the fixed keys, `seq` and `lam` at their widest, `ts`, `dev`, the batch marker and
+/// JSON escaping. [`Node::clear_app`] sizes its batches with it.
+const TOMBSTONE_ENVELOPE_BYTES: usize = 256;
 
 /// What [`Node::load_seed`] did.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -799,24 +827,71 @@ impl Node {
         self.apps.get(slug).and_then(App::seed_path)
     }
 
+    /// The records `slug` holds now: every `(tbl, id)` whose winning event is a put
+    /// (`spec/protocol.md §4.5`), in every table, declared in `schema.sql` or not.
+    ///
+    /// Read from the log, because an app with no `schema.sql` has no table to count. An
+    /// app whose log holds no event answers without reading a file.
+    pub fn live_records(&self, slug: &str) -> Result<Vec<(String, String)>> {
+        let app = self.apps.get(slug).ok_or_else(|| Error::AppNotLoaded {
+            slug: slug.to_owned(),
+        })?;
+        if app.log.seq() == 0 && app.log.heads().is_empty() {
+            return Ok(Vec::new());
+        }
+        let events = app.store.read_log(&store::cutoff_now()).map_err(boxed)?;
+        Ok(store::events::winners(&events)
+            .into_values()
+            .filter(|event| event.op == store::events::Op::Put)
+            .map(|event| (event.tbl.clone(), event.id.clone()))
+            .collect())
+    }
+
+    /// How many records `slug` holds and when its log last changed, from one read of
+    /// the log. The page that confirms **Clear data** shows both.
+    pub fn record_summary(&self, slug: &str) -> Result<RecordSummary> {
+        let app = self.apps.get(slug).ok_or_else(|| Error::AppNotLoaded {
+            slug: slug.to_owned(),
+        })?;
+        if app.log.seq() == 0 && app.log.heads().is_empty() {
+            return Ok(RecordSummary {
+                records: 0,
+                last_changed: None,
+            });
+        }
+        let events = app.store.read_log(&store::cutoff_now()).map_err(boxed)?;
+        let records = store::events::winners(&events)
+            .into_values()
+            .filter(|event| event.op == store::events::Op::Put)
+            .count();
+        // Compared as text, which for RFC 3339 in UTC is time order.
+        let last_changed = events.iter().filter_map(|event| event.ts.clone()).max();
+        Ok(RecordSummary {
+            records,
+            last_changed,
+        })
+    }
+
     /// Load `sample/seed.jsonl` into `slug`, on the owner's explicit say-so.
     ///
-    /// Never called by [`load_apps`](Self::load_apps). Refused when the app's log already
-    /// holds an event from any device, so a seed can only ever populate an empty app.
+    /// Never called by [`load_apps`](Self::load_apps). Refused when the app holds a
+    /// record, so a seed populates an app with no records or nothing. An app the owner
+    /// cleared ([`clear_app`](Self::clear_app)) holds none and takes the seed again.
     /// Every line is appended through the app's own log as one batch of **this node's**
     /// events — fresh `seq`, `lam`, `ts` and `dev` — and applied to the cache
     /// incrementally; the seed's own envelope fields are discarded (`seed`).
     pub fn load_seed(&mut self, slug: &str) -> Result<Seeded> {
-        let app = self.apps.get_mut(slug).ok_or_else(|| Error::AppNotLoaded {
+        let app = self.apps.get(slug).ok_or_else(|| Error::AppNotLoaded {
             slug: slug.to_owned(),
         })?;
         let path = app.seed_path().ok_or_else(|| Error::NoSeed {
             slug: slug.to_owned(),
         })?;
-        if app.log.seq() > 0 || !app.log.heads().is_empty() {
+        let records = self.live_records(slug)?.len();
+        if records > 0 {
             return Err(Error::SeedRefused {
                 slug: slug.to_owned(),
-                events: app.log.heads().values().sum(),
+                records,
             });
         }
 
@@ -1353,33 +1428,46 @@ impl Node {
         Ok(Ok(schema_changed))
     }
 
-    /// Clear an app's data and cache, then reload it.
-    pub fn clear_app(&mut self, slug: &str) -> Result<()> {
-        let (dir, source) = {
-            let app = self.apps.get(slug).ok_or_else(|| Error::AppNotLoaded {
-                slug: slug.to_owned(),
-            })?;
-            let Some(dir) = app.dir.clone() else {
-                return Ok(());
-            };
-            (dir, app.source)
-        };
-        self.apps.remove(slug);
-        let data_dir = self.paths.data_dir().join(slug);
-        let cache_db = self.paths.app_cache_db(slug);
-        let snap_dir = self.paths.app_snap_dir(slug);
-        let _ = std::fs::remove_dir_all(&data_dir);
-        let _ = std::fs::remove_file(&cache_db);
-        let _ = std::fs::remove_dir_all(&snap_dir);
-        let candidate = Candidate {
-            folder: slug.to_owned(),
-            dir,
-            source,
-        };
-        if let Outcome::Loaded(app) = self.load_one(&candidate, &store::cutoff_now())? {
-            self.apps.insert(slug.to_owned(), *app);
+    /// Delete every record `slug` holds, on the owner's explicit say-so
+    /// (`spec/protocol.md §4.6`).
+    ///
+    /// One tombstone per record, appended through this node's own log by
+    /// [`append_batch`](Self::append_batch), so the deletion reaches every paired node
+    /// and device as any other event does. No file is removed and no line is changed
+    /// (`§3.1`): the earlier events stay in the log files until the owner deletes the
+    /// data folder. A record on a device that has not synced since is not known here and
+    /// is not deleted.
+    ///
+    /// The tombstones are written in batches small enough for a peer's request body
+    /// (`§10.2`). A failure part-way leaves the batches already written in place, and
+    /// calling this again deletes the rest.
+    pub fn clear_app(&mut self, slug: &str) -> Result<Cleared> {
+        let records = self.live_records(slug)?;
+        let bound = crate::wire::ApiSettings::read(self).max_body;
+        let total = records.len();
+        let mut appended = Vec::new();
+        let mut chunk: Vec<Event> = Vec::new();
+        let mut bytes = 0usize;
+        for (tbl, id) in records {
+            let line = TOMBSTONE_ENVELOPE_BYTES
+                .saturating_add(slug.len())
+                .saturating_add(tbl.len())
+                .saturating_add(id.len());
+            if !chunk.is_empty() && bytes.saturating_add(line) > bound {
+                appended.push(self.append_batch(slug, std::mem::take(&mut chunk))?);
+                bytes = 0;
+            }
+            bytes = bytes.saturating_add(line);
+            chunk.push(Event::del(tbl, id));
         }
-        Ok(())
+        if !chunk.is_empty() {
+            appended.push(self.append_batch(slug, chunk)?);
+        }
+        Ok(Cleared {
+            slug: slug.to_owned(),
+            records: total,
+            appended,
+        })
     }
 
     /// Return a zip file of the app's `data/` folder.

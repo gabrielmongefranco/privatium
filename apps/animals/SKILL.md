@@ -121,8 +121,8 @@ input.
   has an `id` its wrapping label names with `for` (`PV402`). Keep both.
 - `sample/seed.jsonl` is seven `CHECK`-clean events (three questions, four animals) with
   no `cursor` row. Keep every leaf without `yes_id`/`no_id`, and the root the only node
-  nothing points at. It loads only into an empty log, so only before the game's first
-  visit.
+  nothing points at. It loads only while the app holds no records, so only before the
+  game's first visit or after the owner clears the app's data.
 - `knowledge()` selects `n.id AS animal_id` only so the collapsible path can pair
   `id` with `aria-controls`. Two animals can share a name; ULIDs cannot.
 - `views/_board.lsp` is a partial because HTMX swaps it. `views/play.lsp` is the

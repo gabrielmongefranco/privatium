@@ -3,7 +3,7 @@ This file is part of Privatium
 spec/protocol.md
 Author(s): Gabriel Mongefranco
 Created: 2026-08-28
-Last Modified: 2026-10-04
+Last Modified: 2026-12-06
 Summary: NORMATIVE. Wire formats, event log, discovery, pairing, session crypto, sync.
 Notes: See README file for documentation and full license information.
 
@@ -345,6 +345,21 @@ A **reader** MUST NOT reject, reorder, or repair a `seq` gap it finds in a local
 Gap rejection belongs to sync (§10.2), where the missing range can actually be requested; a
 reader that refuses to materialize a locally edited log turns a curiosity into an outage.
 
+**A writer MUST NOT issue a `seq` it has issued before.** A peer that holds a writer's
+line 12 refuses a second line 12 and every line after it (§10.2), so a writer that starts
+again at 1 can never sync that app again. A node therefore records the highest `seq` it
+has issued for each app outside `data/`, in `local/state.jsonl` (§3), and when its own
+log file holds less than that record — the file was deleted, or an older copy was
+restored over it — it continues after the recorded number and says so on its error
+stream. The gap this leaves in its own file is the gap the paragraph above tells a reader
+to accept.
+
+This protects the numbering, not the lost lines. A peer that already holds them keeps
+them. A peer that never received them cannot get them from this node, and refuses the
+node's later lines until another peer supplies the missing range. A node that has lost
+both its own log file and `local/state.jsonl` has no record to continue from; restoring
+`data/` from a backup (`docs/backup-and-restore.md`) is the way back.
+
 **On `id`.** A ULID is the default, and is what the framework mints when a caller supplies
 no key. It is not the only legal value. `sys_node` and `sys_device` are keyed by Node ID
 (`spec/data-dictionary.md §3.1`, `§3.2`), and `spec/lua-api.md §3.3` lets a server-side
@@ -464,6 +479,19 @@ it. The constraint is on writers.
 
 Implementations MUST NOT offer a "hard delete" that rewrites logs. The supported way to
 destroy data irrecoverably is to destroy the `data/` directory.
+
+**Clearing an app.** An implementation MAY offer the owner one act that deletes every
+row of an app. That act MUST be a tombstone for each row whose winning event (§4.5) is a
+`put`, appended through the node's own log like any other write. It MUST NOT remove or
+rewrite a log file, the node's own or another device's (§3.1), and it MUST NOT reset
+`seq` (§4.1). The interface MUST tell the owner, before they confirm, that the earlier
+events stay in the log files until the `data/` directory is destroyed, and that the rows
+disappear from every paired node and device.
+
+A clear covers the rows the node knows when it runs. A row written on a device that has
+not synced since is not deleted and appears when that device syncs. A batch of
+tombstones is bounded like any other append (§4.1), so a large app is cleared in several
+batches; if one fails, the batches already written stand and the act can be repeated.
 
 ---
 

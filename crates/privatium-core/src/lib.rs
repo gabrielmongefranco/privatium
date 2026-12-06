@@ -2,7 +2,7 @@
 // crates/privatium-core/src/lib.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-08-31
-// Last Modified: 2026-10-04
+// Last Modified: 2026-12-06
 // Summary: Crate root. The error type, the engine linkage probe, `Node::open` and the bootstrap order
 //          it follows, the sink that turns what a log scan found into sys_audit rows
 //          (spec/protocol.md §4.4), and the node-level API of spec/app-contract.md §6 —
@@ -64,8 +64,8 @@ pub mod wire;
 pub mod zip;
 
 pub use app::{
-    App, AppRoot, Appended, Csp, Event, LoadFailure, LoadReport, Manifest, Permissions, Seeded,
-    Source, Stage, StreamEvent, Warning,
+    App, AppRoot, Appended, Cleared, Csp, Event, LoadFailure, LoadReport, Manifest, Permissions,
+    RecordSummary, Seeded, Source, Stage, StreamEvent, Warning,
 };
 pub use config::{Config, LuaConfig, Mode, NodeConfig, PORTABLE_DIR, Paths, RootSource};
 pub use discover::Discovered;
@@ -336,17 +336,18 @@ pub enum Error {
         reason: String,
     },
 
-    /// `sample/seed.jsonl` was not loaded because the app already has events
+    /// `sample/seed.jsonl` was not loaded because the app already holds records
     /// (`spec/app-contract.md §9`).
     #[error(
-        "{slug}: sample/seed.jsonl was not loaded — the log already holds {events} event(s) \
+        "{slug}: sample/seed.jsonl was not loaded because the app already holds {records} \
+         record(s). Sample data loads only into an app with no records \
          (spec/app-contract.md §9)"
     )]
     SeedRefused {
         /// The app.
         slug: String,
-        /// Events across every device's log.
-        events: u64,
+        /// Records the app holds, in every table.
+        records: usize,
     },
 
     /// The app ships no `sample/seed.jsonl`.

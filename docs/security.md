@@ -3,7 +3,7 @@ This file is part of Privatium
 docs/security.md
 Author(s): Gabriel Mongefranco
 Created: 2026-08-28
-Last Modified: 2026-10-04
+Last Modified: 2026-12-06
 Summary: Threat model, protections, and honest statements of what is not protected.
 Notes: See README file for documentation and full license information.
 
@@ -345,6 +345,12 @@ means re-initializing the node and re-pairing every device. This is a known gap.
 There is no "hard delete." `op: "del"` writes a tombstone; the original event remains in
 the log forever, and that is intentional — an append-only log you can secretly rewrite is
 not an append-only log.
+
+**Clear data** on the settings page follows the same rule. It writes one delete event
+for each record in the app and removes no file (`spec/protocol.md §4.6`). The records
+disappear from the app on every paired device, but the old events stay readable in
+`data/<app>/log/` to anyone who can read that folder. The confirmation page says so
+before the owner types the app's name.
 
 The supported way to destroy data irrecoverably is to destroy `data/`, including every
 copy your sync tool has made. Say that plainly in the UI. Anyone whose threat model

@@ -2,7 +2,7 @@
 // crates/privatium-core/src/http/shell.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-03
-// Last Modified: 2026-10-24
+// Last Modified: 2026-12-06
 // Summary: The framework's own pages — launcher, settings, errors — and the frame a Tier 1 view
 //          renders inside, as server-rendered HTML with HTMX and inlined Bootstrap Icons
 //          (docs/architecture.md §2.5, docs/icons.md). The frame is the standard chrome of
@@ -861,19 +861,26 @@ fn apps_page(cx: &Context<'_>, body: &mut String) -> Result<()> {
         }
         body.push_str("</dl>\n");
 
-        let _ = writeln!(
+        // Clear data is a link to its own page, which asks for the app's name
+        // (`clear_page`); the owner alone can clear, so a session is not shown the link.
+        let _ = write!(
             body,
             "<div class=\"pv-actions\">\
-             <a href=\"/settings/apps/{slug}/backup.zip\" class=\"pv-btn\">{} Backup data</a>\
-             <form class=\"pv-inline\" method=\"post\" action=\"/settings/apps/{slug}/clear\" hx-post=\"/settings/apps/{slug}/clear\" \
-             hx-target=\"body\" hx-push-url=\"true\" hx-confirm=\"Are you sure you want to delete all data for this app? This cannot be undone. Download a backup first.\">\
-             {}<button type=\"submit\" class=\"pv-btn pv-btn-danger\">{} Clear data</button>\
-             </form></div>",
+             <a href=\"/settings/apps/{slug}/backup.zip\" class=\"pv-btn\">{} Backup data</a>",
             icon("download"),
-            cx.csrf.field(&format!("/settings/apps/{}/clear", row.slug)),
-            icon("trash"),
             slug = escape(&row.slug)
         );
+        if cx.owner && loaded.is_some() {
+            let _ = write!(
+                body,
+                "<a href=\"/settings/apps/{slug}/clear\" class=\"pv-btn pv-btn-danger\">{} Clear \
+                 data<span class=\"pv-visually-hidden\"> for {title}</span></a>",
+                icon("trash"),
+                slug = escape(&row.slug),
+                title = escape(row.title.as_deref().unwrap_or(&row.slug))
+            );
+        }
+        body.push_str("</div>\n");
 
         // Permission widenings read as a privacy warning (`spec/app-contract.md §5.4`);
         // warnings about the app's shape keep their own box, so the two are not confused.
@@ -900,21 +907,24 @@ fn apps_page(cx: &Context<'_>, body: &mut String) -> Result<()> {
             body.push_str("</ul></div></div>\n");
         }
 
-        // The seed offer (spec/app-contract.md §9): shown only for a loaded app whose log is
-        // empty and whose folder ships a seed; loading is a POST, never a GET, never automatic.
+        // The seed offer (spec/app-contract.md §9): shown only for a loaded app that holds
+        // no record and whose folder ships a seed; loading is a POST, never a GET, never
+        // automatic. A log that cannot be read withholds the offer.
         if let Some(app) = loaded
             && app.seed_path().is_some()
-            && app.log().seq() == 0
-            && app.log().heads().is_empty()
+            && cx
+                .node
+                .live_records(&row.slug)
+                .is_ok_and(|records| records.is_empty())
         {
             let action = format!("/settings/apps/{}/seed", row.slug);
             let _ = writeln!(
                 body,
                 "<form class=\"pv-inline\" method=\"post\" action=\"{action}\" hx-post=\"{action}\" \
                  hx-target=\"body\" hx-push-url=\"true\">{}<button type=\"submit\" class=\"pv-btn pv-btn-primary\">\
-                 {} Load sample data</button> <span class=\"pv-muted\">synthetic events from \
-                 <code>sample/seed.jsonl</code>, appended as this space's; only offered while the \
-                 app has no events</span></form>",
+                 {} Load sample data</button> <span class=\"pv-muted\">made-up example records from \
+                 <code>sample/seed.jsonl</code>, added as this space's own; only offered while the \
+                 app has no records</span></form>",
                 cx.csrf.field(&action),
                 icon("plus-lg"),
                 action = escape(&action)
@@ -979,6 +989,119 @@ fn app_type(tier: Option<&str>) -> String {
         _ => return tier.unwrap_or("").to_owned(),
     };
     format!("{} ({words})", tier.unwrap_or(""))
+}
+
+/// The page that confirms **Clear data** for one app: `GET /settings/apps/<slug>/clear`,
+/// and the same page again with `error` when the name typed did not match.
+///
+/// A page of its own instead of a browser confirm box, so it works without scripts and
+/// says what clearing does before the owner agrees: how many records go, that paired
+/// devices and spaces lose them too, and that the history files keep the old records
+/// (`spec/protocol.md §4.6`). The owner types the app's title to confirm. `error` is
+/// tied to the field with `aria-describedby` and `aria-invalid`.
+pub fn clear_page(cx: &Context<'_>, slug: &str, error: Option<&str>) -> Result<String> {
+    let app = cx
+        .node
+        .app(slug)
+        .ok_or_else(|| crate::Error::AppNotLoaded {
+            slug: slug.to_owned(),
+        })?;
+    let title = app.manifest().app.title.clone();
+    let summary = cx.node.record_summary(slug)?;
+    let others = cx
+        .node
+        .paired_node_count()?
+        .saturating_add(cx.node.paired_device_count()?);
+    let action = format!("/settings/apps/{slug}/clear");
+    let safe_title = escape(&title);
+    let safe_slug = escape(slug);
+
+    let mut body = String::new();
+    let _ = writeln!(
+        body,
+        "<section class=\"pv-card\" aria-labelledby=\"clear-heading\">\
+         <h3 id=\"clear-heading\">{} Clear data for {safe_title}</h3>",
+        icon("trash")
+    );
+    if summary.records == 0 {
+        let _ = writeln!(
+            body,
+            "<p>{safe_title} has no records, so there is nothing to clear.</p>\
+             <div class=\"pv-actions\"><a href=\"{}#app-{safe_slug}\" class=\"pv-btn\">Back to \
+             apps</a></div></section>",
+            SettingsPage::Apps.path()
+        );
+        return settings_frame(cx, SettingsPage::Apps, "Clear data", None, &body);
+    }
+
+    body.push_str("<dl>\n");
+    dl(&mut body, "Records", &summary.records.to_string());
+    if let Some(ts) = &summary.last_changed {
+        dl(
+            &mut body,
+            "Last changed",
+            &format!("<time datetime=\"{0}\">{0}</time>", escape(ts)),
+        );
+    }
+    body.push_str("</dl>\n");
+    let _ = writeln!(
+        body,
+        "<p>Clearing deletes {} from {safe_title}. This page cannot bring {} back.</p>",
+        if summary.records == 1 {
+            "this record".to_owned()
+        } else {
+            format!("all {} records", summary.records)
+        },
+        if summary.records == 1 { "it" } else { "them" }
+    );
+    if others > 0 {
+        let _ = writeln!(
+            body,
+            "<div class=\"pv-notice pv-notice-warn\">{}<div>The records also disappear from \
+             every device and space paired with this one, the next time each one connects.\
+             </div></div>",
+            icon("exclamation-triangle")
+        );
+    }
+    let _ = writeln!(
+        body,
+        "<p class=\"pv-help\">The old records stay in the history files in this space's data \
+         folder until you delete that folder. Anyone who can read the folder can still read \
+         them.</p>\
+         <p>Save a copy first if you might want the records later.</p>\
+         <div class=\"pv-actions\"><a href=\"/settings/apps/{safe_slug}/backup.zip\" \
+         class=\"pv-btn\">{} Backup data</a></div>",
+        icon("download")
+    );
+    let (invalid, message) = match error {
+        Some(text) => (
+            " aria-invalid=\"true\" aria-describedby=\"clear-name-help clear-name-error\"",
+            format!(
+                "<p id=\"clear-name-error\" class=\"pv-error\" role=\"alert\">{} {}</p>",
+                icon("exclamation-triangle"),
+                escape(text)
+            ),
+        ),
+        None => (" aria-describedby=\"clear-name-help\"", String::new()),
+    };
+    let _ = writeln!(
+        body,
+        "<form method=\"post\" action=\"{action}\">{token}\
+         <label for=\"clear-name\">Name of the app</label>\
+         <input id=\"clear-name\" name=\"name\" required autocomplete=\"off\" \
+         autocapitalize=\"none\" spellcheck=\"false\" maxlength=\"80\"{invalid}>\
+         <p id=\"clear-name-help\" class=\"pv-help\">Type <strong>{safe_title}</strong> to \
+         confirm.</p>{message}\
+         <div class=\"pv-actions\">\
+         <button type=\"submit\" class=\"pv-btn pv-btn-danger\">{trash} Clear data for \
+         {safe_title}</button>\
+         <a href=\"{back}#app-{safe_slug}\" class=\"pv-btn\">Cancel</a></div></form></section>",
+        action = escape(&action),
+        token = cx.csrf.field(&action),
+        trash = icon("trash"),
+        back = SettingsPage::Apps.path()
+    );
+    settings_frame(cx, SettingsPage::Apps, "Clear data", None, &body)
 }
 
 /// Rows in one of an app's tables, through the sandboxed connection the data API also

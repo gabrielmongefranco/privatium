@@ -2,7 +2,7 @@
 // crates/privatium-core/src/log/reader.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-01
-// Last Modified: 2026-09-07
+// Last Modified: 2026-12-06
 // Summary: Reading an app's log: the segment list of spec/protocol.md §3.2, a line iterator per
 //          segment, and the one startup scan that recovers `seq` and the Lamport counter and
 //          applies §4.4's clock hygiene.
@@ -340,10 +340,16 @@ pub struct Skew {
 /// What one scan of an app's log recovered.
 #[derive(Debug, Clone, Default)]
 pub struct Recovered {
-    /// The highest `seq` in this node's own segments. The next event it writes is this plus
-    /// one, which is what keeps the writer gapless (`§4.1`) even over a log that was
-    /// appended to by hand.
+    /// The highest `seq` this node has issued: the highest in its own segments, or the
+    /// head `local/state.jsonl` recorded for it when that is higher. The next event it
+    /// writes is this plus one, which keeps the writer gapless (`§4.1`) over a log that
+    /// was appended to by hand, and keeps it from issuing a `seq` twice when its own file
+    /// was lost or replaced by an older copy.
     pub own_seq: u64,
+    /// Set when the recorded head for this node is past what its own segments hold: the
+    /// highest `seq` the files do hold, 0 for none. The lines between that and
+    /// [`own_seq`](Self::own_seq) are missing from this disk.
+    pub own_missing_after: Option<u64>,
     /// The Lamport counter, folded over every event **accepted** (`§4.3`).
     pub lam: Lamport,
     /// The highest `seq` seen per device, accepted or not. See [`recover`].
@@ -517,6 +523,17 @@ pub(crate) fn recover(
                 own_tail_ts = Some(meta.ts);
             }
         }
+    }
+
+    // §4.1: a `seq` this node recorded is never issued again. A peer may already hold
+    // the lines this disk lost, and a second line under one of their numbers would be
+    // refused by that peer for as long as both exist (`§10.2`).
+    if let Some(recorded) = known_heads.get(own.as_str()).copied()
+        && recorded > out.own_seq
+    {
+        out.own_missing_after = Some(out.own_seq);
+        out.own_seq = recorded;
+        out.heads.insert(own.as_str().to_owned(), recorded);
     }
 
     out.skew = own_tail_ts.and_then(|tail_ts| {

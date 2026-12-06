@@ -3,7 +3,7 @@ This file is part of Privatium
 spec/app-contract.md
 Author(s): Gabriel Mongefranco
 Created: 2026-08-28
-Last Modified: 2026-10-04
+Last Modified: 2026-12-06
 Summary: NORMATIVE. What an app is, the three tiers of app, and the three deployment modes. The
          declarative tier is one option, not the model.
 Notes: See README file for documentation and full license information.
@@ -651,8 +651,10 @@ A seed is one event envelope per line (`spec/protocol.md §4.1`). A node loading
 the events are appended through the node's own log, as the node's, with every envelope
 field minted afresh — never copied as another device's file (`spec/protocol.md §3.1`).
 Loading is an explicit owner action and MUST NOT happen on its own, and it MUST be refused
-when the app's log already holds an event from any device: a seed populates an empty app
-or nothing.
+when the app holds a row — a `(tbl, id)` whose winning event is a `put`
+(`spec/protocol.md §4.5`), written by any device: a seed populates an app with no rows or
+nothing. An app the owner cleared (`spec/protocol.md §4.6`) holds no rows, so its seed
+loads again; the events of the earlier load stay in the log beneath their tombstones.
 
 ---
 

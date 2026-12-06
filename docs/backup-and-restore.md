@@ -3,7 +3,7 @@ This file is part of Privatium
 docs/backup-and-restore.md
 Author(s): Gabriel Mongefranco
 Created: 2026-08-28
-Last Modified: 2026-09-06
+Last Modified: 2026-12-06
 Summary: The backup and restore procedure, written to be usable by a non-technical owner.
 Notes: See README file for documentation and full license information.
 
@@ -179,6 +179,11 @@ The CSV files open in Excel by double-clicking.
   over the network is already encrypted in transit; a USB stick in a drawer is not.
 - **Deleting data on purpose and syncing it.** Sync propagates your deletions. Keep one
   periodic copy that is *not* live-synced.
+- **Clear data.** The **Clear data** button on the settings page deletes every record in
+  one app, on this space and on every paired device. It does this by adding delete
+  events, so no file is removed and the old records stay in the files under
+  `data/<app>/log/`. The app cannot show them again, and no button brings them back.
+  Choose **Backup data** first if you may want the records later.
 - **Losing `identity/` and needing the same node ID.** Nothing recovers that. Store it
   with your passwords, not with your data.
 
