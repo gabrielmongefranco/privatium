@@ -1361,10 +1361,10 @@ all three platforms:
   `test_spec_cli_2_open_on_an_unpaired_node_opens_one_window`,
   `test_spec_cli_1_version_qualifies_protocol`.
 
-**Manual pass still owed** (recorded here so it is not lost in the pull request): a
-phone on the LAN from scan to first page under twenty seconds; the word path with
-VoiceOver or TalkBack and images disabled; keyboard-only through the devices page and
-the code page at 200 % zoom; Wireshark beside the automated proxy test (R16). What was
+**Manual pass, confirmed by the owner on 2026-12-06:** a phone on the LAN pairs and has
+been in daily use; the word path with a screen reader; keyboard-only through the devices
+page and the code page at 200 % zoom; a Wireshark capture beside the automated proxy
+test (R16). No measured time for the phone pairing was written down. What was
 checked without a person: the PV4xx rules and the document checks over every new page
 and the bootstrap, the `§7.7` sentence on both, the sixteen keys named by their labels
 alone, the focus ring and the 44-pixel targets inherited from the shell's stylesheet.

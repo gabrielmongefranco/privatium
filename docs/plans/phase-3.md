@@ -1013,7 +1013,7 @@ join, and the expired state); `skills/privatium-tier3-rust` (`join`);
 
 **Acceptance checklist** — check only after the named tests pass on all three platforms:
 
-- [ ] Admission in either direction, the key crossing once, after proof, and never to a
+- [x] Admission in either direction, the key crossing once, after proof, and never to a
   browser:
   `test_spec_2_3_1_a_node_is_admitted_by_pairing_and_receives_the_cluster_key_and_a_certificate`,
   `test_spec_2_3_1_the_established_node_admits_the_disposable_one_whichever_dialed`,
@@ -1021,24 +1021,24 @@ join, and the expired state); `skills/privatium-tier3-rust` (`join`);
   `test_spec_2_3_1_admit_is_sent_only_after_the_joiners_signature_verifies`,
   `test_spec_2_3_3_the_cluster_key_goes_to_a_node_and_never_to_a_browser`,
   `test_spec_2_3_3_cluster_private_key_is_absent_from_every_event_snapshot_and_backup`.
-- [ ] Windows by kind, disposability from the node's own log, and the retry:
+- [x] Windows by kind, disposability from the node's own log, and the retry:
   `test_spec_7_1_a_device_window_refuses_a_node_and_a_node_window_refuses_a_device`,
   `test_spec_2_3_disposability_is_judged_from_this_nodes_own_segments`,
   `test_spec_2_3_1_a_lost_joined_leaves_no_row_and_the_join_is_retried`.
-- [ ] The registry rows agree, the founder alone founds, and a swap a crash cannot
+- [x] The registry rows agree, the founder alone founds, and a swap a crash cannot
   spoil: `test_spec_2_3_1_the_joiner_and_the_admitter_write_the_same_device_facts`,
   `test_spec_2_3_1_a_joined_node_writes_no_cluster_row_and_audits_no_founding`,
   `test_spec_2_3_a_join_interrupted_mid_swap_completes_at_the_next_start`.
-- [ ] The expired state, re-admission and renewal at runtime:
+- [x] The expired state, re-admission and renewal at runtime:
   `test_spec_2_3_1_an_expired_node_starts_for_its_owner_and_refuses_every_channel`,
   `test_spec_2_3_1_an_expired_node_is_readmitted_with_its_own_key_and_no_new_row`,
   `test_spec_2_3_1_certificate_renews_at_runtime_under_ninety_days_and_never_at_expiry`.
-- [ ] Revocation of a node, both ways, and no second admission of its key:
+- [x] Revocation of a node, both ways, and no second admission of its key:
   `test_spec_2_3_4_revoking_a_node_writes_the_revocation_row_and_closes_its_channel`,
   `test_spec_2_3_4_a_node_refuses_a_peer_named_in_its_revocation_table`,
   `test_spec_2_3_4_a_node_that_finds_itself_revoked_stops_and_tells_the_owner`,
   `test_spec_7_4_2_a_revoked_nodes_key_cannot_be_admitted_again`.
-- [ ] The cluster filter and the owner's surfaces:
+- [x] The cluster filter and the owner's surfaces:
   `test_spec_6_1_peers_are_the_clusters_nodes_and_strangers_are_kept_apart_by_id`,
   `test_spec_9_2_join_and_node_windows_are_the_owners_alone_and_bound_their_bodies`,
   `test_spec_cli_5_pv4xx_join_form_admit_button_and_node_page`,
@@ -1047,10 +1047,16 @@ join, and the expired state); `skills/privatium-tier3-rust` (`join`);
   `test_spec_cli_8_pair_join_with_a_wrong_code_exits_1_without_writing_identity`,
   `test_spec_cli_8_pair_node_and_join_together_are_a_usage_error`.
 
+Checked on 2026-12-06: every test named above passed on Linux, macOS and Windows in
+the run of `main` at `1ced220`.
+
 **Manual pass, recorded in the PR:** a second machine joined from its terminal and from
 the settings form, dialing and dialed; the join form and the *Admit a node* button
 keyboard-only at 200 % zoom with a screen reader on the code field; the node page's two
 lists read in order.
+
+As of 2026-12-06 this manual pass is still owed. No one has recorded a second machine
+joining in either direction.
 
 **Implementation status, 2026-09-07, branch `m20-admission`:** implemented. Section 3
 rows 1–8, 30 and 31 are fixed, row 14's hint is written, and two rows were found on the
@@ -1215,34 +1221,37 @@ restart. `test_spec_data_3_live_sse_delivers_below_the_resume_mark` holds row 35
 
 **Acceptance checklist** — check only after the named tests pass on all three platforms:
 
-- [ ] Validation, the gap, byte-for-byte copies and the one writer:
+- [x] Validation, the gap, byte-for-byte copies and the one writer:
   `test_spec_10_2_push_validates_dev_seq_app_and_envelope`,
   `test_spec_10_2_a_seq_gap_is_refused_and_the_range_is_pulled`,
   `test_spec_10_2_received_lines_land_in_the_origin_devices_file_byte_for_byte`,
   `test_spec_10_2_a_short_batch_and_a_non_envelope_line_are_copied_and_skipped_everywhere`,
   `test_spec_10_2_the_receiver_is_the_only_writer_of_another_devices_file`.
-- [ ] The fold, clock hygiene, the torn tail and no cursor as an event:
+- [x] The fold, clock hygiene, the torn tail and no cursor as an event:
   `test_spec_4_3_lamport_folds_received_events_and_stays_monotonic_across_restart`,
   `test_spec_4_4_a_future_dated_synced_line_is_stored_skipped_and_audited_once`,
   `test_spec_10_2_a_torn_foreign_segment_is_completed_by_its_suffix_never_truncated`,
   `test_spec_10_2_sync_state_is_never_an_event`.
-- [ ] The drain, the stream, the Lua handler and the real methods:
+- [x] The drain, the stream, the Lua handler and the real methods:
   `test_sync_inbox_is_drained_by_refresh_and_by_sync_now`,
   `test_spec_data_3_stream_carries_synced_events`,
   `test_spec_lua_3_4_on_append_fires_for_synced_events_with_the_origin_device`,
   `test_spec_app_contract_6_start_sync_and_sync_now_are_real`.
-- [ ] The routes confined to node sessions, the union over sockets, the first pass from
+- [x] The routes confined to node sessions, the union over sockets, the first pass from
   either side, the unmet node: `test_spec_9_2_sync_routes_answer_a_node_session_alone`,
   `test_spec_10_1_heads_pull_and_push_are_a_set_union`,
   `test_spec_8_3_either_side_can_start_the_first_pass_after_admission`,
   `test_spec_2_3_2_a_device_pinned_to_the_cluster_reaches_an_unmet_node`.
-- [ ] No primary, the power cut, offline edits, failover under five seconds, renewal
+- [x] No primary, the power cut, offline edits, failover under five seconds, renewal
   after a pass: `test_spec_10_3_no_node_is_primary`,
   `test_spec_10_3_power_cut_desktop_catches_up_through_the_laptop`,
   `test_spec_10_3_offline_edits_on_both_nodes_converge`,
   `test_spec_10_4_killing_the_active_endpoint_fails_over_in_under_five_seconds`,
   `test_spec_10_4_candidates_are_ordered_by_last_ok_then_kind_and_bounded`,
   `test_spec_2_3_1_certificate_renews_after_a_completed_pass`.
+
+Checked on 2026-12-06: every test named above passed on Linux, macOS and Windows in
+the run of `main` at `1ced220`. The demonstration on two real machines is still owed.
 
 The roadmap's first bullet — a second node admitted with one pairing, the phone reaching
 it without re-pairing — is complete here, not at M20, for the reason §2.4 gives.
