@@ -2,10 +2,10 @@
 // crates/privatium-core/src/pair/mod.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-05
-// Last Modified: 2026-09-07
+// Last Modified: 2026-12-06
 // Summary: The pairing window (spec/protocol.md §7.1, §7.5): one code at a time, held in memory beside
-//          its PAKE secret and never written, with its TTL, its attempt cap, its per-source
-//          rate limit and the refusals each produces.
+//          its PAKE secret and never written, with its TTL, its attempt cap per code, its cap
+//          on codes per window, its per-source rate limit and the refusals each produces.
 // Notes: See README file for documentation and full license information.
 //
 // Copyright © 2026 Gabriel Mongefranco
@@ -23,7 +23,7 @@
 // with this program. If not, see <https://www.gnu.org/licenses/>.
 
 use std::collections::BTreeMap;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr};
 use std::time::Duration;
 
 use curve25519_dalek::scalar::Scalar;
@@ -61,8 +61,20 @@ pub struct Joined {
 /// never for more.
 pub const TTL: Duration = Duration::from_secs(120);
 
-/// `§7.5`: five attempts per code; the fifth failure destroys it and issues a new one.
+/// `§7.5`: five attempts per code; the fifth failure destroys it and, while the window
+/// has a code left to issue, issues a new one.
 pub const MAX_ATTEMPTS: u8 = 5;
+
+/// `§7.5`: a window for devices issues at most three codes, so it accepts at most
+/// fifteen attempts before the owner has to open pairing again.
+pub const MAX_CODES_DEVICE: u32 = 3;
+
+/// `§7.5`: a window for a node issues one code. Admission hands over the cluster key,
+/// so it gets the smallest number of guesses that still forgives a slip of the hand.
+pub const MAX_CODES_NODE: u32 = 1;
+
+/// The value of [`PairingSnapshot::closed`] for a window whose codes are used up.
+pub const CLOSED_ATTEMPTS: &str = "attempts";
 
 /// `§7.5`: one attempt per two seconds per source.
 pub const SOURCE_INTERVAL: Duration = Duration::from_secs(2);
@@ -77,7 +89,8 @@ pub enum PairError {
     /// This source tried less than two seconds ago (`§7.5`).
     #[error("too many pairing attempts from this address; wait two seconds and try again")]
     RateLimited,
-    /// The code's five attempts are spent; a new code is on the node's screen (`§7.5`).
+    /// The code's five attempts are spent (`§7.5`). A new code is on the node's screen,
+    /// unless that was the window's last code and the window is now closed.
     #[error("that pairing code is used up; read the new code from the node and try again")]
     Exhausted,
     /// The confirmation did not verify: the other side had a different code (`§7.4.2`).
@@ -167,10 +180,37 @@ pub struct Pairing {
     generation: u32,
     /// The last attempt each source began, for the two-second rule. Entries older than
     /// the interval are dropped on every call, so the map never outgrows the window.
-    sources: BTreeMap<IpAddr, jiff::Timestamp>,
+    sources: BTreeMap<SourceKey, jiff::Timestamp>,
     /// Whether the window was opened for a node (`spec/protocol.md §7.1`): it then
     /// answers `kind = "node"` alone, and a window for devices refuses that kind.
     node: bool,
+    /// Whether the window closed because its last code was used up (`§7.5`). It then
+    /// accepts nothing more, and the owner opens a new window.
+    spent: bool,
+    /// Whether the node has written the audit row for `spent`, so it writes one.
+    spent_reported: bool,
+}
+
+/// What the two-second rule of `§7.5` counts as one source: an IPv4 address, or the /64
+/// an IPv6 address is in. One machine usually holds a whole /64, so limiting each IPv6
+/// address on its own would limit nothing. An IPv4-mapped IPv6 address is its IPv4
+/// address, whichever form the socket reports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum SourceKey {
+    V4(Ipv4Addr),
+    V6Prefix(u64),
+}
+
+impl From<IpAddr> for SourceKey {
+    fn from(source: IpAddr) -> Self {
+        match source {
+            IpAddr::V4(v4) => Self::V4(v4),
+            IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+                Some(v4) => Self::V4(v4),
+                None => Self::V6Prefix((u128::from(v6) >> 64) as u64),
+            },
+        }
+    }
 }
 
 impl std::fmt::Debug for Pairing {
@@ -181,6 +221,7 @@ impl std::fmt::Debug for Pairing {
             .field("attempts", &self.attempts)
             .field("generation", &self.generation)
             .field("node", &self.node)
+            .field("spent", &self.spent)
             .finish_non_exhaustive()
     }
 }
@@ -210,6 +251,10 @@ pub struct PairingSnapshot {
     pub generation: u32,
     /// Whether the window is for a node rather than for devices (`§7.1`).
     pub node: bool,
+    /// `"attempts"` once the window's last code was used up and the window closed
+    /// (`§7.5`); absent otherwise. The code fields of such a window name no usable code.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub closed: Option<&'static str>,
     /// The device that paired, once one has.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub consumed_by: Option<String>,
@@ -242,6 +287,8 @@ impl Pairing {
             generation: 0,
             sources: BTreeMap::new(),
             node: false,
+            spent: false,
+            spent_reported: false,
         })
     }
 
@@ -292,11 +339,36 @@ impl Pairing {
         now >= self.expires_at
     }
 
-    /// Whether a device can pair right now: not expired and not yet consumed. This is
-    /// the manifest's `pair` flag (`spec/protocol.md §9.2`).
+    /// Whether a device can pair right now: not expired, not yet consumed, and with a
+    /// code left to guess against. This is the manifest's `pair` flag
+    /// (`spec/protocol.md §9.2`).
     #[must_use]
     pub fn is_open(&self, now: jiff::Timestamp) -> bool {
-        !self.expired(now) && self.consumed_by.is_none()
+        !self.expired(now) && self.consumed_by.is_none() && !self.spent
+    }
+
+    /// Whether the window closed because its last code was used up (`§7.5`).
+    #[must_use]
+    pub fn spent(&self) -> bool {
+        self.spent
+    }
+
+    /// How many codes this kind of window issues before it closes (`§7.5`).
+    #[must_use]
+    pub fn max_codes(&self) -> u32 {
+        if self.node {
+            MAX_CODES_NODE
+        } else {
+            MAX_CODES_DEVICE
+        }
+    }
+
+    /// Whether the window is spent and nobody has been told yet. Answers `true` once,
+    /// so the node audits the closing once.
+    pub(crate) fn report_spent(&mut self) -> bool {
+        let report = self.spent && !self.spent_reported;
+        self.spent_reported |= report;
+        report
     }
 
     /// The device that paired through this window, if one has.
@@ -332,6 +404,7 @@ impl Pairing {
             attempts: self.attempts,
             generation: self.generation,
             node: self.node,
+            closed: self.spent.then_some(CLOSED_ATTEMPTS),
             consumed_by: self.consumed_by.clone(),
             consumed_at: self.consumed_at.map(crate::log::format_ts),
         }
@@ -340,7 +413,8 @@ impl Pairing {
     /// Count an attempt from `source` and hand back `w` for it (`§7.5`). Refuses when the
     /// window is closed, when the source tried within the last two seconds, and when the
     /// current code's five attempts are spent — in which case the code is replaced first,
-    /// so the refusal names a code that no longer exists.
+    /// so the refusal names a code that no longer exists. When that was the window's last
+    /// code the window closes instead, and every later call finds it closed.
     ///
     /// An attempt is counted here, when `pA` arrives, and not when `cA` does: the reply
     /// to `pA` already lets the other side learn whether its guess was right, so a peer
@@ -359,6 +433,7 @@ impl Pairing {
             ))
             .unwrap_or(jiff::Timestamp::MIN);
         self.sources.retain(|_, at| *at > horizon);
+        let source = SourceKey::from(source);
         if self.sources.contains_key(&source) {
             return Err(PairError::RateLimited);
         }
@@ -373,11 +448,12 @@ impl Pairing {
 
     /// Record that a counted attempt failed — a wrong `cA`, or a peer that went away
     /// without one. Returns whether this was the fifth failure and the code was replaced
-    /// (`§7.5`).
+    /// (`§7.5`); a fifth failure against the window's last code closes the window and
+    /// answers `false`, since no new code exists.
     pub(crate) fn record_failure(&mut self) -> Result<bool, PairError> {
-        if self.attempts >= MAX_ATTEMPTS {
+        if self.attempts >= MAX_ATTEMPTS && !self.spent {
             self.rotate()?;
-            return Ok(true);
+            return Ok(!self.spent);
         }
         Ok(false)
     }
@@ -389,10 +465,17 @@ impl Pairing {
         self.consumed_at = Some(now);
     }
 
+    /// Destroy the current code. A window that has issued every code it may closes; any
+    /// other gets a new code and a new count of attempts. The generation is left alone
+    /// on closing, so an exchange begun against the last code is refused as closed.
     fn rotate(&mut self) -> Result<(), PairError> {
         let (code, w) = fresh_code()?;
         self.code = code;
         self.w = w;
+        if self.generation.saturating_add(1) >= self.max_codes() {
+            self.spent = true;
+            return Ok(());
+        }
         self.attempts = 0;
         self.generation = self.generation.saturating_add(1);
         Ok(())
@@ -431,6 +514,20 @@ mod tests {
         assert_eq!(window.expires_at(), at(120));
         assert!(window.is_open(at(119)));
         assert!(!window.is_open(at(120)));
+    }
+
+    #[test]
+    fn a_source_is_an_ipv4_address_or_an_ipv6_slash_64() {
+        let key = |text: &str| {
+            SourceKey::from(
+                text.parse::<IpAddr>()
+                    .unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED)),
+            )
+        };
+        assert_eq!(key("2001:db8:0:1::1"), key("2001:db8:0:1:ffff::2"));
+        assert_ne!(key("2001:db8:0:1::1"), key("2001:db8:0:2::1"));
+        assert_eq!(key("::ffff:192.0.2.9"), key("192.0.2.9"));
+        assert_ne!(key("::ffff:192.0.2.9"), key("::ffff:192.0.2.10"));
     }
 
     #[test]

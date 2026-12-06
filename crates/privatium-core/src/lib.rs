@@ -1156,7 +1156,7 @@ impl Node {
         let pair_until = self
             .pairing
             .as_ref()
-            .filter(|window| member && window.consumed_by().is_none())
+            .filter(|window| member && window.consumed_by().is_none() && !window.spent())
             .map(Pairing::expires_at);
         Ok(discover::Facts {
             id: self.identity.id().as_str().to_owned(),

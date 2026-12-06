@@ -233,7 +233,8 @@ was paired MUST survive.
 | `attempts` | `INTEGER` | Max 5 |
 | `consumed_by` | `VARCHAR` | Device ID, nullable |
 | `consumed_at` | `TIMESTAMPTZ` | Nullable |
-| `generation` | `INTEGER` | Codes issued after the first, when five attempts exhausted one (`spec/protocol.md §7.5`); a surface showing the code compares it to notice a new one |
+| `generation` | `INTEGER` | Codes issued after the first, when five attempts exhausted one (`spec/protocol.md §7.5`); a surface showing the code compares it to notice a new one. At most 2 for a window for devices and 0 for a window for a node |
+| `closed` | `VARCHAR` | Nullable — `attempts` once the window's last code was exhausted and the window closed (`spec/protocol.md §7.5`) |
 | `node` | `BOOLEAN` | Whether the window was opened for a node (`spec/protocol.md §7.1`); `false` is a window for devices |
 
 Never written — neither to `data/` nor to `local/`, which keeps its two files

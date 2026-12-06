@@ -99,6 +99,11 @@ run privatium-core pair \
   test_spec_7_2_glyph_labels_are_accepted_as_input \
   test_spec_7_3_glyph_table_is_normative_and_keeps_variation_selectors \
   test_spec_7_5_code_expires_at_120s_and_five_attempts_issue_a_new_one \
+  test_spec_7_5_a_device_window_closes_after_its_third_code \
+  test_spec_7_5_a_node_window_closes_after_one_code \
+  test_spec_7_5_ipv6_sources_share_one_limit_per_64 \
+  test_spec_7_5_an_ipv4_mapped_source_is_limited_as_its_ipv4_address \
+  test_spec_7_5_closing_for_attempts_is_audited_without_the_code \
   test_spec_7_0_the_code_never_crosses_the_wire \
   test_spec_7_4_pairing_completes_and_writes_the_device_row
 

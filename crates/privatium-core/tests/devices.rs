@@ -2,7 +2,7 @@
 // crates/privatium-core/tests/devices.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-06
-// Last Modified: 2026-10-04
+// Last Modified: 2026-12-06
 // Summary: The owner's surfaces through core::handle: the pairing API of spec/protocol.md §9.2 and the
 //          manifest's pair flag, the code page with the §7.7 disclosure, the devices page with
 //          its label and revoke forms, the display-name form of §6.1, the hourly last_seen_at
@@ -37,6 +37,7 @@ use axum::http::{Method, StatusCode};
 use common::a11y::{self, Unit};
 use common::{at, audit_rows, sys_row};
 use privatium_core::http::pairing::DISCLOSURE;
+use privatium_core::pair::handshake::Client;
 use privatium_core::{AppRoot, Body, Handler, Node, Peer, Request, Response, sys};
 use serde_json::{Value, json};
 
@@ -917,6 +918,61 @@ async fn test_spec_cli_5_pv4xx_pairing_and_devices_pages() {
         assert!(key.attr("aria-label").is_none());
         assert!(!key.all_text().trim().is_empty());
     }
+}
+
+/// `spec/protocol.md §7.5`, `§9.2` — a window whose only code is used up answers
+/// `GET /api/v1/pair` with `closed: "attempts"`, clears the manifest's `pair` flag, and
+/// leaves a card that says why it closed, shows no code, does not poll, offers the
+/// button that opens a window of the same kind, and passes the page rules.
+#[tokio::test]
+async fn test_spec_7_5_a_window_closed_for_attempts_says_so_and_shows_no_code() {
+    let root = tempfile::tempdir().unwrap();
+    let h = handler(&root);
+    let words = {
+        let mut node = h.node().lock().unwrap();
+        let now = jiff::Timestamp::now();
+        let window = node.pair_node_at(Duration::from_secs(120), now).unwrap();
+        let code = node.pairing().unwrap().code();
+        // Six first messages, each from its own source: five use up the code and the
+        // sixth closes the window.
+        for n in 1..=6u8 {
+            let source = std::net::IpAddr::V4(std::net::Ipv4Addr::new(192, 0, 2, n));
+            let hello = node.pairing_hello(now);
+            let (_, start) = Client::start(&hello, code, "node").unwrap();
+            let outcome = node.pairing_begin(source, now, &start);
+            assert_eq!(outcome.is_ok(), n <= 5, "attempt {n}");
+        }
+        window.words
+    };
+    let (status, window) = json_of(h.handle(owner(Method::GET, "/api/v1/pair")).await).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(window["closed"], "attempts");
+    let (_, manifest) = json_of(h.handle(owner(Method::GET, "/api/v1/manifest")).await).await;
+    assert_eq!(manifest["pair"], false);
+
+    let card = body_of(
+        h.handle(owner(Method::GET, "/settings/devices/pairing"))
+            .await,
+    )
+    .await;
+    assert!(
+        card.contains(
+            "Pairing closed after too many wrong codes. Open pairing again to get a new code."
+        ),
+        "{card}"
+    );
+    assert!(!card.contains("hx-trigger"), "a closed card does not poll");
+    assert!(!card.contains("pv-words"), "no code is shown: {card}");
+    for word in words {
+        assert!(!card.contains(&format!(">{word} ")), "{card}");
+    }
+    assert!(
+        card.contains("action=\"/settings/devices/admit\""),
+        "{card}"
+    );
+    assert_clean("pairing page, closed for attempts", &card);
+    let closed = audit_rows(&h.node().lock().unwrap(), "pair.expired");
+    assert_eq!(closed.len(), 1);
 }
 
 // ---------------------------------------------------------------------------------------

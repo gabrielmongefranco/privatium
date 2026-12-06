@@ -2,7 +2,7 @@
 // crates/privatium-core/src/http/devices.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-06
-// Last Modified: 2026-09-08
+// Last Modified: 2026-12-06
 // Summary: The devices page and the code page (spec/protocol.md §7.1, §7.2, §9.2;
 //          spec/data-dictionary.md §3.2) — a window for devices or for a node — and the
 //          owner's part of the node page: the display-name cell with the pencil that edits it
@@ -217,6 +217,31 @@ pub fn page(cx: &Context<'_>, body: &mut String) -> Result<()> {
     Ok(())
 }
 
+/// The pairing card with no code on it: a heading, `message` as a status, and the
+/// button that opens a new window of the kind that just closed. `message` is fixed
+/// interface text and is written as markup.
+fn closed_card(cx: &Context<'_>, out: &mut String, message: &str, node: bool) {
+    out.push_str("<div id=\"pv-pairing\" class=\"pv-card\"><h3>");
+    out.push_str(&icon("qr-code"));
+    let _ = writeln!(
+        out,
+        " Pairing is closed</h3>\n<p role=\"status\">{message}</p>"
+    );
+    let (action, name, label) = if node {
+        ("/settings/devices/admit", "hdd-network", "Admit a space")
+    } else {
+        ("/settings/devices/pair", "qr-code", "Open pairing")
+    };
+    let _ = writeln!(
+        out,
+        "<form class=\"pv-inline\" method=\"post\" action=\"{action}\">{}\
+         <button type=\"submit\" class=\"pv-btn pv-btn-primary\">{} {label}</button></form>",
+        cx.csrf.field(action),
+        icon(name)
+    );
+    out.push_str("</div>\n");
+}
+
 /// The card of `/settings/devices/pairing`, always with the id `pv-pairing` so a poll
 /// can replace it in place: the four glyphs with their labels beneath, the two words,
 /// the QR code as an image with the URL as text beside it, the seconds remaining, the
@@ -231,23 +256,26 @@ pub fn pairing_card(
 ) -> Result<String> {
     let mut out = String::new();
     let Some(window) = window else {
-        out.push_str("<div id=\"pv-pairing\" class=\"pv-card\"><h3>");
-        out.push_str(&icon("qr-code"));
-        out.push_str(
-            " Pairing is closed</h3>\n<p role=\"status\">No pairing window is open. Open one to \
-             show a code, or run <code>privatium pair</code> in a terminal.</p>\n",
+        closed_card(
+            cx,
+            &mut out,
+            "No pairing window is open. Open one to show a code, or run \
+             <code>privatium pair</code> in a terminal.",
+            false,
         );
-        let action = "/settings/devices/pair";
-        let _ = writeln!(
-            out,
-            "<form class=\"pv-inline\" method=\"post\" action=\"{action}\">{}\
-             <button type=\"submit\" class=\"pv-btn pv-btn-primary\">{} Open pairing</button></form>",
-            cx.csrf.field(action),
-            icon("qr-code")
-        );
-        out.push_str("</div>\n");
         return Ok(out);
     };
+    if window.closed.is_some() {
+        // The window ran out of codes (`spec/protocol.md §7.5`). Its code fields name no
+        // usable code, so none is shown.
+        closed_card(
+            cx,
+            &mut out,
+            "Pairing closed after too many wrong codes. Open pairing again to get a new code.",
+            window.node,
+        );
+        return Ok(out);
+    }
     let consumed = window.consumed_by.as_deref();
     let expires: Option<jiff::Timestamp> = window.expires_at.parse().ok();
     let remaining = expires.map_or(0, |at| at.duration_since(now).as_secs().max(0));

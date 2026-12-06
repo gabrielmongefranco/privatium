@@ -3,7 +3,7 @@ This file is part of Privatium
 spec/cli.md
 Author(s): Gabriel Mongefranco
 Created: 2026-08-30
-Last Modified: 2026-10-16
+Last Modified: 2026-12-06
 Summary: NORMATIVE. The command-line interface, including the linter that makes the skills system
          enforceable rather than advisory.
 Notes: See README file for documentation and full license information.
@@ -462,7 +462,9 @@ privatium pair [--open] [--timeout 120] [--node] [--join <url>]
 
 Opens pairing mode and prints the code as four emoji with their labels, two words, and a
 QR code of the node's URL — never of the code — with the URL in text beside it. Closes
-after the timeout or the first success (`spec/protocol.md §7`).
+after the timeout or the first success (`spec/protocol.md §7`). When wrong codes use up
+every code the window may issue (`spec/protocol.md §7.5`), the command says that pairing
+closed after too many wrong codes and exits 1; running it again opens a new window.
 
 `pair` opens no node of its own: a data directory is one process's (§1). It asks the
 running node over loopback — `POST /api/v1/pair` to open the window, `GET /api/v1/pair`

@@ -93,9 +93,9 @@ mDNS. What a guest gets from that:
 
 1. They load the page.
 2. Pairing mode is closed unless you pressed the button. The handshake is refused.
-3. Even with it open: 16 bits, five attempts, a 120-second window, rate limiting. Roughly
-   1 in 13,000 — and every attempt writes a replicated audit event that appears on your
-   phone.
+3. Even with it open: 16 bits, a 120-second window, rate limiting, and at most fifteen
+   attempts before the window closes. That is roughly 1 in 4,400, and every attempt
+   writes a replicated audit event that appears on your phone.
 
 A guest is a **passive** adversary, so property 1 never enters into it. Property 2 excludes
 them, and it does so identically on plain HTTP and on TLS.
@@ -248,16 +248,25 @@ security dialogs, and protects against nothing. It is normatively forbidden
 
 ## 6. Pairing code strength
 
-16 bits, node-generated, single-use, 120-second TTL, 5 attempts maximum, rate-limited to
-one attempt per two seconds.
+16 bits, node-generated, single-use, 120-second TTL, 5 attempts per code, rate-limited to
+one attempt per two seconds per source.
 
-An online attacker gets 5 guesses out of 65,536 — a 0.008% success rate — and must be
-attacking during a window the owner deliberately opened. Because the code goes through a
+A window for devices issues at most three codes, so an online attacker gets at most 15
+guesses out of 65,536, a 0.023% chance, however many addresses the guesses come from.
+A window that admits another space issues one code, so 5 guesses, a 0.008% chance,
+because admission hands over the cluster key. When the last code is used up the window
+closes, the closing is written to the audit log, and nothing can pair until the owner
+opens pairing again. The attacker must also be attacking during a window the owner
+deliberately opened.
+
+The two-second limit counts an IPv6 source by its /64 prefix, because one machine
+usually holds a whole /64 and could otherwise use a new address for every guess. An
+IPv4-mapped IPv6 address is counted as its IPv4 address. Because the code goes through a
 PAKE rather than being sent as a bearer token, there is no offline dictionary attack: each
 guess costs a full network round trip. A guess is counted the moment the node answers a
 device's first message, because that answer already reveals whether the code matched; a
 device that never sends its confirmation has still spent one, and five spent guesses
-replace the code inside the same window. A guess is against the code it was made
+replace the code inside the same window, or close the window when it was the last code. A guess is against the code it was made
 against: once five failures have replaced the code, or another device has paired, a
 confirmation still on its way is refused and nothing is sealed for it. A device that
 opens the pairing socket and then says nothing is dropped after thirty seconds, with no
