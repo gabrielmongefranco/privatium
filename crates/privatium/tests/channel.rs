@@ -722,6 +722,44 @@ async fn test_spec_8_4_websocket_refuses_a_cross_origin_upgrade() {
     }
 }
 
+/// `spec/protocol.md §8.4` — a page served through a proxy that holds a certificate has
+/// an `https` origin with the node's own host, and both WebSocket routes accept it. Any
+/// other host or port, and any other scheme, is still refused.
+#[tokio::test]
+async fn test_spec_8_4_websocket_accepts_an_https_origin_that_names_the_same_host() {
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
+    let f = Fixture::new().await;
+    let host = format!("127.0.0.1:{}", f.port);
+    for path in ["/ws", "/ws/pair"] {
+        let upgrade = |origin: String| {
+            let mut request = format!("ws://{host}{path}").into_client_request().unwrap();
+            request
+                .headers_mut()
+                .insert("origin", origin.parse().unwrap());
+            tokio_tungstenite::connect_async(request)
+        };
+        assert!(
+            upgrade(format!("https://{host}")).await.is_ok(),
+            "{path} refused an https origin for its own host"
+        );
+        for other in [
+            "https://example.invalid".to_owned(),
+            format!("https://127.0.0.1:{}", f.port.wrapping_add(1)),
+            format!("https://{host}.example.invalid"),
+            format!("https://user@{host}"),
+            format!("https://{host}/"),
+            format!("wss://{host}"),
+            format!("ftp://{host}"),
+            "null".to_owned(),
+        ] {
+            assert!(
+                matches!(upgrade(other.clone()).await, Err(tokio_tungstenite::tungstenite::Error::Http(response)) if response.status() == 403),
+                "{path} accepted the origin {other}"
+            );
+        }
+    }
+}
+
 #[tokio::test]
 async fn test_channel_refuses_a_request_chunk_naming_the_capability() {
     let f = Fixture::new().await;

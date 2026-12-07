@@ -1321,6 +1321,14 @@ attacker's domain. A transport §8.2 exempts serves as it did before the channel
 A node in the expired or revoked state (§2.3.1, §2.3.4) answers its owner this way and
 nobody else.
 
+A browser names the page that opens a WebSocket in the `Origin` header. A node MUST
+answer 403 to an upgrade of `/ws/pair` or `/ws` whose `Origin`, when present, is anything
+other than `http://` or `https://` followed by exactly the request's `Host`. A page sends
+the `https` form when a proxy that holds a certificate serves the node under that host.
+Such a proxy has to run on another machine and pass `Host` through unchanged, because
+the paragraph above refuses a request that connects from this machine and names another
+host.
+
 ---
 
 ## 9. HTTP interface

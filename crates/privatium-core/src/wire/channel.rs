@@ -486,9 +486,14 @@ pub(super) async fn upgrade(handler: Handler, request: Request, pairing: bool) -
             );
         }
     };
+    // `spec/protocol.md §8.4`: only a page of this node's own host may open the socket.
+    // The page has an `https` origin when a proxy that holds a certificate serves it.
     if let Some(origin) = request.headers().get("origin") {
-        let expected = format!("http://{}", host.to_str().unwrap_or_default());
-        if origin.as_bytes() != expected.as_bytes() {
+        let origin = origin.as_bytes();
+        let named = origin
+            .strip_prefix(b"http://")
+            .or_else(|| origin.strip_prefix(b"https://"));
+        if named != Some(host.as_bytes()) {
             return headers::text(
                 StatusCode::FORBIDDEN,
                 "403 Forbidden — WebSocket origin differs from this node\n",

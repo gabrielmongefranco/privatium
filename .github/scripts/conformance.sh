@@ -126,6 +126,8 @@ run privatium channel \
   test_spec_8_3_1_wrong_device_cannot_consume_or_release_a_response \
   test_spec_8_3_1_capacity_refuses_before_dispatch_and_release_frees_it \
   test_spec_8_3_a_device_that_declared_signed_sessions_must_sign_each_session \
+  test_spec_8_4_websocket_refuses_a_cross_origin_upgrade \
+  test_spec_8_4_websocket_accepts_an_https_origin_that_names_the_same_host \
   test_spec_8_1_a_reinitialized_node_is_refused_by_a_paired_client \
   test_spec_9_2_pair_route_refuses_a_session
 
