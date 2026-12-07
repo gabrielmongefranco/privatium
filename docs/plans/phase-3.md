@@ -1050,13 +1050,11 @@ join, and the expired state); `skills/privatium-tier3-rust` (`join`);
 Checked on 2026-12-06: every test named above passed on Linux, macOS and Windows in
 the run of `main` at `1ced220`.
 
-**Manual pass, recorded in the PR:** a second machine joined from its terminal and from
-the settings form, dialing and dialed; the join form and the *Admit a node* button
-keyboard-only at 200 % zoom with a screen reader on the code field; the node page's two
-lists read in order.
-
-As of 2026-12-06 this manual pass is still owed. No one has recorded a second machine
-joining in either direction.
+**Manual pass, still owed as of 2026-12-06:** a second machine joins from its terminal
+and from the settings form, dialing and dialed; the join form and the *Admit a node*
+button are used keyboard-only at 200 % zoom with a screen reader on the code field; the
+node page's two lists read in order. No one has recorded this pass. The checked boxes
+above rest on the named tests alone.
 
 **Implementation status, 2026-09-07, branch `m20-admission`:** implemented. Section 3
 rows 1–8, 30 and 31 are fixed, row 14's hint is written, and two rows were found on the

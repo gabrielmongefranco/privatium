@@ -1364,7 +1364,8 @@ all three platforms:
 **Manual pass, confirmed by the owner on 2026-12-06:** a phone on the LAN pairs and has
 been in daily use; the word path with a screen reader; keyboard-only through the devices
 page and the code page at 200 % zoom; a Wireshark capture beside the automated proxy
-test (R16). No measured time for the phone pairing was written down. What was
+test (R16). The time a phone takes to pair was not measured, so the roadmap's bullet
+about twenty seconds stays open. What was
 checked without a person: the PV4xx rules and the document checks over every new page
 and the bootstrap, the `§7.7` sentence on both, the sixteen keys named by their labels
 alone, the focus ring and the 44-pixel targets inherited from the shell's stylesheet.

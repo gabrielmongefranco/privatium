@@ -115,14 +115,15 @@ to its code and its window, escaped the devices page's IDs, bounded the UDP resp
 and the records read off the network, and put a time bound on a silent peer
 (`docs/plans/phase-2.md`, "Phase 2 hardening"). The owner confirmed the manual pass on
 2026-12-06: a phone on the local network, the word code with a screen reader, a
-Wireshark capture, and keyboard-only use at 200% zoom.
+Wireshark capture, and keyboard-only use at 200% zoom. The time a phone takes to pair
+was not measured, so the first bullet below stays open.
 
 **Done when:**
-- [x] Pairing completes on a phone in under 20 seconds, without a keyboard — the
+- [ ] Pairing completes on a phone in under 20 seconds, without a keyboard — the
       automated half is `test_spec_8_3_browser_client_against_live_core` and
       `test_spec_7_2_pad_and_word_field_yield_the_same_sixteen_bits`. The owner paired a
-      phone on the local network and confirmed it on 2026-12-06. No measured time was
-      written down
+      phone on the local network without a keyboard and confirmed it on 2026-12-06.
+      This stays open until someone times a pairing and records the result here
 - [x] Word-code path completes with the screen reader on and images disabled — the
       markup is held by `test_spec_cli_5_pv4xx_pairing_and_devices_pages`. The owner
       confirmed the screen reader check on 2026-12-06
