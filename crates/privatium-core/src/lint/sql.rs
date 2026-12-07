@@ -228,7 +228,7 @@ enum Seen {
 /// declaration and is named.
 #[must_use]
 pub fn classify(sql: &str) -> Vec<Verdict> {
-    let Ok(conn) = Connection::open_in_memory() else {
+    let Ok(mut conn) = Connection::open_in_memory() else {
         return Vec::new();
     };
     if decimal::register(&conn).is_err() || params::register(&conn).is_err() {

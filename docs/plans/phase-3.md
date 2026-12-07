@@ -854,7 +854,7 @@ Every Phase 2 addition carried its reason and its `cargo deny` result in
 | Interface list | `if-addrs` | 0.15.0, MIT OR BSD-3-Clause | **taken by the core** at M20 for the owner's standing of `§8.4` (row 34); the binary already listed interfaces for `--verbose`, so the graph gained no package |
 | Separate IPv6 socket, interface list | `socket2`, `if-addrs` | 0.6.5, MIT OR Apache-2.0; 0.15.0, MIT OR BSD-3-Clause | unchanged |
 | Lua 5.4 | `mlua` | 0.12.1, MIT | unchanged |
-| SQLite | `rusqlite` | 0.40.2, MIT | unchanged; `pv_rank` is a table, not a feature |
+| SQLite | `rusqlite` | 0.41.1, MIT | unchanged; `pv_rank` is a table, not a feature |
 | Signing, statics, AEAD, the PAKE's group | `ed25519-dalek`, `x25519-dalek`, `curve25519-dalek`, `chacha20poly1305` | 3.0.0, 3.0.0, 5.0.0, BSD-3-Clause; 0.11.0, Apache-2.0 OR MIT | unchanged; `sig` is `ed25519-dalek`'s `Signer` |
 | Hash, MAC, KDF | `sha2`, `hmac`, `hkdf` | 0.11.0, 0.13.0, 0.13.0, MIT OR Apache-2.0 | `sha2` hashes blobs as they stream (M25); nothing new |
 | CSPRNG, wiping | `rand`, `zeroize` | 0.10.2, 1.9.0, MIT OR Apache-2.0 | the cluster seed in `admit` is a `Zeroizing` buffer end to end |

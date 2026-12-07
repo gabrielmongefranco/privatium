@@ -204,7 +204,7 @@ impl Schema {
     /// returns; the authorizer refuses `ATTACH`, every `PRAGMA` and `load_extension()`, so
     /// nothing in the file can reach the filesystem or the real cache.
     pub fn parse(sql: &str) -> Result<Self, StoreError> {
-        let conn = Connection::open_in_memory().map_err(StoreError::Sql)?;
+        let mut conn = Connection::open_in_memory().map_err(StoreError::Sql)?;
         decimal::register(&conn).map_err(StoreError::Sql)?;
         params::register(&conn).map_err(StoreError::Sql)?;
         conn.authorizer(Some(sandbox::authorize_ddl))

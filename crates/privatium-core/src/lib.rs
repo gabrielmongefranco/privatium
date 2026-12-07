@@ -1010,9 +1010,9 @@ impl Node {
             .map(|(index, value)| store::query::bind(index, value))
             .collect::<std::result::Result<Vec<_>, String>>()
             .map_err(refused)?;
-        let conn = loaded.store().app_conn().map_err(boxed)?;
+        let mut conn = loaded.store().app_conn().map_err(boxed)?;
         let deadline = Duration::from_secs(self.config.lua.max_seconds.max(1));
-        let rows = store::query::run(&conn, loaded.store().schema(), deadline, sql, bound)
+        let rows = store::query::run(&mut conn, loaded.store().schema(), deadline, sql, bound)
             .map_err(refused)?;
         Ok(rows.rows)
     }

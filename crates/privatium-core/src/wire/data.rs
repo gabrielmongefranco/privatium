@@ -721,7 +721,7 @@ impl Handler {
 
     /// `GET /api/q/<view>` (`spec/data-api.md §1`).
     async fn api_query(&self, slug: &str, view: &str, query: BTreeMap<String, String>) -> Response {
-        let (plan, settings) = {
+        let (mut plan, settings) = {
             let node = self.lock();
             let Some(app) = node.app(slug) else {
                 return not_found(&format!("no app is mounted as {slug}"));
@@ -771,7 +771,7 @@ impl Handler {
                 rusqlite::types::Value::Integer(i64::try_from(limit).unwrap_or(i64::MAX)),
                 rusqlite::types::Value::Integer(i64::try_from(offset).unwrap_or(i64::MAX)),
             ];
-            let result = query::run(&plan.conn, &plan.schema, plan.deadline, &sql, params)?;
+            let result = query::run(&mut plan.conn, &plan.schema, plan.deadline, &sql, params)?;
             Ok::<_, String>((result, plan.lam))
         })
         .await;
@@ -802,7 +802,7 @@ impl Handler {
                 "415 Unsupported Media Type: send application/json (spec/data-api.md §2)",
             );
         }
-        let (plan, settings) = {
+        let (mut plan, settings) = {
             let node = self.lock();
             let Some(app) = node.app(slug) else {
                 return not_found(&format!("no app is mounted as {slug}"));
@@ -880,7 +880,7 @@ impl Handler {
             );
         }
         let outcome = tokio::task::spawn_blocking(move || {
-            let result = query::run(&plan.conn, &plan.schema, plan.deadline, &sql, params)?;
+            let result = query::run(&mut plan.conn, &plan.schema, plan.deadline, &sql, params)?;
             Ok::<_, String>((result, plan.lam))
         })
         .await;
