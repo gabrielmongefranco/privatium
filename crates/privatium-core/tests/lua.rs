@@ -2799,5 +2799,8 @@ async fn test_tier1_static_served_host_and_solo() {
     );
     let page = body_of(handler.handle(get("/")).await).await;
     assert!(page.contains("href=\"/static/animals.css\""), "{page}");
-    assert!(page.contains("<h1>Does it live in the water?</h1>"), "{page}");
+    assert!(
+        page.contains("<h1>Does it live in the water?</h1>"),
+        "{page}"
+    );
 }
