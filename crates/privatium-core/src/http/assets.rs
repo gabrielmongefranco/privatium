@@ -2,7 +2,7 @@
 // crates/privatium-core/src/http/assets.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-03
-// Last Modified: 2026-10-04
+// Last Modified: 2026-12-07
 // Summary: /static/* (spec/protocol.md §9.1): the shell's own assets, embedded from assets/shell/ —
 //          stylesheet, htmx, pv.js, and browser session modules.
 // Notes: See README file for documentation and full license information.
@@ -261,6 +261,7 @@ mod tests {
         for path in [
             "session.js",
             "pair.js",
+            "keys.js",
             "vendor/noble/curves/ed25519.js",
             "vendor/noble/hashes/sha2.js",
             "vendor/noble/ciphers/chacha.js",

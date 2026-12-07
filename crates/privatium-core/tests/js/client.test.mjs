@@ -1,16 +1,23 @@
 // Project:  Privatium™  |  File: crates/privatium-core/tests/js/client.test.mjs
 // Authors:  Gabriel Mongefranco (@gabrielmongefranco)
-// Created:  2026-09-05  |  Modified: 2026-10-04
+// Created:  2026-09-05  |  Modified: 2026-12-07
 // Summary:  Browser channel framing, streaming, cancellation and origin confinement (§8.3),
-//           and what the frame does with a swapped page: focus, title and menu (§8.3.1).
+//           what the frame does with a swapped page: focus, title and menu (§8.3.1), and
+//           a session opened with key handles in place of key bytes (§7.6, §8.3).
 //           See main README.md for full license information.
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { Transport, encode, decode, endpoint, eventSource, channel, identityRefusal } from '../../assets/shell/channel.js';
-import { Frame } from '../../assets/shell/session.js';
+import { readFileSync } from 'node:fs';
+import { createHash, webcrypto } from 'node:crypto';
+import { Frame, derive, nodeId } from '../../assets/shell/session.js';
+import { keyHolder } from '../../assets/shell/keys.js';
+import { ed25519 } from '../../assets/shell/vendor/noble/curves/ed25519.js';
+import { extract, expand } from '../../assets/shell/vendor/noble/hashes/hkdf.js';
+import { sha256 } from '../../assets/shell/vendor/noble/hashes/sha2.js';
 import { installNavigation } from '../../assets/shell/chrome.js';
-import { framedPage, boosted, element as fakeElement } from './harness.mjs';
+import { framedPage, boosted, element as fakeElement, indexedDb } from './harness.mjs';
 
 const utf8 = new TextEncoder();
 function connection(limit) {
@@ -59,6 +66,97 @@ test('test_spec_7_6_missing_or_invalid_pairing_never_opens_a_socket', async () =
   }
   globalThis.localStorage = { getItem: () => { throw new Error('disabled'); } };
   await assert.rejects(channel()); assert.equal(opened, 0);
+});
+
+const session = JSON.parse(readFileSync(new URL('../fixtures/session-vectors.json', import.meta.url)));
+const bytes = b64 => Uint8Array.from(Buffer.from(b64, 'base64'));
+const b64 = value => Buffer.from(value).toString('base64');
+
+/** A paired record for the fixture's node whose private keys are not in it (§7.6). */
+function handleRecord(device, ed25519Public, x25519Public) {
+  const node = JSON.parse(session.handshake.node_hello);
+  return { v: 1, dev: device, ed25519: { public: b64(ed25519Public) }, x25519: { public: b64(x25519Public) }, signed_sessions: true,
+    node: { id: node.id, ed25519: b64(new Uint8Array(32).fill(1)), x25519: session.handshake.node_static_public, cert: node.cert },
+    cluster: { id: 'abcdefgh', pub: session.handshake.cluster_public }, paired_at: session.handshake.now };
+}
+
+/** Run `work` as a page on a secure context with an empty key store, then put the globals back. */
+async function onSecureContext(work) {
+  globalThis.isSecureContext = true; globalThis.indexedDB = indexedDb();
+  try { return await work(globalThis.indexedDB); }
+  finally { delete globalThis.isSecureContext; delete globalThis.indexedDB; }
+}
+
+test('test_spec_7_6_a_record_whose_key_handles_are_gone_is_unpaired_and_opens_no_socket', async () => {
+  let opened = 0;
+  globalThis.WebSocket = class { constructor() { opened++; } };
+  const record = handleRecord('b3nn8t2q', new Uint8Array(32).fill(2), new Uint8Array(32).fill(3));
+  globalThis.localStorage = { getItem: () => JSON.stringify(record) };
+  const unpaired = error => error.unpaired === true && /not paired/.test(error.message);
+  // A page with no key holder, as on plain HTTP.
+  await assert.rejects(channel(), unpaired);
+  await onSecureContext(async database => {
+    // A key store with nothing under this device ID.
+    await assert.rejects(channel(), unpaired);
+    // An entry that is not two handles is no key either.
+    database.stores.get('device').set(record.dev, { signing: 'synthetic', agreement: 'synthetic' });
+    await assert.rejects(channel(), unpaired);
+    // A key store the browser refuses may still hold the keys, so this is not "unpaired".
+    database.broken = true;
+    await assert.rejects(channel(), error => error.unpaired !== true && /pairing keys/.test(error.message) && /Enable site storage/.test(error.message));
+  });
+  assert.equal(opened, 0);
+});
+
+test('test_spec_8_3_browser_with_key_handles_signs_the_confirm_and_sends_none_once_the_socket_is_lost', async () => {
+  class Socket extends EventTarget {
+    static opened = [];
+    readyState = 1; bufferedAmount = 0; sent = [];
+    constructor() { super(); Socket.opened.push(this); setTimeout(() => this.dispatchEvent(new Event('open'))); }
+    send(data) { this.sent.push(data); }
+    close() { if (this.readyState === 3) return; this.readyState = 3; this.dispatchEvent(new Event('close')); }
+  }
+  const clock = Date.now;
+  globalThis.WebSocket = Socket;
+  globalThis.location = { href: 'https://space.example/a/hello/', origin: 'https://space.example', protocol: 'https:', host: 'space.example' };
+  Date.now = () => Date.parse(session.handshake.now);
+  try {
+    await onSecureContext(async () => {
+      const holder = keyHolder(), made = await holder.generate(), device = nodeId(made.ed25519);
+      await holder.save(device, made);
+      const record = handleRecord(device, made.ed25519, made.x25519);
+      globalThis.localStorage = { getItem: () => JSON.stringify(record) };
+      const helloSent = async index => { for (let turn = 0; turn < 2000 && Socket.opened[index]?.sent.length !== 1; turn++) await tick(); return Socket.opened[index]; };
+
+      const opening = channel();
+      const socket = await helloSent(0);
+      socket.dispatchEvent(new MessageEvent('message', { data: session.handshake.node_hello }));
+      const transport = await opening;
+      assert.equal(socket.sent.length, 2);
+      // The node's view: its own two secrets and the device's two public keys open the
+      // confirm. The fixture node's X25519 secret comes from its synthetic node key (§8).
+      const hello = JSON.parse(socket.sent[0]);
+      assert.equal(hello.dev, device);
+      const nodeKey = readFileSync(new URL('../fixtures/identity/node.key', import.meta.url));
+      const nodeStatic = expand(sha256, extract(sha256, nodeKey), utf8.encode('privatium/x25519/v1'), 32);
+      const keys = derive(nodeStatic, made.x25519, bytes(session.node_ephemeral), bytes(hello.e), record.node.id, device);
+      const confirm = JSON.parse(new TextDecoder().decode(new Frame(keys.c2s, 1).open(new Uint8Array(socket.sent[1]))));
+      assert.deepEqual(Object.keys(confirm), ['confirm', 'sig']);
+      assert.equal(confirm.confirm, createHash('sha256').update(socket.sent[0] + session.handshake.node_hello).digest('hex'));
+      assert.ok(ed25519.verify(bytes(confirm.sig), utf8.encode('pv/1 confirm ' + confirm.confirm), made.ed25519, { zip215: false }));
+      transport.close();
+
+      // The socket closes while the device is still signing: no session and no confirm.
+      const second = channel(); second.catch(() => {});
+      const lost = await helloSent(1);
+      lost.dispatchEvent(new MessageEvent('message', { data: session.handshake.node_hello }));
+      lost.close();
+      await assert.rejects(second, /Encrypted channel failed/);
+      await new Promise(resolve => setTimeout(resolve, 50));
+      assert.equal(lost.sent.length, 1, 'nothing after the hello');
+      assert.equal(Socket.opened.length, 2, 'no retry');
+    });
+  } finally { Date.now = clock; }
 });
 
 test('test_spec_8_3_browser_bounds_unread_body_and_refuses_future_frames', async () => {
@@ -286,6 +384,35 @@ test('test_spec_8_1_refusal_screen_has_no_dismiss', async () => {
   forget.fire('click');
   assert.deepEqual(removed, ['pv:device'], 'forgetting wipes the pairing and nothing else');
   assert.equal(doc.reloaded, true);
+});
+
+test('test_spec_8_1_forgetting_a_pairing_deletes_its_key_handles_before_the_reload', async () => {
+  const { showFailure } = await import('../../assets/shell/client.js');
+  const record = { node: { id: 'abcdefgh', ed25519: Buffer.alloc(32, 1).toString('base64') } };
+  const hello = JSON.stringify({ cert: Buffer.from(JSON.stringify({ node_pub: Buffer.alloc(32, 2).toString('base64') })).toString('base64') });
+  const database = indexedDb();
+  const keys = keyHolder({ isSecureContext: true, crypto: webcrypto, indexedDB: database });
+  await keys.save('b3nn8t2q', await keys.generate());
+  const doc = pairingDocument();
+  doc.body.dataset = { name: 'Study', node: 'abcdefgh' };
+  const removed = [];
+  showFailure(identityRefusal(record, hello), doc, { removeItem: key => removed.push(key) }, keys);
+  const forget = doc.body.children[0].children.find(child => child.tagName === 'BUTTON');
+  let reloads = 0, heldAtReload;
+  globalThis.sessionStorage = { removeItem() {} };
+  globalThis.location = { reload() { reloads++; heldAtReload = database.stores.get('device').size; } };
+  const reloaded = async count => { for (let turn = 0; turn < 2000 && reloads < count; turn++) await tick(); };
+  forget.fire('click');
+  assert.deepEqual(removed, ['pv:device']);
+  await reloaded(1);
+  assert.equal(reloads, 1);
+  assert.equal(heldAtReload, 0, 'the handles were gone when the page reloaded');
+  // A key store that refuses does not keep the person on the refusal screen.
+  await keys.save('b3nn8t2q', await keys.generate());
+  database.broken = true;
+  forget.fire('click');
+  await reloaded(2);
+  assert.equal(reloads, 2);
 });
 
 test('test_spec_8_3_1_after_a_swap_focus_lands_on_the_new_heading_and_the_menu_follows', () => {

@@ -51,6 +51,38 @@ type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_spec_8_3_browser_client_against_live_core() {
     let fixture = Fixture::new().await;
+    live_browser_client(&fixture, false).await;
+    assert_eq!(devices_signing_sessions(&fixture), 0);
+}
+
+/// `spec/protocol.md §7.6`, `§8.3` — the browser modules as a page on a secure context:
+/// pairing keeps key handles and declares signed sessions, the node records the
+/// declaration, and every session the page then opens carries a signature the node
+/// accepts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_spec_8_3_browser_client_with_key_handles_against_live_core() {
+    let fixture = Fixture::new().await;
+    live_browser_client(&fixture, true).await;
+    assert_eq!(devices_signing_sessions(&fixture), 1);
+}
+
+/// How many of the node's device rows hold the signed-sessions declaration.
+fn devices_signing_sessions(fixture: &Fixture) -> i64 {
+    let node = fixture.handler.node().lock().unwrap();
+    node.store()
+        .conn()
+        .query_row(
+            "SELECT count(*) FROM sys_device WHERE COALESCE(signed_sessions, 0) <> 0",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap()
+}
+
+/// Run the browser modules under Node.js against `fixture`: pair with a fresh code, then
+/// open the channel several times. `handles` makes the script a page on a secure context,
+/// with `crypto.subtle` and a key store.
+async fn live_browser_client(fixture: &Fixture, handles: bool) {
     let snapshot = fixture
         .handler
         .node()
@@ -58,7 +90,7 @@ async fn test_spec_8_3_browser_client_against_live_core() {
         .unwrap()
         .pair(Duration::from_secs(120))
         .unwrap();
-    let input = serde_json::json!({ "origin": format!("http://127.0.0.1:{}", fixture.port), "code": snapshot.words.join(" ") }).to_string();
+    let input = serde_json::json!({ "origin": format!("http://127.0.0.1:{}", fixture.port), "code": snapshot.words.join(" "), "handles": handles }).to_string();
     let result = tokio::task::spawn_blocking(move || {
         use std::io::Write as _;
         use std::process::{Command, Stdio};

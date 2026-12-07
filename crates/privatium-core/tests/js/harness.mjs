@@ -1,12 +1,14 @@
 // Project:  Privatium™  |  File: crates/privatium-core/tests/js/harness.mjs
 // Authors:  Gabriel Mongefranco (@gabrielmongefranco)
-// Created:  2026-09-05  |  Modified: 2026-10-04
+// Created:  2026-09-05  |  Modified: 2026-12-07
 // Summary:  What pv.js needs of a browser, faked for `node --test`: a location, a
 //           navigator, a localStorage that can be told to fail, an EventSource that goes
 //           nowhere, and a fetch that answers from a script and records every request. Each
 //           test imports a fresh copy of the module through a unique query string. Also a
 //           framed document small enough to drive chrome.js's swap navigation: a body
-//           naming its mount, a main region, links, forms and their buttons.
+//           naming its mount, a main region, links, forms and their buttons. And an
+//           IndexedDB with the few calls keys.js makes, for the key handles of
+//           spec/protocol.md §7.6.
 //           See main README.md for full license information.
 
 import { fileURLToPath } from 'node:url';
@@ -29,6 +31,55 @@ export function storage(broken = false) {
     get length() { fail(); return map.size; },
     get map() { return map; },
   };
+}
+
+/**
+ * An in-memory IndexedDB with the calls keys.js makes: `open` with its upgrade, one
+ * transaction over one object store, and `get`, `put`, `delete`, `getAllKeys` and `clear`
+ * on it. Every request settles in a later task, as a browser's does. `stores` maps each
+ * object store's name to its entries; setting `broken` to true makes every later `open`
+ * fail, as a browser that refuses site storage does.
+ */
+export function indexedDb() {
+  const stores = new Map(), databases = new Set();
+  const factory = {
+    stores,
+    broken: false,
+    open(name) {
+      const request = {};
+      setTimeout(() => {
+        if (factory.broken) { request.error = new Error('storage is unavailable'); request.onerror?.(); return; }
+        request.result = {
+          createObjectStore(store) { stores.set(store, new Map()); },
+          transaction(store) {
+            const entries = stores.get(store), transaction = {};
+            let pending = 0;
+            const queue = work => {
+              const step = {}; pending++;
+              setTimeout(() => {
+                step.result = work(); step.onsuccess?.();
+                if (--pending === 0) setTimeout(() => { if (pending === 0) transaction.oncomplete?.(); });
+              });
+              return step;
+            };
+            transaction.objectStore = () => ({
+              get: key => queue(() => entries.get(key)),
+              put: (value, key) => queue(() => { entries.set(key, value); }),
+              delete: key => queue(() => { entries.delete(key); }),
+              getAllKeys: () => queue(() => [...entries.keys()]),
+              clear: () => queue(() => { entries.clear(); }),
+            });
+            return transaction;
+          },
+          close() {},
+        };
+        if (!databases.has(name)) { databases.add(name); request.onupgradeneeded?.(); }
+        request.onsuccess?.();
+      });
+      return request;
+    },
+  };
+  return factory;
 }
 
 /**

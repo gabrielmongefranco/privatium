@@ -121,6 +121,7 @@ run privatium channel \
   test_spec_8_2_lan_socket_carries_no_plaintext_app_data \
   test_channel_streams_a_response_body_frame_by_frame \
   test_spec_8_3_browser_client_against_live_core \
+  test_spec_8_3_browser_client_with_key_handles_against_live_core \
   test_spec_8_3_1_handoff_survives_disconnect_without_repeating_a_write \
   test_spec_8_3_1_wrong_device_cannot_consume_or_release_a_response \
   test_spec_8_3_1_capacity_refuses_before_dispatch_and_release_frees_it \
