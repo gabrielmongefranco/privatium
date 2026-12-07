@@ -43,7 +43,9 @@ conflicts, follow the applicable higher-priority instructions and identify the c
 ### Available skills
 
 - [project-preferences](skills/project-preferences/SKILL.md): apply when planning,
-  implementing, or reviewing changes in this repository.
+  implementing, or reviewing changes in this repository. It holds Privatium's
+  non-negotiable invariants, stack choices, known mistakes to avoid, security
+  expectations, header rules, and terms.
 - [response-style](skills/response-style/SKILL.md): apply whenever you write prose:
   responses, commit messages, pull requests, review comments, documents, and
   interface text. This one always applies; it expands section 1 of `AGENTS.md` and

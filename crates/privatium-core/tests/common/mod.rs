@@ -307,11 +307,7 @@ pub fn sha256_hex(text: &str) -> String {
 pub fn sys_row(node: &Node, table: &str, id: &str) -> Option<Value> {
     let sql = format!("SELECT * FROM {table} WHERE id = ?");
     let mut statement = node.store().conn().prepare(&sql).unwrap();
-    let names: Vec<String> = statement
-        .column_names()
-        .iter()
-        .map(|n| (*n).to_owned())
-        .collect();
+    let names: Vec<String> = statement.column_names().map(|n| (*n).to_owned()).collect();
     let mut rows = statement.query(rusqlite::params![id]).unwrap();
     let mut json = rows.next().unwrap().map(|row| row_json(row, &names))?;
     let schema = store::Schema::parse(store::SYS_DDL).unwrap();
@@ -358,11 +354,7 @@ pub fn audit_rows(node: &Node, kind: &str) -> Vec<Value> {
         .conn()
         .prepare("SELECT * FROM sys_audit WHERE kind = ? ORDER BY \"at\", id")
         .unwrap();
-    let names: Vec<String> = statement
-        .column_names()
-        .iter()
-        .map(|n| (*n).to_owned())
-        .collect();
+    let names: Vec<String> = statement.column_names().map(|n| (*n).to_owned()).collect();
     statement
         .query_map(rusqlite::params![kind], |row| Ok(row_json(row, &names)))
         .unwrap()

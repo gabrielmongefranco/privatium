@@ -98,7 +98,7 @@ pub fn validate<'a>(
 /// The check database: the author's DDL, in memory, under the same authorizer a
 /// `schema.sql` is parsed with.
 fn open(schema: &Schema) -> rusqlite::Result<Connection> {
-    let conn = Connection::open_in_memory()?;
+    let mut conn = Connection::open_in_memory()?;
     decimal::register(&conn)?;
     params::register(&conn)?;
     conn.authorizer(Some(sandbox::authorize_ddl))?;

@@ -2,7 +2,7 @@
 // crates/privatium-core/src/registry.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-06
-// Last Modified: 2026-09-06
+// Last Modified: 2026-12-06
 // Summary: What the owner edits in the public registry (spec/data-dictionary.md §3.1, §3.2): the node's
 //          display name, a device's label, its revocation, and the hourly last_seen_at mark.
 //          Every change is a put of the whole current row read from the log, so owner-set and
@@ -215,6 +215,19 @@ impl Node {
     /// second node is admitted.
     pub fn paired_node_count(&self) -> Result<u64> {
         let sql = "SELECT count(*) FROM v_device_active WHERE kind = 'node' AND id <> ?";
+        self.store()
+            .conn()
+            .query_row(sql, rusqlite::params![self.id().as_str()], |row| {
+                row.get::<_, i64>(0)
+            })
+            .map(|count| count.try_into().unwrap_or(0))
+            .map_err(|error| Error::Store(Box::new(StoreError::Sql(error))))
+    }
+
+    /// The number of paired devices that are not nodes: active `sys_device` rows of any
+    /// other `kind`. A phone or a browser is one.
+    pub fn paired_device_count(&self) -> Result<u64> {
+        let sql = "SELECT count(*) FROM v_device_active WHERE kind <> 'node' AND id <> ?";
         self.store()
             .conn()
             .query_row(sql, rusqlite::params![self.id().as_str()], |row| {

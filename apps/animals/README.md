@@ -149,9 +149,22 @@ That is only clean when identity is a ULID you control and writes are appends.
 
 ## Sample data
 
+<<<<<<< HEAD
 `sample/seed.jsonl` adds seven sample events on first install when the app has no data.
 They use this node's event metadata; without a `cursor` row, the first game starts at the
 root. **Clear data** leaves the app empty.
+=======
+`sample/seed.jsonl` holds seven events — three questions and four animals — a larger tree
+than the starter, for seeing the knowledge page and the question paths populated. It is
+offered on the settings page while the app holds no records and loaded only when you ask
+(`spec/app-contract.md §9`); the events are appended as this node's own, with fresh
+envelopes. There is no `cursor` row in it, so the first round starts at the root.
+
+Load it before you open the game. Opening the game plants the starter tree, and a seed
+loads only while the app holds no records, so once the game holds those three records the
+offer is gone. To try the seed after that, choose **Clear data** for the game on the
+settings page, then load the sample before you open the game again.
+>>>>>>> upstream/main
 
 ## Reading your own game history
 

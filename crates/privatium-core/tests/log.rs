@@ -2,7 +2,7 @@
 // crates/privatium-core/tests/log.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-01
-// Last Modified: 2026-09-06
+// Last Modified: 2026-12-06
 // Summary: The event log against spec/protocol.md §4 — the envelope, gapless `seq`, a reader that
 //          tolerates a gap, the Lamport clock across a restart, §4.4 clock hygiene, and what a
 //          batch can promise on a file that must stay appendable by `echo`.
@@ -840,6 +840,10 @@ fn test_spec_4_1_incomplete_batch_is_skipped_by_replay_and_audited_once() {
     assert!(lines[4].contains("\"batch\":3"), "{}", lines[4]);
     let kept = format!("{}\n", lines[..6].join("\n"));
     fs::write(&path, &kept).unwrap();
+    // A crash that lost the line also came before `local/state.jsonl` recorded its `seq`.
+    // With the record left in place the node would treat `seq` 7 as issued and never use
+    // it again (`§4.1`).
+    fs::remove_file(root.path().join("local").join("state.jsonl")).unwrap();
 
     let setting = |node: &Node, id: &str| -> Option<String> {
         node.store()

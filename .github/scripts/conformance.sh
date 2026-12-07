@@ -60,7 +60,12 @@ run privatium-core wire \
   test_spec_9_1_every_prefix_reachable_through_handle \
   test_response_body_streams_without_buffering
 # Apps declaring a higher api refused (§12).
-run privatium-core apps test_spec_12_higher_api_refused
+run privatium-core apps \
+  test_spec_12_higher_api_refused \
+  test_spec_4_6_clear_data_appends_tombstones_and_removes_no_log_line \
+  test_spec_3_1_clear_data_leaves_other_devices_files_byte_for_byte \
+  test_spec_4_1_seq_continues_after_clear_data \
+  test_spec_4_1_a_lost_own_log_never_reuses_a_recorded_seq
 # The adapter never buffers a request body whole (docs/roadmap.md).
 run privatium adapter \
   test_large_request_body_never_fully_buffered \
@@ -94,6 +99,11 @@ run privatium-core pair \
   test_spec_7_2_glyph_labels_are_accepted_as_input \
   test_spec_7_3_glyph_table_is_normative_and_keeps_variation_selectors \
   test_spec_7_5_code_expires_at_120s_and_five_attempts_issue_a_new_one \
+  test_spec_7_5_a_device_window_closes_after_its_third_code \
+  test_spec_7_5_a_node_window_closes_after_one_code \
+  test_spec_7_5_ipv6_sources_share_one_limit_per_64 \
+  test_spec_7_5_an_ipv4_mapped_source_is_limited_as_its_ipv4_address \
+  test_spec_7_5_closing_for_attempts_is_audited_without_the_code \
   test_spec_7_0_the_code_never_crosses_the_wire \
   test_spec_7_4_pairing_completes_and_writes_the_device_row
 
@@ -141,6 +151,7 @@ run privatium-core wire   test_spec_8_4_a_request_from_this_machines_own_address
 
 # Raw synchronization, causal folding and app delivery (§4, §10.2).
 run privatium-core sync \
+  test_spec_10_2_events_after_clear_data_reach_a_peer \
   test_spec_10_2_push_validates_dev_seq_app_and_envelope \
   test_spec_10_2_a_seq_gap_is_refused_and_the_range_is_pulled \
   test_spec_10_2_received_lines_land_in_the_origin_devices_file_byte_for_byte \

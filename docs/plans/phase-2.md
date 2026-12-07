@@ -3,7 +3,7 @@ This file is part of Privatium
 docs/plans/phase-2.md
 Author(s): Gabriel Mongefranco
 Created: 2026-09-05
-Last Modified: 2026-10-04
+Last Modified: 2026-12-06
 Summary: Implementation plan for Phase 2 — other devices on the LAN: cluster identity, session
          cryptography, pairing, the encrypted browser channel, discovery, and the device
          registry. Non-normative. Where this plan and spec/ disagree, spec/ wins and this
@@ -1361,10 +1361,11 @@ all three platforms:
   `test_spec_cli_2_open_on_an_unpaired_node_opens_one_window`,
   `test_spec_cli_1_version_qualifies_protocol`.
 
-**Manual pass still owed** (recorded here so it is not lost in the pull request): a
-phone on the LAN from scan to first page under twenty seconds; the word path with
-VoiceOver or TalkBack and images disabled; keyboard-only through the devices page and
-the code page at 200 % zoom; Wireshark beside the automated proxy test (R16). What was
+**Manual pass, confirmed by the owner on 2026-12-06:** a phone on the LAN pairs and has
+been in daily use; the word path with a screen reader; keyboard-only through the devices
+page and the code page at 200 % zoom; a Wireshark capture beside the automated proxy
+test (R16). The time a phone takes to pair was not measured, so the roadmap's bullet
+about twenty seconds stays open. What was
 checked without a person: the PV4xx rules and the document checks over every new page
 and the bootstrap, the `§7.7` sentence on both, the sixteen keys named by their labels
 alone, the focus ring and the 44-pixel targets inherited from the shell's stylesheet.
@@ -1531,6 +1532,11 @@ pretending otherwise.
 **R15 — Rate limits and the lock.** `§7.5`'s per-source limit and the attempt counter are
 touched from WebSocket tasks; they live in the node behind its mutex, taken for
 microseconds, never across an await — the discipline `wire/mod.rs` already states.
+A window also closes when its last code is used up (`§7.5`: three codes for devices,
+one for a node), and the per-source limit counts an IPv6 source by its /64. Two
+questions stay open. A longer code for node windows would lower the 5-in-65,536 chance
+further, at the cost of a second code format. A node-wide ceiling on attempts per
+second is not added, because the cap per window already bounds the total.
 
 **R17 — Per-app subtypes wait on the library.** `mdns-sd` 0.21 carries one subtype per
 registration and keys registrations by full name, so `_<slug>._sub._privatium._tcp`

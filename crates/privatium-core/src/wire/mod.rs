@@ -2,7 +2,7 @@
 // crates/privatium-core/src/wire/mod.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-03
-// Last Modified: 2026-10-04
+// Last Modified: 2026-12-06
 // Summary: core::handle(Request) -> Response (ADR 0003): the one entry point for application traffic.
 //          Bodies are streams in both directions. The router is built from Node::mounts(); the
 //          auth layer runs here so every adapter gets it; the §9.3 headers go on every
@@ -407,9 +407,7 @@ impl Handler {
                 return self.seed(&slug, &path, request).await;
             }
             Route::AppClear { slug } => {
-                return self
-                    .owner_action(owner::OwnerAction::AppClear(slug), &path, request)
-                    .await;
+                return self.app_clear(&slug, &path, request).await;
             }
             Route::AppBackup { slug } => {
                 return self.app_backup(&slug, request).await;

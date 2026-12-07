@@ -2,7 +2,7 @@
 // crates/privatium-core/src/store/query.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-05
-// Last Modified: 2026-09-06
+// Last Modified: 2026-12-06
 // Summary: One statement on the sandboxed connection, its rows as JSON typed by the schema
 //          (spec/data-api.md §1, spec/data-dictionary.md §2.1): what the data API answers and
 //          what Node::query hands an embedder (spec/app-contract.md §6), through one function
@@ -56,7 +56,6 @@ pub struct ColumnType {
 pub fn column_types(statement: &rusqlite::Statement<'_>, schema: &Schema) -> Vec<ColumnType> {
     statement
         .columns_with_metadata()
-        .into_iter()
         .map(|column| {
             let declared = match (column.table_name(), column.origin_name()) {
                 (Some(table), Some(origin)) => schema
@@ -108,7 +107,7 @@ pub fn bind(index: usize, value: &Value) -> Result<rusqlite::types::Value, Strin
 /// (`spec/data-api.md §1`); anything SQLite refuses — a write, a `PRAGMA` on the
 /// sandboxed connection (`spec/app-contract.md §7`) — is its message.
 pub fn run(
-    conn: &Connection,
+    conn: &mut Connection,
     schema: &Schema,
     deadline: Duration,
     sql: &str,

@@ -3,7 +3,7 @@ This file is part of Privatium
 docs/roadmap.md
 Author(s): Gabriel Mongefranco
 Created: 2026-08-28
-Last Modified: 2026-09-26
+Last Modified: 2026-12-06
 Summary: Build phases with explicit acceptance criteria. Non-normative. Phases 2 and 3 have plans
          under docs/plans/; later phases have stubs there.
 Notes: See README file for documentation and full license information.
@@ -113,20 +113,23 @@ the QR code and the first-run window behind `--open`, and `--version` claiming `
 (partial: phase 2)`. The hardening round after M19 bound an accepted pairing attempt
 to its code and its window, escaped the devices page's IDs, bounded the UDP responder
 and the records read off the network, and put a time bound on a silent peer
-(`docs/plans/phase-2.md`, "Phase 2 hardening"). The bullets that need a person — a
-phone, a screen reader, Wireshark — stay open until the manual pass is recorded.
+(`docs/plans/phase-2.md`, "Phase 2 hardening"). The owner confirmed the manual pass on
+2026-12-06: a phone on the local network, the word code with a screen reader, a
+Wireshark capture, and keyboard-only use at 200% zoom. The time a phone takes to pair
+was not measured, so the first bullet below stays open.
 
 **Done when:**
 - [ ] Pairing completes on a phone in under 20 seconds, without a keyboard — the
       automated half is `test_spec_8_3_browser_client_against_live_core` and
-      `test_spec_7_2_pad_and_word_field_yield_the_same_sixteen_bits`; the phone and the
-      stopwatch are a manual pass
-- [ ] Word-code path completes with the screen reader on and images disabled — the
-      markup is held by `test_spec_cli_5_pv4xx_pairing_and_devices_pages`; the screen
-      reader is a manual pass
-- [ ] Wireshark on the LAN shows no plaintext application data — automated as
-      `test_spec_8_2_lan_socket_carries_no_plaintext_app_data`; a person with Wireshark
-      still looks (`docs/plans/phase-2.md` R16)
+      `test_spec_7_2_pad_and_word_field_yield_the_same_sixteen_bits`. The owner paired a
+      phone on the local network without a keyboard and confirmed it on 2026-12-06.
+      This stays open until someone times a pairing and records the result here
+- [x] Word-code path completes with the screen reader on and images disabled — the
+      markup is held by `test_spec_cli_5_pv4xx_pairing_and_devices_pages`. The owner
+      confirmed the screen reader check on 2026-12-06
+- [x] Wireshark on the LAN shows no plaintext application data — automated as
+      `test_spec_8_2_lan_socket_carries_no_plaintext_app_data`. The owner confirmed the
+      Wireshark capture on 2026-12-06 (`docs/plans/phase-2.md` R16)
 - [x] Changing the node key produces the full-screen refusal with no override —
       `test_spec_8_1_a_reinitialized_node_is_refused_by_a_paired_client`,
       `test_spec_8_1_refusal_screen_has_no_dismiss` (JavaScript)
@@ -148,20 +151,37 @@ filesystem watcher for externally-synced logs, endpoint candidate list with fail
 
 Plan: `docs/plans/phase-3.md`.
 
+A checked bullet below names the test that covers it. Each named test passed on Linux,
+macOS and Windows in the run of `main` at `1ced220`. The demonstration on two real
+machines is still owed (`docs/plans/phase-3.md`, M20 and M21).
+
 **Done when:**
-- [ ] A second node is admitted with one pairing; the phone reaches it **without re-pairing**
-- [ ] Discovery filters to your own cluster on a LAN carrying a stranger's node
-- [ ] **The power-cut case:** desktop off, phone syncs to laptop, desktop wakes and catches up
-      with no conflict and no lost writes
-- [ ] Edit offline on both machines, reconnect, both converge
-- [ ] Syncthing on `data/` alone produces the same convergence with sync disabled
-- [ ] A `seq` gap is detected and repaired rather than appended
-- [ ] Lamport counters survive restart and remain monotonic
-- [ ] Cluster private key is absent from every event, snapshot, and backup export
-- [ ] Killing the active endpoint fails over in under 5 seconds, not 30
+- [x] A second node is admitted with one pairing; the phone reaches it **without re-pairing**:
+      `test_spec_2_3_1_a_node_is_admitted_by_pairing_and_receives_the_cluster_key_and_a_certificate`,
+      `test_spec_2_3_2_a_device_pinned_to_the_cluster_reaches_an_unmet_node`
+- [x] Discovery filters to your own cluster on a LAN carrying a stranger's node:
+      `test_spec_6_1_peers_are_the_clusters_nodes_and_strangers_are_kept_apart_by_id`
+- [x] **The power-cut case:** desktop off, phone syncs to laptop, desktop wakes and catches up
+      with no conflict and no lost writes:
+      `test_spec_10_3_power_cut_desktop_catches_up_through_the_laptop`
+- [x] Edit offline on both machines, reconnect, both converge:
+      `test_spec_10_3_offline_edits_on_both_nodes_converge`
+- [ ] Syncthing on `data/` alone produces the same convergence with sync disabled. This
+      stays open until the M23 checklist in `docs/plans/phase-3.md` is checked
+- [x] A `seq` gap is detected and repaired rather than appended:
+      `test_spec_10_2_a_seq_gap_is_refused_and_the_range_is_pulled`
+- [x] Lamport counters survive restart and remain monotonic:
+      `test_spec_4_3_lamport_folds_received_events_and_stays_monotonic_across_restart`
+- [x] Cluster private key is absent from every event, snapshot, and backup export:
+      `test_spec_2_3_3_cluster_private_key_is_absent_from_every_event_snapshot_and_backup`
+- [x] Killing the active endpoint fails over in under 5 seconds, not 30:
+      `test_spec_10_4_killing_the_active_endpoint_fails_over_in_under_five_seconds`
 - [ ] An attachment stored on one node reaches every other node and every restore; a file
-      whose bytes do not match its hash is refused, never served
-- [ ] `rm -rf cache/ data/*/snap/` then restart → identical state, attachments included
+      whose bytes do not match its hash is refused, never served. This stays open until
+      the M25 checklist is checked
+- [ ] `rm -rf cache/ data/*/snap/` then restart → identical state, attachments included.
+      This stays open until the M25 checklist is checked, because the claim includes
+      attachments
 
 **Sync demo, once §10 works:** wire `animals` to `/api/stream` with the HTMX SSE extension.
 Teaching an animal on the desktop makes the phone's history update live, on screen, with no
@@ -311,6 +331,11 @@ guidance (`docs/deployment.md §4`).
 
 **Deliverable:** the medication fill / prior-authorization tracker, in a separate
 repository, as an app folder.
+
+**Status:** complete as of 2026-12-06. The app is the Medication Tracker, in the
+[privatium-app-meds repository](https://github.com/gabrielmongefranco/privatium-app-meds).
+The framework follow-ups this phase was meant to pick up are listed in
+`docs/plans/phase-7.md` and are still open.
 
 This is the proof. If it needs a framework change to work, the framework was wrong and the
 change belongs in `pv/1` before the app ships.

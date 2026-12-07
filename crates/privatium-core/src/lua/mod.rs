@@ -772,7 +772,7 @@ impl Vm {
     /// a statement runs in Rust, where the hook cannot fire.
     fn run<T>(
         &self,
-        ctx: RequestCtx,
+        mut ctx: RequestCtx,
         views: Arc<ViewMap>,
         body: impl FnOnce(&Lua) -> mlua::Result<T>,
     ) -> Result<T, RunError> {
