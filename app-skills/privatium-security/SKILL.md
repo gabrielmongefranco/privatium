@@ -151,6 +151,14 @@ Pairing persists: the client stores its keypair and the pinned cluster key under
 (browser) or the OS keyring (native). Lost storage means re-pairing — never write a recovery
 path that skips it.
 
+A browser on plain HTTP keeps its private keys as bytes in `localStorage`, where any
+script in the page can read them. A browser on an HTTPS origin keeps them as
+non-extractable keys in IndexedDB, declares `signed_sessions` when it pairs, and signs
+the confirm of every session; the node refuses that device without a valid signature
+(`spec/protocol.md §7.6, §8.3`). A script in such a page can use the keys while it runs
+and cannot copy them. Never store a device private key anywhere else, never export one,
+and never write a client that declares `signed_sessions` while it holds key bytes.
+
 ## The framework's honest gap
 
 Every load over plain HTTP can be replaced by an active on-path attacker, including
