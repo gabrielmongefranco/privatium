@@ -3,7 +3,7 @@ This file is part of Privatium
 spec/protocol.md
 Author(s): Gabriel Mongefranco
 Created: 2026-08-28
-Last Modified: 2026-12-06
+Last Modified: 2026-12-07
 Summary: NORMATIVE. Wire formats, event log, discovery, pairing, session crypto, sync.
 Notes: See README file for documentation and full license information.
 
@@ -72,7 +72,7 @@ MUST be treated as opaque by all other nodes.
 
 Every paired device — including browsers — MUST have its own Ed25519 keypair and its own
 Node ID computed the same way. A browser generates its keypair during pairing and stores
-it in `localStorage` (or IndexedDB) under the origin.
+it under the page origin, in the form §7.6 requires.
 
 A browser that loses its keypair MUST re-pair. Implementations MUST NOT provide a recovery
 path that bypasses pairing.
@@ -928,7 +928,7 @@ client → {"v":1,"dev":"b3nn8t2q","pub":"<client Ed25519, base64>","kind":"brow
 node   → {"pB":"<base64>","cB":"<base64>"}
 client → {"cA":"<base64>"}
 node   → sealed {"x25519":"<base64>","cert":"<base64>","cluster_id":"q4w8rt2n","cluster_pub":"<base64>"}
-client → sealed {"x25519":"<base64>","label":"Pixel 9","ua":"<user agent, or absent>"}
+client → sealed {"x25519":"<base64>","label":"Pixel 9","ua":"<user agent, or absent>","signed_sessions":true}
 ```
 
 - `open: false` is followed by close code 4404: pairing is closed (§7.1).
@@ -936,6 +936,11 @@ client → sealed {"x25519":"<base64>","label":"Pixel 9","ua":"<user agent, or a
   A `kind` the open window was not opened for is refused with close code 4403 before
   the attempt is counted (§7.1).
 - `dev` MUST be the Node ID §2.1 derives from `pub`; a mismatch is close code 4400.
+- `signed_sessions` is optional. A client sends `true` to declare that it will sign the
+  confirm of every session it opens (§8.3), and it MUST send `true` only when it holds
+  its private keys in a form that scripts in the page cannot read (§7.6). The node
+  records `true` in the device's `sys_device` row. An absent field means `false`. The
+  node ignores the field from a client of `kind` `node`.
 - The client verifies `cB` before sending `cA`; a `cB` that does not verify is the
   wrong code, and the client says so and closes without sending `cA`. The node verifies
   `cA` before it sends anything sealed; a `cA` that does not verify is audited as a
@@ -1035,8 +1040,20 @@ After a successful pairing a client stores its own long-term keypair and the pin
 public key, and uses them on every subsequent connection with no code and no prompt. This is
 the smart-television model: pair once, trusted thereafter.
 
-- Browsers MUST store these under the page origin — `localStorage` or IndexedDB (§2.2);
-  the reference client keeps them in `localStorage`, under one key.
+- Browsers MUST store these under the page origin (§2.2). On a secure context that
+  offers Ed25519 and X25519 through `crypto.subtle`, a browser client SHOULD create both
+  private keys as non-extractable keys, keep them in IndexedDB, and declare
+  `signed_sessions` when it pairs (§7.4.2). Everywhere else the private keys are stored
+  as bytes, in `localStorage` or IndexedDB, where any script in the page can read them.
+  The reference client does both: key objects in IndexedDB when the browser offers
+  them, and one `localStorage` entry otherwise. Its `localStorage` entry holds the
+  public keys and the pinned node and cluster keys in both cases.
+- A non-extractable key cannot be copied out of the browser, but any script that runs
+  in the page can still ask the browser to use it. The X25519 key agreement returns the
+  static shared secret `ss` of §8 to such a script, and with `ss` alone a session can be
+  opened from another machine. This is why a client that holds non-extractable keys
+  MUST also sign each session (§8.3): the signature covers a value the node chose for
+  that one connection, so it cannot be made in advance or used again.
 - Native clients MUST use platform secure storage — Keychain, Keystore, or the OS keyring.
 - A client that loses this material MUST re-pair. Implementations MUST NOT provide a recovery
   path that bypasses pairing.
@@ -1118,8 +1135,10 @@ AEAD   = ChaCha20-Poly1305, 96-bit nonce = 32-bit direction tag || 64-bit counte
 - ChaCha20-Poly1305 is REQUIRED rather than AES-GCM because browser clients have no
   hardware AES available through pure-JS implementations.
 - Nonce counters MUST NOT repeat under a key. Rekey or reconnect before exhaustion.
-- Browser clients MUST use audited pure-JS implementations. `crypto.subtle` is unavailable
-  on plain-HTTP origins and MUST NOT be depended upon.
+- Browser clients MUST use audited pure-JS implementations for every step a plain-HTTP
+  origin performs. `crypto.subtle` is unavailable on plain-HTTP origins, so pairing and
+  the session MUST work without it. A browser client on a secure context uses
+  `crypto.subtle` only for operations with its own two long-term private keys (§7.6).
 - `crypto.getRandomValues` IS available on insecure origins and MUST be the CSPRNG source.
 
 A node's X25519 static key is derived from its node key and never stored:
@@ -1154,7 +1173,7 @@ route of its own.
 ```
 client → {"v":1,"dev":"b3nn8t2q","e":"<client X25519 ephemeral, base64>"}
 node   → {"v":1,"id":"k7m2q9xf","e":"<node X25519 ephemeral, base64>","cert":"<node certificate, base64>"}
-client → sealed, c2s, counter 0: {"confirm":"<hex SHA-256 over the two text frames' bytes, in order>"}
+client → sealed, c2s, counter 0: {"confirm":"<hex SHA-256 over the two text frames' bytes, in order>","sig":"<base64; signed sessions only>"}
 ```
 
 The static keys are the X25519 keys exchanged at pairing (§7.4); both sides derive the
@@ -1170,6 +1189,19 @@ that falls silent; the reference node allows ten seconds. The client MUST verify
 against its pinned cluster public key before it sends the confirm, and MUST treat a
 failure as §8.1. The session is the connection: no cookie carries it, and a new
 connection is a new handshake.
+
+**Signed sessions.** A device that declared `signed_sessions` at pairing (§7.4.2) MUST
+add `sig` to its confirm: the Ed25519 signature, made with its device key and encoded
+as padded base64, over the UTF-8 bytes of `pv/1 confirm ` (with the trailing space)
+followed by the 64 hexadecimal characters of `confirm`. The node's hello carries a fresh
+ephemeral key and the node's ID, so a signature fits one connection to one node. When
+the device's `sys_device` row holds `signed_sessions = true`, the node MUST close with
+code 4403 if `sig` is absent, is not a 64-byte signature, or does not verify under the
+row's `ed25519_pub`. For any other device the node does not verify `sig`. A node built
+before this field existed ignores both the declaration and the signature, so the
+refusal holds only on nodes that implement it; an owner who relies on it updates every
+node in the cluster. A pairing made without the declaration keeps working unsigned, and
+the device gains the protection only by pairing again with new keys.
 
 **Frames.** One AEAD ciphertext per WebSocket binary message. The nonce is the 4-byte
 big-endian direction tag — `1` client to node, `2` node to client — followed by the
@@ -1742,6 +1774,8 @@ An implementation claiming `pv/1` conformance MUST satisfy all of:
 - [ ] No SAS confirmation step exists (§7.8)
 - [ ] The pairing code is never transmitted as a bearer credential (§7.0)
 - [ ] Pairing state persists per origin; loss requires re-pairing with no bypass (§7.6)
+- [ ] A client declares `signed_sessions` only when scripts cannot read its private keys (§7.4.2, §7.6)
+- [ ] A device that declared `signed_sessions` is refused without a valid confirm signature (§8.3)
 - [ ] Plain-HTTP pairing screens disclose the property-1 gap (§7.7)
 - [ ] Pinned key mismatch has no override path (§8.1)
 - [ ] Session layer never skipped on plain HTTP (§8.2)

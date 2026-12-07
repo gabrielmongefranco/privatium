@@ -3,7 +3,7 @@ This file is part of Privatium
 spec/data-dictionary.md
 Author(s): Gabriel Mongefranco
 Created: 2026-08-28
-Last Modified: 2026-12-06
+Last Modified: 2026-12-07
 Summary: NORMATIVE. System tables, app index, type mappings, and field definitions.
 Notes: See README file for documentation and full license information.
 
@@ -205,6 +205,7 @@ Every paired device, including browsers and other nodes.
 | `user_agent` | `VARCHAR` | Nullable; browsers only |
 | `revoked_at` | `TIMESTAMPTZ` | Nullable. Set = access denied immediately. |
 | `revoked_reason` | `VARCHAR` | Nullable |
+| `signed_sessions` | `BOOLEAN` | Nullable; absent means `false`. `true` when the device declared at pairing that it signs every session handshake; the node then refuses a session from it without a valid signature (`spec/protocol.md §8.3`). Written once, at pairing. Never `true` on a `kind = 'node'` row. |
 
 A row with `kind = 'node'` is a cluster member and holds the cluster private key; every other
 kind holds the public key only (`spec/protocol.md §2.3.3`). Revoking a node also requires a
