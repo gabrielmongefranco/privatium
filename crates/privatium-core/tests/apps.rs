@@ -2,11 +2,7 @@
 // crates/privatium-core/tests/apps.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-02
-<<<<<<< HEAD
 // Last Modified: 2026-12-08
-=======
-// Last Modified: 2026-12-06
->>>>>>> upstream/main
 // Summary: The app loader against spec/app-contract.md §3, §3.1, §5.4, §8 and §9, spec/protocol.md §1.1
 //          and §12, and spec/data-dictionary.md §3.4 — refusal per app and loud, the index as
 //          events, the sandboxed cache, the store the node-level snapshot and restore reopen,
@@ -648,13 +644,8 @@ fn test_cross_origin_isolated_refused_in_host_mode() {
 // §9 — the seed
 // ---------------------------------------------------------------------------------------
 
-<<<<<<< HEAD
 /// `spec/app-contract.md §9` — a seed is automatically loaded for an empty app, refused over an
 /// app that has events, and appended as this node's events when it does load.
-=======
-/// `spec/app-contract.md §9` — a seed is offered, never loaded silently, refused over an
-/// app that holds records, and appended as this node's events when it does load.
->>>>>>> upstream/main
 #[test]
 fn test_seed_not_loaded_over_existing_events() {
     let seed = concat!(
@@ -779,7 +770,6 @@ fn test_seed_not_loaded_over_existing_events() {
     assert_eq!(rows, 1);
 }
 
-<<<<<<< HEAD
 #[test]
 fn test_invalid_install_seed_is_reported_and_app_stays_loaded() {
     let root = tempfile::tempdir().unwrap();
@@ -805,9 +795,6 @@ fn test_invalid_install_seed_is_reported_and_app_stays_loaded() {
     assert!(log_lines(&node.paths().app_log("badseed", node.id())).is_empty());
 }
 
-#[test]
-fn test_clear_app_stays_empty_after_reload_and_restart() {
-=======
 // ---------------------------------------------------------------------------------------
 // spec/protocol.md §4.6 — Clear data
 // ---------------------------------------------------------------------------------------
@@ -1072,62 +1059,22 @@ fn test_spec_4_1_a_lost_own_log_never_reuses_a_recorded_seq() {
 /// loads again.
 #[test]
 fn test_spec_app_contract_9_seed_loads_into_a_cleared_app_and_not_over_records() {
->>>>>>> upstream/main
     let root = tempfile::tempdir().unwrap();
     let mut node = open(&root);
     let apps = node.paths().apps_dir();
     write_lua_app(
         &apps,
-<<<<<<< HEAD
-        "fresh",
-=======
         APP,
->>>>>>> upstream/main
         &[
             ("schema.sql", HELLO_DDL),
             (
                 "sample/seed.jsonl",
-<<<<<<< HEAD
-                "{\"op\":\"put\",\"tbl\":\"profile\",\"id\":\"sample\",\"d\":{\"display_name\":\"Sample\"}}\n",
-=======
                 "{\"op\":\"put\",\"tbl\":\"profile\",\"id\":\"s1\",\"d\":{\"display_name\":\"Sample A\"}}\n\
                  {\"op\":\"put\",\"tbl\":\"profile\",\"id\":\"s2\",\"d\":{\"display_name\":\"Sample B\"}}\n",
->>>>>>> upstream/main
             ),
         ],
     );
     node.load_apps(&[local(&node)]).unwrap();
-<<<<<<< HEAD
-    node.append(
-        "fresh",
-        Event::put(
-            "profile",
-            "custom",
-            serde_json::json!({ "display_name": "Custom" }),
-        ),
-    )
-    .unwrap();
-
-    node.clear_app("fresh").unwrap();
-    let log = node.paths().app_log("fresh", node.id());
-    assert!(log_lines(&log).is_empty(), "clear must remove all app events");
-    drop(node);
-
-    let mut node = open(&root);
-    node.load_apps(&[local(&node)]).unwrap();
-    assert!(
-        log_lines(&log).is_empty(),
-        "a previously installed app must stay empty after restart"
-    );
-    let conn = node.app("fresh").unwrap().store().app_conn().unwrap();
-    let rows: i64 = conn
-        .query_row("SELECT count(*) FROM profile", [], |row| row.get(0))
-        .unwrap();
-    assert_eq!(rows, 0, "clear must remove seeded and owner-added records");
-=======
-    assert!(node.live_records(APP).unwrap().is_empty());
-
-    node.load_seed(APP).unwrap();
     assert_eq!(profile_rows(&node), 2);
     let refused = node.load_seed(APP).unwrap_err();
     assert!(
@@ -1137,11 +1084,14 @@ fn test_spec_app_contract_9_seed_loads_into_a_cleared_app_and_not_over_records()
 
     assert_eq!(node.clear_app(APP).unwrap().records, 2);
     assert!(node.live_records(APP).unwrap().is_empty());
+    drop(node);
+    let mut node = open(&root);
+    node.load_apps(&[local(&node)]).unwrap();
+    assert!(node.live_records(APP).unwrap().is_empty());
     node.load_seed(APP).unwrap();
     assert_eq!(profile_rows(&node), 2);
     let log = log_lines(&node.paths().app_log(APP, node.id()));
     assert_eq!(log.len(), 6, "two puts, two tombstones, two puts");
->>>>>>> upstream/main
 }
 
 /// `docs/plans/phase-1.md §2.3` at the node: the batch is durable before the cache is

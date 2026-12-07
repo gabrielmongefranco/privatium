@@ -2,11 +2,7 @@
 // crates/privatium-core/tests/wire.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-03
-<<<<<<< HEAD
 // Last Modified: 2026-12-08
-=======
-// Last Modified: 2026-12-06
->>>>>>> upstream/main
 // Summary: core::handle against spec/protocol.md §9 and ADR 0003 — every route reachable with no
 //          listener, the headers of §9.3 on every response, nothing leaked unauthenticated
 //          (§9.2), solo mode at `/` with the framework prefixes winning (§9.1), Tier 2 served
@@ -721,15 +717,9 @@ async fn test_hand_appended_line_visible_without_restart() {
     assert!(!after.contains("<code>profile</code>: 0 rows"), "{after}");
 }
 
-<<<<<<< HEAD
 /// `spec/app-contract.md §9` — a seed is automatically loaded upon app load when the log is
 /// empty; no seed offer button is shown in settings, and a POST to the seed route is refused
 /// because the log now holds events.
-=======
-/// `spec/app-contract.md §9` — the seed offer is shown for a loaded app with an empty log,
-/// and only a POST carrying `csrf()` loads it; a GET does nothing, a POST without the token
-/// does nothing, and a second POST is refused because the app now holds records.
->>>>>>> upstream/main
 #[tokio::test]
 async fn test_seed_auto_loaded_and_no_seed_button_shown() {
     let root = tempfile::tempdir().unwrap();
@@ -787,26 +777,6 @@ async fn test_seed_auto_loaded_and_no_seed_button_shown() {
             .unwrap()
     };
     let token = handler.csrf().token(action);
-<<<<<<< HEAD
-=======
-    let seeded = handler.handle(post(format!("_csrf={token}"))).await;
-    assert_eq!(seeded.status(), StatusCode::SEE_OTHER);
-    assert_eq!(header(&seeded, &LOCATION), "/settings/apps#app-seeded");
-    let lines: Vec<serde_json::Value> = fs::read_to_string(&log)
-        .unwrap()
-        .lines()
-        .map(|l| serde_json::from_str(l).unwrap())
-        .collect();
-    assert_eq!(lines.len(), 2);
-    assert_eq!(lines[0]["d"]["display_name"], "Ada");
-    let page = body_of(handler.handle(get("/settings/apps")).await).await;
-    assert!(page.contains("<code>profile</code>: 2 rows"), "{page}");
-    // This app's offer is gone; animals' and pantry's, which hold no records, remain.
-    assert!(!page.contains(&format!("action=\"{action}\"")), "{page}");
-    assert_eq!(page.matches("Load sample data").count(), 2, "{page}");
-
-    // Never over existing records.
->>>>>>> upstream/main
     let refused = handler.handle(post(format!("_csrf={token}"))).await;
     assert_eq!(refused.status(), StatusCode::CONFLICT);
     let text = body_of(refused).await;

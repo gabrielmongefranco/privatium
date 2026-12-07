@@ -2,11 +2,7 @@
 // crates/privatium-core/src/wire/router.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-03
-<<<<<<< HEAD
 // Last Modified: 2026-12-08
-=======
-// Last Modified: 2026-12-06
->>>>>>> upstream/main
 // Summary: The route namespaces of spec/protocol.md §9.1 as one function from a path to a Route.
 //          Framework prefixes win in both modes; everything else belongs to whichever app is
 //          mounted there, and the mount table is Node::mounts(). This is the only place host

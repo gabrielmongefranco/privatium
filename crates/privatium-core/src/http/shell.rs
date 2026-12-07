@@ -2,11 +2,7 @@
 // crates/privatium-core/src/http/shell.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-03
-<<<<<<< HEAD
 // Last Modified: 2026-10-26
-=======
-// Last Modified: 2026-12-06
->>>>>>> upstream/main
 // Summary: The framework's own pages — launcher, settings, errors — and the frame a Tier 1 view
 //          renders inside, as server-rendered HTML with HTMX and inlined Bootstrap Icons
 //          (docs/architecture.md §2.5, docs/icons.md). The frame is the standard chrome of
@@ -910,33 +906,6 @@ fn apps_page(cx: &Context<'_>, body: &mut String) -> Result<()> {
             }
             body.push_str("</ul></div></div>\n");
         }
-<<<<<<< HEAD
-=======
-
-        // The seed offer (spec/app-contract.md §9): shown only for a loaded app that holds
-        // no record and whose folder ships a seed; loading is a POST, never a GET, never
-        // automatic. A log that cannot be read withholds the offer.
-        if let Some(app) = loaded
-            && app.seed_path().is_some()
-            && cx
-                .node
-                .live_records(&row.slug)
-                .is_ok_and(|records| records.is_empty())
-        {
-            let action = format!("/settings/apps/{}/seed", row.slug);
-            let _ = writeln!(
-                body,
-                "<form class=\"pv-inline\" method=\"post\" action=\"{action}\" hx-post=\"{action}\" \
-                 hx-target=\"body\" hx-push-url=\"true\">{}<button type=\"submit\" class=\"pv-btn pv-btn-primary\">\
-                 {} Load sample data</button> <span class=\"pv-muted\">made-up example records from \
-                 <code>sample/seed.jsonl</code>, added as this space's own; only offered while the \
-                 app has no records</span></form>",
-                cx.csrf.field(&action),
-                icon("plus-lg"),
-                action = escape(&action)
-            );
-        }
->>>>>>> upstream/main
         body.push_str("</section>\n");
     }
 

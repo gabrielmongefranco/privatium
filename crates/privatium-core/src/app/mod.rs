@@ -2,11 +2,7 @@
 // crates/privatium-core/src/app/mod.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-02
-<<<<<<< HEAD
 // Last Modified: 2026-12-08
-=======
-// Last Modified: 2026-12-06
->>>>>>> upstream/main
 // Summary: The app loader — the lifecycle of spec/app-contract.md §8 up to and including mount.
 //          Discovers app folders, refuses per app and loudly (§3.1), keeps sys_app as events
 //          (§3.4), and owns each app's log, store and — for Tier 1 — its Lua host. The node's
@@ -862,13 +858,6 @@ impl Node {
         self.apps.get(slug).and_then(App::seed_path)
     }
 
-<<<<<<< HEAD
-    /// Load `sample/seed.jsonl` into `slug`.
-    ///
-    /// Called automatically by [`load_apps`](Self::load_apps) on first installation if
-    /// the log is empty. A later clear leaves the app empty. Refused when the app's log
-    /// holds an event from any device, so a seed can only ever populate an empty app.
-=======
     /// The records `slug` holds now: every `(tbl, id)` whose winning event is a put
     /// (`spec/protocol.md §4.5`), in every table, declared in `schema.sql` or not.
     ///
@@ -914,12 +903,7 @@ impl Node {
         })
     }
 
-    /// Load `sample/seed.jsonl` into `slug`, on the owner's explicit say-so.
-    ///
-    /// Never called by [`load_apps`](Self::load_apps). Refused when the app holds a
-    /// record, so a seed populates an app with no records or nothing. An app the owner
-    /// cleared ([`clear_app`](Self::clear_app)) holds none and takes the seed again.
->>>>>>> upstream/main
+    /// Load sample records at installation or on explicit request.
     /// Every line is appended through the app's own log as one batch of **this node's**
     /// events — fresh `seq`, `lam`, `ts` and `dev` — and applied to the cache
     /// incrementally; the seed's own envelope fields are discarded (`seed`).
