@@ -2,7 +2,7 @@
 // crates/privatium-core/src/wire/owner.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-06
-// Last Modified: 2026-09-07
+// Last Modified: 2026-12-06
 // Summary: What only the owner may do (spec/protocol.md §9.2, §7.1, §2.3.1): open and close a pairing
 //          window — for devices or for a node — over /api/v1/pair and from the devices page,
 //          join another node's cluster over /api/v1/join and from the node page, name the
@@ -89,8 +89,6 @@ pub(super) enum OwnerAction {
     DeviceLabel(String),
     /// `POST /settings/devices/<id>/revoke`.
     DeviceRevoke(String),
-    /// `POST /settings/apps/<slug>/clear`.
-    AppClear(String),
 }
 
 /// `POST /api/v1/pair`'s body (`spec/protocol.md §9.2`). Every other key is refused.
@@ -419,10 +417,6 @@ impl Handler {
                 }
                 (SettingsPage::Devices, outcome)
             }
-            OwnerAction::AppClear(slug) => {
-                let outcome = self.lock().clear_app(slug);
-                (SettingsPage::Apps, outcome)
-            }
         };
         match outcome {
             Ok(()) => {
@@ -446,6 +440,83 @@ impl Handler {
                 };
                 self.settings_notice(page, status, NoticeKind::Warn, error.to_string())
             }
+        }
+    }
+
+    /// `GET` and `POST /settings/apps/<slug>/clear`: the page that confirms **Clear
+    /// data**, and the act itself (`spec/protocol.md §4.6`).
+    ///
+    /// The owner alone, as every act here. The post carries `csrf()` and the app's title
+    /// typed by the owner; a title that does not match answers 422 with the page again
+    /// and deletes nothing. A Tier 1 app's `pv.on('append')` sees the tombstones.
+    pub(super) async fn app_clear(&self, slug: &str, path: &str, request: Request) -> Response {
+        if !Self::is_owner(&request) {
+            return headers::text(StatusCode::FORBIDDEN, OWNER_ONLY);
+        }
+        let method = request.method().clone();
+        if method == Method::GET || method == Method::HEAD {
+            let _ = self.lock().refresh_app(slug);
+            let response = self.render(true, |cx| shell::clear_page(cx, slug, None));
+            return if method == Method::HEAD {
+                headers::strip_body(response)
+            } else {
+                response
+            };
+        }
+        if method != Method::POST {
+            return headers::method_not_allowed("GET, HEAD, POST");
+        }
+        let form = match self.form_with_token(path, request).await {
+            Ok(form) => form,
+            Err(refusal) => return refusal,
+        };
+
+        let title = {
+            let mut node = self.lock();
+            let _ = node.refresh_app(slug);
+            match node.app(slug) {
+                // A browser does not show spaces around a title, so neither side of
+                // the comparison keeps them.
+                Some(app) => app.manifest().app.title.trim().to_owned(),
+                None => {
+                    return self.failure(&Error::AppNotLoaded {
+                        slug: slug.to_owned(),
+                    });
+                }
+            }
+        };
+        let typed = form.get("name").map(|name| name.trim()).unwrap_or_default();
+        if typed != title {
+            let message = format!(
+                "Nothing was deleted, because the name does not match. Type {title} exactly \
+                 as shown, then choose Clear data again."
+            );
+            let mut response = self.render(true, |cx| shell::clear_page(cx, slug, Some(&message)));
+            if response.status() == StatusCode::OK {
+                *response.status_mut() = StatusCode::UNPROCESSABLE_ENTITY;
+            }
+            return response;
+        }
+
+        let outcome = self.lock().clear_app(slug);
+        match outcome {
+            Ok(cleared) => {
+                for appended in cleared.appended {
+                    self.fire_append(slug, appended, None).await;
+                }
+                let text = format!(
+                    "{} record{} deleted from {title}. The old records stay in the history \
+                     files in the data folder until you delete that folder.",
+                    cleared.records,
+                    if cleared.records == 1 {
+                        " was"
+                    } else {
+                        "s were"
+                    }
+                );
+                self.settings_notice(SettingsPage::Apps, StatusCode::OK, NoticeKind::Ok, text)
+            }
+            Err(error) => self.failure(&error),
         }
     }
 

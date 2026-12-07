@@ -56,7 +56,7 @@ mlua = "0.12.1"
 # SQL. SQLite is the query engine (docs/decisions/0006). `bundled` compiles the
 # vendored amalgamation (one C file, about a minute) with JSON1 and FTS5 in; nothing is
 # downloaded and nothing can be loaded at runtime.
-rusqlite = { version = "0.40.2", default-features = false }
+rusqlite = { version = "0.41.1", default-features = false }
 
 # Node identity (spec/protocol.md §2.1) and CSRF token signing.
 ed25519-dalek = "3.0.0"

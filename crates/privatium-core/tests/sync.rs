@@ -2,7 +2,7 @@
 // crates/privatium-core/tests/sync.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-07
-// Last Modified: 2026-09-07
+// Last Modified: 2026-12-06
 // Summary: Foreign log integrity, causal ordering, and synchronization contracts in spec/protocol.md
 //          §10.2 and §4.3.
 // Notes: See README file for documentation and full license information.
@@ -137,6 +137,48 @@ fn test_spec_10_2_foreign_torn_tail_survives_restart_and_is_not_materialized() {
     node.receive(APP, DEV, &bytes).unwrap();
     assert_eq!(count(&node, "profile"), 1);
     assert_eq!(fs::read(path(&node)).unwrap(), bytes);
+}
+
+/// `spec/protocol.md §10.2`, `§4.6`: a peer that already holds this node's lines takes
+/// the lines written after **Clear data** without a gap, because clearing wrote the next
+/// `seq` and did not start the file again. The peer ends with the same rows.
+#[test]
+fn test_spec_10_2_events_after_clear_data_reach_a_peer() {
+    let put = |id: &str| {
+        privatium_core::Event::put(
+            "profile",
+            id,
+            serde_json::json!({ "display_name": "example" }),
+        )
+    };
+    let root = tempfile::tempdir().unwrap();
+    let mut node = Node::open(root.path()).unwrap();
+    node.open_app(APP, DDL).unwrap();
+    node.append(APP, put("synthetic-1")).unwrap();
+    node.append(APP, put("synthetic-2")).unwrap();
+    let origin = node.id().as_str().to_owned();
+    let log = node.paths().app_log(APP, node.id());
+
+    let peer_root = tempfile::tempdir().unwrap();
+    let mut peer = Node::open(peer_root.path()).unwrap();
+    peer.open_app(APP, DDL).unwrap();
+    let first = fs::read(&log).unwrap();
+    peer.receive(APP, &origin, &first).unwrap();
+    assert_eq!(count(&peer, "profile"), 2);
+
+    assert_eq!(node.clear_app(APP).unwrap().records, 2);
+    node.append(APP, put("synthetic-3")).unwrap();
+    let all = fs::read(&log).unwrap();
+    assert!(all.starts_with(&first));
+    peer.receive(APP, &origin, &all[first.len()..]).unwrap();
+
+    assert_eq!(count(&peer, "profile"), 1);
+    assert_eq!(count(&node, "profile"), 1);
+    let peer_copy = peer
+        .paths()
+        .app_log_dir(APP)
+        .join(format!("{origin}.jsonl"));
+    assert_eq!(fs::read(peer_copy).unwrap(), all);
 }
 
 fn count(node: &Node, table: &str) -> i64 {

@@ -2,7 +2,7 @@
 // crates/privatium-core/tests/data.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-03
-// Last Modified: 2026-09-06
+// Last Modified: 2026-12-06
 // Summary: The data API against spec/data-api.md, every test through core::handle with no listener: the
 //          client's four fields and nothing stamped (§2, PV304), batches all or nothing with
 //          the offending index, the limits, ad-hoc SQL behind its permission with bound
@@ -1108,6 +1108,10 @@ async fn test_spec_4_1_short_batch_is_served_by_nothing() {
 
     // The crash: the third line of the batch never reached the disk.
     fs::write(&path, format!("{}\n{}\n", lines[0], lines[1])).unwrap();
+    // A crash that lost the line also came before `local/state.jsonl` recorded its `seq`.
+    // With the record left in place the node would treat `seq` 3 as issued and never use
+    // it again (`spec/protocol.md §4.1`).
+    fs::remove_file(root.path().join("local").join("state.jsonl")).unwrap();
     let after = handler(&root);
     let body = body_of(after.handle(get("/a/sketch/api/events")).await).await;
     assert_eq!(body, "", "a short batch is not served");

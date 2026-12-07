@@ -3,7 +3,7 @@ This file is part of Privatium
 docs/plans/phase-3.md
 Author(s): Gabriel Mongefranco
 Created: 2026-09-05
-Last Modified: 2026-09-08
+Last Modified: 2026-12-06
 Summary: Implementation plan for Phase 3 — more than one node: node admission over the pairing
          handshake, certificate renewal on sync, the sync protocol over the Phase 2 channel,
          the foreign-log receiver, multi-writer materialization, logs that arrive by file
@@ -744,6 +744,9 @@ rows 1, 2 and 7 below.
 | 34 | `§8.4` made the owner's standing a loopback peer with a loopback `Host`, so a browser opened on the node's own LAN address from the node's keyboard was shown the pairing screen and would have paired the machine with itself (issue #46) | The owner is a request from this machine — loopback, or a peer address that is one of the node's own interface addresses — whose `Host` names this machine the same way; the `Host` rule is what defeats DNS rebinding; a peer on another machine is unchanged | `protocol.md §8.4, §9.2` | **Fixed**; M20; `test_spec_8_4_a_request_from_this_machines_own_address_is_the_owner` |
 | 36 | `§10.2`'s page rule assumes a batch fits one page and `api.max_batch` bounds only the count, so `append_batch` — Lua, an embedder, or `sample/seed.jsonl` loaded whole — can write a batch no page can offer and no peer's request body can hold, which never converges | `§4.1` bounds one append at `api.max_body`, refused before anything is written (413 on the data API); `§10.2` says a range that still cannot be offered is refused for that log alone, the pass carries on with the rest and does not complete | `protocol.md §4.1, §10.2`, `data-api.md §2`, `app-contract.md §6`, `lua-api.md §3.3` | **Fixed**; M21; `test_spec_10_2_an_append_past_the_page_bound_is_refused_before_it_is_written`, `test_spec_10_2_a_log_that_cannot_be_offered_does_not_stop_the_apps_after_it` |
 | 35 | `data-api.md §3` promises gap-free reconnect from a scalar Lamport mark, but a synced event can arrive below it | Live delivery includes every accepted synced event regardless of `lam`; the high-water mark never decreases. `after=` replays greater Lamport values only; clients re-read after reconnect and on `resync` | `data-api.md §3` | **Fixed**; M21; `test_spec_data_3_live_sse_delivers_below_the_resume_mark` |
+| 37 | `§3.1` and `§4.6` forbid removing or rewriting a log, and **Clear data** removed `data/<slug>/` whole: other devices' files went with it, and the node's own `seq` started again at 1, which every peer holding the old lines refuses, so the app never synced again (issues #96, #98) | Clearing is a tombstone per row through the node's own log and removes no file (`§4.6`); a writer never issues a `seq` it has issued before, and a node whose own file is lost continues after the number `local/state.jsonl` records (`§4.1`); the act is confirmed on a page of its own that asks for the app's name and says the earlier events stay on disk | `protocol.md §4.1, §4.6` | **Fixed**; `test_spec_4_6_clear_data_appends_tombstones_and_removes_no_log_line`, `test_spec_3_1_clear_data_leaves_other_devices_files_byte_for_byte`, `test_spec_4_1_seq_continues_after_clear_data`, `test_spec_4_1_a_lost_own_log_never_reuses_a_recorded_seq`, `test_spec_10_2_events_after_clear_data_reach_a_peer` |
+| 38 | `app-contract.md §9` refuses a seed when the log holds any event, which was true only because **Clear data** removed the log; with the log kept, a cleared app could never take its sample data again | A seed is refused when the app holds a row, not when its log holds an event | `app-contract.md §9` | **Fixed**; `test_spec_app_contract_9_seed_loads_into_a_cleared_app_and_not_over_records` |
+| 39 | `§7.5` capped attempts per code and limited each source, but a window issued new codes without limit and counted every IPv6 address as its own source, so many addresses could guess the 16-bit code inside one window (issue #97) | A window issues at most three codes for devices and one for a node, then closes and is audited; an IPv6 source is its /64 and an IPv4-mapped address is its IPv4 address. Open: a longer code for node windows; no node-wide ceiling per second, because the cap per window bounds the total | `§7.5`, `§7.4.2`, `§9.2`, `data-dictionary.md §3.3`, `cli.md §8` | **Fixed**; `test_spec_7_5_a_device_window_closes_after_its_third_code`, `test_spec_7_5_a_node_window_closes_after_one_code`, `test_spec_7_5_ipv6_sources_share_one_limit_per_64`, `test_spec_7_5_an_ipv4_mapped_source_is_limited_as_its_ipv4_address`, `test_spec_7_5_closing_for_attempts_is_audited_without_the_code` |
 
 Four are additions rather than corrections and deserve to be called out: **`sig`,
 `disposable`, `admit` and `joined`** widen `§7.4.2` (rows 1 and 30); **`pair --node`,
@@ -851,7 +854,7 @@ Every Phase 2 addition carried its reason and its `cargo deny` result in
 | Interface list | `if-addrs` | 0.15.0, MIT OR BSD-3-Clause | **taken by the core** at M20 for the owner's standing of `§8.4` (row 34); the binary already listed interfaces for `--verbose`, so the graph gained no package |
 | Separate IPv6 socket, interface list | `socket2`, `if-addrs` | 0.6.5, MIT OR Apache-2.0; 0.15.0, MIT OR BSD-3-Clause | unchanged |
 | Lua 5.4 | `mlua` | 0.12.1, MIT | unchanged |
-| SQLite | `rusqlite` | 0.40.2, MIT | unchanged; `pv_rank` is a table, not a feature |
+| SQLite | `rusqlite` | 0.41.1, MIT | unchanged; `pv_rank` is a table, not a feature |
 | Signing, statics, AEAD, the PAKE's group | `ed25519-dalek`, `x25519-dalek`, `curve25519-dalek`, `chacha20poly1305` | 3.0.0, 3.0.0, 5.0.0, BSD-3-Clause; 0.11.0, Apache-2.0 OR MIT | unchanged; `sig` is `ed25519-dalek`'s `Signer` |
 | Hash, MAC, KDF | `sha2`, `hmac`, `hkdf` | 0.11.0, 0.13.0, 0.13.0, MIT OR Apache-2.0 | `sha2` hashes blobs as they stream (M25); nothing new |
 | CSPRNG, wiping | `rand`, `zeroize` | 0.10.2, 1.9.0, MIT OR Apache-2.0 | the cluster seed in `admit` is a `Zeroizing` buffer end to end |
@@ -1010,7 +1013,7 @@ join, and the expired state); `skills/privatium-tier3-rust` (`join`);
 
 **Acceptance checklist** — check only after the named tests pass on all three platforms:
 
-- [ ] Admission in either direction, the key crossing once, after proof, and never to a
+- [x] Admission in either direction, the key crossing once, after proof, and never to a
   browser:
   `test_spec_2_3_1_a_node_is_admitted_by_pairing_and_receives_the_cluster_key_and_a_certificate`,
   `test_spec_2_3_1_the_established_node_admits_the_disposable_one_whichever_dialed`,
@@ -1018,24 +1021,24 @@ join, and the expired state); `skills/privatium-tier3-rust` (`join`);
   `test_spec_2_3_1_admit_is_sent_only_after_the_joiners_signature_verifies`,
   `test_spec_2_3_3_the_cluster_key_goes_to_a_node_and_never_to_a_browser`,
   `test_spec_2_3_3_cluster_private_key_is_absent_from_every_event_snapshot_and_backup`.
-- [ ] Windows by kind, disposability from the node's own log, and the retry:
+- [x] Windows by kind, disposability from the node's own log, and the retry:
   `test_spec_7_1_a_device_window_refuses_a_node_and_a_node_window_refuses_a_device`,
   `test_spec_2_3_disposability_is_judged_from_this_nodes_own_segments`,
   `test_spec_2_3_1_a_lost_joined_leaves_no_row_and_the_join_is_retried`.
-- [ ] The registry rows agree, the founder alone founds, and a swap a crash cannot
+- [x] The registry rows agree, the founder alone founds, and a swap a crash cannot
   spoil: `test_spec_2_3_1_the_joiner_and_the_admitter_write_the_same_device_facts`,
   `test_spec_2_3_1_a_joined_node_writes_no_cluster_row_and_audits_no_founding`,
   `test_spec_2_3_a_join_interrupted_mid_swap_completes_at_the_next_start`.
-- [ ] The expired state, re-admission and renewal at runtime:
+- [x] The expired state, re-admission and renewal at runtime:
   `test_spec_2_3_1_an_expired_node_starts_for_its_owner_and_refuses_every_channel`,
   `test_spec_2_3_1_an_expired_node_is_readmitted_with_its_own_key_and_no_new_row`,
   `test_spec_2_3_1_certificate_renews_at_runtime_under_ninety_days_and_never_at_expiry`.
-- [ ] Revocation of a node, both ways, and no second admission of its key:
+- [x] Revocation of a node, both ways, and no second admission of its key:
   `test_spec_2_3_4_revoking_a_node_writes_the_revocation_row_and_closes_its_channel`,
   `test_spec_2_3_4_a_node_refuses_a_peer_named_in_its_revocation_table`,
   `test_spec_2_3_4_a_node_that_finds_itself_revoked_stops_and_tells_the_owner`,
   `test_spec_7_4_2_a_revoked_nodes_key_cannot_be_admitted_again`.
-- [ ] The cluster filter and the owner's surfaces:
+- [x] The cluster filter and the owner's surfaces:
   `test_spec_6_1_peers_are_the_clusters_nodes_and_strangers_are_kept_apart_by_id`,
   `test_spec_9_2_join_and_node_windows_are_the_owners_alone_and_bound_their_bodies`,
   `test_spec_cli_5_pv4xx_join_form_admit_button_and_node_page`,
@@ -1044,10 +1047,14 @@ join, and the expired state); `skills/privatium-tier3-rust` (`join`);
   `test_spec_cli_8_pair_join_with_a_wrong_code_exits_1_without_writing_identity`,
   `test_spec_cli_8_pair_node_and_join_together_are_a_usage_error`.
 
-**Manual pass, recorded in the PR:** a second machine joined from its terminal and from
-the settings form, dialing and dialed; the join form and the *Admit a node* button
-keyboard-only at 200 % zoom with a screen reader on the code field; the node page's two
-lists read in order.
+Checked on 2026-12-06: every test named above passed on Linux, macOS and Windows in
+the run of `main` at `1ced220`.
+
+**Manual pass, still owed as of 2026-12-06:** a second machine joins from its terminal
+and from the settings form, dialing and dialed; the join form and the *Admit a node*
+button are used keyboard-only at 200 % zoom with a screen reader on the code field; the
+node page's two lists read in order. No one has recorded this pass. The checked boxes
+above rest on the named tests alone.
 
 **Implementation status, 2026-09-07, branch `m20-admission`:** implemented. Section 3
 rows 1–8, 30 and 31 are fixed, row 14's hint is written, and two rows were found on the
@@ -1212,34 +1219,37 @@ restart. `test_spec_data_3_live_sse_delivers_below_the_resume_mark` holds row 35
 
 **Acceptance checklist** — check only after the named tests pass on all three platforms:
 
-- [ ] Validation, the gap, byte-for-byte copies and the one writer:
+- [x] Validation, the gap, byte-for-byte copies and the one writer:
   `test_spec_10_2_push_validates_dev_seq_app_and_envelope`,
   `test_spec_10_2_a_seq_gap_is_refused_and_the_range_is_pulled`,
   `test_spec_10_2_received_lines_land_in_the_origin_devices_file_byte_for_byte`,
   `test_spec_10_2_a_short_batch_and_a_non_envelope_line_are_copied_and_skipped_everywhere`,
   `test_spec_10_2_the_receiver_is_the_only_writer_of_another_devices_file`.
-- [ ] The fold, clock hygiene, the torn tail and no cursor as an event:
+- [x] The fold, clock hygiene, the torn tail and no cursor as an event:
   `test_spec_4_3_lamport_folds_received_events_and_stays_monotonic_across_restart`,
   `test_spec_4_4_a_future_dated_synced_line_is_stored_skipped_and_audited_once`,
   `test_spec_10_2_a_torn_foreign_segment_is_completed_by_its_suffix_never_truncated`,
   `test_spec_10_2_sync_state_is_never_an_event`.
-- [ ] The drain, the stream, the Lua handler and the real methods:
+- [x] The drain, the stream, the Lua handler and the real methods:
   `test_sync_inbox_is_drained_by_refresh_and_by_sync_now`,
   `test_spec_data_3_stream_carries_synced_events`,
   `test_spec_lua_3_4_on_append_fires_for_synced_events_with_the_origin_device`,
   `test_spec_app_contract_6_start_sync_and_sync_now_are_real`.
-- [ ] The routes confined to node sessions, the union over sockets, the first pass from
+- [x] The routes confined to node sessions, the union over sockets, the first pass from
   either side, the unmet node: `test_spec_9_2_sync_routes_answer_a_node_session_alone`,
   `test_spec_10_1_heads_pull_and_push_are_a_set_union`,
   `test_spec_8_3_either_side_can_start_the_first_pass_after_admission`,
   `test_spec_2_3_2_a_device_pinned_to_the_cluster_reaches_an_unmet_node`.
-- [ ] No primary, the power cut, offline edits, failover under five seconds, renewal
+- [x] No primary, the power cut, offline edits, failover under five seconds, renewal
   after a pass: `test_spec_10_3_no_node_is_primary`,
   `test_spec_10_3_power_cut_desktop_catches_up_through_the_laptop`,
   `test_spec_10_3_offline_edits_on_both_nodes_converge`,
   `test_spec_10_4_killing_the_active_endpoint_fails_over_in_under_five_seconds`,
   `test_spec_10_4_candidates_are_ordered_by_last_ok_then_kind_and_bounded`,
   `test_spec_2_3_1_certificate_renews_after_a_completed_pass`.
+
+Checked on 2026-12-06: every test named above passed on Linux, macOS and Windows in
+the run of `main` at `1ced220`. The demonstration on two real machines is still owed.
 
 The roadmap's first bullet — a second node admitted with one pairing, the phone reaching
 it without re-pairing — is complete here, not at M20, for the reason §2.4 gives.

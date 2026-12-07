@@ -3,9 +3,9 @@ This file is part of Privatium
 docs/plans/phase-7.md
 Author(s): Gabriel Mongefranco
 Created: 2026-09-05
-Last Modified: 2026-09-05
-Summary: Stub. The Phase 7 plan — the first real app — is written from docs/roadmap.md when Phase 6
-         closes, in the shape of docs/plans/phase-1.md. Non-normative.
+Last Modified: 2026-12-06
+Summary: Phase 7, the first real app, is complete. This page links the app's repository and
+         keeps the framework follow-ups that are still open. Non-normative.
 Notes: See README file for documentation and full license information.
 
 Copyright © 2026 Gabriel Mongefranco
@@ -17,18 +17,20 @@ Invariant Sections, no Front-Cover Texts, and no Back-Cover Texts.
 See <https://www.gnu.org/licenses/fdl-1.3.html>.
 -->
 
-# Phase 7 Implementation Plan — stub
+# Phase 7: the first real app
 
-**Not yet written.** Write it from `docs/roadmap.md` Phase 7 — *the first real app* —
-when Phase 6 closes. The app lives in its own repository as an app folder; what this plan
-covers is the framework side: the decisions to confirm, the spec gaps the app exposes,
-and the milestones that fix the framework rather than the app. The roadmap's rule
-governs it: if the app needs a framework change to work, the framework was wrong and the
-change belongs in `pv/1` before the app ships.
+**Status:** complete as of 2026-12-06. The app is the Medication Tracker. It lives in its
+own repository as an app folder:
+[privatium-app-meds](https://github.com/gabrielmongefranco/privatium-app-meds).
+
+No milestone plan was written for this phase. The roadmap's rule still governs the app:
+if it needs a framework change to work, the framework was wrong and the change belongs
+in `pv/1`. When a change to Privatium affects the app, the needed work is recorded as an
+issue in the app's repository.
 
 Deliverable, from the roadmap: the medication fill and prior-authorization tracker.
 
-What the earlier plans leave for this phase to pick up:
+The earlier plans left these framework follow-ups for this phase. They are still open:
 
 - Attachments (Phase 3, M25) exist for this app: a photo of a prescription, a PDF from the
   pharmacy. Whether the type whitelist, the size default and the scaffold's control fit a

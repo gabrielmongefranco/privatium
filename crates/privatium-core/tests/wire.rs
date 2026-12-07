@@ -2,7 +2,7 @@
 // crates/privatium-core/tests/wire.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-03
-// Last Modified: 2026-10-04
+// Last Modified: 2026-12-06
 // Summary: core::handle against spec/protocol.md §9 and ADR 0003 — every route reachable with no
 //          listener, the headers of §9.3 on every response, nothing leaked unauthenticated
 //          (§9.2), solo mode at `/` with the framework prefixes winning (§9.1), Tier 2 served
@@ -719,7 +719,7 @@ async fn test_hand_appended_line_visible_without_restart() {
 
 /// `spec/app-contract.md §9` — the seed offer is shown for a loaded app with an empty log,
 /// and only a POST carrying `csrf()` loads it; a GET does nothing, a POST without the token
-/// does nothing, and a second POST is refused because the log now holds events.
+/// does nothing, and a second POST is refused because the app now holds records.
 #[tokio::test]
 async fn test_seed_offer_shown_and_only_a_post_loads_it() {
     let root = tempfile::tempdir().unwrap();
@@ -803,16 +803,235 @@ async fn test_seed_offer_shown_and_only_a_post_loads_it() {
     assert_eq!(lines[0]["d"]["display_name"], "Ada");
     let page = body_of(handler.handle(get("/settings/apps")).await).await;
     assert!(page.contains("<code>profile</code>: 2 rows"), "{page}");
-    // This app's offer is gone; animals' and pantry's, whose logs are still empty, remain.
+    // This app's offer is gone; animals' and pantry's, which hold no records, remain.
     assert!(!page.contains(&format!("action=\"{action}\"")), "{page}");
     assert_eq!(page.matches("Load sample data").count(), 2, "{page}");
 
-    // Never over existing events.
+    // Never over existing records.
     let refused = handler.handle(post(format!("_csrf={token}"))).await;
     assert_eq!(refused.status(), StatusCode::CONFLICT);
     let text = body_of(refused).await;
-    assert!(text.contains("already holds 2 event"), "{text}");
+    assert!(text.contains("already holds 2 record"), "{text}");
     assert_eq!(fs::read_to_string(&log).unwrap().lines().count(), 2);
+}
+
+// ---------------------------------------------------------------------------------------
+// Clear data (spec/protocol.md §4.6)
+// ---------------------------------------------------------------------------------------
+
+/// The path of the page that confirms **Clear data** for the app `write_cleared` makes.
+const CLEAR: &str = "/settings/apps/cleared/clear";
+
+/// A handler with a `cleared` app titled as `lua_manifest` titles it, holding two
+/// records, and the path of this node's log for it.
+fn write_cleared(root: &tempfile::TempDir) -> (Handler, std::path::PathBuf) {
+    write_cleared_with(root, &lua_manifest("cleared"))
+}
+
+/// The same app under the manifest given.
+fn write_cleared_with(root: &tempfile::TempDir, manifest: &str) -> (Handler, std::path::PathBuf) {
+    let apps = Node::open(root.path()).unwrap().paths().apps_dir();
+    write_app(
+        &apps,
+        "cleared",
+        Some(manifest),
+        &[
+            ("app.lua", ""),
+            (
+                "schema.sql",
+                "CREATE TABLE profile (id VARCHAR PRIMARY KEY, display_name VARCHAR);",
+            ),
+        ],
+    );
+    let handler = handler(root);
+    let log = {
+        let mut node = handler.node().lock().unwrap();
+        for id in ["a", "b"] {
+            node.append(
+                "cleared",
+                privatium_core::Event::put(
+                    "profile",
+                    id,
+                    serde_json::json!({ "display_name": "Example" }),
+                ),
+            )
+            .unwrap();
+        }
+        node.paths().app_log("cleared", node.id())
+    };
+    (handler, log)
+}
+
+/// The title the owner has to type for `cleared`.
+fn cleared_title(handler: &Handler) -> String {
+    let node = handler.node().lock().unwrap();
+    node.app("cleared").unwrap().manifest().app.title.clone()
+}
+
+fn post_form(path: &str, body: String) -> Request {
+    axum::http::Request::builder()
+        .method(Method::POST)
+        .uri(path)
+        .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .body(Body::from(body))
+        .unwrap()
+}
+
+/// **Clear data** is a page, not a browser confirm box: it says what will happen, links
+/// the backup, and asks for the app's name in a labeled field. The right name deletes
+/// the records with tombstones and says so; no earlier line of the log changes.
+#[tokio::test]
+async fn test_settings_clear_data_needs_the_typed_app_name() {
+    let root = tempfile::tempdir().unwrap();
+    let (handler, log) = write_cleared(&root);
+    let title = cleared_title(&handler);
+
+    // The apps page links the page and no longer asks through a script.
+    let apps = body_of(handler.handle(get("/settings/apps")).await).await;
+    assert!(apps.contains(&format!("href=\"{CLEAR}\"")), "{apps}");
+    assert!(!apps.contains("hx-confirm"), "{apps}");
+
+    let response = handler.handle(get(CLEAR)).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let page = body_of(response).await;
+    let findings = a11y::check(&page, Unit::Document);
+    assert!(findings.is_empty(), "{findings:#?}");
+    assert!(page.contains("<dt>Records</dt><dd>2</dd>"), "{page}");
+    assert!(page.contains("<label for=\"clear-name\">"), "{page}");
+    assert!(page.contains("id=\"clear-name\" name=\"name\""), "{page}");
+    assert!(
+        page.contains("aria-describedby=\"clear-name-help\""),
+        "{page}"
+    );
+    assert!(!page.contains("aria-invalid"), "{page}");
+    assert!(page.contains("/settings/apps/cleared/backup.zip"), "{page}");
+    assert!(page.contains("stay in the history files"), "{page}");
+    assert!(page.contains(&format!("action=\"{CLEAR}\"")), "{page}");
+    assert!(page.contains("name=\"_csrf\""), "{page}");
+    // Reading the page deletes nothing.
+    let before = fs::read(&log).unwrap();
+    assert_eq!(before.iter().filter(|b| **b == b'\n').count(), 2);
+
+    let token = handler.csrf().token(CLEAR);
+    let name = title.replace(' ', "+");
+    let done = handler
+        .handle(post_form(CLEAR, format!("_csrf={token}&name={name}")))
+        .await;
+    assert_eq!(done.status(), StatusCode::OK);
+    let text = body_of(done).await;
+    assert!(text.contains("2 records were deleted from"), "{text}");
+    assert!(text.contains("<code>profile</code>: 0 rows"), "{text}");
+    assert!(a11y::check(&text, Unit::Document).is_empty());
+
+    let after = fs::read(&log).unwrap();
+    assert!(after.starts_with(&before), "an earlier line changed");
+    let added: Vec<serde_json::Value> = std::str::from_utf8(&after[before.len()..])
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(added.len(), 2);
+    assert!(added.iter().all(|line| line["op"] == "del"));
+    assert_eq!(added[0]["seq"], 3);
+
+    // With no records left the page says so and offers no form.
+    let empty = body_of(handler.handle(get(CLEAR)).await).await;
+    assert!(empty.contains("there is nothing to clear"), "{empty}");
+    assert!(!empty.contains("<form method=\"post\""), "{empty}");
+    assert!(a11y::check(&empty, Unit::Document).is_empty());
+}
+
+/// A title may start or end with spaces, and a browser does not show them. The name
+/// the owner reads on the page is accepted.
+#[tokio::test]
+async fn test_settings_clear_data_accepts_the_shown_name_of_a_title_with_outer_spaces() {
+    let root = tempfile::tempdir().unwrap();
+    let manifest =
+        lua_manifest("cleared").replace("title = \"cleared\"", "title = \" Cleared app \"");
+    let (handler, log) = write_cleared_with(&root, &manifest);
+    assert_eq!(cleared_title(&handler), " Cleared app ");
+
+    let token = handler.csrf().token(CLEAR);
+    let done = handler
+        .handle(post_form(CLEAR, format!("_csrf={token}&name=Cleared+app")))
+        .await;
+    assert_eq!(done.status(), StatusCode::OK);
+    let lines = fs::read(&log)
+        .unwrap()
+        .iter()
+        .filter(|b| **b == b'\n')
+        .count();
+    assert_eq!(lines, 4, "two records and two delete events");
+}
+
+/// A name that does not match deletes nothing. The page comes back with 422 and the
+/// reason beside the field, tied to it for a screen reader.
+#[tokio::test]
+async fn test_settings_clear_data_refuses_a_wrong_name_and_keeps_every_record() {
+    let root = tempfile::tempdir().unwrap();
+    let (handler, log) = write_cleared(&root);
+    let before = fs::read(&log).unwrap();
+    let token = handler.csrf().token(CLEAR);
+
+    for body in [
+        format!("_csrf={token}&name=something+else"),
+        format!("_csrf={token}&name="),
+        format!("_csrf={token}"),
+        format!("_csrf={token}&name=cleared%3Cscript%3E"),
+    ] {
+        let refused = handler.handle(post_form(CLEAR, body)).await;
+        assert_eq!(refused.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let page = body_of(refused).await;
+        let findings = a11y::check(&page, Unit::Document);
+        assert!(findings.is_empty(), "{findings:#?}");
+        assert!(page.contains("aria-invalid=\"true\""), "{page}");
+        assert!(
+            page.contains("aria-describedby=\"clear-name-help clear-name-error\""),
+            "{page}"
+        );
+        assert!(page.contains("id=\"clear-name-error\""), "{page}");
+        assert!(page.contains("Nothing was deleted"), "{page}");
+        assert!(!page.contains("<script>"), "{page}");
+        assert_eq!(fs::read(&log).unwrap(), before);
+    }
+    let apps = body_of(handler.handle(get("/settings/apps")).await).await;
+    assert!(apps.contains("<code>profile</code>: 2 rows"), "{apps}");
+}
+
+/// The post is the owner's act behind `csrf()`: without the token, or with a token
+/// issued for another form, nothing is deleted even when the name is right. An app that
+/// is not loaded has no page.
+#[tokio::test]
+async fn test_settings_clear_data_refuses_a_missing_csrf_token() {
+    let root = tempfile::tempdir().unwrap();
+    let (handler, log) = write_cleared(&root);
+    let name = cleared_title(&handler).replace(' ', "+");
+    let before = fs::read(&log).unwrap();
+    let other = handler.csrf().token("/settings/apps/other/clear");
+
+    for body in [
+        format!("name={name}"),
+        format!("_csrf=nope&name={name}"),
+        format!("_csrf={other}&name={name}"),
+    ] {
+        let refused = handler.handle(post_form(CLEAR, body)).await;
+        assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+        assert_eq!(fs::read(&log).unwrap(), before);
+    }
+    assert_eq!(
+        handler
+            .handle(request(Method::DELETE, CLEAR))
+            .await
+            .status(),
+        StatusCode::METHOD_NOT_ALLOWED
+    );
+    assert_eq!(
+        handler
+            .handle(get("/settings/apps/nowhere/clear"))
+            .await
+            .status(),
+        StatusCode::NOT_FOUND
+    );
 }
 
 // ---------------------------------------------------------------------------------------

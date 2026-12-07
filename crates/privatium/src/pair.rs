@@ -2,7 +2,7 @@
 // crates/privatium/src/pair.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-06
-// Last Modified: 2026-09-07
+// Last Modified: 2026-12-06
 // Summary: `privatium pair` (spec/cli.md §8): open a pairing window on the running node — for devices
 //          or, with --node, for another node — print the code both ways and the QR code,
 //          follow the window until it is consumed or closes; and `--join`, the other machine's
@@ -98,6 +98,13 @@ pub fn pair(global: &Global, open: bool, timeout: u64, for_node: bool) -> Result
                 println!("privatium pair: paired {device}");
             }
             return Ok(0);
+        }
+        if current["closed"].as_str().is_some() {
+            eprintln!(
+                "privatium pair: pairing closed after too many wrong codes. Run this command \
+                 again to get a new code."
+            );
+            return Ok(1);
         }
         let now = current["generation"].as_u64().unwrap_or(0);
         if now != generation {

@@ -2,7 +2,7 @@
 // crates/privatium-core/src/wire/router.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-03
-// Last Modified: 2026-09-07
+// Last Modified: 2026-12-06
 // Summary: The route namespaces of spec/protocol.md §9.1 as one function from a path to a Route.
 //          Framework prefixes win in both modes; everything else belongs to whichever app is
 //          mounted there, and the mount table is Node::mounts(). This is the only place host
@@ -100,7 +100,8 @@ pub enum Route {
         /// The app.
         slug: String,
     },
-    /// `POST /settings/apps/<slug>/clear` — delete an app's data and reload it.
+    /// `GET` and `POST /settings/apps/<slug>/clear` — the page that confirms **Clear
+    /// data**, and the act (`spec/protocol.md §4.6`).
     AppClear {
         /// The app.
         slug: String,

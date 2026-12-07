@@ -2,7 +2,7 @@
 // crates/privatium-core/tests/apps.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-02
-// Last Modified: 2026-10-04
+// Last Modified: 2026-12-06
 // Summary: The app loader against spec/app-contract.md §3, §3.1, §5.4, §8 and §9, spec/protocol.md §1.1
 //          and §12, and spec/data-dictionary.md §3.4 — refusal per app and loud, the index as
 //          events, the sandboxed cache, the store the node-level snapshot and restore reopen,
@@ -645,7 +645,7 @@ fn test_cross_origin_isolated_refused_in_host_mode() {
 // ---------------------------------------------------------------------------------------
 
 /// `spec/app-contract.md §9` — a seed is offered, never loaded silently, refused over an
-/// app that has events, and appended as this node's events when it does load.
+/// app that holds records, and appended as this node's events when it does load.
 #[test]
 fn test_seed_not_loaded_over_existing_events() {
     let seed = concat!(
@@ -661,7 +661,7 @@ fn test_seed_not_loaded_over_existing_events() {
     let apps = node.paths().apps_dir();
     let dev = node.id().as_str().to_owned();
 
-    // (a) An app whose log already has an event — `hello`, with a hand-written line.
+    // (a) An app that already holds a record — `hello`, with a hand-written line.
     let dir = write_lua_app(
         &apps,
         APP,
@@ -691,7 +691,7 @@ fn test_seed_not_loaded_over_existing_events() {
     assert_eq!(log_lines(&log).len(), 1, "load_apps seeded something");
     let error = node.load_seed(APP).unwrap_err();
     assert!(
-        matches!(error, Error::SeedRefused { events: 1, .. }),
+        matches!(error, Error::SeedRefused { records: 1, .. }),
         "{error}"
     );
     assert_eq!(log_lines(&log).len(), 1, "a refused seed appended");
@@ -752,7 +752,7 @@ fn test_seed_not_loaded_over_existing_events() {
     drop(conn);
     assert!(matches!(
         node.load_seed("fresh"),
-        Err(Error::SeedRefused { events: 3, .. })
+        Err(Error::SeedRefused { records: 1, .. })
     ));
 
     // No seed, and not loaded, are their own answers.
@@ -775,6 +775,304 @@ fn test_seed_not_loaded_over_existing_events() {
         .query_row("SELECT count(*) FROM profile", [], |row| row.get(0))
         .unwrap();
     assert_eq!(rows, 1);
+}
+
+// ---------------------------------------------------------------------------------------
+// spec/protocol.md §4.6 — Clear data
+// ---------------------------------------------------------------------------------------
+
+/// Rows in `hello`'s `profile` table.
+fn profile_rows(node: &Node) -> i64 {
+    node.app(APP)
+        .unwrap()
+        .store()
+        .app_conn()
+        .unwrap()
+        .query_row("SELECT count(*) FROM profile", [], |row| row.get(0))
+        .unwrap()
+}
+
+/// A node with `hello` open and `count` profile records, `r1` upward.
+fn node_with_profiles(root: &tempfile::TempDir, count: usize) -> Node {
+    let mut node = open(root);
+    node.open_app(APP, HELLO_DDL).unwrap();
+    for n in 1..=count {
+        node.append(
+            APP,
+            Event::put(
+                "profile",
+                format!("r{n}"),
+                serde_json::json!({ "display_name": format!("Example {n}") }),
+            ),
+        )
+        .unwrap();
+    }
+    node
+}
+
+/// `spec/protocol.md §4.6`, `§3.1` — clearing an app deletes its records the only way the
+/// log allows: one `del` per record, appended. Every line written before stays where it
+/// was, byte for byte, so a record cleared by mistake is still in the file.
+#[test]
+fn test_spec_4_6_clear_data_appends_tombstones_and_removes_no_log_line() {
+    let root = tempfile::tempdir().unwrap();
+    let mut node = node_with_profiles(&root, 3);
+    node.append(APP, Event::del("profile", "r2")).unwrap();
+    let log = node.paths().app_log(APP, node.id());
+    let before = fs::read(&log).unwrap();
+    assert_eq!(profile_rows(&node), 2);
+
+    let cleared = node.clear_app(APP).unwrap();
+    assert_eq!(cleared.records, 2);
+    assert_eq!(cleared.appended.len(), 1);
+    assert_eq!(profile_rows(&node), 0);
+
+    let after = fs::read(&log).unwrap();
+    assert!(after.starts_with(&before), "an earlier line changed");
+    let added: Vec<serde_json::Value> = std::str::from_utf8(&after[before.len()..])
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(added.len(), 2);
+    let mut ids = BTreeSet::new();
+    for line in &added {
+        assert_eq!(line["op"], "del");
+        assert_eq!(line["tbl"], "profile");
+        assert!(line.get("d").is_none(), "{line}");
+        ids.insert(line["id"].as_str().unwrap().to_owned());
+    }
+    assert_eq!(ids, BTreeSet::from(["r1".to_owned(), "r3".to_owned()]));
+
+    // Nothing left to clear, and nothing is written for it.
+    let again = node.clear_app(APP).unwrap();
+    assert_eq!(again.records, 0);
+    assert!(again.appended.is_empty());
+    assert_eq!(fs::read(&log).unwrap(), after);
+
+    // The deletion is what a replay finds too.
+    drop(node);
+    fs::remove_file(root.path().join("cache").join(format!("{APP}.sqlite"))).unwrap();
+    let mut node = open(&root);
+    node.open_app(APP, HELLO_DDL).unwrap();
+    assert_eq!(profile_rows(&node), 0);
+}
+
+/// `spec/protocol.md §4.6`, `§10.2` — a record ID may hold quotes and backslashes, and
+/// each one takes two bytes in a log line. Clearing sizes its batches by the bytes a
+/// tombstone takes in the file, so no batch is larger than a peer's request body.
+#[test]
+fn test_spec_4_6_clear_data_fits_escaped_ids_into_the_body_bound() {
+    let root = tempfile::tempdir().unwrap();
+    let mut node = open(&root);
+    node.open_app(APP, HELLO_DDL).unwrap();
+    for n in 1..=7 {
+        let id = format!("{}{n}", "\"".repeat(300));
+        node.append(
+            APP,
+            Event::put(
+                "profile",
+                id,
+                serde_json::json!({ "display_name": "Example" }),
+            ),
+        )
+        .unwrap();
+    }
+    assert_eq!(profile_rows(&node), 7);
+    let at = privatium_core::log::now();
+    node.sys_log_mut()
+        .put(
+            privatium_core::sys::SETTING,
+            "api.max_body",
+            &serde_json::json!({ "value": "4096", "updated_at": at }),
+        )
+        .unwrap();
+    node.refresh().unwrap();
+
+    let cleared = node.clear_app(APP).unwrap();
+    assert_eq!(cleared.records, 7);
+    assert!(cleared.appended.len() > 1, "{cleared:?}");
+    assert_eq!(profile_rows(&node), 0);
+}
+
+/// `spec/protocol.md §3.1`, `§4.6` — another device's file is that device's. Clearing
+/// deletes the records it wrote with tombstones in this node's own file and leaves the
+/// other file byte for byte as it was.
+#[test]
+fn test_spec_3_1_clear_data_leaves_other_devices_files_byte_for_byte() {
+    const OTHER: &str = "aaaaaaaa";
+    let root = tempfile::tempdir().unwrap();
+    let mut node = node_with_profiles(&root, 1);
+    let ts = ts_offset_secs(-60);
+    let foreign = format!(
+        "{}\n{}\n",
+        event(
+            1,
+            1,
+            &ts,
+            OTHER,
+            "profile",
+            "f1",
+            Some(r#"{"display_name":"Example A"}"#)
+        ),
+        event(
+            2,
+            2,
+            &ts,
+            OTHER,
+            "profile",
+            "f2",
+            Some(r#"{"display_name":"Example B"}"#)
+        ),
+    );
+    node.receive(APP, OTHER, foreign.as_bytes()).unwrap();
+    assert_eq!(profile_rows(&node), 3);
+    let dir = node.paths().app_log_dir(APP);
+    let other_file = dir.join(format!("{OTHER}.jsonl"));
+    let files = files_in(&dir);
+
+    let cleared = node.clear_app(APP).unwrap();
+    assert_eq!(cleared.records, 3);
+    assert_eq!(profile_rows(&node), 0);
+    assert_eq!(fs::read(&other_file).unwrap(), foreign.as_bytes());
+    assert_eq!(files_in(&dir), files, "a file was removed or added");
+    let own = log_lines(&node.paths().app_log(APP, node.id()));
+    assert_eq!(own.len(), 4, "one put, then three tombstones");
+    assert!(own[1..].iter().all(|line| line["op"] == "del"));
+}
+
+/// `spec/protocol.md §4.1` — `seq` has no gaps and never goes back. Clearing uses the
+/// next numbers like any other write, and the write after it follows them, in this run
+/// and after a restart.
+#[test]
+fn test_spec_4_1_seq_continues_after_clear_data() {
+    let root = tempfile::tempdir().unwrap();
+    let mut node = node_with_profiles(&root, 2);
+    let cleared = node.clear_app(APP).unwrap();
+    assert_eq!(cleared.appended[0].seq, 3);
+    let next = node
+        .append(
+            APP,
+            Event::put(
+                "profile",
+                "n1",
+                serde_json::json!({ "display_name": "New" }),
+            ),
+        )
+        .unwrap();
+    assert_eq!(next.seq, 5);
+
+    drop(node);
+    let mut node = open(&root);
+    node.open_app(APP, HELLO_DDL).unwrap();
+    let next = node
+        .append(
+            APP,
+            Event::put(
+                "profile",
+                "n2",
+                serde_json::json!({ "display_name": "Newer" }),
+            ),
+        )
+        .unwrap();
+    assert_eq!(next.seq, 6);
+    let seqs: Vec<u64> = log_lines(&node.paths().app_log(APP, node.id()))
+        .iter()
+        .map(|line| line["seq"].as_u64().unwrap())
+        .collect();
+    assert_eq!(seqs, vec![1, 2, 3, 4, 5, 6]);
+    assert_eq!(profile_rows(&node), 2);
+}
+
+/// `spec/protocol.md §4.1` — a `seq` this node recorded is never issued again. A node
+/// whose own file was deleted continues after the last number it recorded, because a
+/// peer that holds the old lines would refuse a second line 1 and every line after it.
+#[test]
+fn test_spec_4_1_a_lost_own_log_never_reuses_a_recorded_seq() {
+    let root = tempfile::tempdir().unwrap();
+    let mut node = node_with_profiles(&root, 3);
+    let log = node.paths().app_log(APP, node.id());
+    node.flush().unwrap();
+    drop(node);
+    fs::remove_file(&log).unwrap();
+
+    let mut node = open(&root);
+    node.open_app(APP, HELLO_DDL).unwrap();
+    assert_eq!(
+        profile_rows(&node),
+        0,
+        "the lost lines are not on this disk"
+    );
+    let next = node
+        .append(
+            APP,
+            Event::put(
+                "profile",
+                "n1",
+                serde_json::json!({ "display_name": "New" }),
+            ),
+        )
+        .unwrap();
+    assert_eq!(next.seq, 4);
+    let lines = log_lines(&log);
+    assert_eq!(lines.len(), 1);
+    assert_eq!(lines[0]["seq"], 4);
+
+    // The floor outlives the next restart too.
+    drop(node);
+    let mut node = open(&root);
+    node.open_app(APP, HELLO_DDL).unwrap();
+    let next = node
+        .append(
+            APP,
+            Event::put(
+                "profile",
+                "n2",
+                serde_json::json!({ "display_name": "Newer" }),
+            ),
+        )
+        .unwrap();
+    assert_eq!(next.seq, 5);
+    assert_eq!(profile_rows(&node), 2);
+}
+
+/// `spec/app-contract.md §9` — the seed loads into an app that holds no records and never
+/// over records. An app the owner cleared holds none, so the offer returns and the seed
+/// loads again.
+#[test]
+fn test_spec_app_contract_9_seed_loads_into_a_cleared_app_and_not_over_records() {
+    let root = tempfile::tempdir().unwrap();
+    let mut node = open(&root);
+    let apps = node.paths().apps_dir();
+    write_lua_app(
+        &apps,
+        APP,
+        &[
+            ("schema.sql", HELLO_DDL),
+            (
+                "sample/seed.jsonl",
+                "{\"op\":\"put\",\"tbl\":\"profile\",\"id\":\"s1\",\"d\":{\"display_name\":\"Sample A\"}}\n\
+                 {\"op\":\"put\",\"tbl\":\"profile\",\"id\":\"s2\",\"d\":{\"display_name\":\"Sample B\"}}\n",
+            ),
+        ],
+    );
+    node.load_apps(&[local(&node)]).unwrap();
+    assert!(node.live_records(APP).unwrap().is_empty());
+
+    node.load_seed(APP).unwrap();
+    assert_eq!(profile_rows(&node), 2);
+    let refused = node.load_seed(APP).unwrap_err();
+    assert!(
+        matches!(refused, Error::SeedRefused { records: 2, .. }),
+        "{refused}"
+    );
+
+    assert_eq!(node.clear_app(APP).unwrap().records, 2);
+    assert!(node.live_records(APP).unwrap().is_empty());
+    node.load_seed(APP).unwrap();
+    assert_eq!(profile_rows(&node), 2);
+    let log = log_lines(&node.paths().app_log(APP, node.id()));
+    assert_eq!(log.len(), 6, "two puts, two tombstones, two puts");
 }
 
 /// `docs/plans/phase-1.md §2.3` at the node: the batch is durable before the cache is

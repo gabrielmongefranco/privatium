@@ -142,7 +142,10 @@ deriving a key is the proof. Never write code that runs a PAKE for the channel a
 sends the code as a bearer token to log in; that is strictly weaker.
 
 A guest on the Wi-Fi is blocked by property 2, on every path including plain HTTP. Pairing
-mode is closed by default, and the code is 16 bits with 5 attempts in 120 seconds.
+mode is closed by default, and the code is 16 bits with 5 attempts per code in 120
+seconds. A window for devices closes after its third code (15 attempts) and a window for
+a node after one (5 attempts); the owner then opens pairing again
+(`spec/protocol.md §7.5`).
 
 Pairing persists: the client stores its keypair and the pinned cluster key under the origin
 (browser) or the OS keyring (native). Lost storage means re-pairing — never write a recovery

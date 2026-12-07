@@ -3,7 +3,7 @@ This file is part of Privatium
 spec/protocol.md
 Author(s): Gabriel Mongefranco
 Created: 2026-08-28
-Last Modified: 2026-10-04
+Last Modified: 2026-12-06
 Summary: NORMATIVE. Wire formats, event log, discovery, pairing, session crypto, sync.
 Notes: See README file for documentation and full license information.
 
@@ -345,6 +345,21 @@ A **reader** MUST NOT reject, reorder, or repair a `seq` gap it finds in a local
 Gap rejection belongs to sync (§10.2), where the missing range can actually be requested; a
 reader that refuses to materialize a locally edited log turns a curiosity into an outage.
 
+**A writer MUST NOT issue a `seq` it has issued before.** A peer that holds a writer's
+line 12 refuses a second line 12 and every line after it (§10.2), so a writer that starts
+again at 1 can never sync that app again. A node therefore records the highest `seq` it
+has issued for each app outside `data/`, in `local/state.jsonl` (§3), and when its own
+log file holds less than that record — the file was deleted, or an older copy was
+restored over it — it continues after the recorded number and says so on its error
+stream. The gap this leaves in its own file is the gap the paragraph above tells a reader
+to accept.
+
+This protects the numbering, not the lost lines. A peer that already holds them keeps
+them. A peer that never received them cannot get them from this node, and refuses the
+node's later lines until another peer supplies the missing range. A node that has lost
+both its own log file and `local/state.jsonl` has no record to continue from; restoring
+`data/` from a backup (`docs/backup-and-restore.md`) is the way back.
+
 **On `id`.** A ULID is the default, and is what the framework mints when a caller supplies
 no key. It is not the only legal value. `sys_node` and `sys_device` are keyed by Node ID
 (`spec/data-dictionary.md §3.1`, `§3.2`), and `spec/lua-api.md §3.3` lets a server-side
@@ -464,6 +479,19 @@ it. The constraint is on writers.
 
 Implementations MUST NOT offer a "hard delete" that rewrites logs. The supported way to
 destroy data irrecoverably is to destroy the `data/` directory.
+
+**Clearing an app.** An implementation MAY offer the owner one act that deletes every
+row of an app. That act MUST be a tombstone for each row whose winning event (§4.5) is a
+`put`, appended through the node's own log like any other write. It MUST NOT remove or
+rewrite a log file, the node's own or another device's (§3.1), and it MUST NOT reset
+`seq` (§4.1). The interface MUST tell the owner, before they confirm, that the earlier
+events stay in the log files until the `data/` directory is destroyed, and that the rows
+disappear from every paired node and device.
+
+A clear covers the rows the node knows when it runs. A row written on a device that has
+not synced since is not deleted and appears when that device syncs. A batch of
+tombstones is bounded like any other append (§4.1), so a large app is cleared in several
+batches; if one fails, the batches already written stand and the act can be repeated.
 
 ---
 
@@ -763,9 +791,10 @@ inherent to mDNS. What they cannot do is get any application data:
 1. They reach the node and receive the client.
 2. Pairing mode is closed unless the owner opened it (§7.1), so the handshake is refused
    outright.
-3. With pairing mode open, they face 16 bits, 5 attempts, a 120-second window, and rate
-   limiting — roughly 1 in 13,000 — and every attempt writes a replicated `sys_audit` event
-   visible on every device the owner owns.
+3. With pairing mode open, they face 16 bits, a 120-second window, rate limiting, and
+   at most 15 attempts before the window closes (§7.5), which is roughly 1 in 4,400.
+   A window for a node allows 5, roughly 1 in 13,000. Every attempt writes a replicated
+   `sys_audit` event visible on every device the owner owns.
 
 A guest on the Wi-Fi is a **passive** adversary, so property 1 is irrelevant to them.
 Property 2 is what excludes them, and it does so on every path including plain HTTP.
@@ -914,15 +943,17 @@ client → sealed {"x25519":"<base64>","label":"Pixel 9","ua":"<user agent, or a
 - An attempt (§7.5) is counted when the node accepts a `pA`, before it answers: the
   answer already tells the client whether its code matched, so a client that never sends
   `cA` has still spent a guess. A code whose five attempts are spent is replaced before
-  the refusal, so 4429 names a code that no longer exists. A connection refused before
+  the refusal, so 4429 names a code that no longer exists. When that code was the last
+  the window may issue (§7.5), the window closes instead: that refusal is still 4429,
+  and every later connection is refused with 4404. A connection refused before
   its `pA` is accepted — pairing closed, the two-second rule, a malformed message — is
   not an attempt and writes no `sys_audit` row, which keeps a stranger's connections out
   of a replicated table; a client that goes away after `pA` without a `cA` is a failed
   attempt, and the transport reports it as one.
 - An accepted `pA` is an attempt against that code and that window and no other. A `cA`
   that arrives after five failures replaced the code is refused with 4429, and one that
-  arrives after another device consumed the window or after the window expired is
-  refused with 4404 — in each case before the message is read and before anything is
+  arrives after another device consumed the window, after the window expired, or after
+  the window closed for attempts (§7.5) is refused with 4404 — in each case before the message is read and before anything is
   sealed; a sealed message that arrives after the window closed is refused the same
   way, before it is opened, and writes no row. Each such refusal is audited as one
   failed attempt.
@@ -979,8 +1010,22 @@ peer that has proven its key and passed the registry check (§2.3.3).
 ### 7.5 Constraints
 
 - Code TTL: 120 seconds. MUST be enforced node-side.
-- Maximum attempts per code: 5. On exhaustion the code is destroyed and a new one issued.
-- Failed attempts MUST be rate-limited to no more than 1 per 2 seconds per source.
+- Maximum attempts per code: 5. On exhaustion the code is destroyed and, while the
+  window may issue another, a new one is issued.
+- Maximum codes per window: 3 for a window for devices, 1 for a window for a node. When
+  the last code is exhausted the node MUST close the window and MUST NOT issue another
+  code. Nothing pairs until the owner opens a new window (§7.1). A device window
+  therefore accepts at most 15 attempts and a node window at most 5, whatever number of
+  source addresses the attempts come from. A node window gets the smaller number
+  because admission hands over the cluster private key (§2.3.1).
+- Failed attempts MUST be rate-limited to no more than 1 per 2 seconds per source. A
+  source is an IPv4 address, or the /64 prefix of an IPv6 address: one machine usually
+  holds a whole /64, so a limit per IPv6 address would limit nothing. An IPv4-mapped
+  IPv6 address (`::ffff:a.b.c.d`) is counted as its IPv4 address.
+- A window that closes for attempts MUST produce one `sys_audit` event of kind
+  `pair.expired` with `"reason": "attempts"` in its detail, and MUST NOT name a code.
+  The node SHOULD tell the owner why the window closed. The reference node answers
+  `GET /api/v1/pair` (§9.2) with `"closed": "attempts"` until the window's own expiry.
 - Every pairing attempt, success or failure, MUST produce a `sys_audit` event. An
   attempt is a `pA` the node accepted (§7.4.2).
 
@@ -1297,7 +1342,7 @@ internal link MUST go through `url()` or `pv.url()` rather than a literal path.
 | GET | `/api/v1/health` | none | Liveness. Returns `{"v":1,"id":"..."}` only. |
 | GET | `/api/v1/manifest` | none | Node ID, display name, app index, `pair` flag (below). No data. |
 | POST | `/api/v1/pair` | owner | Open a pairing window: `{"ttl": seconds, "node": false}` in, both optional; the code in both renderings, the URL, `expires_at` and `node` out (§7.1, `spec/cli.md §8`) |
-| GET | `/api/v1/pair` | owner | The open window, the same object — or `null` |
+| GET | `/api/v1/pair` | owner | The open window, the same object — or `null`. A window that closed for attempts carries `"closed": "attempts"` until its expiry (§7.5), and its `emoji`, `labels` and `words` hold empty strings |
 | POST | `/api/v1/join` | owner | Join a cluster: `{"url": "http://host:port", "code": "<two words, or four labels>"}` in; the outcome — the cluster ID, the peer, which side joined — out, or the refusal by name (§2.3.1, `spec/cli.md §8`). Read as `application/json`, bounded as `/api/v1/pair`'s body is; the code never appears in a URL, a log or an error |
 | GET | `/ws/pair` | code | Pairing handshake |
 | GET | `/ws` | session | Encrypted application channel |

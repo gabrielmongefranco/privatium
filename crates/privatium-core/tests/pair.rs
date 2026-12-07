@@ -2,7 +2,7 @@
 // crates/privatium-core/tests/pair.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-05
-// Last Modified: 2026-09-07
+// Last Modified: 2026-12-06
 // Summary: Pairing against spec/protocol.md §7: the code and its renderings, the SPAKE2 vectors both
 //          languages read, the six messages of /ws/pair through the node, the window's TTL,
 //          attempt cap and rate limit, the audit rows, and the device row a success writes.
@@ -709,6 +709,202 @@ fn test_spec_7_5_attempts_are_rate_limited_per_source() {
     assert_eq!(PairError::TwoClusters.close_code(), 4403);
     assert_eq!(PairError::Revoked.close_code(), 4403);
     assert_eq!(PairError::Admit.close_code(), 4400);
+}
+
+/// Documentation addresses (RFC 3849): never a real peer.
+fn source_v6(text: &str) -> IpAddr {
+    text.parse().unwrap()
+}
+
+/// Fail `count` attempts with a wrong code, each from its own source, one second apart
+/// starting at `first` seconds, and collect every code the window showed on the way.
+fn fail_attempts(node: &mut Node, first: u8, count: u8) -> Vec<Code> {
+    let mut shown = Vec::new();
+    for n in first..first + count {
+        let when = later(i64::from(n));
+        let right = code_of(node);
+        shown.push(right);
+        let wrong = Code::from_u16(right.as_u16().wrapping_add(1));
+        let outcome = run(node, wrong, source(n), when);
+        assert!(
+            matches!(outcome, Err(Error::Pair(PairError::WrongCode))),
+            "attempt {n}"
+        );
+    }
+    shown
+}
+
+#[test]
+fn test_spec_7_5_a_device_window_closes_after_its_third_code() {
+    let root = tempfile::tempdir().unwrap();
+    let mut node = open(&root);
+    let opened = node.pair_at(Duration::from_secs(120), now()).unwrap();
+    assert_eq!(opened.closed, None);
+    // A first message made while the window is open, sent after it has closed.
+    let (_, late_start) =
+        Client::start(&node.pairing_hello(now()), code_of(&node), "browser").unwrap();
+
+    fail_attempts(&mut node, 1, 14);
+    let window = node.refresh_pairing(later(14)).unwrap().unwrap();
+    assert_eq!((window.attempts, window.generation), (4, 2));
+    assert_eq!(window.closed, None);
+    assert!(
+        node.pairing_open(later(14)),
+        "fourteen failures leave it open"
+    );
+
+    fail_attempts(&mut node, 15, 1);
+    assert!(!node.pairing_open(later(15)), "the fifteenth closes it");
+    let window = node.refresh_pairing(later(15)).unwrap().unwrap();
+    assert_eq!(window.id, opened.id);
+    assert_eq!(window.generation, 2, "no fourth code is issued");
+    assert_eq!(window.closed, Some("attempts"));
+    let hello: Value = serde_json::from_str(&node.pairing_hello(later(15))).unwrap();
+    assert_eq!(hello["open"], false);
+
+    // Nothing pairs through a closed window, whatever code it brings.
+    let refused = node
+        .pairing_begin(source(16), later(16), &late_start)
+        .unwrap_err();
+    assert!(matches!(refused, Error::Pair(PairError::Closed)));
+    assert_eq!(audit_rows(&mut node, "pair.attempt").len(), 15);
+    assert!(audit_rows(&mut node, "pair.success").is_empty());
+
+    // The owner opens pairing again: a new window with a new code.
+    let again = node.pair_at(Duration::from_secs(120), later(20)).unwrap();
+    assert_ne!(again.id, opened.id);
+    assert_eq!((again.attempts, again.generation), (0, 0));
+    assert_eq!(again.closed, None);
+    let code = code_of(&node);
+    run(&mut node, code, source(21), later(21)).unwrap();
+}
+
+#[test]
+fn test_spec_7_5_a_node_window_closes_after_one_code() {
+    let root = tempfile::tempdir().unwrap();
+    let mut node = open(&root);
+    let opened = node.pair_node_at(Duration::from_secs(120), now()).unwrap();
+    let code = code_of(&node);
+    let mut last = None;
+    for n in 1..=5u8 {
+        let when = later(i64::from(n));
+        let (client, start) = Client::start(&node.pairing_hello(when), code, "node").unwrap();
+        let (exchange, reply) = node.pairing_begin(source(n), when, &start).unwrap();
+        last = Some((client, exchange, reply));
+    }
+    assert!(node.pairing_open(later(5)));
+    let (_, sixth) = Client::start(&node.pairing_hello(later(6)), code, "node").unwrap();
+    let (_, seventh) = Client::start(&node.pairing_hello(later(6)), code, "node").unwrap();
+
+    // The attempt that finds the only code used up closes the window and is told so.
+    let refused = node.pairing_begin(source(6), later(6), &sixth).unwrap_err();
+    assert!(matches!(refused, Error::Pair(PairError::Exhausted)));
+    assert!(!node.pairing_open(later(6)));
+    let window = node.refresh_pairing(later(6)).unwrap().unwrap();
+    assert_eq!(window.id, opened.id);
+    assert_eq!(window.generation, 0, "a node window issues one code");
+    assert_eq!(window.closed, Some("attempts"));
+
+    // Every later attempt finds pairing closed.
+    let refused = node
+        .pairing_begin(source(7), later(8), &seventh)
+        .unwrap_err();
+    assert!(matches!(refused, Error::Pair(PairError::Closed)));
+
+    // So does a confirmation that was on its way with the right code.
+    let (mut client, exchange, reply) = last.unwrap();
+    let confirm = client.reply(&reply).unwrap();
+    let refused = node
+        .pairing_confirm(exchange, &confirm, later(8))
+        .unwrap_err();
+    assert!(matches!(refused, Error::Pair(PairError::Closed)));
+    assert!(audit_rows(&mut node, "node.admitted").is_empty());
+}
+
+#[test]
+fn test_spec_7_5_ipv6_sources_share_one_limit_per_64() {
+    let root = tempfile::tempdir().unwrap();
+    let mut node = open(&root);
+    node.pair_at(Duration::from_secs(120), now()).unwrap();
+    let wrong = Code::from_u16(code_of(&node).as_u16() ^ 0x0F0F);
+    let start = |node: &Node| {
+        Client::start(&node.pairing_hello(now()), wrong, "browser")
+            .unwrap()
+            .1
+    };
+    let first = start(&node);
+    node.pairing_begin(source_v6("2001:db8:0:1::1"), now(), &first)
+        .unwrap();
+    // Another address in the same /64 is the same source.
+    let second = start(&node);
+    let refused = node
+        .pairing_begin(source_v6("2001:db8:0:1:ffff:ffff:ffff:2"), now(), &second)
+        .unwrap_err();
+    assert!(matches!(refused, Error::Pair(PairError::RateLimited)));
+    // The next /64 is another source, and the first is free again two seconds on.
+    let third = start(&node);
+    node.pairing_begin(source_v6("2001:db8:0:2::1"), now(), &third)
+        .unwrap();
+    let fourth = start(&node);
+    node.pairing_begin(source_v6("2001:db8:0:1::3"), later(2), &fourth)
+        .unwrap();
+    assert_eq!(node.refresh_pairing(later(2)).unwrap().unwrap().attempts, 3);
+}
+
+#[test]
+fn test_spec_7_5_an_ipv4_mapped_source_is_limited_as_its_ipv4_address() {
+    let root = tempfile::tempdir().unwrap();
+    let mut node = open(&root);
+    node.pair_at(Duration::from_secs(120), now()).unwrap();
+    let wrong = Code::from_u16(code_of(&node).as_u16() ^ 0x0F0F);
+    let start = |node: &Node| {
+        Client::start(&node.pairing_hello(now()), wrong, "browser")
+            .unwrap()
+            .1
+    };
+    let first = start(&node);
+    node.pairing_begin(source_v6("::ffff:192.0.2.9"), now(), &first)
+        .unwrap();
+    let second = start(&node);
+    let refused = node.pairing_begin(source(9), now(), &second).unwrap_err();
+    assert!(matches!(refused, Error::Pair(PairError::RateLimited)));
+    // Two mapped addresses are two IPv4 sources, although they share an IPv6 /64.
+    let third = start(&node);
+    node.pairing_begin(source_v6("::ffff:192.0.2.10"), now(), &third)
+        .unwrap();
+}
+
+#[test]
+fn test_spec_7_5_closing_for_attempts_is_audited_without_the_code() {
+    let root = tempfile::tempdir().unwrap();
+    let mut node = open(&root);
+    let opened = node.pair_at(Duration::from_secs(120), now()).unwrap();
+    let mut shown = fail_attempts(&mut node, 1, 14);
+    assert!(audit_rows(&mut node, "pair.expired").is_empty());
+    shown.extend(fail_attempts(&mut node, 15, 1));
+    shown.push(code_of(&node));
+
+    let closed = audit_rows(&mut node, "pair.expired");
+    assert_eq!(closed.len(), 1);
+    assert_eq!(closed[0]["subject"], opened.id);
+    assert_eq!(closed[0]["severity"], "warn");
+    let detail: Value = serde_json::from_str(closed[0]["detail"].as_str().unwrap()).unwrap();
+    assert_eq!(detail["reason"], "attempts");
+    assert_eq!(detail["codes"], 3);
+    let text = closed[0].to_string().to_lowercase();
+    for code in &shown {
+        for word in code.words() {
+            assert!(!text.contains(word), "{text}");
+        }
+        for glyph in code.glyphs() {
+            assert!(!text.contains(glyph.glyph), "{text}");
+        }
+    }
+
+    // The window's own expiry adds no second row, and the closed window is then gone.
+    assert!(node.refresh_pairing(later(120)).unwrap().is_none());
+    assert!(node.pairing().is_none());
+    assert_eq!(audit_rows(&mut node, "pair.expired").len(), 1);
 }
 
 #[test]

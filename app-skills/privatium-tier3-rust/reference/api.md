@@ -137,6 +137,8 @@ pub fn apps(&self) -> impl Iterator<Item = &App>
 pub fn app(&self, slug: &str) -> Option<&App>
 pub fn mounts(&self) -> impl Iterator<Item = (&str, &App)>
 pub fn seed_available(&self, slug: &str) -> Option<PathBuf>
+pub fn live_records(&self, slug: &str) -> Result<Vec<(String, String)>>
+pub fn record_summary(&self, slug: &str) -> Result<RecordSummary>
 pub fn load_seed(&mut self, slug: &str) -> Result<Seeded>
 pub fn date_order(&self) -> Result<store::normalize::DateOrder>
 pub fn append(&mut self, slug: &str, event: Event) -> Result<Appended>
@@ -146,7 +148,7 @@ pub fn subscribe(&self, slug: &str) -> Result<broadcast::Receiver<StreamEvent>>
 pub fn setting_value(&self, key: &str) -> Result<Option<String>>
 pub fn audit_lua_limit(&mut self, slug: &str, detail: &str) -> Result<()>
 pub fn refresh_app(&mut self, slug: &str) -> Result<bool>
-pub fn clear_app(&mut self, slug: &str) -> Result<()>
+pub fn clear_app(&mut self, slug: &str) -> Result<Cleared>
 pub fn backup_app_zip(&self, slug: &str) -> Result<Vec<u8>>
 pub fn join(&mut self, url: &str, code: Code) -> Result<Joined>
 pub fn join_start_at( &mut self, url: &str, code: Code, hello: &str, now: jiff::Timestamp, ) -> Result<(JoinClient, String)>
@@ -180,6 +182,7 @@ pub fn label_device(&mut self, device: &str, label: &str) -> Result<()>
 pub fn revoke_device( &mut self, device: &str, reason: Option<&str>, now: jiff::Timestamp, ) -> Result<()>
 pub fn note_device_seen(&mut self, device: &str, now: jiff::Timestamp) -> Result<bool>
 pub fn paired_node_count(&self) -> Result<u64>
+pub fn paired_device_count(&self) -> Result<u64>
 pub fn has_paired_device(&self) -> Result<bool>
 pub fn start_sync(&mut self) -> Result<()>
 pub fn sync_now(&mut self) -> Result<SyncReport>

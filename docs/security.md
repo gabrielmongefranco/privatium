@@ -3,7 +3,7 @@ This file is part of Privatium
 docs/security.md
 Author(s): Gabriel Mongefranco
 Created: 2026-08-28
-Last Modified: 2026-10-04
+Last Modified: 2026-12-06
 Summary: Threat model, protections, and honest statements of what is not protected.
 Notes: See README file for documentation and full license information.
 
@@ -93,9 +93,9 @@ mDNS. What a guest gets from that:
 
 1. They load the page.
 2. Pairing mode is closed unless you pressed the button. The handshake is refused.
-3. Even with it open: 16 bits, five attempts, a 120-second window, rate limiting. Roughly
-   1 in 13,000 — and every attempt writes a replicated audit event that appears on your
-   phone.
+3. Even with it open: 16 bits, a 120-second window, rate limiting, and at most fifteen
+   attempts before the window closes. That is roughly 1 in 4,400, and every attempt
+   writes a replicated audit event that appears on your phone.
 
 A guest is a **passive** adversary, so property 1 never enters into it. Property 2 excludes
 them, and it does so identically on plain HTTP and on TLS.
@@ -248,16 +248,25 @@ security dialogs, and protects against nothing. It is normatively forbidden
 
 ## 6. Pairing code strength
 
-16 bits, node-generated, single-use, 120-second TTL, 5 attempts maximum, rate-limited to
-one attempt per two seconds.
+16 bits, node-generated, single-use, 120-second TTL, 5 attempts per code, rate-limited to
+one attempt per two seconds per source.
 
-An online attacker gets 5 guesses out of 65,536 — a 0.008% success rate — and must be
-attacking during a window the owner deliberately opened. Because the code goes through a
+A window for devices issues at most three codes, so an online attacker gets at most 15
+guesses out of 65,536, a 0.023% chance, however many addresses the guesses come from.
+A window that admits another space issues one code, so 5 guesses, a 0.008% chance,
+because admission hands over the cluster key. When the last code is used up the window
+closes, the closing is written to the audit log, and nothing can pair until the owner
+opens pairing again. The attacker must also be attacking during a window the owner
+deliberately opened.
+
+The two-second limit counts an IPv6 source by its /64 prefix, because one machine
+usually holds a whole /64 and could otherwise use a new address for every guess. An
+IPv4-mapped IPv6 address is counted as its IPv4 address. Because the code goes through a
 PAKE rather than being sent as a bearer token, there is no offline dictionary attack: each
 guess costs a full network round trip. A guess is counted the moment the node answers a
 device's first message, because that answer already reveals whether the code matched; a
 device that never sends its confirmation has still spent one, and five spent guesses
-replace the code inside the same window. A guess is against the code it was made
+replace the code inside the same window, or close the window when it was the last code. A guess is against the code it was made
 against: once five failures have replaced the code, or another device has paired, a
 confirmation still on its way is refused and nothing is sealed for it. A device that
 opens the pairing socket and then says nothing is dropped after thirty seconds, with no
@@ -345,6 +354,14 @@ means re-initializing the node and re-pairing every device. This is a known gap.
 There is no "hard delete." `op: "del"` writes a tombstone; the original event remains in
 the log forever, and that is intentional — an append-only log you can secretly rewrite is
 not an append-only log.
+
+**Clear data** on the settings page follows the same rule. It writes one delete event
+for each record in the app and removes no file (`spec/protocol.md §4.6`). The records
+this node holds disappear from the app on every paired device. A record made on a
+device that has not synced since is not deleted, and it returns when that device
+connects. The old events stay readable in
+`data/<app>/log/` to anyone who can read that folder. The confirmation page says so
+before the owner types the app's name.
 
 The supported way to destroy data irrecoverably is to destroy `data/`, including every
 copy your sync tool has made. Say that plainly in the UI. Anyone whose threat model

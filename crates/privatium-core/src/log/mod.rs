@@ -2,7 +2,7 @@
 // crates/privatium-core/src/log/mod.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-01
-// Last Modified: 2026-09-07
+// Last Modified: 2026-12-06
 // Summary: The append-only event log (spec/protocol.md §4). This module is the timestamp printer, the
 //          `op` and envelope types, and AppLog — one app's log, which owns the §4.3 Lamport
 //          counter and the single writer §3.1 allows this node.
@@ -119,12 +119,25 @@ impl AppLog {
         let recovered =
             reader::recover(&reader, dev, known_lam, known_heads, jiff::Timestamp::now())?;
 
+        if let Some(on_disk) = recovered.own_missing_after {
+            eprintln!(
+                "privatium: {slug}: this node's own log holds events up to number {on_disk}, \
+                 but the node recorded writing up to number {}. The missing events are not \
+                 on this disk. New events continue after number {} \
+                 (spec/protocol.md §4.1). Restore the data folder from a backup to get the \
+                 missing events back.",
+                recovered.own_seq, recovered.own_seq
+            );
+        }
+
         // `create` where there is no log yet, `open` where there is. Routing everything
         // through `open` would work and would quietly retire a guarantee worth keeping:
         // `create` cannot append to an existing stream, so "this is the first line of a new
-        // log" stays a promise the type makes rather than a thing the caller hopes.
+        // log" stays a promise the type makes rather than a thing the caller hopes. A
+        // file that is absent while a `seq` is on record is not a new log: it continues
+        // after that `seq` (`§4.1`), and `open` creates the file.
         let path = paths.app_log(slug, dev);
-        let writer = if path.exists() {
+        let writer = if path.exists() || recovered.own_seq > 0 {
             Writer::open(path, slug, dev, recovered.own_seq, durability)?
         } else {
             Writer::create(path, slug, dev, durability)?

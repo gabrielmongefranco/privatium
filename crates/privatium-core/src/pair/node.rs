@@ -2,7 +2,7 @@
 // crates/privatium-core/src/pair/node.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-05
-// Last Modified: 2026-09-07
+// Last Modified: 2026-12-06
 // Summary: Pairing on the node (spec/app-contract.md §6, spec/protocol.md §7): opening and closing the
 //          window for devices or for a node, driving the handshake against it under the node's
 //          lock, writing the device row, the admission of a node in either direction (§2.3.1),
@@ -162,9 +162,18 @@ impl Node {
     }
 
     /// Retire a window whose TTL has passed, writing `pair.expired` once, and report
-    /// what remains: the open or consumed window as `GET /api/v1/pair` answers it, or
-    /// `None`.
+    /// what remains: the open or consumed window as `GET /api/v1/pair` answers it, the
+    /// window that closed for attempts until its own expiry, or `None`.
     pub fn refresh_pairing(&mut self, now: jiff::Timestamp) -> Result<Option<PairingSnapshot>> {
+        // A window that closed for attempts was audited when it closed. It is kept until
+        // its expiry so the surfaces following it can say why it closed, then dropped.
+        if self
+            .pairing
+            .as_ref()
+            .is_some_and(|window| window.spent() && window.expired(now))
+        {
+            self.pairing = None;
+        }
         if let Some(window) = self.pairing.as_ref()
             && window.expired(now)
             && window.consumed_by().is_none()
@@ -248,7 +257,7 @@ impl Node {
         let outcome = Exchange::begin_with(&self.identity, window, source, now, text, secret);
         let after = (window.attempts(), window.generation());
         let window_id = window.id().to_owned();
-        match outcome {
+        let result = match outcome {
             Ok((exchange, reply)) => {
                 let detail = serde_json::to_string(&serde_json::json!({
                     "source": source.to_string(),
@@ -272,7 +281,32 @@ impl Node {
                 }
                 Err(error.into())
             }
+        };
+        self.audit_window_spent()?;
+        result
+    }
+
+    /// Write `pair.expired` once for a window that closed because its last code was
+    /// used up (`§7.5`), with the reason, the attempts against that code and the number
+    /// of codes the window issued. Never a code. It is `warn`: a window does not run out
+    /// of codes in the ordinary course of pairing.
+    fn audit_window_spent(&mut self) -> Result<()> {
+        let Some(window) = self.pairing.as_mut() else {
+            return Ok(());
+        };
+        if !window.report_spent() {
+            return Ok(());
         }
+        let id = window.id().to_owned();
+        let detail = serde_json::to_string(&serde_json::json!({
+            "reason": super::CLOSED_ATTEMPTS,
+            "attempts": window.attempts(),
+            "generation": window.generation(),
+            "codes": window.generation().saturating_add(1),
+        }))?;
+        self.audit_pair(sys::KIND_PAIR_EXPIRED, true, &id, &detail)?;
+        // The `pair` key of the TXT record clears the moment the window closes (`§6.1`).
+        self.publish_facts()
     }
 
     /// Verify the device's `cA` at `now` and, when it verifies, produce the node's sealed
@@ -311,6 +345,7 @@ impl Node {
                     _ => "invalid confirmation message",
                 };
                 self.audit_pair_failed(&device, source, reason, new_code)?;
+                self.audit_window_spent()?;
                 Err(error.into())
             }
         }
@@ -809,8 +844,8 @@ impl Node {
     }
 
     /// A counted attempt whose peer went away before `cA` (`§7.5`): it fails like a wrong
-    /// code and writes `pair.failed`, so five silent disconnects replace the code exactly
-    /// as five wrong guesses do. After the window was consumed — a node that went away
+    /// code and writes `pair.failed`, so five silent disconnects replace the code, or
+    /// close a window on its last code, exactly as five wrong guesses do. After the window was consumed — a node that went away
     /// between its sealed message and `joined` — the window is left as it is and the
     /// abandonment is audited alone.
     pub fn pairing_abandon(&mut self, device: &str, source: IpAddr) -> Result<()> {
@@ -821,7 +856,8 @@ impl Node {
             return self.audit_pair_failed(device, source, "abandoned before admission", false);
         }
         let new_code = window.record_failure()?;
-        self.audit_pair_failed(device, source, "abandoned before confirmation", new_code)
+        self.audit_pair_failed(device, source, "abandoned before confirmation", new_code)?;
+        self.audit_window_spent()
     }
 
     fn write_device_row(
