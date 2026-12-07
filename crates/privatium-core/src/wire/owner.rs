@@ -475,7 +475,9 @@ impl Handler {
             let mut node = self.lock();
             let _ = node.refresh_app(slug);
             match node.app(slug) {
-                Some(app) => app.manifest().app.title.clone(),
+                // A browser does not show spaces around a title, so neither side of
+                // the comparison keeps them.
+                Some(app) => app.manifest().app.title.trim().to_owned(),
                 None => {
                     return self.failure(&Error::AppNotLoaded {
                         slug: slug.to_owned(),

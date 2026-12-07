@@ -1058,8 +1058,9 @@ pub fn clear_page(cx: &Context<'_>, slug: &str, error: Option<&str>) -> Result<S
         let _ = writeln!(
             body,
             "<div class=\"pv-notice pv-notice-warn\">{}<div>The records also disappear from \
-             every device and space paired with this one, the next time each one connects.\
-             </div></div>",
+             every device and space paired with this one, the next time each one connects. \
+             A record made on another device that has not reached this space yet is not \
+             deleted. It comes back when that device connects.</div></div>",
             icon("exclamation-triangle")
         );
     }

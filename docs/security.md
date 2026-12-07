@@ -357,7 +357,9 @@ not an append-only log.
 
 **Clear data** on the settings page follows the same rule. It writes one delete event
 for each record in the app and removes no file (`spec/protocol.md §4.6`). The records
-disappear from the app on every paired device, but the old events stay readable in
+this node holds disappear from the app on every paired device. A record made on a
+device that has not synced since is not deleted, and it returns when that device
+connects. The old events stay readable in
 `data/<app>/log/` to anyone who can read that folder. The confirmation page says so
 before the owner types the app's name.
 

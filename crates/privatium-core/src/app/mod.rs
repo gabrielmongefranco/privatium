@@ -353,9 +353,17 @@ pub struct RecordSummary {
 }
 
 /// An upper estimate of one tombstone line without its `app`, `tbl` and `id` values:
-/// the fixed keys, `seq` and `lam` at their widest, `ts`, `dev`, the batch marker and
-/// JSON escaping. [`Node::clear_app`] sizes its batches with it.
+/// the fixed keys, `seq` and `lam` at their widest, `ts`, `dev` and the batch marker.
+/// [`Node::clear_app`] sizes its batches with it.
 const TOMBSTONE_ENVELOPE_BYTES: usize = 256;
+
+/// The bytes `text` takes as a JSON string in a log line, quotes and escapes included.
+/// A quote or a backslash takes two bytes and a control character six, so the length of
+/// the text itself is not an upper bound.
+fn json_string_bytes(text: &str) -> usize {
+    // Six bytes for each byte is the widest escape JSON has, used if encoding fails.
+    serde_json::to_string(text).map_or(text.len().saturating_mul(6).saturating_add(2), |s| s.len())
+}
 
 /// What [`Node::load_seed`] did.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1451,8 +1459,8 @@ impl Node {
         for (tbl, id) in records {
             let line = TOMBSTONE_ENVELOPE_BYTES
                 .saturating_add(slug.len())
-                .saturating_add(tbl.len())
-                .saturating_add(id.len());
+                .saturating_add(json_string_bytes(&tbl))
+                .saturating_add(json_string_bytes(&id));
             if !chunk.is_empty() && bytes.saturating_add(line) > bound {
                 appended.push(self.append_batch(slug, std::mem::take(&mut chunk))?);
                 bytes = 0;

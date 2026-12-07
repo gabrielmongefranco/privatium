@@ -858,6 +858,43 @@ fn test_spec_4_6_clear_data_appends_tombstones_and_removes_no_log_line() {
     assert_eq!(profile_rows(&node), 0);
 }
 
+/// `spec/protocol.md §4.6`, `§10.2` — a record ID may hold quotes and backslashes, and
+/// each one takes two bytes in a log line. Clearing sizes its batches by the bytes a
+/// tombstone takes in the file, so no batch is larger than a peer's request body.
+#[test]
+fn test_spec_4_6_clear_data_fits_escaped_ids_into_the_body_bound() {
+    let root = tempfile::tempdir().unwrap();
+    let mut node = open(&root);
+    node.open_app(APP, HELLO_DDL).unwrap();
+    for n in 1..=7 {
+        let id = format!("{}{n}", "\"".repeat(300));
+        node.append(
+            APP,
+            Event::put(
+                "profile",
+                id,
+                serde_json::json!({ "display_name": "Example" }),
+            ),
+        )
+        .unwrap();
+    }
+    assert_eq!(profile_rows(&node), 7);
+    let at = privatium_core::log::now();
+    node.sys_log_mut()
+        .put(
+            privatium_core::sys::SETTING,
+            "api.max_body",
+            &serde_json::json!({ "value": "4096", "updated_at": at }),
+        )
+        .unwrap();
+    node.refresh().unwrap();
+
+    let cleared = node.clear_app(APP).unwrap();
+    assert_eq!(cleared.records, 7);
+    assert!(cleared.appended.len() > 1, "{cleared:?}");
+    assert_eq!(profile_rows(&node), 0);
+}
+
 /// `spec/protocol.md §3.1`, `§4.6` — another device's file is that device's. Clearing
 /// deletes the records it wrote with tombstones in this node's own file and leaves the
 /// other file byte for byte as it was.

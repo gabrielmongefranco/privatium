@@ -825,11 +825,16 @@ const CLEAR: &str = "/settings/apps/cleared/clear";
 /// A handler with a `cleared` app titled as `lua_manifest` titles it, holding two
 /// records, and the path of this node's log for it.
 fn write_cleared(root: &tempfile::TempDir) -> (Handler, std::path::PathBuf) {
+    write_cleared_with(root, &lua_manifest("cleared"))
+}
+
+/// The same app under the manifest given.
+fn write_cleared_with(root: &tempfile::TempDir, manifest: &str) -> (Handler, std::path::PathBuf) {
     let apps = Node::open(root.path()).unwrap().paths().apps_dir();
     write_app(
         &apps,
         "cleared",
-        Some(&lua_manifest("cleared")),
+        Some(manifest),
         &[
             ("app.lua", ""),
             (
@@ -934,6 +939,29 @@ async fn test_settings_clear_data_needs_the_typed_app_name() {
     assert!(empty.contains("there is nothing to clear"), "{empty}");
     assert!(!empty.contains("<form method=\"post\""), "{empty}");
     assert!(a11y::check(&empty, Unit::Document).is_empty());
+}
+
+/// A title may start or end with spaces, and a browser does not show them. The name
+/// the owner reads on the page is accepted.
+#[tokio::test]
+async fn test_settings_clear_data_accepts_the_shown_name_of_a_title_with_outer_spaces() {
+    let root = tempfile::tempdir().unwrap();
+    let manifest =
+        lua_manifest("cleared").replace("title = \"cleared\"", "title = \" Cleared app \"");
+    let (handler, log) = write_cleared_with(&root, &manifest);
+    assert_eq!(cleared_title(&handler), " Cleared app ");
+
+    let token = handler.csrf().token(CLEAR);
+    let done = handler
+        .handle(post_form(CLEAR, format!("_csrf={token}&name=Cleared+app")))
+        .await;
+    assert_eq!(done.status(), StatusCode::OK);
+    let lines = fs::read(&log)
+        .unwrap()
+        .iter()
+        .filter(|b| **b == b'\n')
+        .count();
+    assert_eq!(lines, 4, "two records and two delete events");
 }
 
 /// A name that does not match deletes nothing. The page comes back with 422 and the
