@@ -2,7 +2,7 @@
 // crates/privatium-core/tests/reference.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-04
-// Last Modified: 2026-10-23
+// Last Modified: 2026-12-08
 // Summary: The three reference apps end to end through core::handle with no listener, exactly as their
 //          READMEs describe them: hello (write, amend, break the cache, and the README's own
 //          `echo >>` line run for real), animals (the seed, a round over htmx and over plain
@@ -503,19 +503,7 @@ fn animals_seed() -> Vec<Value> {
     .collect()
 }
 
-/// Load `sample/seed.jsonl` through the settings page, as the owner does.
-async fn seed_animals(handler: &Handler) {
-    let action = "/settings/apps/animals/seed";
-    let page = body_of(handler.handle(get("/settings/apps")).await).await;
-    assert!(page.contains(&format!("action=\"{action}\"")), "{page}");
-    let token = handler.csrf().token(action);
-    let seeded = handler
-        .handle(post(action, &format!("_csrf={token}")))
-        .await;
-    assert_eq!(seeded.status(), StatusCode::SEE_OTHER);
-}
-
-/// `apps/animals/README.md` — the seed through the settings page as this node's events,
+/// `apps/animals/README.md` — the seed auto-loaded upon installation as this node's events,
 /// a round over htmx (the `_board` fragment, the cursor row, the same question on a
 /// reload), the three-event teach that turns the leaf into the question in one batch, the
 /// recursive knowledge page, reset as tombstones for every node, and the Alpine CSP build
@@ -531,7 +519,6 @@ async fn test_animals_end_to_end() {
     let seed = animals_seed();
     assert_eq!(seed.len(), 7);
 
-    seed_animals(&handler).await;
     let lines = log_lines(&log);
     assert_eq!(lines.len(), 7);
     for (index, (line, wanted)) in lines.iter().zip(&seed).enumerate() {
@@ -907,7 +894,9 @@ async fn test_animals_works_with_javascript_disabled() {
     let root = tempfile::tempdir().unwrap();
     configure(&root, LUA_CONFIG);
     let handler = handler_for(&root);
+    handler.node().lock().unwrap().clear_app("animals").unwrap();
     let log = log_path(&handler, "animals");
+    let cleared = log_lines(&log).len();
 
     let plain = |path: &str, form: &str| posted(&handler, path, form);
     let redirected = |response: &Response| {
@@ -918,7 +907,7 @@ async fn test_animals_works_with_javascript_disabled() {
 
     // The first visit plants the starter tree: three puts, then a question on screen.
     assert!(board().await.contains("<h1>Does it have legs?</h1>"));
-    assert_starter_tree(&log_lines(&log));
+    assert_starter_tree(&log_lines(&log)[cleared..]);
     let started = handler.handle(plain("/a/animals/start", "")).await;
     redirected(&started);
     assert!(board().await.contains("<h1>Does it have legs?</h1>"));
@@ -1372,8 +1361,7 @@ async fn test_sketch_end_to_end() {
 
 /// A node with the reference apps, `pantry` seeded from `sample/seed.jsonl`.
 fn pantry(root: &tempfile::TempDir) -> Handler {
-    let (mut node, report) = open(root);
-    node.load_seed("pantry").unwrap();
+    let (node, report) = open(root);
     Handler::new(node, report)
 }
 
@@ -1968,10 +1956,11 @@ async fn test_pantry_schema_rejects_bad_reason() {
 fn test_pantry_seed_loads_into_empty_app_only() {
     let root = tempfile::tempdir().unwrap();
     let (mut node, _report) = open(&root);
-    let seeded = node.load_seed("pantry").unwrap();
+    let log = node.paths().app_log("pantry", node.id());
     assert_eq!(
-        seeded.events, 22,
-        "four shelves, six batches, twelve changes"
+        log_lines(&log).len(),
+        22,
+        "four shelves, six batches, twelve changes loaded automatically"
     );
     assert!(
         matches!(node.load_seed("pantry"), Err(Error::SeedRefused { .. })),
@@ -2285,7 +2274,7 @@ async fn test_pantry_expiry_uses_the_date_modifier() {
 
 /// `spec/cli.md §5.4` — the framework's own pages meet `PV401`–`PV407`: the launcher with
 /// a mounted, an unavailable and a missing app; the four settings pages with a permission
-/// widening, an unknown icon, a broken folder, a seed offer and an alert so the alerts
+/// widening, an unknown icon, a broken folder, a seeded app and an alert so the alerts
 /// table renders; the 404; the error page; a Lua error page with source context; the 503
 /// for a build without a Lua host. `lang`, one `<main>`, labelled `<nav>`s, the skip
 /// target, headings in order with one h1, labels, named controls, `<th scope>`, status
@@ -2409,8 +2398,8 @@ async fn test_spec_cli_5_pv4xx_shell_pages() {
     );
     assert!(node_page.contains("restore.tier3"), "{node_page}");
     let apps_page = page("/settings/apps");
+    assert!(!apps_page.contains("Load sample data"), "{apps_page}");
     for expected in [
-        "Load sample data",
         "Privacy warning",
         "Load warning",
         "ad-hoc read-only SQL",
@@ -2479,7 +2468,6 @@ async fn test_spec_cli_5_pv4xx_app_frame_and_reference_views() {
     let root = tempfile::tempdir().unwrap();
     configure(&root, LUA_CONFIG);
     let handler = handler_for(&root);
-    seed_animals(&handler).await;
 
     let mut documents: Vec<(&str, String)> = Vec::new();
     for path in [
@@ -2726,6 +2714,9 @@ async fn test_animals_win_and_restart() {
     let root = tempfile::tempdir().unwrap();
     configure(&root, LUA_CONFIG);
     let handler = handler_for(&root);
+    handler.node().lock().unwrap().clear_app("animals").unwrap();
+    let log = log_path(&handler, "animals");
+    let cleared = log_lines(&log).len();
     assert_eq!(
         handler.handle(get("/a/animals/won")).await.status(),
         StatusCode::SEE_OTHER,
@@ -2735,9 +2726,8 @@ async fn test_animals_win_and_restart() {
     handler
         .handle(posted(&handler, "/a/animals/answer", "choice=yes"))
         .await;
-    let log = log_path(&handler, "animals");
     let before = log_lines(&log);
-    assert_eq!(before.len(), 4, "the starter tree and the cursor on dog");
+    assert_eq!(before.len() - cleared, 4);
     let page = body_of(handler.handle(get("/a/animals/won")).await).await;
     assert!(page.contains("<h1>I guessed it!</h1>"));
     assert!(page.contains("Start over"));
