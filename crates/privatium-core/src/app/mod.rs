@@ -793,7 +793,9 @@ impl Node {
                         let has_seed = app.seed_path().is_some();
                         let is_empty = app.log.seq() == 0 && app.log.heads().is_empty();
                         self.apps.insert(candidate.folder, *app);
-                        if is_new_install && has_seed && is_empty
+                        if is_new_install
+                            && has_seed
+                            && is_empty
                             && let Err(error) = self.auto_seed_app(&slug)
                         {
                             report.warnings.push(Warning::SeedLoadFailed {

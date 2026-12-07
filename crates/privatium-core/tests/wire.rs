@@ -834,7 +834,10 @@ async fn test_seed_route_rejects_get_and_invalid_csrf_tokens() {
     );
     let other = handler.csrf().token("/settings/apps/other/seed");
     assert_eq!(
-        handler.handle(post(format!("_csrf={other}"))).await.status(),
+        handler
+            .handle(post(format!("_csrf={other}")))
+            .await
+            .status(),
         StatusCode::FORBIDDEN
     );
     assert!(fs::read_to_string(&log).unwrap().is_empty());
@@ -856,7 +859,10 @@ async fn test_invalid_install_seed_warning_is_visible_in_app_settings() {
         Some(&lua_manifest("badseed")),
         &[
             ("app.lua", ""),
-            ("schema.sql", "CREATE TABLE profile (id VARCHAR PRIMARY KEY);"),
+            (
+                "schema.sql",
+                "CREATE TABLE profile (id VARCHAR PRIMARY KEY);",
+            ),
             ("sample/seed.jsonl", "not valid json\n"),
         ],
     );
@@ -864,7 +870,10 @@ async fn test_invalid_install_seed_warning_is_visible_in_app_settings() {
 
     let page = body_of(handler.handle(get("/settings/apps")).await).await;
 
-    assert!(page.contains("sample/seed.jsonl could not be loaded"), "{page}");
+    assert!(
+        page.contains("sample/seed.jsonl could not be loaded"),
+        "{page}"
+    );
     assert!(page.contains("line 1"), "{page}");
 }
 
