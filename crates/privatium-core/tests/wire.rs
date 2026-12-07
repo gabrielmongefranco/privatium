@@ -2,7 +2,7 @@
 // crates/privatium-core/tests/wire.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-03
-// Last Modified: 2026-10-26
+// Last Modified: 2026-12-08
 // Summary: core::handle against spec/protocol.md §9 and ADR 0003 — every route reachable with no
 //          listener, the headers of §9.3 on every response, nothing leaked unauthenticated
 //          (§9.2), solo mode at `/` with the framework prefixes winning (§9.1), Tier 2 served
@@ -782,6 +782,90 @@ async fn test_seed_auto_loaded_and_no_seed_button_shown() {
     let text = body_of(refused).await;
     assert!(text.contains("already holds 2 event"), "{text}");
     assert_eq!(fs::read_to_string(&log).unwrap().lines().count(), 2);
+}
+
+/// `spec/app-contract.md §9` — the retained seed route rejects GET and POSTs without a
+/// token for this exact app, even though automatic installation seeding removed its UI.
+#[tokio::test]
+async fn test_seed_route_rejects_get_and_invalid_csrf_tokens() {
+    let root = tempfile::tempdir().unwrap();
+    let apps = Node::open(root.path()).unwrap().paths().apps_dir();
+    write_app(
+        &apps,
+        "seeded",
+        Some(&lua_manifest("seeded")),
+        &[
+            ("app.lua", ""),
+            (
+                "schema.sql",
+                "CREATE TABLE profile (id VARCHAR PRIMARY KEY, display_name VARCHAR);",
+            ),
+        ],
+    );
+    let handler = handler(&root);
+    let action = "/settings/apps/seeded/seed";
+    let seed_path = apps.join("seeded/sample/seed.jsonl");
+    fs::create_dir_all(seed_path.parent().unwrap()).unwrap();
+    fs::write(
+        &seed_path,
+        "{\"op\":\"put\",\"tbl\":\"profile\",\"id\":\"a\",\"d\":{\"display_name\":\"Ada\"}}\n",
+    )
+    .unwrap();
+    let log = {
+        let node = handler.node().lock().unwrap();
+        node.paths().app_log("seeded", node.id())
+    };
+
+    assert_eq!(
+        handler.handle(get(action)).await.status(),
+        StatusCode::METHOD_NOT_ALLOWED
+    );
+    let post = |body: String| {
+        axum::http::Request::builder()
+            .method(Method::POST)
+            .uri(action)
+            .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(Body::from(body))
+            .unwrap()
+    };
+    assert_eq!(
+        handler.handle(post("_csrf=nope".into())).await.status(),
+        StatusCode::FORBIDDEN
+    );
+    let other = handler.csrf().token("/settings/apps/other/seed");
+    assert_eq!(
+        handler.handle(post(format!("_csrf={other}"))).await.status(),
+        StatusCode::FORBIDDEN
+    );
+    assert!(fs::read_to_string(&log).unwrap().is_empty());
+
+    let token = handler.csrf().token(action);
+    let seeded = handler.handle(post(format!("_csrf={token}"))).await;
+    assert_eq!(seeded.status(), StatusCode::SEE_OTHER);
+    assert_eq!(header(&seeded, &LOCATION), "/settings/apps#app-seeded");
+    assert_eq!(fs::read_to_string(&log).unwrap().lines().count(), 1);
+}
+
+#[tokio::test]
+async fn test_invalid_install_seed_warning_is_visible_in_app_settings() {
+    let root = tempfile::tempdir().unwrap();
+    let apps = Node::open(root.path()).unwrap().paths().apps_dir();
+    write_app(
+        &apps,
+        "badseed",
+        Some(&lua_manifest("badseed")),
+        &[
+            ("app.lua", ""),
+            ("schema.sql", "CREATE TABLE profile (id VARCHAR PRIMARY KEY);"),
+            ("sample/seed.jsonl", "not valid json\n"),
+        ],
+    );
+    let handler = handler(&root);
+
+    let page = body_of(handler.handle(get("/settings/apps")).await).await;
+
+    assert!(page.contains("sample/seed.jsonl could not be loaded"), "{page}");
+    assert!(page.contains("line 1"), "{page}");
 }
 
 // ---------------------------------------------------------------------------------------

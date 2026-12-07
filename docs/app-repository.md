@@ -3,7 +3,7 @@ This file is part of Privatium
 docs/app-repository.md
 Author(s): Gabriel Mongefranco
 Created: 2026-09-26
-Last Modified: 2026-10-26
+Last Modified: 2026-12-08
 Summary: How to start a Privatium app in a repository of its own: the repository template, the
          app folder, the assistant guides, the framework version pin, and how to run, lint and
          share the app. Ends with a prompt that walks an AI assistant through the same steps.
@@ -254,8 +254,10 @@ Two things belong in the repository from the first commit.
   than implying more.
 - **Synthetic sample data in `apps/<slug>/sample/seed.jsonl`.** One event per line, invented
   from start to finish, with no real names, dates of birth or medication records. A node
-  loads it automatically upon installation when an app has no existing data. A new owner
-  can then see the app populated before they type anything.
+  loads it automatically on first installation when an app has no existing data. Clearing
+  an installed app deletes its sample and owner-added records, and it stays empty after a
+  restart. Invalid or unreadable seed files produce a warning on the app settings page.
+  A new owner can then see the app populated before they type anything.
 
 ## 9. Share the app
 

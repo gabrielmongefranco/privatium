@@ -2,7 +2,7 @@
 // crates/privatium-core/tests/reference.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-04
-// Last Modified: 2026-10-26
+// Last Modified: 2026-12-08
 // Summary: The three reference apps end to end through core::handle with no listener, exactly as their
 //          READMEs describe them: hello (write, amend, break the cache, and the README's own
 //          `echo >>` line run for real), animals (the seed, a round over htmx and over plain
@@ -2272,7 +2272,7 @@ async fn test_pantry_expiry_uses_the_date_modifier() {
 
 /// `spec/cli.md §5.4` — the framework's own pages meet `PV401`–`PV407`: the launcher with
 /// a mounted, an unavailable and a missing app; the four settings pages with a permission
-/// widening, an unknown icon, a broken folder, a seed offer and an alert so the alerts
+/// widening, an unknown icon, a broken folder, a seeded app and an alert so the alerts
 /// table renders; the 404; the error page; a Lua error page with source context; the 503
 /// for a build without a Lua host. `lang`, one `<main>`, labelled `<nav>`s, the skip
 /// target, headings in order with one h1, labels, named controls, `<th scope>`, status

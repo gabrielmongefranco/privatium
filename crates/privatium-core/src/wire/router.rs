@@ -2,7 +2,7 @@
 // crates/privatium-core/src/wire/router.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-03
-// Last Modified: 2026-09-07
+// Last Modified: 2026-12-08
 // Summary: The route namespaces of spec/protocol.md §9.1 as one function from a path to a Route.
 //          Framework prefixes win in both modes; everything else belongs to whichever app is
 //          mounted there, and the mount table is Node::mounts(). This is the only place host
@@ -44,7 +44,7 @@ const APP_PREFIX: &str = "/a";
 pub enum SettingsPage {
     /// `/settings` — node identity, alerts.
     Node,
-    /// `/settings/apps` — installed apps, warnings, the seed offer.
+    /// `/settings/apps` — installed apps and their warnings.
     Apps,
     /// `/settings/data` — the data directory and backup instructions.
     Data,
@@ -90,7 +90,7 @@ pub enum Route {
     Launcher,
     /// One of the settings pages.
     Settings(SettingsPage),
-    /// `/settings/apps/<slug>/seed` — the seed offer of `spec/app-contract.md §9`, a POST.
+    /// `/settings/apps/<slug>/seed` — an explicit POST that loads the app seed.
     Seed {
         /// The app.
         slug: String,

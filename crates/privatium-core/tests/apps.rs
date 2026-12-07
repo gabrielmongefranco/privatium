@@ -2,7 +2,7 @@
 // crates/privatium-core/tests/apps.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-02
-// Last Modified: 2026-10-26
+// Last Modified: 2026-12-08
 // Summary: The app loader against spec/app-contract.md §3, §3.1, §5.4, §8 and §9, spec/protocol.md §1.1
 //          and §12, and spec/data-dictionary.md §3.4 — refusal per app and loud, the index as
 //          events, the sandboxed cache, the store the node-level snapshot and restore reopen,
@@ -768,6 +768,76 @@ fn test_seed_not_loaded_over_existing_events() {
         .query_row("SELECT count(*) FROM profile", [], |row| row.get(0))
         .unwrap();
     assert_eq!(rows, 1);
+}
+
+#[test]
+fn test_invalid_install_seed_is_reported_and_app_stays_loaded() {
+    let root = tempfile::tempdir().unwrap();
+    let mut node = open(&root);
+    write_lua_app(
+        &node.paths().apps_dir(),
+        "badseed",
+        &[
+            ("schema.sql", HELLO_DDL),
+            ("sample/seed.jsonl", "not valid json\n"),
+        ],
+    );
+
+    let report = node.load_apps(&[local(&node)]).unwrap();
+
+    assert_eq!(report.loaded, vec!["badseed"]);
+    assert!(matches!(
+        report.warnings.as_slice(),
+        [Warning::SeedLoadFailed { slug, reason }]
+            if slug == "badseed" && reason.contains("line 1")
+    ));
+    assert!(node.app("badseed").is_some());
+    assert!(log_lines(&node.paths().app_log("badseed", node.id())).is_empty());
+}
+
+#[test]
+fn test_clear_app_stays_empty_after_reload_and_restart() {
+    let root = tempfile::tempdir().unwrap();
+    let mut node = open(&root);
+    let apps = node.paths().apps_dir();
+    write_lua_app(
+        &apps,
+        "fresh",
+        &[
+            ("schema.sql", HELLO_DDL),
+            (
+                "sample/seed.jsonl",
+                "{\"op\":\"put\",\"tbl\":\"profile\",\"id\":\"sample\",\"d\":{\"display_name\":\"Sample\"}}\n",
+            ),
+        ],
+    );
+    node.load_apps(&[local(&node)]).unwrap();
+    node.append(
+        "fresh",
+        Event::put(
+            "profile",
+            "custom",
+            serde_json::json!({ "display_name": "Custom" }),
+        ),
+    )
+    .unwrap();
+
+    node.clear_app("fresh").unwrap();
+    let log = node.paths().app_log("fresh", node.id());
+    assert!(log_lines(&log).is_empty(), "clear must remove all app events");
+    drop(node);
+
+    let mut node = open(&root);
+    node.load_apps(&[local(&node)]).unwrap();
+    assert!(
+        log_lines(&log).is_empty(),
+        "a previously installed app must stay empty after restart"
+    );
+    let conn = node.app("fresh").unwrap().store().app_conn().unwrap();
+    let rows: i64 = conn
+        .query_row("SELECT count(*) FROM profile", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(rows, 0, "clear must remove seeded and owner-added records");
 }
 
 /// `docs/plans/phase-1.md §2.3` at the node: the batch is durable before the cache is

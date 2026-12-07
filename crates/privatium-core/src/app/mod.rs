@@ -2,7 +2,7 @@
 // crates/privatium-core/src/app/mod.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-02
-// Last Modified: 2026-10-26
+// Last Modified: 2026-12-08
 // Summary: The app loader — the lifecycle of spec/app-contract.md §8 up to and including mount.
 //          Discovers app folders, refuses per app and loudly (§3.1), keeps sys_app as events
 //          (§3.4), and owns each app's log, store and — for Tier 1 — its Lua host. The node's
@@ -25,7 +25,7 @@
 // You should have received a copy of the GNU General Public License along
 // with this program. If not, see <https://www.gnu.org/licenses/>.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -234,6 +234,13 @@ pub enum Warning {
         /// The tag that was not found: `</head>`, `<body>` or `</body>`.
         anchor: &'static str,
     },
+    /// `sample/seed.jsonl` could not be loaded during a new app's installation.
+    SeedLoadFailed {
+        /// The app.
+        slug: String,
+        /// Why the seed could not be loaded.
+        reason: String,
+    },
 }
 
 impl Warning {
@@ -246,7 +253,8 @@ impl Warning {
             | Self::SoloAppNotLoaded { slug }
             | Self::RouteShadowed { slug, .. }
             | Self::UnknownIcon { slug, .. }
-            | Self::ChromeAnchorMissing { slug, .. } => slug,
+            | Self::ChromeAnchorMissing { slug, .. }
+            | Self::SeedLoadFailed { slug, .. } => slug,
         }
     }
 
@@ -309,6 +317,9 @@ impl fmt::Display for Warning {
                  document is served as written; add the tag, or set [ui] chrome = \"none\" \
                  (spec/app-contract.md §5)"
             ),
+            Self::SeedLoadFailed { slug, reason } => {
+                write!(f, "{slug}: sample/seed.jsonl could not be loaded: {reason}")
+            }
         }
     }
 }
@@ -702,8 +713,8 @@ impl Node {
     /// root are marked `last_error = "folder missing"` (`§3.4`) — so pass every root at
     /// once rather than one call per root.
     ///
-    /// If an app ships `sample/seed.jsonl` and its event log is empty, the seed is
-    /// automatically loaded upon installation/initial load (`§9`).
+    /// If a newly installed app ships `sample/seed.jsonl` and its event log is empty, the
+    /// seed is loaded during installation (`§9`). Previously indexed apps are not reseeded.
     pub fn load_apps(&mut self, roots: &[AppRoot]) -> Result<LoadReport> {
         let cutoff = store::cutoff_now();
         // `sys.sys_app` and `sys.sys_audit` have to be current: the upsert compares
@@ -711,6 +722,7 @@ impl Node {
         self.store.refresh(&cutoff).map_err(boxed)?;
 
         let mut report = LoadReport::default();
+        let previously_indexed: BTreeSet<String> = self.indexed_slugs()?.into_iter().collect();
         let mut claimed: BTreeMap<String, PathBuf> = BTreeMap::new();
         for root in roots {
             for candidate in discover(root)? {
@@ -741,18 +753,17 @@ impl Node {
                         report.warnings.extend(app.warnings.iter().cloned());
                         report.loaded.push(candidate.folder.clone());
                         let slug = candidate.folder.clone();
+                        let is_new_install = !previously_indexed.contains(&slug);
                         let has_seed = app.seed_path().is_some();
                         let is_empty = app.log.seq() == 0 && app.log.heads().is_empty();
                         self.apps.insert(candidate.folder, *app);
-                        if has_seed && is_empty {
-                            if let Ok(seeded) = self.load_seed(&slug) {
-                                if let (Some(appended), Some(app)) =
-                                    (seeded.appended, self.apps.get_mut(&slug))
-                                {
-                                    let dev = appended.dev.clone();
-                                    app.unfired.push((appended, dev));
-                                }
-                            }
+                        if is_new_install && has_seed && is_empty
+                            && let Err(error) = self.auto_seed_app(&slug)
+                        {
+                            report.warnings.push(Warning::SeedLoadFailed {
+                                slug,
+                                reason: error.to_string(),
+                            });
                         }
                     }
                     Outcome::Disabled => report.disabled.push(candidate.folder),
@@ -805,8 +816,7 @@ impl Node {
             .filter_map(|app| app.mount.as_deref().map(|mount| (mount, app)))
     }
 
-    /// `sample/seed.jsonl` for a loaded app, if it ships one — the offer
-    /// `spec/app-contract.md §9` describes, for whichever surface makes it.
+    /// `sample/seed.jsonl` for a loaded app, if it ships one.
     #[must_use]
     pub fn seed_available(&self, slug: &str) -> Option<PathBuf> {
         self.apps.get(slug).and_then(App::seed_path)
@@ -814,12 +824,12 @@ impl Node {
 
     /// Load `sample/seed.jsonl` into `slug`.
     ///
-    /// Called automatically by [`load_apps`](Self::load_apps) on initial install/load if
-    /// the log is empty. Refused when the app's log already holds an event from any
-    /// device, so a seed can only ever populate an empty app. Every line is appended
-    /// through the app's own log as one batch of **this node's** events — fresh `seq`,
-    /// `lam`, `ts` and `dev` — and applied to the cache incrementally; the seed's own
-    /// envelope fields are discarded (`seed`).
+    /// Called automatically by [`load_apps`](Self::load_apps) on first installation if
+    /// the log is empty. A later clear leaves the app empty. Refused when the app's log
+    /// holds an event from any device, so a seed can only ever populate an empty app.
+    /// Every line is appended through the app's own log as one batch of **this node's**
+    /// events — fresh `seq`, `lam`, `ts` and `dev` — and applied to the cache
+    /// incrementally; the seed's own envelope fields are discarded (`seed`).
     pub fn load_seed(&mut self, slug: &str) -> Result<Seeded> {
         let app = self.apps.get_mut(slug).ok_or_else(|| Error::AppNotLoaded {
             slug: slug.to_owned(),
@@ -862,6 +872,18 @@ impl Node {
             events: appended.events.len(),
             appended: Some(appended),
         })
+    }
+
+    /// Load an installation seed and queue its append for Lua listeners.
+    fn auto_seed_app(&mut self, slug: &str) -> Result<()> {
+        let seeded = self.load_seed(slug)?;
+        if let Some(appended) = seeded.appended
+            && let Some(app) = self.apps.get_mut(slug)
+        {
+            let dev = appended.dev.clone();
+            app.unfired.push((appended, dev));
+        }
+        Ok(())
     }
 
     /// `ui.date_format` as the typed writes read it (`spec/lua-api.md §3.3`): whether a
@@ -1391,18 +1413,7 @@ impl Node {
             source,
         };
         if let Outcome::Loaded(app) = self.load_one(&candidate, &store::cutoff_now())? {
-            let has_seed = app.seed_path().is_some();
-            let is_empty = app.log.seq() == 0 && app.log.heads().is_empty();
             self.apps.insert(slug.to_owned(), *app);
-            if has_seed && is_empty {
-                if let Ok(seeded) = self.load_seed(slug) {
-                    if let (Some(appended), Some(app)) = (seeded.appended, self.apps.get_mut(slug))
-                    {
-                        let dev = appended.dev.clone();
-                        app.unfired.push((appended, dev));
-                    }
-                }
-            }
         }
         Ok(())
     }
