@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Project:  Privatium™  |  File: .github/scripts/conformance.sh
 # Authors:  Gabriel Mongefranco (@gabrielmongefranco)
-# Created:  2026-09-05  |  Modified: 2026-09-07
+# Created:  2026-09-05  |  Modified: 2026-12-07
 # Summary:  The conformance checklist of spec/protocol.md §13, asserted by test name: every
 #           item this build can satisfy, plus the two docs/roadmap.md bullets that are easy
 #           to lose (every route through core::handle; bodies stream both ways). The test
@@ -87,7 +87,10 @@ run privatium-core session \
   test_spec_8_a_tampered_frame_is_refused \
   test_spec_8_handshake_derives_the_same_keys_on_both_sides \
   test_spec_8_1_a_static_key_that_is_not_the_pinned_one_fails_the_confirm \
-  test_spec_8_3_unknown_revoked_and_missing_device_keys_are_refused
+  test_spec_8_3_unknown_revoked_and_missing_device_keys_are_refused \
+  test_spec_8_3_a_signed_session_device_is_refused_without_a_valid_signature \
+  test_spec_8_3_the_client_signs_the_confirm_when_given_its_device_key \
+  test_spec_8_3_a_device_without_the_declaration_needs_no_signature
 
 # Pairing (§7): owner action, the node-generated 16-bit code with its two renderings and
 # the glyphs' variation selectors, the 120 s TTL and five attempts, no bearer code on the
@@ -105,7 +108,8 @@ run privatium-core pair \
   test_spec_7_5_an_ipv4_mapped_source_is_limited_as_its_ipv4_address \
   test_spec_7_5_closing_for_attempts_is_audited_without_the_code \
   test_spec_7_0_the_code_never_crosses_the_wire \
-  test_spec_7_4_pairing_completes_and_writes_the_device_row
+  test_spec_7_4_pairing_completes_and_writes_the_device_row \
+  test_spec_7_4_2_a_signed_sessions_declaration_is_recorded_and_kept
 
 # The bootstrap exposes no application content, and live sessions stream through handle.
 run privatium-core channel \
@@ -120,6 +124,7 @@ run privatium channel \
   test_spec_8_3_1_handoff_survives_disconnect_without_repeating_a_write \
   test_spec_8_3_1_wrong_device_cannot_consume_or_release_a_response \
   test_spec_8_3_1_capacity_refuses_before_dispatch_and_release_frees_it \
+  test_spec_8_3_a_device_that_declared_signed_sessions_must_sign_each_session \
   test_spec_8_1_a_reinitialized_node_is_refused_by_a_paired_client \
   test_spec_9_2_pair_route_refuses_a_session
 

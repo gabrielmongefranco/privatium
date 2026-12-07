@@ -2,7 +2,7 @@
 // crates/privatium/tests/channel.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-05
-// Last Modified: 2026-09-08
+// Last Modified: 2026-12-07
 // Summary: Actual WebSocket pairing, authenticated routing, streaming and refusal (§8); the owner-only
 //          acts a session is refused (§9.2), the session device an app sees, and the refusal a
 //          paired client makes of a re-keyed node (§8.1).
@@ -183,6 +183,10 @@ impl Fixture {
             .0
     }
     async fn pair(&self) -> ClientPaired {
+        self.pair_declaring(false).await
+    }
+    /// Pair a synthetic browser, declaring signed sessions (`§7.4.2`) or not.
+    async fn pair_declaring(&self, signed_sessions: bool) -> ClientPaired {
         let snapshot = self
             .handler
             .node()
@@ -193,7 +197,8 @@ impl Fixture {
         let code = Code::parse(&snapshot.words.join(" ")).unwrap();
         let mut socket = self.socket("/ws/pair").await;
         let hello = next(&mut socket).await.into_text().unwrap();
-        let (mut client, start) = Client::start(&hello, code, "browser").unwrap();
+        let (client, start) = Client::start(&hello, code, "browser").unwrap();
+        let mut client = client.signed_sessions(signed_sessions);
         socket.send(Message::Text(start.into())).await.unwrap();
         let reply = next(&mut socket).await.into_text().unwrap();
         let confirm = client.reply(&reply).unwrap();
@@ -572,6 +577,70 @@ async fn test_spec_7_4_a_silent_pairing_peer_is_closed_without_an_attempt() {
     // A silent peer on the channel is closed the same way, with 4403.
     let mut silent = f.socket("/ws").await;
     assert!(matches!(next(&mut silent).await, Message::Close(Some(c)) if c.code == 4403.into()));
+}
+
+/// `spec/protocol.md §8.3` — a device that declared signed sessions when it paired is
+/// refused with 4403 unless the confirm carries its own key's signature, on the live
+/// socket and from the row the pairing wrote. Its static X25519 secret alone, which a
+/// script in the page can obtain, opens nothing. A device that made no declaration
+/// connects as before.
+#[tokio::test]
+async fn test_spec_8_3_a_device_that_declared_signed_sessions_must_sign_each_session() {
+    let f = Fixture::new().await;
+    let paired = f.pair_declaring(true).await;
+    assert!(paired.signed_sessions);
+
+    // The static secret without the signing key: the confirm opens, and is refused.
+    let mut socket = f.socket("/ws").await;
+    let (pending, hello) = start(&paired);
+    socket.send(Message::Text(hello.into())).await.unwrap();
+    let reply = next(&mut socket).await.into_text().unwrap();
+    let (_, confirm) = pending.finish(&reply, jiff::Timestamp::now()).unwrap();
+    socket.send(Message::Binary(confirm.into())).await.unwrap();
+    assert!(
+        matches!(next(&mut socket).await, Message::Close(Some(c)) if c.code == 4403.into()),
+        "an unsigned confirm is refused"
+    );
+
+    // Another key's signature is refused the same way.
+    let mut socket = f.socket("/ws").await;
+    let (pending, hello) = start(&paired);
+    socket.send(Message::Text(hello.into())).await.unwrap();
+    let reply = next(&mut socket).await.into_text().unwrap();
+    let (_, confirm) = pending
+        .signed_by(ed25519_dalek::SigningKey::from_bytes(&[8; 32]))
+        .finish(&reply, jiff::Timestamp::now())
+        .unwrap();
+    socket.send(Message::Binary(confirm.into())).await.unwrap();
+    assert!(
+        matches!(next(&mut socket).await, Message::Close(Some(c)) if c.code == 4403.into()),
+        "a confirm signed by another key is refused"
+    );
+
+    // The device's own signature opens the channel, and a request is answered.
+    let mut socket = f.socket("/ws").await;
+    let (pending, hello) = start(&paired);
+    socket.send(Message::Text(hello.into())).await.unwrap();
+    let reply = next(&mut socket).await.into_text().unwrap();
+    let (crypto, confirm) = pending
+        .signed_by(paired.ed25519.clone())
+        .finish(&reply, jiff::Timestamp::now())
+        .unwrap();
+    socket.send(Message::Binary(confirm.into())).await.unwrap();
+    let mut signed = Connection {
+        socket,
+        crypto,
+        id: 0,
+    };
+    let id = signed.request("GET", "/", "").await;
+    assert_eq!(signed.response(id).await.0, 200);
+
+    // A device that made no declaration is asked for no signature.
+    let plain = f.pair().await;
+    assert!(!plain.signed_sessions);
+    let mut unsigned = f.connect(&plain).await;
+    let id = unsigned.request("GET", "/", "").await;
+    assert_eq!(unsigned.response(id).await.0, 200);
 }
 
 /// `spec/protocol.md §8.3` — the node's own `sys_device` row, which carries keys for

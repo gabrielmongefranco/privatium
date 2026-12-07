@@ -2,7 +2,7 @@
 // crates/privatium-core/src/sys.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-01
-// Last Modified: 2026-09-07
+// Last Modified: 2026-12-07
 // Summary: Public node and cluster records, device and app registries, snapshot facts, and audit kinds,
 //          written through the same event log apps use (spec/data-dictionary.md §3).
 // Notes: See README file for documentation and full license information.
@@ -203,6 +203,10 @@ pub(crate) struct DeviceRow<'a> {
     pub revoked_at: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub revoked_reason: Option<&'a str>,
+    /// Written only when true, so a device that made no declaration has no key
+    /// (`spec/data-dictionary.md §3.2`).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub signed_sessions: bool,
 }
 
 impl DeviceRow<'_> {
@@ -228,6 +232,7 @@ impl DeviceRow<'_> {
             user_agent: None,
             revoked_at: None,
             revoked_reason: None,
+            signed_sessions: false,
         }
     }
 }

@@ -2,7 +2,7 @@
 // crates/privatium-core/tests/admission.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-07
-// Last Modified: 2026-09-07
+// Last Modified: 2026-12-07
 // Summary: Node admission against spec/protocol.md §2.3–§2.3.4, §6.1 and §7.4.2: two nodes in one
 //          process, each in its own data root, the eight messages driven as data through
 //          Node::pairing_* on the window's side and Node::join_* on the dialer's, in both
@@ -1017,6 +1017,7 @@ fn test_spec_2_3_4_revoking_a_node_writes_the_revocation_row_and_closes_its_chan
             Some(privatium_core::session::handshake::DevicePins {
                 x25519: Some(b.identity().x25519_public_base64()),
                 revoked: a.node_revoked(dev).unwrap(),
+                signed_by: None,
             })
         },
         &format!(
