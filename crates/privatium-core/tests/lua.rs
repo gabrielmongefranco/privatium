@@ -1854,6 +1854,10 @@ async fn test_reference_apps_load_and_route() {
     );
     assert!(text.contains("value=\"Ada\""), "{text}");
 
+    // Exercise the starter tree after the owner clears the installed sample.
+    handler.node().lock().unwrap().clear_app("animals").unwrap();
+    let cleared = log_lines(&animals_log).len();
+
     // animals: the first visit plants the starter tree and shows its question inside the
     // frame, with the app's own assets from static/, which the frame's head loads from
     // [ui] in app.toml.
@@ -1877,7 +1881,7 @@ async fn test_reference_apps_load_and_route() {
     assert_eq!(header(&css, &CACHE_CONTROL), "no-store");
 
     // The starter tree is three puts; start a round, walk one step to a leaf, and forget.
-    let lines = log_lines(&animals_log);
+    let lines = &log_lines(&animals_log)[cleared..];
     assert_eq!(lines.len(), 3);
     assert!(lines.iter().all(|l| l["tbl"] == "node"), "{lines:?}");
     assert_eq!(
@@ -1893,7 +1897,7 @@ async fn test_reference_apps_load_and_route() {
         .handle(posted(&handler, "/a/animals/answer", "choice=yes"))
         .await;
     assert_eq!(answered.status(), StatusCode::SEE_OTHER);
-    let lines = log_lines(&animals_log);
+    let lines = &log_lines(&animals_log)[cleared..];
     assert_eq!(lines.len(), 5);
     assert_eq!(lines[4]["tbl"], "cursor");
     assert_eq!(lines[4]["id"], "cursor");
@@ -1910,7 +1914,7 @@ async fn test_reference_apps_load_and_route() {
         ))
         .await;
     assert_eq!(taught.status(), StatusCode::SEE_OTHER);
-    let lines = log_lines(&animals_log);
+    let lines = &log_lines(&animals_log)[cleared..];
     assert_eq!(lines.len(), 9);
     assert_eq!(lines[7]["d"]["kind"], "q");
     assert_eq!(
@@ -1944,7 +1948,7 @@ async fn test_reference_apps_load_and_route() {
         .handle(posted(&handler, "/a/animals/reset", ""))
         .await;
     assert_eq!(reset.status(), StatusCode::SEE_OTHER);
-    let lines = log_lines(&animals_log);
+    let lines = &log_lines(&animals_log)[cleared..];
     assert_eq!(lines.len(), 19);
     assert!(lines[10..16].iter().all(|l| l["op"] == "del"), "{lines:?}");
     assert!(lines[16..].iter().all(|l| l["op"] == "put"), "{lines:?}");
@@ -2795,5 +2799,5 @@ async fn test_tier1_static_served_host_and_solo() {
     );
     let page = body_of(handler.handle(get("/")).await).await;
     assert!(page.contains("href=\"/static/animals.css\""), "{page}");
-    assert!(page.contains("<h1>Does it have legs?</h1>"), "{page}");
+    assert!(page.contains("<h1>Does it live in the water?</h1>"), "{page}");
 }

@@ -894,7 +894,9 @@ async fn test_animals_works_with_javascript_disabled() {
     let root = tempfile::tempdir().unwrap();
     configure(&root, LUA_CONFIG);
     let handler = handler_for(&root);
+    handler.node().lock().unwrap().clear_app("animals").unwrap();
     let log = log_path(&handler, "animals");
+    let cleared = log_lines(&log).len();
 
     let plain = |path: &str, form: &str| posted(&handler, path, form);
     let redirected = |response: &Response| {
@@ -905,7 +907,7 @@ async fn test_animals_works_with_javascript_disabled() {
 
     // The first visit plants the starter tree: three puts, then a question on screen.
     assert!(board().await.contains("<h1>Does it have legs?</h1>"));
-    assert_starter_tree(&log_lines(&log));
+    assert_starter_tree(&log_lines(&log)[cleared..]);
     let started = handler.handle(plain("/a/animals/start", "")).await;
     redirected(&started);
     assert!(board().await.contains("<h1>Does it have legs?</h1>"));
@@ -2712,6 +2714,9 @@ async fn test_animals_win_and_restart() {
     let root = tempfile::tempdir().unwrap();
     configure(&root, LUA_CONFIG);
     let handler = handler_for(&root);
+    handler.node().lock().unwrap().clear_app("animals").unwrap();
+    let log = log_path(&handler, "animals");
+    let cleared = log_lines(&log).len();
     assert_eq!(
         handler.handle(get("/a/animals/won")).await.status(),
         StatusCode::SEE_OTHER,
@@ -2721,9 +2726,8 @@ async fn test_animals_win_and_restart() {
     handler
         .handle(posted(&handler, "/a/animals/answer", "choice=yes"))
         .await;
-    let log = log_path(&handler, "animals");
     let before = log_lines(&log);
-    assert_eq!(before.len(), 4, "the starter tree and the cursor on dog");
+    assert_eq!(before.len() - cleared, 4);
     let page = body_of(handler.handle(get("/a/animals/won")).await).await;
     assert!(page.contains("<h1>I guessed it!</h1>"));
     assert!(page.contains("Start over"));
