@@ -233,11 +233,12 @@ impl std::fmt::Debug for Pairing {
 pub struct PairingSnapshot {
     /// The window's ULID.
     pub id: String,
-    /// The four glyphs, in order.
+    /// The four glyphs, in order. Empty strings once the window closed for attempts.
     pub emoji: [&'static str; 4],
-    /// Their four labels, in the same order.
+    /// Their four labels, in the same order. Empty strings once the window closed for
+    /// attempts.
     pub labels: [&'static str; 4],
-    /// The two words, in order.
+    /// The two words, in order. Empty strings once the window closed for attempts.
     pub words: [&'static str; 2],
     /// The URL a device opens to reach this node — what the QR code encodes.
     pub url: String,
@@ -393,11 +394,21 @@ impl Pairing {
     #[must_use]
     pub fn snapshot(&self, url: String) -> PairingSnapshot {
         let glyphs = self.code.glyphs();
+        // A spent window accepts no code, so the one drawn at closing is not shown.
+        let (emoji, labels, words) = if self.spent {
+            ([""; 4], [""; 4], [""; 2])
+        } else {
+            (
+                glyphs.map(|g| g.glyph),
+                glyphs.map(|g| g.label),
+                self.code.words(),
+            )
+        };
         PairingSnapshot {
             id: self.id.clone(),
-            emoji: glyphs.map(|g| g.glyph),
-            labels: glyphs.map(|g| g.label),
-            words: self.code.words(),
+            emoji,
+            labels,
+            words,
             url,
             created_at: crate::log::format_ts(self.created_at),
             expires_at: crate::log::format_ts(self.expires_at),

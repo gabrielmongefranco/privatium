@@ -1342,7 +1342,7 @@ internal link MUST go through `url()` or `pv.url()` rather than a literal path.
 | GET | `/api/v1/health` | none | Liveness. Returns `{"v":1,"id":"..."}` only. |
 | GET | `/api/v1/manifest` | none | Node ID, display name, app index, `pair` flag (below). No data. |
 | POST | `/api/v1/pair` | owner | Open a pairing window: `{"ttl": seconds, "node": false}` in, both optional; the code in both renderings, the URL, `expires_at` and `node` out (§7.1, `spec/cli.md §8`) |
-| GET | `/api/v1/pair` | owner | The open window, the same object — or `null`. A window that closed for attempts carries `"closed": "attempts"` until its expiry (§7.5), and its code fields name no usable code |
+| GET | `/api/v1/pair` | owner | The open window, the same object — or `null`. A window that closed for attempts carries `"closed": "attempts"` until its expiry (§7.5), and its `emoji`, `labels` and `words` hold empty strings |
 | POST | `/api/v1/join` | owner | Join a cluster: `{"url": "http://host:port", "code": "<two words, or four labels>"}` in; the outcome — the cluster ID, the peer, which side joined — out, or the refusal by name (§2.3.1, `spec/cli.md §8`). Read as `application/json`, bounded as `/api/v1/pair`'s body is; the code never appears in a URL, a log or an error |
 | GET | `/ws/pair` | code | Pairing handshake |
 | GET | `/ws` | session | Encrypted application channel |

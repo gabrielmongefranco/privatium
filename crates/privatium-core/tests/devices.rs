@@ -947,6 +947,12 @@ async fn test_spec_7_5_a_window_closed_for_attempts_says_so_and_shows_no_code() 
     let (status, window) = json_of(h.handle(owner(Method::GET, "/api/v1/pair")).await).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(window["closed"], "attempts");
+    // The code drawn at closing is never accepted, and the owner is not shown it.
+    for field in ["emoji", "labels", "words"] {
+        for part in window[field].as_array().unwrap() {
+            assert_eq!(part, "", "{field} of a closed window: {window}");
+        }
+    }
     let (_, manifest) = json_of(h.handle(owner(Method::GET, "/api/v1/manifest")).await).await;
     assert_eq!(manifest["pair"], false);
 
