@@ -95,7 +95,7 @@ ulid = "3.0.0"
 
 # Serde. serde_json's `preserve_order` stays OFF: raw event lines are String/&[u8] end to
 # end and are never re-serialized on a write path (spec/protocol.md §4.2).
-serde      = { version = "1.0.229", features = ["derive"] }
+serde      = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.151"
 toml       = "1.1.4"
 

@@ -3,7 +3,7 @@ This file is part of Privatium
 docs/security.md
 Author(s): Gabriel Mongefranco
 Created: 2026-08-28
-Last Modified: 2026-12-06
+Last Modified: 2026-12-07
 Summary: Threat model, protections, and honest statements of what is not protected.
 Notes: See README file for documentation and full license information.
 
@@ -43,7 +43,10 @@ The session helpers reject invalid keys, expired or mismatched certificates, alt
 handshake transcripts, and unauthentic frames. A failed frame permanently closes its
 direction; the transport must close the whole connection. Fresh ephemeral keys are
 required on reconnect, and counters stop at 2³² frames per direction. Browser helpers
-use vendored Noble cryptography and `crypto.getRandomValues`, without `crypto.subtle`.
+use vendored Noble cryptography and `crypto.getRandomValues`. On a plain-HTTP page they
+use nothing from `crypto.subtle`, because a browser does not offer it there. On an HTTPS
+page they use `crypto.subtle` for one purpose: to create and use the device's two private
+keys as keys that scripts cannot read (section 2.3).
 
 ## 1. Who this protects against, and who it does not
 
@@ -116,6 +119,60 @@ that lost its storage pairs again with a new key and appears as a new entry.
 Browser storage is per-origin, so a device paired at a LAN address has no credential at a
 public name and must pair again — the everyday argument for one resolvable name across all
 paths.
+
+### 2.3 Where a browser keeps its keys
+
+A paired browser holds two private keys. Where it keeps them depends on how the page was
+loaded.
+
+| Page loaded over | Private keys are kept as | A script in the page can |
+|---|---|---|
+| Plain HTTP, the usual case on a home network | Bytes in `localStorage` | Read the keys and copy them |
+| HTTPS, in a browser that offers Ed25519 and X25519 keys | Key objects in IndexedDB that cannot be exported | Use the keys while it runs, but not copy them |
+
+The node itself serves plain HTTP. A browser reaches the second row only when a proxy
+that holds a certificate serves the node at an HTTPS address. Privatium does not set
+this up for you, and no proxy product has been tested with it yet. The node expects
+three things of the proxy:
+
+- The proxy runs on a different machine from the node. The node treats a request that
+  connects from its own machine as the owner only when the request names that machine,
+  and answers 403 otherwise (`spec/protocol.md §8.4`). A proxy or a tunnel program that
+  runs beside the node is refused for this reason.
+- The proxy passes the `Host` header through unchanged. Never make a proxy on the
+  node's own machine send the machine's own name or address as `Host`, or no `Host` at
+  all. The node would treat every visitor as its owner, with no pairing.
+- The proxy passes WebSocket connections through, including the `Origin` header.
+
+The proxy still reads the pages from the node over plain HTTP. The certificate protects
+the network between the browser and the proxy, and nothing protects the network between
+the proxy and the node. Put those two machines on a network you trust.
+
+A key that cannot be exported is not enough by itself. A script can still ask the
+browser to combine that key with the node's public key, and the result is a long-term
+secret that opens sessions from any machine. So a browser in the second row also signs
+every session it opens, and it tells the node so when it pairs. The node records this
+for the device and refuses a session from that device without a valid signature
+(`spec/protocol.md §8.3`). The signature covers values the node chose for that one
+connection, so a signature cannot be prepared ahead of time or used twice. The devices
+page shows "Signs every connection" beside such a device.
+
+What this does and does not give you:
+
+- Malicious code that runs in the page, for example a replaced script, can act as the
+  device for as long as it runs. It cannot take the keys away and keep acting as the
+  device later from somewhere else.
+- A device paired before the node had this feature, or paired over plain HTTP, keeps
+  working without signatures. To get the protection, pair the browser again over HTTPS
+  and revoke the old entry on the devices page.
+- The refusal is made by each node. A node that runs an older version ignores the
+  setting, so update every node in the cluster.
+- A browser that cannot store key objects, for example one that blocks site storage,
+  pairs with key bytes as on plain HTTP. Its entry on the devices page does not say
+  "Signs every connection".
+- The **Forget this pairing and pair again** button, which the browser shows when it
+  cannot verify the space, deletes the stored key objects as well as the `localStorage`
+  entry.
 
 ## 3. What is encrypted where
 
@@ -228,6 +285,13 @@ words, and the risk applies to every visit. A paired device sees no notice betwe
 the bootstrap it loads on each navigation shows nothing of its own until the requested
 page arrives. A signed native client or an independently authenticated transport on every
 visit closes this gap; protecting only initial pairing does not protect later HTTP loads.
+
+Serving the node at an HTTPS address through a proxy on a second machine is one such
+transport, for the network between the browser and the proxy. The certificate
+authenticates each page load there, and a browser paired there keeps its keys in a form
+that scripts cannot copy. Section 2.3 lists what the proxy has to do and what it leaves
+unprotected. This needs a domain, a certificate and that second machine, which the
+plain-HTTP path does not.
 
 ## 5. Why there is no verification screen
 

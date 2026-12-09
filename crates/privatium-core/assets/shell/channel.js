@@ -1,10 +1,13 @@
 // Project:  Privatium™  |  File: crates/privatium-core/assets/shell/channel.js
 // Authors:  Gabriel Mongefranco (@gabrielmongefranco)
-// Created:  2026-09-05  |  Modified: 2026-09-05
-// Summary:  Origin-confined encrypted requests and streaming responses (§8.3).
+// Created:  2026-09-05  |  Modified: 2026-12-07
+// Summary:  Origin-confined encrypted requests and streaming responses (§8.3), over a
+//           session opened with the device's key bytes or, where pairing kept handles in
+//           their place, with a signed confirm (§7.6).
 //           See main README.md for full license information.
 
-import { clientHandshake, decode64 } from './session.js';
+import { clientHandshake, signedClientHandshake, decode64 } from './session.js';
+import { keyHolder } from './keys.js';
 import { sha256 } from './vendor/noble/hashes/sha2.js';
 import { bytesToHex } from './vendor/noble/hashes/utils.js';
 
@@ -162,6 +165,35 @@ export function identityRefusal(record, hello) {
   return error;
 }
 
+/** The error for a browser that holds no usable pairing; `unpaired` marks it for the pairing screen. */
+function notPaired() {
+  return Object.assign(new Error('This browser is not paired. Pair this device before opening an app.'), { unpaired: true });
+}
+
+/**
+ * Begin the handshake the stored record calls for (§7.6). A record that carries the
+ * X25519 private key as bytes gives the unsigned handshake. A record without it means
+ * the keys are handles in the key store under the device ID: the handle computes the
+ * shared secret and the device signs its confirm (§8.3). Rejects as not paired, before
+ * any connection, when the handles are not there.
+ */
+async function startHandshake(record) {
+  const pins = { id: record.node.id, cluster: decode64(record.cluster.pub, 32), x25519: decode64(record.node.x25519, 32) };
+  if (typeof record.x25519?.secret === 'string') {
+    const secret = decode64(record.x25519.secret, 32);
+    try { return clientHandshake(record.dev, secret, pins); } finally { secret.fill(0); }
+  }
+  let holder, keys;
+  try { holder = keyHolder(); keys = holder ? await holder.load(record.dev) : null; }
+  catch { throw new Error('Cannot read this browser’s pairing keys. Enable site storage for this page and reload.'); }
+  if (!keys) throw notPaired();
+  let shared;
+  try { shared = await holder.agree(keys.agreement, pins.x25519); }
+  catch { throw new Error('Cannot use this browser’s pairing keys. Reload the page. If this message returns, clear this site’s stored data in your browser settings and pair this device again.'); }
+  try { return signedClientHandshake(record.dev, shared, pins, message => holder.sign(keys.signing, message)); }
+  finally { shared.fill(0); }
+}
+
 /** Authenticate a fresh session using the device record produced by pairing (§7.6). */
 export async function channel() {
   if (current && !current.closed) return current;
@@ -169,22 +201,25 @@ export async function channel() {
   opening = (async () => {
     let record;
     try { record = JSON.parse(localStorage.getItem('pv:device')); } catch { throw new Error('Cannot read pairing. Enable browser storage and pair this device.'); }
-    if (record?.v !== 1) throw new Error('This browser is not paired. Pair this device before opening an app.');
-    const secret = decode64(record.x25519.secret, 32);
-    let handshake;
-    try { handshake = clientHandshake(record.dev, secret, { id: record.node.id, cluster: decode64(record.cluster.pub, 32), x25519: decode64(record.node.x25519, 32) }); }
-    finally { secret.fill(0); }
+    if (record?.v !== 1) throw notPaired();
+    const handshake = await startHandshake(record);
     return new Promise((resolve, reject) => {
       const socket = new WebSocket(endpoint()); socket.binaryType = 'arraybuffer';
+      // Signing takes a later task, so the socket can fail or time out while the confirm is being made.
+      let settled = false;
       const timer = setTimeout(refuse, 10000);
       function cleanup() { clearTimeout(timer); socket.removeEventListener('message', hello); socket.removeEventListener('error', refuse); socket.removeEventListener('close', refuse); }
-      function refuse() { cleanup(); handshake.close(); socket.close(); reject(fail()); }
-      function hello(event) {
+      function refuse() { if (settled) return; settled = true; cleanup(); handshake.close(); socket.close(); reject(fail()); }
+      async function hello(event) {
+        socket.removeEventListener('message', hello);
         try {
-          const crypto = handshake.finish(event.data); cleanup();
+          const crypto = await handshake.finish(event.data);
+          if (settled) { crypto.send.close(); crypto.receive.close(); return; }
+          settled = true; cleanup();
           current = new Transport(socket, crypto); socket.send(crypto.confirm); resolve(current);
         } catch (error) {
-          cleanup(); handshake.close(); socket.close();
+          if (settled) return;
+          settled = true; cleanup(); handshake.close(); socket.close();
           if (error.message?.includes('pinned identity')) {
             error = identityRefusal(record, event.data);
             globalThis.dispatchEvent?.(new CustomEvent('pv:identity-refused', { detail: error }));

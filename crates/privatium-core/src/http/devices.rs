@@ -2,7 +2,7 @@
 // crates/privatium-core/src/http/devices.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-06
-// Last Modified: 2026-12-06
+// Last Modified: 2026-12-07
 // Summary: The devices page and the code page (spec/protocol.md §7.1, §7.2, §9.2;
 //          spec/data-dictionary.md §3.2) — a window for devices or for a node — and the
 //          owner's part of the node page: the display-name cell with the pencil that edits it
@@ -49,6 +49,8 @@ struct DeviceRow {
     /// `sys_node.display_name` for a device that is also a space in this store, so the
     /// row can name it the way the discovered-spaces lists do.
     display_name: Option<String>,
+    /// Whether the device declared signed sessions when it paired (`spec/protocol.md §8.3`).
+    signed_sessions: bool,
 }
 
 fn active_devices(cx: &Context<'_>) -> Result<Vec<DeviceRow>> {
@@ -56,7 +58,7 @@ fn active_devices(cx: &Context<'_>) -> Result<Vec<DeviceRow>> {
         cx.node,
         &format!(
             "SELECT d.id, d.kind, d.replica, d.label, d.paired_at, d.last_seen_at, \
-             d.user_agent, n.display_name \
+             d.user_agent, n.display_name, COALESCE(d.signed_sessions, 0) <> 0 \
              FROM v_device_active d LEFT JOIN {} n ON n.id = d.id ORDER BY d.id",
             sys::NODE
         ),
@@ -70,6 +72,7 @@ fn active_devices(cx: &Context<'_>) -> Result<Vec<DeviceRow>> {
                 last_seen_at: row.get(5)?,
                 user_agent: row.get(6)?,
                 display_name: row.get(7)?,
+                signed_sessions: row.get(8)?,
             })
         },
     )
@@ -184,7 +187,7 @@ pub fn page(cx: &Context<'_>, body: &mut String) -> Result<()> {
         let _ = writeln!(
             body,
             "<tr role=\"row\"><td role=\"cell\"><span class=\"pv-cell-label\" aria-hidden=\"true\">Device</span>{} <code>{id}</code>{}{}</td>\
-             <td role=\"cell\"><span class=\"pv-cell-label\" aria-hidden=\"true\">Kind</span>{}</td>\
+             <td role=\"cell\"><span class=\"pv-cell-label\" aria-hidden=\"true\">Kind</span>{}{}</td>\
              <td role=\"cell\"><span class=\"pv-cell-label\" aria-hidden=\"true\">Replica</span>{}</td>\
              <td role=\"cell\"><span class=\"pv-cell-label\" aria-hidden=\"true\">Label</span>{label_cell}</td>\
              <td role=\"cell\"><span class=\"pv-cell-label\" aria-hidden=\"true\">Browser</span>{}</td>\
@@ -203,6 +206,12 @@ pub fn page(cx: &Context<'_>, body: &mut String) -> Result<()> {
                 ""
             },
             escape(kind_word(row.kind.as_deref())),
+            // The node refuses a session from this device unless the device signs it (§8.3).
+            if row.signed_sessions {
+                " <span class=\"pv-help\">Signs every connection</span>"
+            } else {
+                ""
+            },
             match row.replica {
                 Some(true) => "yes",
                 Some(false) => "no",

@@ -1,6 +1,6 @@
 // Project:  Privatium™  |  File: crates/privatium-core/assets/shell/client.js
 // Authors:  Gabriel Mongefranco (@gabrielmongefranco)
-// Created:  2026-09-05  |  Modified: 2026-10-04
+// Created:  2026-09-05  |  Modified: 2026-12-07
 // Summary:  Bootstrap rendering, the pairing screen (§7.2), the refusal screen (§8.1),
 //           encrypted HTMX, in-document page swaps beneath the mount, and fresh-document
 //           navigation everywhere else (§8.3, §8.3.1).
@@ -8,6 +8,7 @@
 
 import { channel, channelFetch, closeChannel, eventSource, localUrl } from './channel.js';
 import { isSwap } from './chrome.js';
+import { keyHolder } from './keys.js';
 import { pair, parseCode } from './pair.js';
 import { base64, decode64 } from './session.js';
 import { sha256 } from './vendor/noble/hashes/sha2.js';
@@ -126,10 +127,11 @@ async function pinMarkup(html, full, base) {
 /**
  * Replace the document with a failure screen. A pinned-identity refusal (§8.1) is the
  * full-page form: the space's name and ID, both key fingerprints, no way past it, and
- * one action — forget this pairing and pair again. `doc` and `storage` are the
- * document and localStorage, replaceable by a test.
+ * one action — forget this pairing and pair again, which removes the stored record and
+ * the device's key handles (§7.6). `doc`, `storage` and `keys` are the document,
+ * localStorage and the key holder of keys.js, replaceable by a test.
  */
-export function showFailure(error, doc = document, storage = globalThis.localStorage) {
+export function showFailure(error, doc = document, storage = globalThis.localStorage, keys = keyHolder()) {
   const main = doc.createElement('main'); main.id = 'main'; main.tabIndex = -1;
   const title = doc.createElement('h1'); title.textContent = 'Cannot open this app';
   const message = doc.createElement('p'); message.setAttribute('role', 'alert');
@@ -140,8 +142,12 @@ export function showFailure(error, doc = document, storage = globalThis.localSto
     const text = doc.createElement('p'); text.textContent = 'Connection stopped. There is no override and no way past this screen. Check the space with its owner before forgetting this pairing.';
     const forget = doc.createElement('button'); forget.type = 'button'; forget.className = 'pv-btn pv-btn-danger'; forget.textContent = 'Forget this pairing and pair again';
     forget.addEventListener('click', () => {
-      try { storage.removeItem('pv:device'); sessionStorage.removeItem(HANDOFF); location.reload(); }
-      catch { message.textContent = 'Cannot clear pairing. Clear this site’s stored data in your browser settings.'; }
+      try {
+        storage.removeItem('pv:device'); sessionStorage.removeItem(HANDOFF);
+        // With the record gone no page can use a handle, so the reload does not wait on a key store that refuses.
+        const reload = () => location.reload();
+        if (keys) keys.clear().then(reload, reload); else reload();
+      } catch { message.textContent = 'Cannot clear pairing. Clear this site’s stored data in your browser settings.'; }
     });
     main.append(text, forget);
     if (error.identity) {
@@ -333,7 +339,10 @@ async function start() {
   let record = null;
   try { record = JSON.parse(localStorage.getItem('pv:device')); } catch { /* storage unavailable or unreadable: pair again */ }
   if (record?.v !== 1) { pairingScreen(); return; }
-  const connection = await channel();
+  let connection;
+  // A record whose key handles this browser no longer holds is no pairing either (§7.6).
+  try { connection = await channel(); }
+  catch (error) { if (error?.unpaired !== true) throw error; pairingScreen(); return; }
   const handoff = takeHandoff(path, node);
   const response = handoff ? await connection.resume(handoff) : await connection.fetch(path, { headers: { accept: 'text/html' } });
   if ([301, 302, 303, 307, 308].includes(response.status) && response.headers.has('location')) {

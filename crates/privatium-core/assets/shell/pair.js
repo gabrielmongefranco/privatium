@@ -1,10 +1,12 @@
 // Project:  Privatium™  |  File: crates/privatium-core/assets/shell/pair.js
 // Authors:  Gabriel Mongefranco (@gabrielmongefranco)
-// Created:  2026-09-05  |  Modified: 2026-09-06
+// Created:  2026-09-05  |  Modified: 2026-12-07
 // Summary:  The browser's side of pairing (spec/protocol.md §7): the code in both
 //           renderings and their parser, SPAKE2 as RFC 9382 spells it over the vendored
-//           curve, the six messages of /ws/pair, and the record kept under `pv:device`. No
-//           UI: the pairing screen drives `pair()` and shows what it throws.
+//           curve, the six messages of /ws/pair, and the record kept under `pv:device`,
+//           with the device's private keys as handles where the browser can keep them
+//           and as bytes in the record where it cannot (§7.6). No UI: the pairing screen
+//           drives `pair()` and shows what it throws.
 //           See main README.md for full license information.
 
 import { ed25519, x25519 } from './vendor/noble/curves/ed25519.js';
@@ -13,6 +15,7 @@ import { hmac } from './vendor/noble/hashes/hmac.js';
 import { extract, expand } from './vendor/noble/hashes/hkdf.js';
 import { bytesToNumberLE, numberToBytesLE, equalBytes, hexToBytes } from './vendor/noble/curves/utils.js';
 import { Frame, nodeId, base64, decode64, verifyCertificate } from './session.js';
+import { keyHolder } from './keys.js';
 
 const utf8 = new TextEncoder();
 const text = new TextDecoder('utf-8', { fatal: true });
@@ -309,19 +312,46 @@ function defaultRandom(n) {
 }
 
 /**
+ * Make the device's two keys as handles and keep them under the device ID they give
+ * (spec/protocol.md §7.6). Resolves to `{ device, signing, agreement, ed25519, x25519 }`,
+ * or to null when this browser cannot make the keys or will not give them back from its
+ * key store; nothing is left in the store then, and the caller pairs with key bytes.
+ */
+async function keptHandles(holder) {
+  let device;
+  try {
+    const made = await holder.generate();
+    if (!made) return null;
+    device = nodeId(made.ed25519);
+    await holder.save(device, made);
+    const kept = await holder.load(device);
+    if (kept) return { device, signing: kept.signing, agreement: kept.agreement, ed25519: made.ed25519, x25519: made.x25519 };
+  } catch { /* A key store that refuses is the same as no key store. */ }
+  if (device) await holder.remove(device).catch(() => {});
+  return null;
+}
+
+/**
  * Pair this browser with the node on `socket` — a WebSocket already opened to `/ws/pair`
  * (or anything with `send` and `addEventListener` for `message`, `close` and `error`) —
  * using `code`, a sixteen-bit integer or a string `parseCode` accepts. Options: `label`
  * and `userAgent` for the devices page; `storage` (default `localStorage`), where the
- * record goes under `pv:device`; `now` in UTC milliseconds; `random(n)`, the CSPRNG,
- * for the vector tests alone.
+ * record goes under `pv:device`; `keys`, the key holder of keys.js (default the page's
+ * own, and null for none); `now` in UTC milliseconds; `random(n)`, the CSPRNG, for the
+ * vector tests alone.
  *
- * Resolves to the stored record: the device's ID and both keypairs, the node's ID, keys
- * and certificate, and the pinned cluster key (spec/protocol.md §7.6). Rejects — and
- * sends nothing further — when pairing is closed, when the code is wrong (the node's
- * confirmation fails before this side sends its own, §7.4.2), when storage is
- * unavailable (checked before any message is sent), and on any malformed or unverifiable
- * message. Never sends the code or `w`.
+ * Resolves to the stored record: the device's ID and both public keys, the node's ID,
+ * keys and certificate, and the pinned cluster key (spec/protocol.md §7.6). Where the
+ * page has a key holder that can keep them, the two private keys are handles in its
+ * store under the device ID, the record carries `signed_sessions: true` and no private
+ * key, and the client declares signed sessions to the node (§7.4.2). Everywhere else the
+ * record carries both private keys as bytes. The handles of any earlier pairing are
+ * removed only once the new record is stored, and a pairing that fails removes its own.
+ *
+ * Rejects — and sends nothing further — when pairing is closed, when the code is wrong
+ * (the node's confirmation fails before this side sends its own, §7.4.2), when storage
+ * is unavailable (checked before any message is sent), and on any malformed or
+ * unverifiable message. Never sends the code or `w`.
  */
 export async function pair(socket, code, options = {}) {
   const value = typeof code === 'string' ? parseCode(code) : code;
@@ -332,6 +362,7 @@ export async function pair(socket, code, options = {}) {
   catch { throw error('cannot pair: this browser will not keep the pairing; enable site storage and try again'); }
   const random = options.random ?? defaultRandom;
   const now = options.now ?? Date.now();
+  const holder = options.keys === undefined ? keyHolder() : options.keys;
   const messages = inbox(socket);
   if ('binaryType' in socket) socket.binaryType = 'arraybuffer';
 
@@ -342,8 +373,24 @@ export async function pair(socket, code, options = {}) {
   const nodePublic = decode64(hello.pub, 32);
   if (nodeId(nodePublic) !== hello.id || Point.fromBytes(nodePublic).isSmallOrder()) throw error('cannot pair: the node sent an invalid message');
 
-  const edSecret = random(32), xSecret = random(32);
-  const edPublic = ed25519.getPublicKey(edSecret), xPublic = x25519.getPublicKey(xSecret);
+  const handles = holder ? await keptHandles(holder) : null;
+  try {
+    const record = await exchange(socket, messages, value, hello, handles, holder, { ...options, storage, random, now });
+    // Only this pairing's handles are of use now; a browser that keeps a stale one loses nothing.
+    if (holder) await (handles ? holder.keepOnly(handles.device) : holder.clear()).catch(() => {});
+    return record;
+  } catch (failure) {
+    if (handles) await holder.remove(handles.device).catch(() => {});
+    throw failure;
+  }
+}
+
+/** Messages 2 to 6 and the stored record, with the device's keys as `handles` or, for null, as bytes. */
+async function exchange(socket, messages, value, hello, handles, holder, options) {
+  const { storage, random, now } = options;
+  const edSecret = handles ? null : random(32), xSecret = handles ? null : random(32);
+  const edPublic = handles ? handles.ed25519 : ed25519.getPublicKey(edSecret);
+  const xPublic = handles ? handles.x25519 : x25519.getPublicKey(xSecret);
   const device = nodeId(edPublic), devicePublicB64 = base64(edPublic);
   const state = spake2.start('A', spake2.password(value), random(64));
   socket.send(JSON.stringify({ v: 1, dev: device, pub: devicePublicB64, kind: 'browser', pA: base64(state.message) }));
@@ -365,25 +412,30 @@ export async function pair(socket, code, options = {}) {
   const cert = JSON.parse(text.decode(decode64(facts.cert)));
   if (cert.cluster_id !== facts.cluster_id || cert.node_pub !== hello.pub) throw error('cannot pair: the node sent an invalid message');
   const nodeX25519 = decode64(facts.x25519, 32);
-  try { x25519.getSharedSecret(xSecret, nodeX25519); } catch { throw error('cannot pair: the node sent an invalid message'); }
+  // A key that gives no usable shared secret would fail every later session (§8).
+  try { (handles ? await holder.agree(handles.agreement, nodeX25519) : x25519.getSharedSecret(xSecret, nodeX25519)).fill(0); }
+  catch { throw error('cannot pair: the node sent an invalid message'); }
 
   const out = { x25519: base64(xPublic) };
   const label = clean(options.label, MAX_LABEL_CHARS), ua = clean(options.userAgent, MAX_USER_AGENT_CHARS);
   if (label) out.label = label;
   if (ua) out.ua = ua;
+  // Declared only when no script can read the private keys (§7.4.2).
+  if (handles) out.signed_sessions = true;
   socket.send(frames.send.seal(utf8.encode(JSON.stringify(out))));
   frames.send.close(); frames.receive.close();
 
   const record = {
     v: 1,
     dev: device,
-    ed25519: { secret: base64(edSecret), public: devicePublicB64 },
-    x25519: { secret: base64(xSecret), public: base64(xPublic) },
+    ed25519: handles ? { public: devicePublicB64 } : { secret: base64(edSecret), public: devicePublicB64 },
+    x25519: handles ? { public: base64(xPublic) } : { secret: base64(xSecret), public: base64(xPublic) },
     node: { id: hello.id, ed25519: hello.pub, x25519: facts.x25519, cert: facts.cert },
     cluster: { id: facts.cluster_id, pub: facts.cluster_pub },
     paired_at: new Date(now).toISOString(),
   };
-  edSecret.fill(0); xSecret.fill(0);
+  if (handles) record.signed_sessions = true;
+  edSecret?.fill(0); xSecret?.fill(0);
   try { storage.setItem(STORAGE_KEY, JSON.stringify(record)); }
   catch { throw error('cannot pair: this browser will not keep the pairing; enable site storage and try again'); }
   return record;

@@ -2,7 +2,7 @@
 // crates/privatium-core/tests/pair.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-05
-// Last Modified: 2026-12-06
+// Last Modified: 2026-12-07
 // Summary: Pairing against spec/protocol.md §7: the code and its renderings, the SPAKE2 vectors both
 //          languages read, the six messages of /ws/pair through the node, the window's TTL,
 //          attempt cap and rate limit, the audit rows, and the device row a success writes.
@@ -396,6 +396,9 @@ fn test_spec_7_4_pairing_completes_and_writes_the_device_row() {
     assert_eq!(row["last_seen_at"], Value::Null);
     assert_eq!(row["revoked_at"], Value::Null);
     assert_eq!(row["revoked_reason"], Value::Null);
+    // A device that made no declaration has none recorded.
+    assert!(!paired.signed_sessions);
+    assert_eq!(row["signed_sessions"], Value::Null);
     // The device's key decodes, and its ID is the ID §2.2 derives from it.
     let key =
         ed25519_dalek::VerifyingKey::from_bytes(&b64(&row["ed25519_pub"]).try_into().unwrap())
@@ -466,6 +469,46 @@ fn test_spec_7_4_the_client_pins_the_cluster_key_and_the_node_certificate() {
         )
         .is_ok()
     );
+}
+
+/// `§7.4.2`, `spec/data-dictionary.md §3.2` — a device's declaration that it signs
+/// every session is written to its row, and the owner's later changes to the row keep
+/// it: a label, a last-seen mark and a revocation each carry it forward.
+#[test]
+fn test_spec_7_4_2_a_signed_sessions_declaration_is_recorded_and_kept() {
+    let root = tempfile::tempdir().unwrap();
+    let mut node = open(&root);
+    node.pair_at(Duration::from_secs(120), now()).unwrap();
+    let code = code_of(&node);
+    let hello = node.pairing_hello(now());
+    let (client, start) = Client::start(&hello, code, "browser").unwrap();
+    let mut client = client.signed_sessions(true);
+    let (exchange, reply) = node.pairing_begin(source(1), now(), &start).unwrap();
+    let confirm = client.reply(&reply).unwrap();
+    let (sealed, node_sealed) = node.pairing_confirm(exchange, &confirm, now()).unwrap();
+    let (pins, client_sealed) = client
+        .finish(&node_sealed, None, None, jiff::Timestamp::now())
+        .unwrap();
+    assert!(pins.signed_sessions);
+    let PairOutcome::Device(paired) = node.pairing_finish(sealed, &client_sealed, now()).unwrap()
+    else {
+        panic!("a device outcome");
+    };
+    assert!(paired.signed_sessions);
+    let declared = |node: &Node| sys_row(node, "sys_device", &paired.device).unwrap();
+    assert_eq!(declared(&node)["signed_sessions"], true);
+
+    node.label_device(&paired.device, "Synthetic tablet")
+        .unwrap();
+    assert_eq!(declared(&node)["label"], "Synthetic tablet");
+    assert_eq!(declared(&node)["signed_sessions"], true);
+    assert!(node.note_device_seen(&paired.device, later(7200)).unwrap());
+    node.refresh().unwrap();
+    assert_eq!(declared(&node)["signed_sessions"], true);
+    node.revoke_device(&paired.device, None, later(7300))
+        .unwrap();
+    assert_ne!(declared(&node)["revoked_at"], Value::Null);
+    assert_eq!(declared(&node)["signed_sessions"], true);
 }
 
 #[test]
