@@ -2,7 +2,7 @@
 // crates/privatium-core/tests/session.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-05
-// Last Modified: 2026-09-05
+// Last Modified: 2026-12-07
 // Summary: Session key agreement, authenticated framing, and handshake refusals against
 //          spec/protocol.md §8 and shared browser fixtures.
 // Notes: See README file for documentation and full license information.
@@ -142,6 +142,7 @@ fn setup() -> (tempfile::TempDir, Identity, NodePins, DevicePins) {
     let device = DevicePins {
         x25519: Some(STANDARD.encode(PublicKey::from(&StaticSecret::from([1; 32])).as_bytes())),
         revoked: false,
+        signed_by: None,
     };
     (root, identity, node_pins, device)
 }
@@ -192,19 +193,19 @@ fn test_spec_8_3_unknown_revoked_and_missing_device_keys_are_refused() {
         None,
         Some(DevicePins {
             revoked: true,
-            ..device
+            ..device.clone()
         }),
         Some(DevicePins {
-            revoked: false,
             x25519: None,
+            ..device.clone()
         }),
         Some(DevicePins {
-            revoked: false,
             x25519: Some("invalid".into()),
+            ..device.clone()
         }),
         Some(DevicePins {
-            revoked: false,
             x25519: Some(STANDARD.encode([0; 32])),
+            ..device.clone()
         }),
     ] {
         let result = Handshake::node(&identity, |_| entry, &hello);
@@ -352,4 +353,150 @@ fn generate_session_vectors() {
         serde_json::to_string_pretty(&fixture).unwrap() + "\n",
     )
     .unwrap();
+}
+
+/// A device key for the signed-session tests. Synthetic, fixed, and used nowhere else.
+fn device_signing_key() -> ed25519_dalek::SigningKey {
+    ed25519_dalek::SigningKey::from_bytes(&[7; 32])
+}
+
+/// One node handshake for a device whose row declares signed sessions, driven by hand
+/// so the test chooses the confirm's JSON. `confirm` receives the transcript hash in
+/// hex and returns the plaintext of c2s frame zero.
+fn confirm_with(confirm: impl FnOnce(&str) -> Value) -> Result<(), SessionError> {
+    use sha2::{Digest as _, Sha256};
+    let (_root, identity, _pins, device) = setup();
+    let device = DevicePins {
+        signed_by: Some(device_signing_key().verifying_key()),
+        ..device
+    };
+    let ephemeral = StaticSecret::from([3; 32]);
+    let hello = json!({
+        "v": 1,
+        "dev": "b3nn8t2q",
+        "e": STANDARD.encode(PublicKey::from(&ephemeral).as_bytes()),
+    })
+    .to_string();
+    let (pending, node_hello) = Handshake::node(&identity, |_| Some(device), &hello).unwrap();
+    let node: Value = serde_json::from_str(&node_hello).unwrap();
+    let node_ephemeral: [u8; 32] = STANDARD
+        .decode(node["e"].as_str().unwrap())
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let (mut send, _) = Keys::derive(
+        Role::Client,
+        &StaticSecret::from([1; 32]),
+        &PublicKey::from(&identity.x25519_static()),
+        &ephemeral,
+        &PublicKey::from(node_ephemeral),
+        identity.id().as_str(),
+        "b3nn8t2q",
+    )
+    .unwrap()
+    .into_frames();
+    let transcript: String = Sha256::digest(format!("{hello}{node_hello}"))
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    let frame = send
+        .seal(confirm(&transcript).to_string().as_bytes())
+        .unwrap();
+    pending.confirm(&frame).map(|_| ())
+}
+
+fn sign(key: &ed25519_dalek::SigningKey, message: &str) -> String {
+    use ed25519_dalek::Signer as _;
+    STANDARD.encode(key.sign(message.as_bytes()).to_bytes())
+}
+
+/// Builds the plaintext of a confirm frame from the transcript hash.
+type ConfirmBody<'a> = Box<dyn FnOnce(&str) -> Value + 'a>;
+
+#[test]
+fn test_spec_8_3_a_signed_session_device_is_refused_without_a_valid_signature() {
+    let key = device_signing_key();
+    let stranger = ed25519_dalek::SigningKey::from_bytes(&[8; 32]);
+    // The signature the spec asks for is accepted.
+    assert_eq!(
+        confirm_with(|t| json!({"confirm": t, "sig": sign(&key, &format!("pv/1 confirm {t}"))})),
+        Ok(())
+    );
+    let refused: [(&str, ConfirmBody<'_>); 7] = [
+        ("no signature", Box::new(|t| json!({"confirm": t}))),
+        (
+            "a null signature",
+            Box::new(|t| json!({"confirm": t, "sig": null})),
+        ),
+        (
+            "a signature that is not base64",
+            Box::new(|t| json!({"confirm": t, "sig": "not a signature"})),
+        ),
+        (
+            "a signature of the wrong length",
+            Box::new(|t| json!({"confirm": t, "sig": STANDARD.encode([0; 63])})),
+        ),
+        (
+            "another key's signature",
+            Box::new(
+                |t| json!({"confirm": t, "sig": sign(&stranger, &format!("pv/1 confirm {t}"))}),
+            ),
+        ),
+        (
+            "a signature over the hash without the prefix",
+            Box::new(|t| json!({"confirm": t, "sig": sign(&key, t)})),
+        ),
+        (
+            "a signature made for another connection",
+            Box::new(|t| {
+                let other = "0".repeat(64);
+                json!({"confirm": t, "sig": sign(&key, &format!("pv/1 confirm {other}"))})
+            }),
+        ),
+    ];
+    for (case, confirm) in refused {
+        let result = confirm_with(confirm);
+        assert_eq!(result, Err(SessionError::Authentication), "{case}");
+        assert_eq!(result.unwrap_err().close_code(), 4403, "{case}");
+    }
+}
+
+#[test]
+fn test_spec_8_3_the_client_signs_the_confirm_when_given_its_device_key() {
+    let (_root, identity, pins, device) = setup();
+    let key = device_signing_key();
+    let device = DevicePins {
+        signed_by: Some(key.verifying_key()),
+        ..device
+    };
+    let (client, hello) =
+        ClientHandshake::start("b3nn8t2q", StaticSecret::from([1; 32]), pins).unwrap();
+    let (pending, node_hello) = Handshake::node(&identity, |_| Some(device), &hello).unwrap();
+    let (mut client, confirm) = client
+        .signed_by(key)
+        .finish(&node_hello, jiff::Timestamp::now())
+        .unwrap();
+    let mut node = pending.confirm(&confirm).unwrap();
+    assert_eq!(
+        node.receive
+            .open(&client.send.seal(b"request").unwrap())
+            .unwrap(),
+        b"request"
+    );
+}
+
+#[test]
+fn test_spec_8_3_a_device_without_the_declaration_needs_no_signature() {
+    for signing in [None, Some(ed25519_dalek::SigningKey::from_bytes(&[8; 32]))] {
+        let (_root, identity, pins, device) = setup();
+        let (client, hello) =
+            ClientHandshake::start("b3nn8t2q", StaticSecret::from([1; 32]), pins).unwrap();
+        let (pending, node_hello) = Handshake::node(&identity, |_| Some(device), &hello).unwrap();
+        let client = match signing {
+            Some(key) => client.signed_by(key),
+            None => client,
+        };
+        let (_, confirm) = client.finish(&node_hello, jiff::Timestamp::now()).unwrap();
+        assert!(pending.confirm(&confirm).is_ok());
+    }
 }

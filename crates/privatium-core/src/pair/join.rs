@@ -2,7 +2,7 @@
 // crates/privatium-core/src/pair/join.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-07
-// Last Modified: 2026-09-07
+// Last Modified: 2026-12-07
 // Summary: A node joining a cluster as the client of /ws/pair (spec/protocol.md §2.3.1, §7.4.2,
 //          spec/app-contract.md §6): the facts gathered under the node's lock before the
 //          socket opens, the exchange driven on the socket with the lock released, and what is
@@ -283,6 +283,7 @@ impl Node {
                     user_agent: None,
                     revoked_at: None,
                     revoked_reason: None,
+                    signed_sessions: false,
                 };
                 self.sys_log_mut().batch(|batch| {
                     if !readmission {
@@ -494,6 +495,7 @@ impl JoinExchange {
                             x25519_pub: peer_x25519,
                             label,
                             user_agent: None,
+                            signed_sessions: false,
                             source: std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
                         },
                         paired_at,

@@ -1,8 +1,9 @@
 // Project:  Privatium™  |  File: crates/privatium-core/assets/shell/session.js
 // Authors:  Gabriel Mongefranco (@gabrielmongefranco)
-// Created:  2026-09-05  |  Modified: 2026-09-05
+// Created:  2026-09-05  |  Modified: 2026-12-07
 // Summary:  Browser session keys, authenticated frames, and single-use client handshake for
-//           spec/protocol.md §8. No storage or network side effects.
+//           spec/protocol.md §8, unsigned for a device that holds key bytes and signed for
+//           one whose keys are handles (§8.3). No storage or network side effects.
 //           See main README.md for full license information.
 
 import { x25519, ed25519 } from './vendor/noble/curves/ed25519.js';
@@ -58,9 +59,24 @@ function parseHello(hello) {
  */
 export function derive(myStatic, theirStatic, myEphemeral, theirEphemeral, nodeId, deviceId) {
   if (!validId(nodeId) || !validId(deviceId)) throw error('invalid identity');
-  let ss, ee, input, prk;
+  let ss;
   try {
-    ss = x25519.getSharedSecret(keyBytes(myStatic), keyBytes(theirStatic));
+    try { ss = x25519.getSharedSecret(keyBytes(myStatic), keyBytes(theirStatic)); }
+    catch { throw error('invalid key agreement'); }
+    return schedule(ss, myEphemeral, theirEphemeral, nodeId, deviceId);
+  } finally { ss?.fill(0); }
+}
+
+/**
+ * The key schedule of §8 from `ss`, the X25519 secret of the two static keys, and this
+ * connection's ephemeral keys. An all-zero `ss` is refused, as the curve refuses the
+ * low-order key that gives one. The caller owns and wipes `ss`.
+ */
+function schedule(ss, myEphemeral, theirEphemeral, nodeId, deviceId) {
+  if (!validId(nodeId) || !validId(deviceId)) throw error('invalid identity');
+  let ee, input, prk;
+  try {
+    if (keyBytes(ss).every(byte => byte === 0)) throw error('invalid key');
     ee = x25519.getSharedSecret(keyBytes(myEphemeral), keyBytes(theirEphemeral));
     input = concatBytes(ss, ee);
     const salt = sha256(utf8.encode([nodeId, deviceId].sort().join('') + 'pv/1 session'));
@@ -68,7 +84,7 @@ export function derive(myStatic, theirStatic, myEphemeral, theirEphemeral, nodeI
     return { c2s: expand(sha256, prk, utf8.encode('pv/1 c2s'), 32),
       s2c: expand(sha256, prk, utf8.encode('pv/1 s2c'), 32) };
   } catch { throw error('invalid key agreement'); }
-  finally { for (const bytes of [ss, ee, input, prk]) bytes?.fill(0); }
+  finally { for (const bytes of [ee, input, prk]) bytes?.fill(0); }
 }
 
 /** One directional key/counter. Any failure requires closing the whole connection. */
@@ -163,29 +179,82 @@ export function verifyCertificate(encoded, pins, id, now) {
  * network, storage, or UI. Caller closes the connection on every error and disposes frames.
  */
 export function clientHandshake(deviceId, staticKey, storedPins) {
-  if (!validId(deviceId) || !validId(storedPins?.id)) throw error('invalid identity');
-  const pins = { id: storedPins.id, cluster: keyBytes(storedPins.cluster).slice(), x25519: keyBytes(storedPins.x25519).slice() };
-  const secret = keyBytes(staticKey).slice(), ephemeral = new Uint8Array(32);
-  let closed = false, hello;
+  const secret = keyBytes(staticKey).slice();
+  const steps = begin(deviceId, storedPins, secret,
+    (pins, ephemeral, nodeEphemeral, id) => derive(secret, pins.x25519, ephemeral, nodeEphemeral, id, deviceId));
+  return Object.freeze({ hello: steps.hello, close: steps.close, finish(nodeHello, now = Date.now()) {
+    const { transcript, send, receive } = steps.open(nodeHello, now);
+    return { confirm: sealConfirm({ confirm: transcript }, send, receive), send, receive };
+  } });
+}
+
+/**
+ * The same handshake for a device whose keys are handles and which declared signed
+ * sessions when it paired (spec/protocol.md §7.6, §8.3). `sharedSecret` is the X25519
+ * secret of the device's static key and the pinned node key, which only the handle can
+ * compute; this function copies it and the caller wipes its own. `sign(bytes)` resolves
+ * to the device's 64-byte Ed25519 signature over `bytes`.
+ * Returns {hello, finish(nodeHello, utcMilliseconds), close()}. finish resolves to
+ * {confirm, send, receive} with the signature inside the confirm. It rejects, with no
+ * confirm and both frames closed, on a certificate mismatch, which it checks before it
+ * asks for a signature, and when `sign` fails. Caller closes the connection on every error.
+ */
+export function signedClientHandshake(deviceId, sharedSecret, storedPins, sign) {
+  if (typeof sign !== 'function') throw error('invalid key');
+  const ss = keyBytes(sharedSecret).slice();
+  const steps = begin(deviceId, storedPins, ss,
+    (pins, ephemeral, nodeEphemeral, id) => schedule(ss, ephemeral, nodeEphemeral, id, deviceId));
+  return Object.freeze({ hello: steps.hello, close: steps.close, async finish(nodeHello, now = Date.now()) {
+    const { transcript, send, receive } = steps.open(nodeHello, now);
+    let signature;
+    try {
+      signature = await sign(utf8.encode('pv/1 confirm ' + transcript));
+      if (!(signature instanceof Uint8Array) || signature.length !== 64) throw error('signing failed');
+    } catch { send.close(); receive.close(); throw error('signing failed'); }
+    return { confirm: sealConfirm({ confirm: transcript, sig: base64(signature) }, send, receive), send, receive };
+  } });
+}
+
+/**
+ * What both handshakes share: the client hello, and on the node's hello the certificate
+ * check, the two frames and the confirm hash. `secret` is the caller's copy of its
+ * long-term secret, wiped here on every path that ends the handshake. `keysFor(pins,
+ * ephemeral, nodeEphemeral, nodeId)` returns the session keys from it.
+ */
+function begin(deviceId, storedPins, secret, keysFor) {
+  const ephemeral = new Uint8Array(32);
+  let closed = false, hello, pins;
   function close() { closed = true; secret.fill(0); ephemeral.fill(0); }
+  try {
+    if (!validId(deviceId) || !validId(storedPins?.id)) throw error('invalid identity');
+    pins = { id: storedPins.id, cluster: keyBytes(storedPins.cluster).slice(), x25519: keyBytes(storedPins.x25519).slice() };
+  } catch (failure) { close(); throw failure; }
   try {
     globalThis.crypto.getRandomValues(ephemeral);
     hello = JSON.stringify({ dev: deviceId, e: base64(x25519.getPublicKey(ephemeral)), v: 1 });
   } catch { close(); throw error('secure random source unavailable'); }
-  return Object.freeze({ hello, close, finish(nodeHello, now = Date.now()) {
+  /** Single use: resolve the node's hello into `{ transcript, send, receive }` or throw. */
+  function open(nodeHello, now) {
     if (closed) throw error('closed');
     let keys, send, receive, completed = false;
     try {
       const node = parseHello(nodeHello);
       verifyCertificate(node.cert, pins, node.id, now);
-      keys = derive(secret, pins.x25519, ephemeral, decode64(node.e, 32), node.id, deviceId);
+      keys = keysFor(pins, ephemeral, decode64(node.e, 32), node.id);
       send = new Frame(keys.c2s, 1); receive = new Frame(keys.s2c, 2);
-      const confirm = send.seal(utf8.encode(JSON.stringify({ confirm: bytesToHex(sha256(utf8.encode(hello + nodeHello))) })));
+      const transcript = bytesToHex(sha256(utf8.encode(hello + nodeHello)));
       completed = true;
-      return { confirm, send, receive };
+      return { transcript, send, receive };
     } finally {
       keys?.c2s.fill(0); keys?.s2c.fill(0); close();
       if (!completed) { send?.close(); receive?.close(); }
     }
-  } });
+  }
+  return { hello, close, open };
+}
+
+/** Seal the confirm as the first client frame; a failure closes both frames. */
+function sealConfirm(body, send, receive) {
+  try { return send.seal(utf8.encode(JSON.stringify(body))); }
+  catch (failure) { send.close(); receive.close(); throw failure; }
 }

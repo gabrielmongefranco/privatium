@@ -3,7 +3,7 @@ This file is part of Privatium
 docs/plans/phase-2.md
 Author(s): Gabriel Mongefranco
 Created: 2026-09-05
-Last Modified: 2026-12-06
+Last Modified: 2026-12-07
 Summary: Implementation plan for Phase 2 — other devices on the LAN: cluster identity, session
          cryptography, pairing, the encrypted browser channel, discovery, and the device
          registry. Non-normative. Where this plan and spec/ disagree, spec/ wins and this
@@ -298,6 +298,10 @@ beside it under one key, `pv:device`, and loss means re-pairing with no other pa
 (`§7.6`). The bootstrap page carries a `<noscript>` block saying that pairing needs
 JavaScript and that the node at the keyboard needs none — every Phase 1 no-JavaScript
 path holds on loopback exactly as before, since loopback never sees the channel.
+
+A page on a secure context keeps the two private keys differently: as key objects that
+cannot be exported, in IndexedDB, with every session signed. `pv:device` then holds the
+public keys and the pins only. See `docs/plans/phase-3.md §3` row 40.
 
 *Decided: `protocol.md §7.6` and `§8.4`.*
 

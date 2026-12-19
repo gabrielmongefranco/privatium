@@ -8,7 +8,7 @@ This file is part of Privatium
 skills/project-preferences/SKILL.md
 Author(s): Gabriel Mongefranco
 Created: 2026-09-09
-Last Modified: 2026-12-06
+Last Modified: 2026-12-07
 Summary: Privatium's invariants, stack, style, known mistakes, security expectations, header rules, and terms.
 Notes: See README file for documentation and full license information.
 
@@ -158,7 +158,10 @@ permanent because source comments cite them.
   when that work lands. Do not enable its `static` feature, because it pulls in
   native-tls.
 - Browser crypto: `@noble/curves`, `@noble/ciphers`, and `@noble/hashes`. `crypto.subtle`
-  is unavailable on plain-HTTP origins, so the framework's pages cannot depend on it.
+  is unavailable on plain-HTTP origins, so the framework's pages cannot depend on it. The
+  one use is `assets/shell/keys.js`, which holds the device's two private keys as
+  non-extractable keys when the page is a secure context (`spec/protocol.md §7.6`). Every
+  step must still work without it.
 - Framework UI: server-rendered HTML with HTMX. No React, Vue, Svelte, Angular, or any
   other client-side framework in the framework itself. No bundler, no transpiler, and no
   `node_modules` in the runtime path. This applies to `privatium-core`, the shell, and

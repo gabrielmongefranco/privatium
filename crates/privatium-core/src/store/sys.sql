@@ -2,7 +2,7 @@
 -- crates/privatium-core/src/store/sys.sql
 -- Author(s): Gabriel Mongefranco
 -- Created: 2026-09-01
--- Last Modified: 2026-09-05
+-- Last Modified: 2026-12-07
 -- Summary: The framework's own schema.sql (spec/data-dictionary.md §3). `_sys` is an app and is
 --          materialized by exactly the machinery any app gets; this is the file it would have
 --          shipped if it had a folder.
@@ -83,7 +83,8 @@ CREATE TABLE sys_device (
     last_seen_at   TIMESTAMPTZ,
     user_agent     VARCHAR,
     revoked_at     TIMESTAMPTZ,
-    revoked_reason VARCHAR
+    revoked_reason VARCHAR,
+    signed_sessions BOOLEAN                -- NULL means false; true demands a signed confirm (protocol §8.3)
 );
 
 CREATE TABLE sys_app (

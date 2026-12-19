@@ -2,7 +2,7 @@
 // crates/privatium-core/src/session/handshake.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-05
-// Last Modified: 2026-09-05
+// Last Modified: 2026-12-07
 // Summary: Transport-independent hello and confirmation state machines. Pins and certificate
 //          verification gate session establishment (spec/protocol.md §8.3).
 // Notes: See README file for documentation and full license information.
@@ -24,7 +24,7 @@
 //! Single-use handshake states; callers transport bytes without reserializing hellos.
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use ed25519_dalek::VerifyingKey;
+use ed25519_dalek::{Signature, Signer as _, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
 use x25519_dalek::{PublicKey, StaticSecret};
@@ -65,6 +65,10 @@ pub struct Confirm {
     /// Lowercase hexadecimal SHA-256 of client hello followed by node hello.
     #[serde(rename = "confirm")]
     pub transcript: String,
+    /// Standard padded base64 of the device's Ed25519 signature over
+    /// [`confirm_message`], from a device that declared signed sessions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sig: Option<String>,
 }
 
 /// Pairing registry facts supplied by the trusted caller, never by the hello.
@@ -74,6 +78,9 @@ pub struct DevicePins {
     pub x25519: Option<String>,
     /// True whenever the registry's revoked_at is set.
     pub revoked: bool,
+    /// The device's Ed25519 key when its row declares signed sessions: the confirm must
+    /// carry a signature this key verifies. `None` asks for no signature.
+    pub signed_by: Option<VerifyingKey>,
 }
 
 /// Previously paired node identity. No network message may replace these pins.
@@ -137,6 +144,7 @@ impl Handshake {
                     receive,
                 },
                 transcript: transcript(hello, &node_hello),
+                signed_by: pins.signed_by,
             },
             node_hello,
         ))
@@ -147,10 +155,13 @@ impl Handshake {
 pub struct PendingNode {
     session: Session,
     transcript: String,
+    signed_by: Option<VerifyingKey>,
 }
 
 impl PendingNode {
     /// Consume the pending handshake and authenticate c2s frame zero and its transcript.
+    /// A device that declared signed sessions must also have signed the transcript; a
+    /// missing, malformed or failing signature is refused like a wrong transcript.
     /// Returns the session with the receive counter already advanced. Any failure drops
     /// both keys and requires WebSocket close 4403. No I/O or partial session escapes.
     pub fn confirm(mut self, ciphertext: &[u8]) -> Result<Session> {
@@ -163,6 +174,9 @@ impl PendingNode {
         if confirm.transcript != self.transcript {
             return Err(SessionError::Authentication);
         }
+        if let Some(key) = &self.signed_by {
+            verify_confirm(key, &self.transcript, confirm.sig.as_deref())?;
+        }
         Ok(self.session)
     }
 }
@@ -174,6 +188,7 @@ pub struct ClientHandshake {
     ephemeral: StaticSecret,
     pins: NodePins,
     hello: String,
+    signing: Option<SigningKey>,
 }
 
 impl ClientHandshake {
@@ -196,9 +211,18 @@ impl ClientHandshake {
                 ephemeral,
                 pins,
                 hello: hello.clone(),
+                signing: None,
             },
             hello,
         ))
+    }
+
+    /// Sign the confirm with the device's Ed25519 key. A device that declared signed
+    /// sessions at pairing must call this on every handshake (`spec/protocol.md §8.3`).
+    #[must_use]
+    pub fn signed_by(mut self, key: SigningKey) -> Self {
+        self.signing = Some(key);
+        self
     }
 
     /// Consume a node hello, checking its certificate against pinned cluster identity at
@@ -224,12 +248,11 @@ impl ClientHandshake {
             &self.device,
         )?;
         let (mut send, receive) = keys.into_frames();
-        let confirm = send.seal(
-            encode(&Confirm {
-                transcript: transcript(&self.hello, hello),
-            })?
-            .as_bytes(),
-        )?;
+        let transcript = transcript(&self.hello, hello);
+        let sig = self.signing.as_ref().map(|key| {
+            STANDARD.encode(key.sign(confirm_message(&transcript).as_bytes()).to_bytes())
+        });
+        let confirm = send.seal(encode(&Confirm { transcript, sig })?.as_bytes())?;
         Ok((
             Session {
                 device: self.device,
@@ -276,6 +299,27 @@ fn decode_key(text: &str) -> Result<PublicKey> {
     }
     let bytes: [u8; 32] = bytes.try_into().map_err(|_| SessionError::Format)?;
     Ok(PublicKey::from(bytes))
+}
+
+/// The bytes a signed session signs (`spec/protocol.md §8.3`): a fixed prefix, so the
+/// signature means nothing in another protocol step, then the transcript hash in hex.
+fn confirm_message(transcript: &str) -> String {
+    format!("pv/1 confirm {transcript}")
+}
+
+/// Check a signed session's signature. Fails closed: an absent signature, one that is
+/// not canonical base64 of 64 bytes, and one the key does not verify are all refused.
+fn verify_confirm(key: &VerifyingKey, transcript: &str, sig: Option<&str>) -> Result<()> {
+    let sig = sig.ok_or(SessionError::Authentication)?;
+    let bytes = STANDARD
+        .decode(sig)
+        .map_err(|_| SessionError::Authentication)?;
+    let bytes: [u8; 64] = bytes.try_into().map_err(|_| SessionError::Authentication)?;
+    key.verify_strict(
+        confirm_message(transcript).as_bytes(),
+        &Signature::from_bytes(&bytes),
+    )
+    .map_err(|_| SessionError::Authentication)
 }
 
 fn transcript(client: &str, node: &str) -> String {

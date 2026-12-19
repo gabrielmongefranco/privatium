@@ -2,7 +2,7 @@
 // crates/privatium-core/tests/devices.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-06
-// Last Modified: 2026-12-06
+// Last Modified: 2026-12-07
 // Summary: The owner's surfaces through core::handle: the pairing API of spec/protocol.md §9.2 and the
 //          manifest's pair flag, the code page with the §7.7 disclosure, the devices page with
 //          its label and revoke forms, the display-name form of §6.1, the hourly last_seen_at
@@ -482,6 +482,39 @@ async fn test_settings_devices_lists_paired_devices_and_revokes_one() {
         audit_rows(&h.node().lock().unwrap(), "device.revoked").len(),
         1
     );
+}
+
+/// `spec/protocol.md §8.3`, `spec/data-dictionary.md §3.2` — the devices page says in
+/// words which device declared signed sessions, so the owner can see that pairing a
+/// browser again took effect. A row without the column, and one whose value is not a
+/// boolean, carry no note.
+#[tokio::test]
+async fn test_spec_8_3_devices_page_names_a_device_that_signs_every_connection() {
+    let root = tempfile::tempdir().unwrap();
+    let h = handler(&root);
+    with_device(&h, "Pixel 9", "synthetic agent");
+    let note = "Signs every connection";
+    let page = body_of(h.handle(owner(Method::GET, "/settings/devices")).await).await;
+    assert!(!page.contains(note), "{page}");
+
+    for (id, declared) in [("c4pp9v3r", json!(true)), ("d5qq2w4s", json!("yes"))] {
+        let mut row = device_row("Tablet", "synthetic agent");
+        row["signed_sessions"] = declared;
+        let mut node = h.node().lock().unwrap();
+        node.sys_log_mut().put(sys::DEVICE, id, &row).unwrap();
+        node.refresh().unwrap();
+    }
+    let page = body_of(h.handle(owner(Method::GET, "/settings/devices")).await).await;
+    assert_eq!(page.matches(note).count(), 1, "{page}");
+    let row = page
+        .split("<tr role=\"row\">")
+        .find(|row| row.contains("<code>c4pp9v3r</code>"))
+        .unwrap();
+    assert!(
+        row.contains(note),
+        "the note sits in the declaring device's row:\n{row}"
+    );
+    assert_clean("devices page with a signing device", &page);
 }
 
 /// `spec/data-dictionary.md §3.2`, `spec/protocol.md §4.2` — the devices page trusts

@@ -2,7 +2,7 @@
 // crates/privatium-core/src/pair/handshake.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-05
-// Last Modified: 2026-09-07
+// Last Modified: 2026-12-07
 // Summary: The messages of /ws/pair (spec/protocol.md §7.4.2) as data, for both roles: the node's side
 //          takes the window and the identity and yields what to send, the client's side takes
 //          a code and yields the same; for a node as the client, the signatures, the direction
@@ -193,6 +193,9 @@ pub struct ClientSealed {
     /// Whether the client node's certificate has expired (`§2.3.1`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expired: Option<bool>,
+    /// A device's declaration that it signs the confirm of every session (`§8.3`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signed_sessions: Option<bool>,
 }
 
 /// The admitter's message (`spec/protocol.md §7.4.2`): the one place the cluster private
@@ -688,6 +691,7 @@ impl Sealed {
             } else {
                 sealed.ua.and_then(|u| clean(&u, MAX_USER_AGENT_CHARS))
             },
+            signed_sessions: !node_client && sealed.signed_sessions == Some(true),
             source: self.source,
         };
         if !node_client {
@@ -794,6 +798,9 @@ pub struct Paired {
     pub label: Option<String>,
     /// The user agent, cleaned, if any.
     pub user_agent: Option<String>,
+    /// Whether the device declared that it signs every session (`§7.4.2`). Never true
+    /// for a node.
+    pub signed_sessions: bool,
     /// The address the pairing came from.
     pub source: IpAddr,
 }
@@ -821,6 +828,9 @@ pub struct ClientPaired {
     pub cluster_pub: VerifyingKey,
     /// This side's own flags when it is a node (`§7.4.2`); `None` for a device.
     pub flags: Option<Flags>,
+    /// Whether this device declared signed sessions. When true, every session it opens
+    /// must sign its confirm with `ed25519` (`§8.3`).
+    pub signed_sessions: bool,
 }
 
 impl std::fmt::Debug for ClientPaired {
@@ -904,6 +914,8 @@ pub struct Client {
     shared: Option<Shared>,
     /// This node's own flags, for a node as the client (`§7.4.2`).
     flags: Option<Flags>,
+    /// Whether the sealed message declares signed sessions (`§7.4.2`).
+    signed_sessions: bool,
 }
 
 impl Client {
@@ -981,9 +993,20 @@ impl Client {
                 state: Some(state),
                 shared: None,
                 flags: None,
+                signed_sessions: false,
             },
             text,
         ))
+    }
+
+    /// Declare signed sessions in the sealed message (`spec/protocol.md §7.4.2`). Only
+    /// a client that keeps its private keys where other code cannot read them may call
+    /// this, and it must then sign the confirm of every session (`§8.3`). A node client
+    /// never declares it, whatever this is called with.
+    #[must_use]
+    pub fn signed_sessions(mut self, declare: bool) -> Self {
+        self.signed_sessions = declare;
+        self
     }
 
     /// The node's ID, from its hello.
@@ -1087,6 +1110,7 @@ impl Client {
         let plain = receive.open(ciphertext).map_err(|_| PairError::Format)?;
         let sealed: NodeSealed = serde_json::from_slice(&plain).map_err(|_| PairError::Format)?;
         let node_client = self.flags.is_some();
+        let signed_sessions = self.signed_sessions && !node_client;
         if node_client {
             verify_transcript(
                 &STANDARD.encode(self.node_ed25519.as_bytes()),
@@ -1136,6 +1160,7 @@ impl Client {
                 .map(|_| sign_transcript(&self.ed25519, &shared.transcript)),
             disposable: self.flags.map(|f| f.disposable),
             expired: self.flags.map(|f| f.expired),
+            signed_sessions: signed_sessions.then_some(true),
         })?;
         let sealed_bytes = send
             .seal(message.as_bytes())
@@ -1153,6 +1178,7 @@ impl Client {
                 cluster_id: sealed.cluster_id,
                 cluster_pub,
                 flags: self.flags,
+                signed_sessions,
             },
             sealed_bytes,
             node_flags,

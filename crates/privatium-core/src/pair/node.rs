@@ -2,7 +2,7 @@
 // crates/privatium-core/src/pair/node.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-05
-// Last Modified: 2026-12-06
+// Last Modified: 2026-12-07
 // Summary: Pairing on the node (spec/app-contract.md §6, spec/protocol.md §7): opening and closing the
 //          window for devices or for a node, driving the handshake against it under the node's
 //          lock, writing the device row, the admission of a node in either direction (§2.3.1),
@@ -882,6 +882,7 @@ impl Node {
             user_agent: paired.user_agent.as_deref(),
             revoked_at: None,
             revoked_reason: None,
+            signed_sessions: paired.signed_sessions,
         };
         let detail = serde_json::to_string(&serde_json::json!({
             "source": paired.source.to_string(),
@@ -981,6 +982,7 @@ fn node_device_row<'a>(paired: &'a Paired, paired_at: &'a str) -> sys::DeviceRow
         user_agent: None,
         revoked_at: None,
         revoked_reason: None,
+        signed_sessions: false,
     }
 }
 

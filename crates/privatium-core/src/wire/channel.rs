@@ -2,7 +2,7 @@
 // crates/privatium-core/src/wire/channel.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-05
-// Last Modified: 2026-09-07
+// Last Modified: 2026-12-07
 // Summary: Encrypted WebSocket adapter over core::handle and live pairing (§7.4, §8.3), including a
 //          node's admission in either direction (§2.3.1) and the refusal an expired or revoked
 //          node gives every channel.
@@ -407,7 +407,8 @@ pub(crate) fn peer_pins(
         .store()
         .conn()
         .query_row(
-            "SELECT ed25519_pub, x25519_pub, kind, revoked_at IS NOT NULL FROM sys_device WHERE id = ?",
+            "SELECT ed25519_pub, x25519_pub, kind, revoked_at IS NOT NULL, \
+             COALESCE(signed_sessions, 0) <> 0 FROM sys_device WHERE id = ?",
             rusqlite::params![dev],
             |r| {
                 Ok((
@@ -415,17 +416,20 @@ pub(crate) fn peer_pins(
                     r.get::<_, Option<String>>(1)?,
                     r.get::<_, String>(2)?,
                     r.get::<_, bool>(3)?,
+                    r.get::<_, bool>(4)?,
                 ))
             },
         )
-        .optional().ok()?;
-    let Some((key, x25519, kind, revoked)) = row else {
+        .optional()
+        .ok()?;
+    let Some((key, x25519, kind, revoked, signed_sessions)) = row else {
         let hint = node.peer_hints().into_iter().find(|hint| hint.id == dev)?;
         return Some((
             NodeId::from_peer(dev)?,
             DevicePins {
                 x25519: Some(hint.x25519_pub),
                 revoked: node.node_revoked(dev).unwrap_or(true),
+                signed_by: None,
             },
             SessionKind::Node,
         ));
@@ -440,12 +444,16 @@ pub(crate) fn peer_pins(
         .ok()?
         .try_into()
         .ok()?;
-    let id = NodeId::derive(&ed25519_dalek::VerifyingKey::from_bytes(&bytes).ok()?);
+    let key = ed25519_dalek::VerifyingKey::from_bytes(&bytes).ok()?;
+    let id = NodeId::derive(&key);
     (id.as_str() == dev).then_some((
         id,
         DevicePins {
             x25519,
             revoked: revoked || node.node_revoked(dev).unwrap_or(true),
+            // A node's row never carries the declaration (`spec/data-dictionary.md
+            // §3.2`), and a node peer does not sign, so only a device is asked.
+            signed_by: (signed_sessions && kind == SessionKind::Device).then_some(key),
         },
         kind,
     ))
@@ -478,9 +486,14 @@ pub(super) async fn upgrade(handler: Handler, request: Request, pairing: bool) -
             );
         }
     };
+    // `spec/protocol.md §8.4`: only a page of this node's own host may open the socket.
+    // The page has an `https` origin when a proxy that holds a certificate serves it.
     if let Some(origin) = request.headers().get("origin") {
-        let expected = format!("http://{}", host.to_str().unwrap_or_default());
-        if origin.as_bytes() != expected.as_bytes() {
+        let origin = origin.as_bytes();
+        let named = origin
+            .strip_prefix(b"http://")
+            .or_else(|| origin.strip_prefix(b"https://"));
+        if named != Some(host.as_bytes()) {
             return headers::text(
                 StatusCode::FORBIDDEN,
                 "403 Forbidden — WebSocket origin differs from this node\n",
