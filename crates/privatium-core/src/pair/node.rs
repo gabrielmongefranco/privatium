@@ -2,7 +2,7 @@
 // crates/privatium-core/src/pair/node.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-05
-// Last Modified: 2026-12-07
+// Last Modified: 2026-12-19
 // Summary: Pairing on the node (spec/app-contract.md §6, spec/protocol.md §7): opening and closing the
 //          window for devices or for a node, driving the handshake against it under the node's
 //          lock, writing the device row, the admission of a node in either direction (§2.3.1),
@@ -661,6 +661,9 @@ impl Node {
         }
         let peer = hint.id.clone();
         self.state.remember_peer(hint);
+        // The owner's records arrive from the cluster this node joined, so the first-start
+        // question is settled with no example record added (spec/app-contract.md §9).
+        self.state.set_welcome_pending(false);
         self.state.flush()?;
         self.refresh()?;
         self.publish_facts()?;

@@ -3,7 +3,7 @@ This file is part of Privatium
 docs/deployment.md
 Author(s): Gabriel Mongefranco
 Created: 2026-08-28
-Last Modified: 2026-09-27
+Last Modified: 2026-12-19
 Summary: Topologies, the always-on node, and per-OS firewall behaviour.
 Notes: See README file for documentation and full license information.
 
@@ -109,7 +109,10 @@ Do not add nodes for performance. Add them for availability.
 
 ### 3.1 Admitting a node
 
-Two commands, one on each machine, in whichever order the network allows:
+Two commands, one on each machine, in whichever order the network allows. If the new
+machine's launcher asks whether this is your first Privatium computer, answer **I already
+use Privatium on another computer** first. That answer adds no example records, which
+would otherwise sync into your real ones, and opens the page with the join form.
 
 1. On one machine, open a window for a node: `privatium pair --node`, or **Settings ›
    Devices › Admit a space**. It prints a code — four emoji with their labels, and two

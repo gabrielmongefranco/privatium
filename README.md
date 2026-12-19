@@ -3,7 +3,7 @@ This file is part of Privatium
 README.md
 Author(s): Gabriel Mongefranco
 Created: 2026-08-31
-Last Modified: 2026-10-06
+Last Modified: 2026-12-19
 Summary: Overview, quick start and examples for Privatium. The documentation index lives in
          docs/README.md.
 Notes: See README file for documentation and full license information.
@@ -65,8 +65,10 @@ You can run Privatium on Windows, macOS, or Linux. Lua and SQLite are included.
    exists, and the example apps are written into it on the first run.
    
    *(Note: On Windows, you may see a "Windows protected your PC" SmartScreen warning on your first run. Simply click **More info** and then **Run anyway**. This does not require administrator rights.)*
-3. **Open it in your browser.** Visit [Privatium on your computer](http://127.0.0.1:8420/)
-   and pick **Hello**. Keep the terminal open while you use your apps. To use them from
+3. **Open it in your browser.** Visit [Privatium on your computer](http://127.0.0.1:8420/).
+   The first time, it asks whether this is your first Privatium computer. Choose
+   **This is my first Privatium computer** to give the example apps some made-up records
+   to try, then pick **Hello**. Keep the terminal open while you use your apps. To use them from
    your phone on the same network, open **Settings › Devices** on your computer and
    select **Open pairing**. Scan the QR code with the phone, then tap the four emoji it
    shows or type the two words. You can label or remove a paired phone on the same page.

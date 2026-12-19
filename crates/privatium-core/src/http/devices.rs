@@ -2,7 +2,7 @@
 // crates/privatium-core/src/http/devices.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-06
-// Last Modified: 2026-12-07
+// Last Modified: 2026-12-19
 // Summary: The devices page and the code page (spec/protocol.md §7.1, §7.2, §9.2;
 //          spec/data-dictionary.md §3.2) — a window for devices or for a node — and the
 //          owner's part of the node page: the display-name cell with the pencil that edits it
@@ -597,12 +597,14 @@ fn standing_section(cx: &Context<'_>, body: &mut String) {
 }
 
 /// The form that joins another space's cluster (`spec/protocol.md §2.3.1`,
-/// `spec/cli.md §8`): the address the other space printed and the code it shows.
+/// `spec/cli.md §8`): the address the other space printed and the code it shows. Its
+/// `id` is where the launcher's "I already use Privatium on another computer" answer
+/// leads (`spec/app-contract.md §9`).
 fn join_form(cx: &Context<'_>, body: &mut String) {
     let action = "/settings/join";
     let _ = writeln!(
         body,
-        "<form method=\"post\" action=\"{action}\" class=\"pv-join-form\">{}\
+        "<form id=\"join\" method=\"post\" action=\"{action}\" class=\"pv-join-form\">{}\
          <h4>Join a cluster</h4>\
          <p class=\"pv-help\">On the other space, open its devices page and choose \
          <em>Admit a space</em>, or run <code>privatium pair --node</code>. Enter the address \

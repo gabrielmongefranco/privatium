@@ -3,7 +3,7 @@ This file is part of Privatium
 spec/app-contract.md
 Author(s): Gabriel Mongefranco
 Created: 2026-08-28
-Last Modified: 2026-12-08
+Last Modified: 2026-12-19
 Summary: NORMATIVE. What an app is, the three tiers of app, and the three deployment modes. The
          declarative tier is one option, not the model.
 Notes: See README file for documentation and full license information.
@@ -646,17 +646,42 @@ treat running a script someone emailed you — because that is what it is.
 
 Include `sample/seed.jsonl` (synthetic events only) so an owner can see the app populated.
 
-A node automatically loads `sample/seed.jsonl` on the app's first installation when its
-log holds no events. It records the app in `sys_app` before loading the seed, so later
-reloads and **Clear data** do not seed that installed app again. Clearing therefore leaves
-both sample and owner-added records deleted, including after a restart. A seed is one event
-envelope per line (`spec/protocol.md §4.1`).
-A node loading it takes `op`, `tbl`, `id` and `d` from each line and discards `seq`, `lam`,
-`ts`, `dev` and `app`: the events are appended through the node's own log, as the node's,
-with every envelope field minted afresh — never copied as another device's file
-(`spec/protocol.md §3.1`). Loading MUST be refused while the app holds live records. An unreadable or
-invalid seed does not stop the app from loading; the owner sees the reason as a load warning
-on the app's settings page.
+A seed is one event envelope per line (`spec/protocol.md §4.1`). A node loading it takes
+`op`, `tbl`, `id` and `d` from each line and discards `seq`, `lam`, `ts`, `dev` and `app`:
+the events are appended through the node's own log, as the node's, with every envelope
+field minted afresh — never copied as another device's file (`spec/protocol.md §3.1`).
+Loading is an explicit owner action and MUST NOT happen on its own, and it MUST be refused
+when the app holds a row — a `(tbl, id)` whose winning event is a `put`
+(`spec/protocol.md §4.5`), written by any device: a seed populates an app with no rows or
+nothing. An app the owner cleared (`spec/protocol.md §4.6`) holds no rows, so its seed
+loads again; the events of the earlier load stay in the log beneath their tombstones.
+
+A seed's events sync like any other, so a node MUST NOT load one because an app is new or
+empty. Before it pairs, a new node cannot tell whether the owner's other nodes already
+hold records for the app, and seeded rows would reach them. Two owner actions load a
+seed, and the launcher presents both:
+
+- **The first-start question.** A node's first start, the one that finds its own `_sys`
+  log empty and writes the node's identity into it (`spec/protocol.md §2.1`), leaves one
+  question waiting on the launcher: whether this is the owner's first computer running
+  Privatium, or whether they already use it on another. The first answer loads the seed
+  of every loaded app that ships one and holds no row, and reports a seed that fails
+  without stopping the others. The second loads nothing and leads to the form that joins
+  another node's cluster (`spec/protocol.md §2.3.1`). Either answer settles the question.
+  Joining a cluster and `privatium restore` (`spec/cli.md §7`) settle it too, with
+  nothing loaded. The launcher asks only while no loaded app's log holds an event from
+  any device, so a node whose `data/` folder was copied back from a backup is not asked.
+  An answer sent while the launcher is not asking settles the question and loads
+  nothing. Whether the question waits is node-local state (`spec/data-dictionary.md
+  §1`): never synced, so it describes this node alone, and losing it means only that
+  the question is not asked. A node that first started before a build asked it is never
+  asked.
+- **The offer.** Whenever the question is not being asked, the launcher gives each
+  loaded app that ships a seed and holds no row a button, named for the app, that loads
+  that app's seed. The offer says that the records reach every paired device. It is a
+  `POST` behind the framework's form token, never a `GET`.
+
+Solo mode (`§2.2`) has no launcher, so neither is shown there.
 
 ---
 

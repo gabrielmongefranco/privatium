@@ -2,13 +2,14 @@
 // crates/privatium-core/tests/wire.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-03
-// Last Modified: 2026-12-08
+// Last Modified: 2026-12-19
 // Summary: core::handle against spec/protocol.md §9 and ADR 0003 — every route reachable with no
 //          listener, the headers of §9.3 on every response, nothing leaked unauthenticated
 //          (§9.2), solo mode at `/` with the framework prefixes winning (§9.1), Tier 2 served
 //          under its own CSP (spec/app-contract.md §5.4), the standard chrome inserted into
 //          the documents an app owns at their three anchors unless the manifest declines it
-//          (§5), the seed behind a POST (§9), and bodies that stream. Tier 1 routes are
+//          (§5), the first-start question and the seed behind a POST on the launcher (§9),
+//          and bodies that stream. Tier 1 routes are
 //          tests/lua.rs.
 // Notes: See README file for documentation and full license information.
 //
@@ -717,12 +718,8 @@ async fn test_hand_appended_line_visible_without_restart() {
     assert!(!after.contains("<code>profile</code>: 0 rows"), "{after}");
 }
 
-/// `spec/app-contract.md §9` — a seed is automatically loaded upon app load when the log is
-/// empty; no seed offer button is shown in settings, and a POST to the seed route is refused
-/// because the log now holds events.
-#[tokio::test]
-async fn test_seed_auto_loaded_and_no_seed_button_shown() {
-    let root = tempfile::tempdir().unwrap();
+/// The app the seed tests load beside the reference apps: two profiles in its seed.
+fn write_seeded_app(root: &tempfile::TempDir) {
     let apps = Node::open(root.path()).unwrap().paths().apps_dir();
     write_app(
         &apps,
@@ -741,14 +738,82 @@ async fn test_seed_auto_loaded_and_no_seed_button_shown() {
             ),
         ],
     );
+}
+
+/// Lines in `slug`'s log of this node's own events; none when the file does not exist.
+fn own_lines(handler: &Handler, slug: &str) -> usize {
+    let node = handler.node().lock().unwrap();
+    fs::read_to_string(node.paths().app_log(slug, node.id()))
+        .unwrap_or_default()
+        .lines()
+        .count()
+}
+
+/// `spec/app-contract.md §9` — once the first-start question is settled, the launcher
+/// offers example records for each loaded app with a seed and no record, and only a POST
+/// carrying `csrf()` loads them; a GET does nothing, a POST without the token does
+/// nothing, and a second POST is refused because the app now holds records. The settings
+/// page offers nothing.
+#[tokio::test]
+async fn test_spec_app_contract_9_launcher_offers_example_records_and_only_a_post_loads_them() {
+    let root = tempfile::tempdir().unwrap();
+    write_seeded_app(&root);
     let handler = handler(&root);
     let action = "/settings/apps/seeded/seed";
+
+    // While the first-start question waits, it is the only thing offered.
+    let page = body_of(handler.handle(get("/")).await).await;
+    assert!(!page.contains("Add example records"), "{page}");
+    handler.node().lock().unwrap().dismiss_welcome().unwrap();
+
+    let page = body_of(handler.handle(get("/")).await).await;
+    assert!(page.contains(&format!("action=\"{action}\"")), "{page}");
+    assert!(page.contains("name=\"_csrf\""), "{page}");
+    assert!(page.contains("Add example records to seeded"), "{page}");
+    // Of the reference apps animals and pantry ship a seed, so exactly three offers
+    // appear — this app's and theirs — and nothing is offered for hello or sketch.
+    assert_eq!(page.matches("Add example records to").count(), 3, "{page}");
+    assert!(
+        page.contains("action=\"/settings/apps/animals/seed\""),
+        "{page}"
+    );
+    assert!(
+        page.contains("action=\"/settings/apps/pantry/seed\""),
+        "{page}"
+    );
+    assert!(!page.contains("/settings/apps/hello/seed"), "{page}");
+    assert!(!page.contains("/settings/apps/sketch/seed"), "{page}");
+    let settings = body_of(handler.handle(get("/settings/apps")).await).await;
+    assert!(!settings.contains("/seed\""), "{settings}");
+
+    // A GET is not the act.
+    assert_eq!(
+        handler.handle(get(action)).await.status(),
+        StatusCode::METHOD_NOT_ALLOWED
+    );
+    assert_eq!(own_lines(&handler, "seeded"), 0);
+
+    // A POST without the token is not the act either.
+    let forbidden = handler.handle(post_form(action, "_csrf=nope".into())).await;
+    assert_eq!(forbidden.status(), StatusCode::FORBIDDEN);
+    let other = handler.csrf().token("/settings/apps/other/seed");
+    let forbidden = handler
+        .handle(post_form(action, format!("_csrf={other}")))
+        .await;
+    assert_eq!(forbidden.status(), StatusCode::FORBIDDEN);
+    assert_eq!(own_lines(&handler, "seeded"), 0);
+
+    // The act, which lands on the app.
+    let token = handler.csrf().token(action);
+    let seeded = handler
+        .handle(post_form(action, format!("_csrf={token}")))
+        .await;
+    assert_eq!(seeded.status(), StatusCode::SEE_OTHER);
+    assert_eq!(header(&seeded, &LOCATION), "/a/seeded/");
     let log = {
         let node = handler.node().lock().unwrap();
         node.paths().app_log("seeded", node.id())
     };
-
-    // The seed was auto-loaded at startup.
     let lines: Vec<serde_json::Value> = fs::read_to_string(&log)
         .unwrap()
         .lines()
@@ -756,125 +821,145 @@ async fn test_seed_auto_loaded_and_no_seed_button_shown() {
         .collect();
     assert_eq!(lines.len(), 2);
     assert_eq!(lines[0]["d"]["display_name"], "Ada");
-
-    let page = body_of(handler.handle(get("/settings/apps")).await).await;
-    // No "Load sample data" button exists on the settings page.
-    assert!(!page.contains("Load sample data"), "{page}");
+    let settings = body_of(handler.handle(get("/settings/apps")).await).await;
+    assert!(
+        settings.contains("<code>profile</code>: 2 rows"),
+        "{settings}"
+    );
+    // This app's offer is gone; animals' and pantry's, which hold no records, remain.
+    let page = body_of(handler.handle(get("/")).await).await;
     assert!(!page.contains(&format!("action=\"{action}\"")), "{page}");
-    assert!(!page.contains("/settings/apps/animals/seed"), "{page}");
-    assert!(!page.contains("/settings/apps/pantry/seed"), "{page}");
-    assert!(!page.contains("/settings/apps/hello/seed"), "{page}");
-    assert!(!page.contains("/settings/apps/sketch/seed"), "{page}");
-    assert!(page.contains("<code>profile</code>: 2 rows"), "{page}");
+    assert_eq!(page.matches("Add example records to").count(), 2, "{page}");
 
-    // Never over existing events: POST to seed route is refused with CONFLICT.
-    let post = |body: String| {
-        axum::http::Request::builder()
-            .method(Method::POST)
-            .uri(action)
-            .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
-            .body(Body::from(body))
-            .unwrap()
-    };
-    let token = handler.csrf().token(action);
-    let refused = handler.handle(post(format!("_csrf={token}"))).await;
+    // Never over existing records: the launcher again, saying why.
+    let refused = handler
+        .handle(post_form(action, format!("_csrf={token}")))
+        .await;
     assert_eq!(refused.status(), StatusCode::CONFLICT);
     let text = body_of(refused).await;
     assert!(text.contains("already holds 2 record"), "{text}");
-    assert_eq!(fs::read_to_string(&log).unwrap().lines().count(), 2);
+    assert!(text.contains("<h2>Apps</h2>"), "{text}");
+    assert_eq!(own_lines(&handler, "seeded"), 2);
 }
 
-/// `spec/app-contract.md §9` — the retained seed route rejects GET and POSTs without a
-/// token for this exact app, even though automatic installation seeding removed its UI.
+/// `spec/app-contract.md §9` — a node's first start asks its owner once, on the launcher,
+/// and loads no seed until they answer. "This is my first Privatium computer" loads the
+/// seed of every app that ships one and returns to the launcher, which then asks nothing
+/// and offers nothing. The answer survives a restart, and sending it again loads nothing.
 #[tokio::test]
-async fn test_seed_route_rejects_get_and_invalid_csrf_tokens() {
+async fn test_spec_app_contract_9_first_computer_answer_loads_every_seed_once() {
     let root = tempfile::tempdir().unwrap();
-    let apps = Node::open(root.path()).unwrap().paths().apps_dir();
-    write_app(
-        &apps,
-        "seeded",
-        Some(&lua_manifest("seeded")),
-        &[
-            ("app.lua", ""),
-            (
-                "schema.sql",
-                "CREATE TABLE profile (id VARCHAR PRIMARY KEY, display_name VARCHAR);",
-            ),
-        ],
-    );
+    write_seeded_app(&root);
     let handler = handler(&root);
-    let action = "/settings/apps/seeded/seed";
-    let seed_path = apps.join("seeded/sample/seed.jsonl");
-    fs::create_dir_all(seed_path.parent().unwrap()).unwrap();
-    fs::write(
-        &seed_path,
-        "{\"op\":\"put\",\"tbl\":\"profile\",\"id\":\"a\",\"d\":{\"display_name\":\"Ada\"}}\n",
-    )
-    .unwrap();
-    let log = {
-        let node = handler.node().lock().unwrap();
-        node.paths().app_log("seeded", node.id())
-    };
+    let action = "/settings/welcome";
+
+    let page = body_of(handler.handle(get("/")).await).await;
+    assert!(page.contains("Welcome to Privatium"), "{page}");
+    assert!(page.contains(&format!("action=\"{action}\"")), "{page}");
+    assert!(page.contains("value=\"first\""), "{page}");
+    assert!(page.contains("value=\"adding\""), "{page}");
+    for slug in ["seeded", "animals", "pantry"] {
+        assert_eq!(own_lines(&handler, slug), 0, "{slug} loaded on its own");
+    }
+
+    let token = handler.csrf().token(action);
+    let answered = handler
+        .handle(post_form(action, format!("_csrf={token}&answer=first")))
+        .await;
+    assert_eq!(answered.status(), StatusCode::SEE_OTHER);
+    assert_eq!(header(&answered, &LOCATION), "/");
+    assert_eq!(own_lines(&handler, "seeded"), 2);
+    assert_eq!(own_lines(&handler, "animals"), 7);
+    assert_eq!(own_lines(&handler, "pantry"), 22);
+    assert_eq!(own_lines(&handler, "hello"), 0);
+    assert_eq!(own_lines(&handler, "sketch"), 0);
+
+    let page = body_of(handler.handle(get("/")).await).await;
+    assert!(!page.contains("Welcome to Privatium"), "{page}");
+    assert!(!page.contains("Add example records"), "{page}");
+
+    // A second answer, as a form sent twice would be, changes nothing.
+    let again = handler
+        .handle(post_form(action, format!("_csrf={token}&answer=first")))
+        .await;
+    assert_eq!(again.status(), StatusCode::SEE_OTHER);
+    assert_eq!(own_lines(&handler, "seeded"), 2);
+
+    drop(handler);
+    let handler = self::handler(&root);
+    assert!(!handler.node().lock().unwrap().welcome_pending());
+    let page = body_of(handler.handle(get("/")).await).await;
+    assert!(!page.contains("Welcome to Privatium"), "{page}");
+}
+
+/// `spec/app-contract.md §9` — "I already use Privatium on another computer" loads
+/// nothing and leads to the form that joins the other computer's space. The launcher then
+/// offers example records app by app instead of asking again.
+#[tokio::test]
+async fn test_spec_app_contract_9_adding_a_computer_loads_nothing() {
+    let root = tempfile::tempdir().unwrap();
+    write_seeded_app(&root);
+    let handler = handler(&root);
+    let action = "/settings/welcome";
+    let token = handler.csrf().token(action);
+
+    let answered = handler
+        .handle(post_form(action, format!("_csrf={token}&answer=adding")))
+        .await;
+    assert_eq!(answered.status(), StatusCode::SEE_OTHER);
+    assert_eq!(header(&answered, &LOCATION), "/settings#join");
+    for slug in ["seeded", "animals", "pantry"] {
+        assert_eq!(own_lines(&handler, slug), 0, "{slug}");
+    }
+    let settings = body_of(handler.handle(get("/settings")).await).await;
+    assert!(settings.contains("<form id=\"join\""), "{settings}");
+
+    let page = body_of(handler.handle(get("/")).await).await;
+    assert!(!page.contains("Welcome to Privatium"), "{page}");
+    assert_eq!(page.matches("Add example records to").count(), 3, "{page}");
+
+    // "first" after "adding" is an answer to a settled question.
+    let late = handler
+        .handle(post_form(action, format!("_csrf={token}&answer=first")))
+        .await;
+    assert_eq!(late.status(), StatusCode::SEE_OTHER);
+    assert_eq!(own_lines(&handler, "animals"), 0);
+}
+
+/// `spec/app-contract.md §9` — the answer is a POST behind `csrf()` with one of two
+/// values. A GET, a missing or foreign token and an unknown answer each change nothing,
+/// and the question still waits.
+#[tokio::test]
+async fn test_spec_app_contract_9_welcome_refuses_a_get_a_bad_token_and_an_unknown_answer() {
+    let root = tempfile::tempdir().unwrap();
+    let handler = handler(&root);
+    let action = "/settings/welcome";
 
     assert_eq!(
         handler.handle(get(action)).await.status(),
         StatusCode::METHOD_NOT_ALLOWED
     );
-    let post = |body: String| {
-        axum::http::Request::builder()
-            .method(Method::POST)
-            .uri(action)
-            .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
-            .body(Body::from(body))
-            .unwrap()
-    };
-    assert_eq!(
-        handler.handle(post("_csrf=nope".into())).await.status(),
-        StatusCode::FORBIDDEN
-    );
-    let other = handler.csrf().token("/settings/apps/other/seed");
-    assert_eq!(
-        handler
-            .handle(post(format!("_csrf={other}")))
-            .await
-            .status(),
-        StatusCode::FORBIDDEN
-    );
-    assert!(fs::read_to_string(&log).unwrap().is_empty());
-
+    let refused = handler
+        .handle(post_form(action, "answer=first".into()))
+        .await;
+    assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+    let other = handler.csrf().token("/settings/apps/animals/seed");
+    let refused = handler
+        .handle(post_form(action, format!("_csrf={other}&answer=first")))
+        .await;
+    assert_eq!(refused.status(), StatusCode::FORBIDDEN);
     let token = handler.csrf().token(action);
-    let seeded = handler.handle(post(format!("_csrf={token}"))).await;
-    assert_eq!(seeded.status(), StatusCode::SEE_OTHER);
-    assert_eq!(header(&seeded, &LOCATION), "/settings/apps#app-seeded");
-    assert_eq!(fs::read_to_string(&log).unwrap().lines().count(), 1);
-}
-
-#[tokio::test]
-async fn test_invalid_install_seed_warning_is_visible_in_app_settings() {
-    let root = tempfile::tempdir().unwrap();
-    let apps = Node::open(root.path()).unwrap().paths().apps_dir();
-    write_app(
-        &apps,
-        "badseed",
-        Some(&lua_manifest("badseed")),
-        &[
-            ("app.lua", ""),
-            (
-                "schema.sql",
-                "CREATE TABLE profile (id VARCHAR PRIMARY KEY);",
-            ),
-            ("sample/seed.jsonl", "not valid json\n"),
-        ],
-    );
-    let handler = handler(&root);
-
-    let page = body_of(handler.handle(get("/settings/apps")).await).await;
-
-    assert!(
-        page.contains("sample/seed.jsonl could not be loaded"),
-        "{page}"
-    );
-    assert!(page.contains("line 1"), "{page}");
+    for body in [
+        format!("_csrf={token}"),
+        format!("_csrf={token}&answer=maybe"),
+        format!("_csrf={token}&answer=%3Cb%3Efirst"),
+    ] {
+        let refused = handler.handle(post_form(action, body)).await;
+        assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
+    }
+    assert!(handler.node().lock().unwrap().welcome_pending());
+    assert_eq!(own_lines(&handler, "animals"), 0);
+    assert_eq!(own_lines(&handler, "pantry"), 0);
 }
 
 // ---------------------------------------------------------------------------------------

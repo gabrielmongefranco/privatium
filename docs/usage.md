@@ -3,10 +3,11 @@ This file is part of Privatium
 docs/usage.md
 Author(s): Gabriel Mongefranco
 Created: 2026-10-04
-Last Modified: 2026-10-04
+Last Modified: 2026-12-19
 Summary: What the bar at the top and the footer at the bottom of every app do: the way back to
          the launcher, the Apps link, the Menu with the app's own items and the settings
          pages, and the status line that says when the node is offline or still sending.
+         Also the launcher's first question and its offer of example records.
 Notes: See README file for documentation and full license information.
 
 Copyright © 2026 Gabriel Mongefranco
@@ -26,8 +27,9 @@ See <https://www.gnu.org/licenses/fdl-1.3.html>.
 
 Every app on your node wears the same bar at the top and the same footer at the bottom.
 This page says what each part does, so you can move between apps, find an app's extra
-actions, and read the status line when your phone loses the network. It is written for
-anyone using a node, with no programming needed.
+actions, and read the status line when your phone loses the network. It also explains
+the question the launcher asks on a new computer, and how to add example records to an
+app. It is written for anyone using a node, with no programming needed.
 
 An app that needs the whole window, such as the Sketch drawing app, can turn the bar and
 footer off. Such an app draws its own way back; in Sketch it is the Privatium mark at the
@@ -95,10 +97,35 @@ Two things work as they always do. The back button takes you to the page before,
 fresh. Leaving the app — for the launcher, Settings, or another app — loads a whole new
 page.
 
+### Example records
+
+The launcher is the page that lists your apps. The first time you open it on a new
+computer, it asks whether this is your first Privatium computer. Nothing is added until
+you answer.
+
+- Choose **This is my first Privatium computer** to add made-up example records to the
+  example apps, so you can see how each one works before you type anything.
+- Choose **I already use Privatium on another computer** when you are adding this
+  computer to one you already have. Nothing is added, and the page that opens has the
+  form that joins this computer to the other one. Your own records then arrive from it.
+
+Answer carefully on a second computer. Example records are saved like your own records,
+so after joining they would appear among your real records on every computer and device.
+
+After that, the launcher lists each app that has no records yet, with a button such as
+**Add example records to Pantry**. To remove example records, open **Settings**, go to
+**Apps**, and choose **Clear data** for the app. Clear data removes every record in the
+app, yours included.
+
+The launcher does not ask on a computer whose apps already hold records, such as one
+where you copied your `data/` folder back from a backup, or after
+`privatium restore`.
+
 ### Conclusion
 
 You now know how to get back to the launcher from anywhere, where an app keeps its extra
-actions, what each status message means, and why some apps change pages without a flash. To add a device, open Devices from the
+actions, what each status message means, why some apps change pages without a flash, and
+when to add example records. To add a device, open Devices from the
 footer or from the Menu. To understand what is protected while you are offline, read the
 security page.
 
@@ -106,6 +133,8 @@ security page.
 
 - [Backup and restore](backup-and-restore.md), for saving your data and getting it back
 - [Connectivity](connectivity.md), for how each kind of device reaches your node
+- [Admitting a node](deployment.md), section 3.1, for joining a second computer to your
+  first
 - [Security](security.md), for what is protected and what is not
 - [The page frame in the contract](../spec/lua-api.md), section 4.1, for people building
   apps

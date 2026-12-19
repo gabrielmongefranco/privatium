@@ -140,6 +140,10 @@ pub fn seed_available(&self, slug: &str) -> Option<PathBuf>
 pub fn live_records(&self, slug: &str) -> Result<Vec<(String, String)>>
 pub fn record_summary(&self, slug: &str) -> Result<RecordSummary>
 pub fn load_seed(&mut self, slug: &str) -> Result<Seeded>
+pub fn welcome_pending(&self) -> bool
+pub fn welcome_asked(&self) -> bool
+pub fn answer_welcome(&mut self, answer: Welcome) -> Result<Welcomed>
+pub fn dismiss_welcome(&mut self) -> Result<()>
 pub fn date_order(&self) -> Result<store::normalize::DateOrder>
 pub fn append(&mut self, slug: &str, event: Event) -> Result<Appended>
 pub fn append_batch(&mut self, slug: &str, events: Vec<Event>) -> Result<Appended>

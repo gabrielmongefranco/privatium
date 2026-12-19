@@ -2,11 +2,12 @@
 // crates/privatium-core/tests/apps.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-02
-// Last Modified: 2026-12-08
+// Last Modified: 2026-12-19
 // Summary: The app loader against spec/app-contract.md §3, §3.1, §5.4, §8 and §9, spec/protocol.md §1.1
 //          and §12, and spec/data-dictionary.md §3.4 — refusal per app and loud, the index as
 //          events, the sandboxed cache, the store the node-level snapshot and restore reopen,
-//          and the seed automatically loaded for an empty app.
+//          the seed that never loads itself, and the first-start question whose answer
+//          loads it.
 // Notes: See README file for documentation and full license information.
 //
 // Copyright © 2026 Gabriel Mongefranco
@@ -644,8 +645,8 @@ fn test_cross_origin_isolated_refused_in_host_mode() {
 // §9 — the seed
 // ---------------------------------------------------------------------------------------
 
-/// `spec/app-contract.md §9` — a seed is automatically loaded for an empty app, refused over an
-/// app that has events, and appended as this node's events when it does load.
+/// `spec/app-contract.md §9` — a seed is offered, never loaded silently, refused over an
+/// app that holds records, and appended as this node's events when it does load.
 #[test]
 fn test_seed_not_loaded_over_existing_events() {
     let seed = concat!(
@@ -696,7 +697,7 @@ fn test_seed_not_loaded_over_existing_events() {
     );
     assert_eq!(log_lines(&log).len(), 1, "a refused seed appended");
 
-    // (b) A fresh app: the seed loads automatically on load, as this node's events, in one batch.
+    // (b) A fresh app: the seed loads once, as this node's events, in one batch.
     write_lua_app(
         &apps,
         "fresh",
@@ -704,8 +705,15 @@ fn test_seed_not_loaded_over_existing_events() {
     );
     node.load_apps(&[local(&node)]).unwrap();
     let fresh_log = node.paths().app_log("fresh", node.id());
+    assert_eq!(
+        fs::read_to_string(&fresh_log).unwrap(),
+        "",
+        "a load must not seed"
+    );
+    let seeded = node.load_seed("fresh").unwrap();
+    assert_eq!(seeded.events, 3);
     let lines = log_lines(&fresh_log);
-    assert_eq!(lines.len(), 3, "a fresh load must automatically seed");
+    assert_eq!(lines.len(), 3);
     for (index, line) in lines.iter().enumerate() {
         let n = u64::try_from(index).unwrap() + 1;
         assert_eq!(line["seq"], n, "gapless from 1");
@@ -770,29 +778,133 @@ fn test_seed_not_loaded_over_existing_events() {
     assert_eq!(rows, 1);
 }
 
+/// One profile, as a seed line: what the first-start tests load.
+const ONE_PROFILE_SEED: &str =
+    "{\"op\":\"put\",\"tbl\":\"profile\",\"id\":\"seed1\",\"d\":{\"display_name\":\"Ada\"}}\n";
+
+/// `spec/app-contract.md §9` — "This is my first Privatium computer" loads the seed of
+/// every loaded app that ships one, names a seed that fails without stopping the others,
+/// and settles the question.
 #[test]
-fn test_invalid_install_seed_is_reported_and_app_stays_loaded() {
+fn test_spec_app_contract_9_first_computer_loads_each_seed_and_names_a_bad_one() {
     let root = tempfile::tempdir().unwrap();
     let mut node = open(&root);
-    write_lua_app(
-        &node.paths().apps_dir(),
-        "badseed",
-        &[
-            ("schema.sql", HELLO_DDL),
-            ("sample/seed.jsonl", "not valid json\n"),
-        ],
+    let apps = node.paths().apps_dir();
+    for (slug, seed) in [("good", ONE_PROFILE_SEED), ("bad", "not json at all\n")] {
+        write_lua_app(
+            &apps,
+            slug,
+            &[("schema.sql", HELLO_DDL), ("sample/seed.jsonl", seed)],
+        );
+    }
+    write_lua_app(&apps, "plain", &[("schema.sql", HELLO_DDL)]);
+    node.load_apps(&[local(&node)]).unwrap();
+    for slug in ["good", "bad", "plain"] {
+        assert!(
+            log_lines(&node.paths().app_log(slug, node.id())).is_empty(),
+            "{slug}: a load must not seed"
+        );
+    }
+    assert!(node.welcome_asked());
+
+    let welcomed = node
+        .answer_welcome(privatium_core::Welcome::FirstComputer)
+        .unwrap();
+
+    assert!(welcomed.answered);
+    let seeded: Vec<&str> = welcomed.seeded.iter().map(|s| s.slug.as_str()).collect();
+    assert_eq!(seeded, ["good"]);
+    assert!(matches!(
+        welcomed.failed.as_slice(),
+        [failure] if failure.slug == "bad" && failure.reason.contains("line 1")
+    ));
+    assert_eq!(node.live_records("good").unwrap().len(), 1);
+    assert!(node.live_records("plain").unwrap().is_empty());
+    assert!(!node.welcome_pending() && !node.welcome_asked());
+}
+
+/// `spec/app-contract.md §9` — a node whose apps already hold events, as after `data/`
+/// is copied back from a backup, is not asked, and an answer sent anyway loads no seed
+/// into the apps that hold none.
+#[test]
+fn test_spec_app_contract_9_a_node_holding_events_is_not_asked() {
+    let root = tempfile::tempdir().unwrap();
+    let mut node = open(&root);
+    let apps = node.paths().apps_dir();
+    for slug in [APP, "empty"] {
+        write_lua_app(
+            &apps,
+            slug,
+            &[
+                ("schema.sql", HELLO_DDL),
+                ("sample/seed.jsonl", ONE_PROFILE_SEED),
+            ],
+        );
+    }
+    // The backup's line, written by the device that made it.
+    let other = "b3nn8t2q";
+    let path = node.paths().app_log_dir(APP).join(format!("{other}.jsonl"));
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    hand_append(
+        &path,
+        &event(
+            1,
+            1,
+            &ts_offset_secs(-60),
+            other,
+            "profile",
+            "kept",
+            Some(r#"{"display_name":"Example"}"#),
+        ),
+        "\n",
+    );
+    node.load_apps(&[local(&node)]).unwrap();
+    assert_eq!(node.live_records(APP).unwrap().len(), 1);
+    assert!(node.welcome_pending());
+    assert!(!node.welcome_asked());
+
+    let welcomed = node
+        .answer_welcome(privatium_core::Welcome::FirstComputer)
+        .unwrap();
+    assert!(!welcomed.answered);
+    assert!(welcomed.seeded.is_empty());
+    assert!(node.live_records("empty").unwrap().is_empty());
+    assert!(
+        !node.welcome_pending(),
+        "the answer still settles the question"
+    );
+}
+
+/// `spec/app-contract.md §9` — only a node's first start asks. A node that started under
+/// a build without the question has no `welcome` line in `local/state.jsonl`, and its
+/// later starts never add one.
+#[test]
+fn test_spec_app_contract_9_only_a_first_start_asks() {
+    let root = tempfile::tempdir().unwrap();
+    let node = open(&root);
+    assert!(node.welcome_pending());
+    let state = node.paths().local_state();
+    drop(node);
+    assert!(
+        open(&root).welcome_pending(),
+        "a restart keeps the question"
     );
 
-    let report = node.load_apps(&[local(&node)]).unwrap();
-
-    assert_eq!(report.loaded, vec!["badseed"]);
-    assert!(matches!(
-        report.warnings.as_slice(),
-        [Warning::SeedLoadFailed { slug, reason }]
-            if slug == "badseed" && reason.contains("line 1")
-    ));
-    assert!(node.app("badseed").is_some());
-    assert!(log_lines(&node.paths().app_log("badseed", node.id())).is_empty());
+    // What an earlier build left behind: the same file without the welcome line.
+    let text = fs::read_to_string(&state).unwrap();
+    let earlier: String = text
+        .lines()
+        .filter(|line| !line.contains("\"welcome\""))
+        .map(|line| format!("{line}\n"))
+        .collect();
+    assert_ne!(earlier, text);
+    fs::write(&state, earlier).unwrap();
+    let mut node = open(&root);
+    assert!(!node.welcome_pending());
+    let welcomed = node
+        .answer_welcome(privatium_core::Welcome::FirstComputer)
+        .unwrap();
+    assert!(!welcomed.answered);
 }
 
 // ---------------------------------------------------------------------------------------
@@ -1075,6 +1187,9 @@ fn test_spec_app_contract_9_seed_loads_into_a_cleared_app_and_not_over_records()
         ],
     );
     node.load_apps(&[local(&node)]).unwrap();
+    assert!(node.live_records(APP).unwrap().is_empty());
+
+    node.load_seed(APP).unwrap();
     assert_eq!(profile_rows(&node), 2);
     let refused = node.load_seed(APP).unwrap_err();
     assert!(
@@ -1083,10 +1198,6 @@ fn test_spec_app_contract_9_seed_loads_into_a_cleared_app_and_not_over_records()
     );
 
     assert_eq!(node.clear_app(APP).unwrap().records, 2);
-    assert!(node.live_records(APP).unwrap().is_empty());
-    drop(node);
-    let mut node = open(&root);
-    node.load_apps(&[local(&node)]).unwrap();
     assert!(node.live_records(APP).unwrap().is_empty());
     node.load_seed(APP).unwrap();
     assert_eq!(profile_rows(&node), 2);

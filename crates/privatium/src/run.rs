@@ -2,7 +2,7 @@
 // crates/privatium/src/run.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-04
-// Last Modified: 2026-09-07
+// Last Modified: 2026-12-19
 // Summary: Bare `privatium` (spec/cli.md §2) and `privatium dev` (§3): write the example apps on a
 //          first run, open the node, apply the run's overrides, load every app, bind the LAN,
 //          start discovery on the bound port, and serve `core::handle` until Ctrl-C. `dev` is
@@ -64,6 +64,14 @@ pub fn run(global: &Global, options: Options) -> Result<u8> {
     apply_overrides(&mut node, &options)?;
     let report = node.load_apps(&node::roots(&node))?;
     node::print_report(&report, global.verbose || options.dev);
+    // Solo mode has no launcher, so there is nowhere to answer and nothing to point at.
+    if node.welcome_asked() && node.config().node.mode == Mode::Host {
+        eprintln!(
+            "privatium: open the launcher to say whether this is your first Privatium \
+             computer; the example apps get example records only if it is \
+             (spec/app-contract.md §9)"
+        );
+    }
 
     // `dev --app`: the app must be running, and its folder is what the owner edits.
     let mut dev_mount = None;

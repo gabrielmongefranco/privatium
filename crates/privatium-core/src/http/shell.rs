@@ -2,7 +2,7 @@
 // crates/privatium-core/src/http/shell.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-03
-// Last Modified: 2026-10-26
+// Last Modified: 2026-12-19
 // Summary: The framework's own pages — launcher, settings, errors — and the frame a Tier 1 view
 //          renders inside, as server-rendered HTML with HTMX and inlined Bootstrap Icons
 //          (docs/architecture.md §2.5, docs/icons.md). The frame is the standard chrome of
@@ -58,7 +58,7 @@ pub struct Context<'a> {
     pub owner: bool,
 }
 
-/// A one-line message shown at the top of a settings page.
+/// A one-line message shown at the top of a settings page or the launcher.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Notice {
     /// `ok`, `warn`, or `alert`, which is also the icon: status never by colour alone.
@@ -532,9 +532,19 @@ fn current(active: bool) -> &'static str {
 
 /// `/` in host mode: every enabled app in the index, mounted ones as links and the rest as
 /// unavailable with the reason — an app whose folder is missing is shown, not hidden
-/// (`spec/data-dictionary.md §3.4`).
-pub fn launcher(cx: &Context<'_>) -> Result<String> {
-    let mut body = String::from("<h2>Apps</h2>\n");
+/// (`spec/data-dictionary.md §3.4`). Above the apps, the first-start question while it
+/// waits; below them, otherwise, the offer of example records for each app that holds
+/// none (`spec/app-contract.md §9`). `notice` reports what an answer or an offer did.
+pub fn launcher(cx: &Context<'_>, notice: Option<&Notice>) -> Result<String> {
+    let mut body = String::new();
+    if let Some(notice) = notice {
+        write_notice(&mut body, notice);
+    }
+    let welcome = cx.node.welcome_asked();
+    if welcome {
+        welcome_section(cx, &mut body);
+    }
+    body.push_str("<h2>Apps</h2>\n");
     let rows = query(
         cx.node,
         "SELECT id, title, icon, last_error FROM v_app_nav",
@@ -555,11 +565,15 @@ pub fn launcher(cx: &Context<'_>) -> Result<String> {
         return node_layout(cx, "Apps", Active::Launcher, false, &body);
     }
     body.push_str("<ul class=\"pv-launcher\">\n");
+    let mut offers = Vec::new();
     for (slug, title, glyph, last_error) in rows {
         let title = title.unwrap_or_else(|| slug.clone());
         let glyph = glyph.as_deref().unwrap_or(crate::icons::FALLBACK);
         match cx.node.app(&slug).and_then(|app| app.mount()) {
             Some(mount) => {
+                if !welcome && offers_examples(cx, &slug) {
+                    offers.push((slug.clone(), title.clone()));
+                }
                 let description = cx
                     .node
                     .app(&slug)
@@ -590,7 +604,89 @@ pub fn launcher(cx: &Context<'_>) -> Result<String> {
         }
     }
     body.push_str("</ul>\n");
+    examples_section(cx, &offers, &mut body);
     node_layout(cx, "Apps", Active::Launcher, false, &body)
+}
+
+/// The first-start question of `spec/app-contract.md §9`, as one form with a button for
+/// each answer. Neither button is styled as the primary one, so neither reads as the
+/// default: the wrong answer on a second computer adds invented records to real ones.
+fn welcome_section(cx: &Context<'_>, body: &mut String) {
+    let action = "/settings/welcome";
+    let _ = writeln!(
+        body,
+        "<section class=\"pv-welcome\" aria-labelledby=\"pv-welcome-heading\">\
+         <h2 id=\"pv-welcome-heading\">Welcome to Privatium</h2>\
+         <p>Is this the first computer you have set up with Privatium? Your answer decides \
+         whether the example apps start with example records.</p>\
+         <form method=\"post\" action=\"{action}\" class=\"pv-welcome-choices\">{token}\
+         <div><button type=\"submit\" name=\"answer\" value=\"first\" class=\"pv-btn\" \
+         aria-describedby=\"pv-welcome-first-help\">{first_icon} This is my first Privatium \
+         computer</button>\
+         <p id=\"pv-welcome-first-help\" class=\"pv-help\">Adds made-up example records to the \
+         example apps so you can try them. You can remove them later with Clear data.</p></div>\
+         <div><button type=\"submit\" name=\"answer\" value=\"adding\" class=\"pv-btn\" \
+         aria-describedby=\"pv-welcome-adding-help\">{adding_icon} I already use Privatium on \
+         another computer</button>\
+         <p id=\"pv-welcome-adding-help\" class=\"pv-help\">Adds nothing. Next, join this \
+         computer to your other one, and your own records arrive from it.</p></div>\
+         </form></section>",
+        token = cx.csrf.field(action),
+        first_icon = icon("pc-display"),
+        adding_icon = icon("hdd-network"),
+    );
+}
+
+/// Whether the launcher offers example records for `slug` (`spec/app-contract.md §9`):
+/// the app ships `sample/seed.jsonl` and holds no record. A log that cannot be read
+/// withholds the offer.
+fn offers_examples(cx: &Context<'_>, slug: &str) -> bool {
+    cx.node.seed_available(slug).is_some()
+        && cx
+            .node
+            .live_records(slug)
+            .is_ok_and(|records| records.is_empty())
+}
+
+/// The offer of example records, one button per app in `offers` as `(slug, title)`.
+/// Loading is a POST behind `csrf()`, never a GET and never automatic. Each button names
+/// its app, so a screen reader's list of buttons tells them apart.
+fn examples_section(cx: &Context<'_>, offers: &[(String, String)], body: &mut String) {
+    if offers.is_empty() {
+        return;
+    }
+    body.push_str(
+        "<section class=\"pv-examples\" aria-labelledby=\"pv-examples-heading\">\
+         <h2 id=\"pv-examples-heading\">Example records</h2>\
+         <p class=\"pv-help\">These apps have no records yet. To see how one works, add \
+         made-up example records to it. They are saved like your own records, so your other \
+         computers and devices get them too. To remove them later, use Clear data on the \
+         Apps page of Settings.</p>\n<ul class=\"pv-examples-list\">\n",
+    );
+    for (slug, title) in offers {
+        let action = format!("/settings/apps/{slug}/seed");
+        let _ = writeln!(
+            body,
+            "<li><form method=\"post\" action=\"{}\">{}<button type=\"submit\" \
+             class=\"pv-btn\">{} Add example records to {}</button></form></li>",
+            escape(&action),
+            cx.csrf.field(&action),
+            icon("plus-lg"),
+            escape(title)
+        );
+    }
+    body.push_str("</ul>\n</section>\n");
+}
+
+/// A one-line notice: its tone as a class and an icon, so status is never colour alone.
+fn write_notice(body: &mut String, notice: &Notice) {
+    let _ = writeln!(
+        body,
+        "<div class=\"pv-notice {}\" role=\"status\">{}<div>{}</div></div>",
+        notice.kind.class(),
+        notice.kind.icon(),
+        escape(&notice.text)
+    );
 }
 
 /// One of the four settings pages.
@@ -630,13 +726,7 @@ pub fn settings_frame(
     }
     body.push_str("</ul>\n</nav>\n");
     if let Some(notice) = notice {
-        let _ = writeln!(
-            body,
-            "<div class=\"pv-notice {}\" role=\"status\">{}<div>{}</div></div>",
-            notice.kind.class(),
-            notice.kind.icon(),
-            escape(&notice.text)
-        );
+        write_notice(&mut body, notice);
     }
     body.push_str(content);
     body.push_str("</div>\n");
@@ -906,6 +996,7 @@ fn apps_page(cx: &Context<'_>, body: &mut String) -> Result<()> {
             }
             body.push_str("</ul></div></div>\n");
         }
+
         body.push_str("</section>\n");
     }
 

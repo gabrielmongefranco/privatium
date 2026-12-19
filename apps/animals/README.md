@@ -149,9 +149,19 @@ That is only clean when identity is a ULID you control and writes are appends.
 
 ## Sample data
 
-`sample/seed.jsonl` adds seven sample events on first install when the app has no data.
-They use this node's event metadata; without a `cursor` row, the first game starts at the
-root. **Clear data** leaves the app empty.
+`sample/seed.jsonl` holds seven events — three questions and four animals — a larger tree
+than the starter, for seeing the knowledge page and the question paths populated. It loads
+only when you ask (`spec/app-contract.md §9`). Answer **This is my first Privatium
+computer** when the launcher first asks, or choose **Add example records to Animals** on
+the launcher while the game holds no records. The events are appended as this node's own,
+with fresh envelopes. There is no `cursor` row in it, so the first round starts at the
+root.
+
+Load it before you open the game. Opening the game plants the starter tree, and a seed
+loads only while the app holds no records, so once the game holds those three records the
+offer is gone. To try the seed after that, choose **Clear data** for the game on the
+settings page, then add the example records from the launcher before you open the game
+again.
 
 ## Reading your own game history
 
