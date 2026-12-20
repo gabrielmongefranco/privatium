@@ -3,7 +3,7 @@ This file is part of Privatium
 docs/deployment.md
 Author(s): Gabriel Mongefranco
 Created: 2026-08-28
-Last Modified: 2026-12-19
+Last Modified: 2026-12-20
 Summary: Topologies, the always-on node, and per-OS firewall behaviour.
 Notes: See README file for documentation and full license information.
 
@@ -237,17 +237,26 @@ notarized packages are not built yet.
    tested a merge preview rather than the commit itself.
 2. Publish a GitHub release for that commit. The **Release binaries** workflow also
    handles prereleases. Pushing a tag alone does not create a release.
-3. The workflow checks the latest matching CI run, builds the three binaries
-   with the pinned Rust toolchain and `Cargo.lock`, smoke-tests them, packages the four
-   archives above, and attaches them. It does not repeat the full test suite.
+3. The workflow checks that the release commit is on `main` and that a matching CI run
+   passed. Then it builds the three binaries from a clean build folder, with the pinned
+   Rust toolchain and `Cargo.lock`, smoke-tests them, packages the four archives above,
+   and attaches them. It does not repeat the full test suite.
 
-If matching CI is missing, pending or unsuccessful, the release remains published
-without new binaries. Let CI pass, then run **Release binaries** again from Actions:
-either rerun the failed run, or start the workflow by hand and give it the release tag,
-which is also how binaries are attached to a release that was published before the
-workflow existed. Either way replaces only the four named assets; release notes and
-other assets stay as they are. The workflow runs from the default branch, so it must be
-on `main` when the release is published or the workflow is started.
+If anything fails, the release stays published without new binaries. The workflow cannot
+be started by hand, so what to do depends on what failed:
+
+- **The release commit is not on `main`.** A re-run fails the same way. Change the
+  release back to a draft, point its tag at the commit on `main` you mean to release,
+  wait for that commit's CI to pass, and publish the release again.
+- **Matching CI is missing, pending or unsuccessful.** Let CI pass, then open the failed
+  **Release binaries** run in the Actions tab and choose **Re-run all jobs**. If there
+  is no run to repeat, change the release back to a draft and publish it again.
+
+Either way, the workflow replaces only the four named assets, and release notes and
+other assets stay as they are. GitHub runs the copy of the workflow in the tagged commit,
+so that commit must contain `.github/workflows/release.yml`. The check that the commit
+is on `main` catches mistakes. It does not stop someone with write access to the
+repository, so keep that access for maintainers you trust.
 
 ---
 

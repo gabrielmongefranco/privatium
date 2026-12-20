@@ -1,35 +1,30 @@
 # Project:  Privatium™  |  File: .github/workflows/release.yml
 # Authors:  Gabriel Mongefranco (@gabrielmongefranco)
-# Created:  2026-09-05  |  Modified: 2026-09-06
-# Summary:  Build a tested release commit and attach the four release archives — one
-#           single-binary archive per operating system and the Windows portable zip — when a
-#           release is published, or on demand for a release tag that already exists.
+# Created:  2026-09-05  |  Modified: 2026-12-20
+# Summary:  When a release is published, build its tested commit on main and attach the
+#           four release archives: one single-binary archive per operating system and the
+#           Windows portable zip. docs/deployment.md §6.1 says what to do when a run fails.
 #           See main README.md for full license information.
 
 name: Release binaries
 
+# Only a published release starts this workflow. A run started by hand would run with
+# the default branch's cache scope while building whatever commit its tag named, and
+# could leave a build cache there for a later release to restore.
 on:
   release:
     types: [published]
-  # Attach binaries to a release that was published without them — one made before
-  # this workflow existed, or one whose run failed — by naming its tag.
-  workflow_dispatch:
-    inputs:
-      tag:
-        description: The tag of the published release to build and attach binaries to
-        required: true
-        type: string
 
 permissions:
   contents: read
 
 concurrency:
-  group: release-${{ github.event.release.tag_name || inputs.tag }}
+  group: release-${{ github.event.release.tag_name }}
   cancel-in-progress: false
 
 env:
   CARGO_TERM_COLOR: always
-  RELEASE_TAG: ${{ github.event.release.tag_name || inputs.tag }}
+  RELEASE_TAG: ${{ github.event.release.tag_name }}
 
 jobs:
   # A release published minutes after its merge finds push CI on that commit still
@@ -47,9 +42,21 @@ jobs:
         with:
           ref: ${{ env.RELEASE_TAG }}
           persist-credentials: false
+          fetch-depth: 0
       - name: Resolve the release commit
         id: commit
         run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+      # Stops a release whose tag names a commit main does not contain. GitHub runs the
+      # copy of this file in the tagged commit, so this catches a mistake; it cannot stop
+      # someone with write access, who could edit that copy or upload files directly.
+      - name: Require the release commit to be on main
+        env:
+          RELEASE_SHA: ${{ steps.commit.outputs.sha }}
+        run: |
+          if ! git merge-base --is-ancestor "$RELEASE_SHA" origin/main; then
+            echo "::error::The release tag names $RELEASE_SHA, which is not on main. Tag a commit on main and publish the release again."
+            exit 1
+          fi
       - name: Require successful CI for this commit
         env:
           GH_TOKEN: ${{ github.token }}
@@ -71,7 +78,8 @@ jobs:
           persist-credentials: false
       - name: Install the pinned toolchain
         run: rustup show active-toolchain || rustup toolchain install
-      - uses: Swatinem/rust-cache@v2
+      # No build cache: a release builds from a clean target directory, so nothing a
+      # cache restored can end up in the binaries.
       - name: Build release binary
         run: cargo build -p privatium --release --locked
       - name: Smoke test executable
