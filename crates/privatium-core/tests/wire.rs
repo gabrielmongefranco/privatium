@@ -2,7 +2,7 @@
 // crates/privatium-core/tests/wire.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-03
-// Last Modified: 2026-12-19
+// Last Modified: 2026-12-20
 // Summary: core::handle against spec/protocol.md §9 and ADR 0003 — every route reachable with no
 //          listener, the headers of §9.3 on every response, nothing leaked unauthenticated
 //          (§9.2), solo mode at `/` with the framework prefixes winning (§9.1), Tier 2 served
@@ -1375,6 +1375,61 @@ async fn test_spec_8_4_a_request_from_this_machines_own_address_is_the_owner() {
     assert!(!privatium_core::http::auth::host_names_this_machine(
         "attacker.example"
     ));
+}
+
+/// `spec/protocol.md §8.4` — a proxy or tunnel on the node's own computer connects from
+/// loopback for whoever reached it, so a request from this machine that carries a header
+/// such a program adds is refused, whatever `Host` it names, and the refusal says why.
+/// The same request without the header is the owner's, and a peer on another machine
+/// that sends the header still gets the bootstrap set it would get without it.
+#[tokio::test]
+async fn test_spec_8_4_a_request_through_a_proxy_on_this_machine_is_refused() {
+    let root = tempfile::tempdir().unwrap();
+    let handler = handler(&root);
+    let through = |name: &str, host: &str| {
+        let mut request = with_host(with_peer(get("/settings"), "127.0.0.1:40000"), host);
+        request.headers_mut().insert(
+            axum::http::HeaderName::from_bytes(name.as_bytes()).unwrap(),
+            "192.0.2.10".parse().unwrap(),
+        );
+        request
+    };
+    for name in [
+        "Forwarded",
+        "Via",
+        "X-Forwarded-For",
+        "X-Forwarded-Host",
+        "X-Forwarded-Proto",
+        "X-Real-IP",
+        "CF-Connecting-IP",
+    ] {
+        for host in ["127.0.0.1:8420", "localhost:8420", "notes.example.org"] {
+            let response = handler.handle(through(name, host)).await;
+            assert_eq!(response.status(), StatusCode::FORBIDDEN, "{name} {host}");
+            let text = body_of(response).await;
+            assert!(text.contains("proxy or tunnel"), "{name} {host}: {text}");
+            assert!(!text.contains("<h2>Settings</h2>"), "{name} {host}");
+        }
+    }
+    let direct = handler
+        .handle(with_host(
+            with_peer(get("/settings"), "127.0.0.1:40000"),
+            "127.0.0.1:8420",
+        ))
+        .await;
+    assert_eq!(direct.status(), StatusCode::OK);
+    assert!(body_of(direct).await.contains("<h2>Settings</h2>"));
+
+    let mut stranger = with_peer(get("/settings"), "192.0.2.10:40000");
+    stranger
+        .headers_mut()
+        .insert("accept", "text/html".parse().unwrap());
+    stranger
+        .headers_mut()
+        .insert("x-forwarded-for", "198.51.100.7".parse().unwrap());
+    let response = handler.handle(stranger).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(body_of(response).await.contains("id=\"pv-pair\""));
 }
 
 /// `spec/protocol.md §9.3`: an embedded asset carries a strong ETag and answers 304 to a

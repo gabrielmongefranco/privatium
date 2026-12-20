@@ -2,7 +2,7 @@
 // crates/privatium-core/src/http/auth.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-03
-// Last Modified: 2026-09-07
+// Last Modified: 2026-12-20
 // Summary: auth_layer (spec/app-contract.md §6) with its real signature — a tower::Layer — and the
 //          bootstrap policy of spec/protocol.md §8.4: a request from this machine is this
 //          node, a channel is its paired device, and public routes carry no device.
@@ -232,6 +232,25 @@ where
 const FORBIDDEN: &str = "403 Forbidden — pair this device and use the encrypted channel; \
                          web apps use pv.js (spec/protocol.md §8.4).\n";
 
+/// What a request through a proxy on this machine reads: why it is refused and what works.
+const PROXIED: &str = "403 Forbidden — this request came through a proxy or tunnel on the \
+                       node's own computer, so the node cannot tell who sent it. Run the \
+                       proxy on another computer, or open the node on this computer \
+                       without it (spec/protocol.md §8.4).\n";
+
+/// Headers a reverse proxy or tunnel adds when it forwards someone else's request,
+/// lowercase as `HeaderMap` matches them. A request from this machine that carries one
+/// is not the owner's, whatever its `Host` (`spec/protocol.md §8.4`).
+const PROXY_HEADERS: [&str; 7] = [
+    "forwarded",
+    "via",
+    "x-forwarded-for",
+    "x-forwarded-host",
+    "x-forwarded-proto",
+    "x-real-ip",
+    "cf-connecting-ip",
+];
+
 /// What a caller with no peer reads from an embedder's layer: which call is missing.
 const NO_PEER: &str = "403 Forbidden — the request carries no peer address, so this layer \
                        cannot tell where it came from. Serve the router with \
@@ -252,7 +271,9 @@ const NO_PEER: &str = "403 Forbidden — the request carries no peer address, so
 /// way, because a browser resolving an attacker's name to `127.0.0.1` (DNS rebinding)
 /// still connects from loopback, and the `Host` it sends is the one thing that gives
 /// the game away. An absent `Host` is allowed: HTTP/1.0 clients and custom schemes send
-/// none.
+/// none. A request from this machine that carries a header from [`PROXY_HEADERS`] is
+/// refused as well: a proxy or tunnel on this machine connects from loopback on behalf
+/// of whoever reached it, and the header is the sign it left.
 fn check(request: &Request, require_peer: bool) -> Result<(), Box<Response>> {
     let extensions = request.extensions();
     let peer = extensions.get::<Peer>().map(|peer| peer.0).or_else(|| {
@@ -269,6 +290,12 @@ fn check(request: &Request, require_peer: bool) -> Result<(), Box<Response>> {
     };
     if !is_this_machine(addr.ip()) {
         return Err(Box::new(headers::text(StatusCode::FORBIDDEN, FORBIDDEN)));
+    }
+    if PROXY_HEADERS
+        .iter()
+        .any(|name| request.headers().contains_key(*name))
+    {
+        return Err(Box::new(headers::text(StatusCode::FORBIDDEN, PROXIED)));
     }
     if let Some(host) = request.headers().get(HOST) {
         let host = host.to_str().unwrap_or_default();

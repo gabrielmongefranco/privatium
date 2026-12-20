@@ -37,8 +37,8 @@ Pick by what the owner actually has, not by what is most impressive.
 
 | Topology | Nodes | Remote access | Setup |
 |---|---|---|---|
-| **Single** | one desktop | none, or a tunnel | trivial |
-| **Household** | desktop + laptop | tunnel or VPN | pair the second node once |
+| **Single** | one desktop | none, or a mesh VPN | trivial |
+| **Household** | desktop + laptop | VPN, or a tunnel on a machine other than the node's | pair the second node once |
 | **Household + always-on** | desktop + laptop + VPS | free, always | ~$5/month |
 | **Backup-only** | one node, file sync on `data/` | none | install Syncthing |
 
@@ -91,7 +91,7 @@ All legitimate, all retained, none removed by peer-to-peer:
 |---|---|
 | **Peer-to-peer** (pkarr + hole punching) | **none** — no account, no domain, no payment. Native clients only. |
 | Mesh VPN | account, client on every device |
-| Tunnel service | account; a domain for a stable name |
+| Tunnel service | account; a domain for a stable name; its client runs on a machine other than the node's (`docs/security.md §2.3`) |
 | DDNS + port forward + DNS-01 certificate | router configuration, a domain. Required for browsers and PWAs. |
 | Syncthing on `data/` | an external tool; global discovery servers and a relay pool. Backup, not a transport. |
 | Nothing | LAN works; remote is offline-cached with an outbox |
