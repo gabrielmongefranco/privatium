@@ -2,10 +2,10 @@
 // crates/privatium-core/src/discover/udp.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-06
-// Last Modified: 2026-09-06
+// Last Modified: 2026-12-20
 // Summary: The UDP broadcast fallback of spec/protocol.md §6.4 for networks that filter multicast: a
-//          responder on port 52525 that answers `PVDISCO1` + nonce from a private, link-local
-//          or loopback source with the same prefix, the nonce and the TXT key set as JSON,
+//          responder on port 52525 that answers `PVDISCO1` + tag from a private, link-local
+//          or loopback source with the same prefix, the tag and the TXT key set as JSON,
 //          once per source per second and within a budget for every source together; and the
 //          probe a node sends to find its peers.
 // Notes: See README file for documentation and full license information.
@@ -39,10 +39,12 @@ pub const PORT: u16 = 52525;
 /// The eight bytes every probe and every answer begins with (`§6.4`).
 pub const MAGIC: &[u8; 8] = b"PVDISCO1";
 
-/// A probe: the magic and a four-byte nonce, nothing else.
+/// A probe: the magic and a four-byte tag, nothing else. `spec/protocol.md §6.4` calls
+/// the tag a nonce. It only pairs an answer with its probe; it is not secret, and no
+/// cryptography uses it.
 pub const PROBE_LEN: usize = MAGIC.len() + 4;
 
-/// The most an answer may be: the magic, the nonce and a record under the TXT budget.
+/// The most an answer may be: the magic, the tag and a record under the TXT budget.
 const ANSWER_MAX: usize = PROBE_LEN + txt::BUDGET + 256;
 
 /// One answer per source per second (`§6.4`).
@@ -123,41 +125,39 @@ impl RateLimit {
     }
 }
 
-/// The nonce of a well-formed probe, or `None` for anything else — the wrong length, the
+/// The tag of a well-formed probe, or `None` for anything else — the wrong length, the
 /// wrong magic — which is dropped without an answer.
 #[must_use]
-pub fn probe_nonce(datagram: &[u8]) -> Option<[u8; 4]> {
+pub fn probe_tag(datagram: &[u8]) -> Option<[u8; 4]> {
     if datagram.len() != PROBE_LEN || &datagram[..MAGIC.len()] != MAGIC {
         return None;
     }
-    let mut nonce = [0u8; 4];
-    nonce.copy_from_slice(&datagram[MAGIC.len()..]);
-    Some(nonce)
+    datagram[MAGIC.len()..].try_into().ok()
 }
 
-/// The answer to a probe carrying `nonce`: the magic, the nonce, and the TXT record of
-/// `§6.1` as a JSON object of strings.
+/// The answer to a probe carrying `tag`: the magic, the tag, and the TXT record of `§6.1`
+/// as a JSON object of strings.
 #[must_use]
-pub fn answer(facts: &super::Facts, nonce: [u8; 4], now: jiff::Timestamp) -> Vec<u8> {
+pub fn answer(facts: &super::Facts, tag: [u8; 4], now: jiff::Timestamp) -> Vec<u8> {
     let record: serde_json::Map<String, serde_json::Value> = txt::record(facts, now)
         .into_iter()
         .map(|(k, v)| (k, serde_json::Value::String(v)))
         .collect();
     let mut out = Vec::with_capacity(ANSWER_MAX);
     out.extend_from_slice(MAGIC);
-    out.extend_from_slice(&nonce);
+    out.extend_from_slice(&tag);
     out.extend_from_slice(serde_json::Value::Object(record).to_string().as_bytes());
     out
 }
 
-/// Read an answer to the probe that carried `nonce`: the record's keys and values, or
-/// `None` for a datagram that is not that answer.
+/// Read an answer to the probe that carried `tag`: the
+/// record's keys and values, or `None` for a datagram that is not that answer.
 #[must_use]
-pub fn read_answer(datagram: &[u8], nonce: [u8; 4]) -> Option<BTreeMap<String, String>> {
+pub fn read_answer(datagram: &[u8], tag: [u8; 4]) -> Option<BTreeMap<String, String>> {
     if datagram.len() < PROBE_LEN
         || datagram.len() > ANSWER_MAX
         || &datagram[..MAGIC.len()] != MAGIC
-        || datagram[MAGIC.len()..PROBE_LEN] != nonce
+        || datagram[MAGIC.len()..PROBE_LEN] != tag
     {
         return None;
     }
@@ -232,13 +232,13 @@ fn serve(socket: &UdpSocket, shared: &Shared, stop: &AtomicBool) {
             // surfaces here too, and the responder keeps answering everyone else.
             Err(_) => continue,
         };
-        let Some(nonce) = probe_nonce(&buffer[..len]) else {
+        let Some(tag) = probe_tag(&buffer[..len]) else {
             continue;
         };
         if !source_allowed(source.ip()) || !limit.allow(source.ip(), Instant::now()) {
             continue;
         }
-        let reply = answer(&shared.facts(), nonce, jiff::Timestamp::now());
+        let reply = answer(&shared.facts(), tag, jiff::Timestamp::now());
         let _ = socket.send_to(&reply, source);
     }
 }
@@ -254,10 +254,10 @@ pub fn probe_at(target: SocketAddr, timeout: Duration) -> std::io::Result<Vec<Di
     use rand::RngExt as _;
     let socket = UdpSocket::bind(SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)))?;
     socket.set_broadcast(true)?;
-    let nonce: [u8; 4] = rand::rng().random();
+    let tag: [u8; 4] = rand::rng().random();
     let mut datagram = Vec::with_capacity(PROBE_LEN);
     datagram.extend_from_slice(MAGIC);
-    datagram.extend_from_slice(&nonce);
+    datagram.extend_from_slice(&tag);
     socket.send_to(&datagram, target)?;
 
     let deadline = Instant::now() + timeout;
@@ -281,7 +281,7 @@ pub fn probe_at(target: SocketAddr, timeout: Duration) -> std::io::Result<Vec<Di
             }
             Err(_) => continue,
         };
-        let Some(record) = read_answer(&buffer[..len], nonce) else {
+        let Some(record) = read_answer(&buffer[..len], tag) else {
             continue;
         };
         let now = jiff::Timestamp::now();

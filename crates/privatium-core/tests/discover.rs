@@ -2,7 +2,7 @@
 // crates/privatium-core/tests/discover.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-06
-// Last Modified: 2026-09-06
+// Last Modified: 2026-12-20
 // Summary: spec/protocol.md §6 — the TXT record and its budget (§6.1), the instance name, the subtype
 //          rule, the pair flag from one source, nodes keyed by id; the UDP responder and probe
 //          over loopback with the source check and the rate limit (§6.4); both mechanisms
@@ -456,8 +456,8 @@ fn test_spec_6_1_two_nodes_with_one_name_are_distinct_by_id() {
 // §6.4 — the UDP fallback
 // ---------------------------------------------------------------------------------------
 
-/// `§6.4` — a probe of `PVDISCO1` plus a nonce is answered by unicast with the same
-/// prefix, the nonce, and the TXT key set as JSON; anything else is dropped.
+/// `§6.4` — a probe of `PVDISCO1` plus a tag (the specification's nonce) is answered by
+/// unicast with the same prefix, the tag, and the TXT key set as JSON; anything else is dropped.
 #[test]
 fn test_spec_6_4_udp_probe_is_answered_with_the_txt_key_set() {
     let discovery = Discovery::start(
@@ -484,32 +484,29 @@ fn test_spec_6_4_udp_probe_is_answered_with_the_txt_key_set() {
     assert_eq!(seen.addrs, [IpAddr::V4(Ipv4Addr::LOCALHOST)]);
     assert!(!seen.pair);
 
-    // The raw datagram: prefix, nonce, then a JSON object of exactly the eight keys.
+    // The raw datagram: prefix, tag, then a JSON object of exactly the eight keys.
     // The probe above used this second's answer for loopback (`§6.4`).
     std::thread::sleep(Duration::from_millis(1100));
     let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
     socket
         .set_read_timeout(Some(Duration::from_millis(500)))
         .unwrap();
-    let nonce = [9u8, 8, 7, 6];
+    let tag = [9u8, 8, 7, 6];
     let mut probe = udp::MAGIC.to_vec();
-    probe.extend_from_slice(&nonce);
+    probe.extend_from_slice(&tag);
     socket.send_to(&probe, target).unwrap();
     let mut buffer = [0u8; 2048];
     let (len, from) = socket.recv_from(&mut buffer).unwrap();
     assert_eq!(from.port(), port);
     assert_eq!(&buffer[..8], udp::MAGIC);
-    assert_eq!(buffer[8..12], nonce);
+    assert_eq!(buffer[8..12], tag);
     let object: serde_json::Map<String, Value> = serde_json::from_slice(&buffer[12..len]).unwrap();
     let keys: Vec<&str> = object.keys().map(String::as_str).collect();
     let mut expected = txt::KEYS.to_vec();
     expected.sort_unstable();
     assert_eq!(keys, expected);
     assert!(object.values().all(Value::is_string));
-    assert_eq!(
-        udp::read_answer(&buffer[..len], nonce).unwrap()["p"],
-        "8420"
-    );
+    assert_eq!(udp::read_answer(&buffer[..len], tag).unwrap()["p"], "8420");
     assert!(udp::read_answer(&buffer[..len], [0, 0, 0, 0]).is_none());
 
     // Malformed probes — wrong magic, wrong length — get nothing, and the responder
@@ -525,8 +522,8 @@ fn test_spec_6_4_udp_probe_is_answered_with_the_txt_key_set() {
             "{bad:?} was answered"
         );
     }
-    assert!(udp::probe_nonce(b"PVDISCO1\x01\x02\x03\x04").is_some());
-    assert!(udp::probe_nonce(b"PVDISCO1\x01\x02\x03").is_none());
+    assert!(udp::probe_tag(b"PVDISCO1\x01\x02\x03\x04").is_some());
+    assert!(udp::probe_tag(b"PVDISCO1\x01\x02\x03").is_none());
     std::thread::sleep(Duration::from_millis(1100));
     assert_eq!(
         udp::probe_at(target, Duration::from_millis(500))

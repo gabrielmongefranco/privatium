@@ -2,7 +2,7 @@
 // crates/privatium-core/src/session/mod.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-05
-// Last Modified: 2026-09-05
+// Last Modified: 2026-12-20
 // Summary: Directional session keys and authenticated frames with owned counters and terminal refusals
 //          (spec/protocol.md §8, §8.3).
 // Notes: See README file for documentation and full license information.
@@ -187,11 +187,11 @@ impl Frame {
             self.close();
             return Err(SessionError::Closed);
         }
-        let mut nonce = [0; 12];
-        nonce[..4].copy_from_slice(&(self.direction as u32).to_be_bytes());
-        nonce[4..].copy_from_slice(&self.counter.to_be_bytes());
+        // The direction, then the counter, both big-endian: 4 + 8 = 12 bytes.
+        let [d0, d1, d2, d3] = (self.direction as u32).to_be_bytes();
+        let [c0, c1, c2, c3, c4, c5, c6, c7] = self.counter.to_be_bytes();
         self.counter += 1;
-        Ok(nonce)
+        Ok([d0, d1, d2, d3, c0, c1, c2, c3, c4, c5, c6, c7])
     }
 
     /// Seal one plaintext frame with no associated data, advancing the nonce once.
