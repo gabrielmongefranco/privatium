@@ -8,9 +8,6 @@ Notes: See README file for documentation and full license information.
 <div class="animals">
 <h1>What I know</h1>
 
-<? if #rows == 0 then ?>
-  <p class="pv-empty">Nothing yet. <a href="<?= url('/') ?>">Play a round.</a></p>
-<? else ?>
   <table>
     <thead>
       <tr>
@@ -54,6 +51,9 @@ Notes: See README file for documentation and full license information.
        one plain form underneath, nothing persisted either way. With JavaScript
        off the first button is gone and the form is shown: one step instead of
        two, and the write is still yours to make. --?>
+  <?-- Shown once a tree is stored. Before that the table lists the starter tree, which
+       there is nothing to forget in, and the form would store one. --?>
+  <? if stored then ?>
   <div class="animals-reset" x-data="confirmable">
     <button type="button" class="pv-btn pv-btn-danger pv-js-only" x-on:click="ask">
       <?= icon('trash') ?> Forget everything
@@ -71,7 +71,7 @@ Notes: See README file for documentation and full license information.
       </form>
     </div>
   </div>
-<? end ?>
+  <? end ?>
 
 <footer class="pv-meta">
   <a href="<?= url('/') ?>"><?= icon('arrow-left') ?> Back to the game</a>

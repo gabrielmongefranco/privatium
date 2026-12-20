@@ -7,6 +7,8 @@ description: Context for extending the animals reference app — its decision-tr
 
 Tier 1. A binary decision tree that learns one animal per round. A fresh game starts
 from the starter tree in `lib/tree.lua`: "Does it have legs?", yes is a dog, no is a fish.
+Opening the game or What I know stores nothing; the first answer, Start over or Forget
+everything stores the starter tree.
 
 ## Schema
 
@@ -113,8 +115,16 @@ input.
   exist. Do not pre-generate ids outside the batch.
 - `reset` writes tombstones, then `tree.plant(tx)` in the same batch, so the game is
   never left without a question. It never rewrites a log.
-- `GET /` plants the starter tree when `tree.root_id()` is nil, and that is the only GET
-  that writes. Do not add others; every other write is a POST behind `csrf()`.
+- No GET writes. While no tree is stored, `here()` returns `tree.starter_root()`, and
+  `tree.stats()` and `tree.knowledge()` describe the starter tree. `POST /answer`, after
+  its allowlist check, and `POST /start` store it with `ensure_tree()`. Every write is a POST behind `csrf()`.
+- `root_id()` picks a question before an animal, then the lowest id, so every computer
+  starts a round from the same root: of two trees stored before pairing, the older one,
+  and a question rather than an animal that a teach crossing a reset left with nothing
+  pointing at it.
+  Do not give the starter tree fixed keys to merge the two: both computers may teach at
+  the same starter animal, and one lesson would then replace the other and leave its new
+  animals unreachable.
 - `/answer` accepts only `yes` or `no` and refuses anything else with the board's error
   branch and no write. Keep the allowlist.
 - The radio pair in `views/teach.lsp` is wrapped in `fieldset`/`legend`, and each radio
@@ -122,7 +132,8 @@ input.
 - `sample/seed.jsonl` is seven `CHECK`-clean events (three questions, four animals) with
   no `cursor` row. Keep every leaf without `yes_id`/`no_id`, and the root the only node
   nothing points at. It loads only while the app holds no records, so only before the
-  game's first visit or after the owner clears the app's data.
+  game's first answer, Start over or Forget everything, or after the owner clears the
+  app's data.
 - `knowledge()` selects `n.id AS animal_id` only so the collapsible path can pair
   `id` with `aria-controls`. Two animals can share a name; ULIDs cannot.
 - `views/_board.lsp` is a partial because HTMX swaps it. `views/play.lsp` is the

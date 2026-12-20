@@ -2,7 +2,7 @@
 -- apps/animals/app.lua
 -- Author(s): Gabriel Mongefranco
 -- Created: 2026-08-28
--- Last Modified: 2026-12-19
+-- Last Modified: 2026-12-20
 -- Summary: The guess-the-animal game. Demonstrates multi-event atomic writes, recursive SQL, stored
 --          session state, and the HTMX/Alpine boundary.
 -- Notes: See README file for documentation and full license information.
@@ -29,21 +29,22 @@
 local pv   = require 'privatium'
 local tree = require 'tree'          -- lib/tree.lua
 
--- Where we are: the cursor if a round is in progress, otherwise the root.
+-- Where we are: the cursor if a round is in progress, otherwise the root. While no tree
+-- is stored, the starter question, so the first visit is already a question.
 local function here()
   local c = pv.query1('SELECT node_id FROM cursor WHERE id = ?', {'cursor'})
   local id = c and c.node_id or tree.root_id()
-  if not id then return nil end
+  if not id then return tree.starter_root() end
   return pv.get_row('node', id)
 end
 
--- A game with no tree gets the starter one, so the first visit is already a question.
+-- Store the starter tree if no tree is stored yet. The first answer and Start over call
+-- this, never a page view, so opening the game writes nothing: a second computer opened
+-- before it is paired adds no rows for its owner's other computers to receive.
 --
--- This is the one write a GET may cause, and it happens once per data folder: the three
--- events are real rows in the log like any taught animal, which keeps "the tree is the
--- event log" true from the first screen. Loading `sample/seed.jsonl` from the launcher
--- is only possible before this runs, because a seed loads only while the app holds no
--- records (`spec/app-contract.md §9`).
+-- The three events are real rows in the log like any taught animal. Loading
+-- `sample/seed.jsonl` from the launcher is possible until this runs, because a seed loads
+-- only while the app holds no records (`spec/app-contract.md §9`).
 local function ensure_tree()
   if tree.root_id() then return end
   pv.batch(function(tx) tree.plant(tx) end)
@@ -70,7 +71,6 @@ local function board(req, extra)
 end
 
 pv.get('/', function()
-  ensure_tree()
   return pv.render('play', { node = here(), stats = tree.stats() })
 end)
 
@@ -85,6 +85,7 @@ end)
 
 -- Start a fresh round at the root.
 pv.post('/start', function(req)
+  ensure_tree()
   local root = tree.root_id()
   if root then
     pv.append('cursor', 'cursor', { node_id = root, started = pv.now() })
@@ -95,13 +96,13 @@ end)
 -- Walk one step down the tree. The answer is an allowlist of two values; anything else
 -- is a hand-built request, refused without a write.
 pv.post('/answer', function(req)
-  local node = here()
-  if not node or node.kind ~= 'q' then return board(req) end
-
   local choice = req.form.choice
   if choice ~= 'yes' and choice ~= 'no' then
     return board(req, { err = 'Answer yes or no.' })
   end
+  ensure_tree()
+  local node = here()
+  if not node or node.kind ~= 'q' then return board(req) end
   local next_id = choice == 'yes' and node.yes_id or node.no_id
   pv.append('cursor', 'cursor', { node_id = next_id, started = pv.now() })
   return board(req)
@@ -153,7 +154,7 @@ pv.post('/teach', function(req)
 end)
 
 pv.get('/knowledge', function()
-  return pv.render('knowledge', { rows = tree.knowledge() })
+  return pv.render('knowledge', { rows = tree.knowledge(), stored = tree.root_id() ~= nil })
 end)
 
 -- Forgetting is tombstones, never a rewrite. The log still holds every round you

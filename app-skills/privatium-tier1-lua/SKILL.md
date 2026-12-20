@@ -184,6 +184,9 @@ Guard callbacks against append loops as you do for local events.
 - Concatenate values into SQL
 - Call `io`, `os.execute`, `os.getenv`, `os.setlocale`, `debug`, `load`, `dofile` — all removed
 - Write `INSERT`/`UPDATE`/`DELETE` — reads are SQL, writes are `pv.append`/`pv.delete`
+- Write events from a `pv.get` handler. A computer opened before it is paired would send
+  them to the owner's other computers. Write on a POST the owner chose, the way
+  `apps/animals` stores its starter tree on the first answer
 - Store state in a Lua global expecting it to persist — a global assigned in a handler
   lasts one request; `app.lua`'s definitions are the baseline every request starts from
 - Set `seq`, `lam`, `ts`, `dev`, or `app` on an event

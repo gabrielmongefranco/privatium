@@ -22,10 +22,15 @@ Notes: See README file for documentation and full license information.
 
 <? elseif not node then ?>
 
-  <?-- Only reachable if the starter tree could not be written; the board itself
-       never plants anything, so offer the page that does. --?>
-  <h1>I don't know any animals yet.</h1>
-  <p><a class="pv-btn pv-btn-primary" href="<?= url('/') ?>">Start a game</a></p>
+  <?-- Only reachable when the round points at an animal or question that is gone,
+       such as one another device forgot. The button posts to /start, the same route
+       as Start over, which moves the round to the first question. --?>
+  <h1>I lost my place in the game.</h1>
+  <form method="post" action="<?= url('/start') ?>"
+        hx-post="<?= url('/start') ?>" hx-target="#board">
+    <?= csrf() ?>
+    <button type="submit" class="pv-btn pv-btn-primary"><?= icon('arrow-counterclockwise') ?> Start a new round</button>
+  </form>
 
 <? elseif node.kind == 'q' then ?>
 
