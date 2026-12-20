@@ -115,7 +115,9 @@ Ten: Select, Brush, Eraser, Eyedropper, Fill, Line, Rectangle, Ellipse, Text, Pa
   of straight lines.
 - Copy, cut and paste move marks within the sheet; copying also writes stamped SVG to the
   system clipboard, and a foreign SVG paste is read through a deliberately small subset
-  (straight geometry only) which reports what it left out.
+  (straight geometry only) which reports what it left out. `clip.js` scans that SVG's
+  tags itself; do not bring back `DOMParser`, which expands entities a pasted `DOCTYPE`
+  declares and can freeze the tab.
 - **SVG export** writes a fill anchored to a rectangle or an ellipse as that shape's own
   area, inset by half the outline; a fill on the open page has no shape behind it, so it is
   counted and left out. `toSvg` takes `[id, mark]` pairs because a fill has to find the

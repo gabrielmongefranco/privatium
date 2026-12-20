@@ -3,7 +3,7 @@ This file is part of Privatium
 docs/sketch-app-design.md
 Author(s): Gabriel Mongefranco
 Created: 2026-09-07
-Last Modified: 2026-09-07
+Last Modified: 2026-12-20
 Summary: The design of the Sketch reference app: its coordinate model, its layout, what each tool
          writes to the log, the keyboard map, and the accessibility and colour rules the
          implementation is held to.
@@ -342,10 +342,18 @@ Copying also writes the selection to the **system clipboard as SVG**, stamped
 `data-sketch-clip`. On paste, a clipboard payload carrying the current stamp uses the
 internal marks so nothing is lost — per-point widths, blend, dash. Anything else goes
 through a deliberately small **SVG reader**: `line`, `rect`, `ellipse`, `circle`,
-`polyline`, `polygon`, and `path` with only `M`, `L` and `Z`, taking `stroke` and
-`stroke-width` where they are plain values. Curves, text, images and transforms are
-skipped and the count is reported in `#status`. Foreign geometry outside the sheet is
-translated onto it.
+`polyline`, `polygon`, and `path` with only absolute `M`, `L` and `Z`, taking `stroke` and
+`stroke-width` where they are plain values. Curves, text, images, clip paths, masks and
+patterns are skipped and the count is reported in `#status`. Nothing inside `defs` is
+read, and transforms are not applied. Foreign geometry outside the sheet is translated
+onto it.
+
+The reader scans tags and attributes itself instead of using the browser's XML parser.
+An XML parser expands the entities a `DOCTYPE` declares, and a paste of a few hundred
+characters can expand to gigabytes and freeze the tab. The reader steps over a
+`DOCTYPE`, comments and CDATA without reading them, never expands an entity, refuses a
+paste longer than 2,000,000 characters, and stops at 256 levels of nesting. Nothing it
+reads is ever placed in the page; only numbers and `#RRGGBB` colors reach a mark.
 
 Paste is handled on the DOM `paste` event rather than a `Ctrl+V` key branch, so it needs
 no clipboard permission and also catches menu-driven paste. Pastes into the hex or text
@@ -569,9 +577,12 @@ is outstanding.** It is:
 4. A screen reader on the drawing path, the colour dialog and the status region.
 5. A stylus on a real tablet, for the pressure widths, and a finger on a real phone.
 6. The eyedropper on a HiDPI display, where the device scale is not 1.
+7. A paste of SVG copied from another drawing program, such as Inkscape, which draws its
+   straight shapes and reports what it left out.
 
-`fromSvg` in `clip.js` needs the browser's `DOMParser` and so has no test under
-`node --test`; a foreign-SVG paste is part of the manual pass.
+`fromSvg` in `clip.js` reads SVG without the browser's XML parser, and `node --test`
+covers it: the shapes it reads and skips, entities left unexpanded, the length and
+nesting limits, a torn tag, stray closing tags, and script and handler attributes.
 
 ---
 

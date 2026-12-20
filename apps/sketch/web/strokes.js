@@ -2,7 +2,7 @@
 // apps/sketch/web/strokes.js
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-06
-// Last Modified: 2026-09-07
+// Last Modified: 2026-12-20
 // Summary: Geometry for the marks on the sheet: hit testing for selection and the stroke eraser, bounds
 //          for the selection outline and the marquee, and the area a fill covers — a fill is
 //          the inside of one mark, so it is geometry like everything else here rather than a
@@ -41,6 +41,19 @@ function validPoints(mark) {
  * its geometry is unusable. Branches on what the mark IS rather than on which fields it
  * happens to carry — a shape holds `a` and `b`, freehand holds `points`.
  */
+/** The box around a list of points, by a loop: spreading a long list into Math.min
+ *  overflows the call stack, and a pasted polyline can hold hundreds of thousands. */
+function pointsBox(points) {
+  let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+  for (const [x, y] of points) {
+    if (x < x0) x0 = x;
+    if (y < y0) y0 = y;
+    if (x > x1) x1 = x;
+    if (y > y1) y1 = y;
+  }
+  return [x0, y0, x1, y1];
+}
+
 export function bounds(mark) {
   if (!mark || !Number.isFinite(mark.width) || mark.width <= 0) return null;
   const pad = mark.width / 2 + 8;
@@ -58,9 +71,8 @@ export function bounds(mark) {
   }
   if (mark.kind === 'fill') return null;                 // a fill is a region, not an object
   if (!validPoints(mark)) return null;
-  const xs = mark.points.map(p => p[0]);
-  const ys = mark.points.map(p => p[1]);
-  return [Math.min(...xs) - pad, Math.min(...ys) - pad, Math.max(...xs) + pad, Math.max(...ys) + pad];
+  const [x0, y0, x1, y1] = pointsBox(mark.points);
+  return [x0 - pad, y0 - pad, x1 + pad, y1 + pad];
 }
 
 /**
@@ -83,9 +95,7 @@ export function extent(mark) {
     return box ? [box[0] + 8, box[1], box[2], box[3]] : null;
   }
   if (!validPoints(mark)) return null;
-  const xs = mark.points.map(p => p[0]);
-  const ys = mark.points.map(p => p[1]);
-  return [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)];
+  return pointsBox(mark.points);
 }
 
 /** The box around several marks, or null when none of them has usable geometry. */

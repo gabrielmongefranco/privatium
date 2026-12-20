@@ -1,6 +1,6 @@
 // Project: Privatium™ | File: crates/privatium-core/tests/js/sketch-redesign.test.mjs
 // Authors: Gabriel Mongefranco (@gabrielmongefranco)
-// Created: 2026-09-07 | Modified: 2026-09-07
+// Created: 2026-09-07 | Modified: 2026-12-20
 // Summary: The Sketch modules that carry no DOM: the fixed sheet's coordinate mapping and
 //          zoom, mark geometry and hit testing, the tool and contrast tables, the SVG the
 //          clipboard and the export write, redo, and the batch ceiling a write is chunked
@@ -15,7 +15,7 @@ import {
   isShape, moveEvents, moved, resizeEvents, scaleTo, scaled, textSize
 } from '../../../../apps/sketch/web/strokes.js';
 import { dashFor } from '../../../../apps/sketch/web/paint.js';
-import { toSvg, isOurs } from '../../../../apps/sketch/web/clip.js';
+import { fromSvg, toSvg, isOurs } from '../../../../apps/sketch/web/clip.js';
 import { BASIC, DEFAULT_SLOTS, INKING, INKS, SIZES, TOOLS, colorName, contrast, inkOn, isHex, luminance, needsEdge } from '../../../../apps/sketch/web/tools.js';
 import { MAX_BATCH, batches, SketchHistory } from '../../../../apps/sketch/web/history.js';
 
@@ -523,6 +523,100 @@ test('our own clipboard SVG is recognised by its stamp and nothing else is', () 
     assert.equal(isOurs(empty, stamp), false);
     assert.equal(isOurs(mine, empty), false);
   }
+});
+
+// ---- foreign SVG read back from the clipboard --------------------------------------------
+test('a foreign SVG gives its straight shapes, and skips curves, text and what is not drawn', () => {
+  const svg = `<?xml version="1.0"?>
+<!-- drawn elsewhere -->
+<svg xmlns="http://www.w3.org/2000/svg" width="400" height="300">
+  <defs><line x1="0" y1="0" x2="9" y2="9"/><clipPath id="c"><rect x="0" y="0" width="5" height="5"/></clipPath></defs>
+  <line x1="100" y1="100" x2="200" y2='150' stroke="#e63946" stroke-width="4"/>
+  <svg:rect x="120" y="110" width="40" height="20" stroke="red"></svg:rect>
+  <circle cx="150" cy="150" r="10"/>
+  <polygon points="100,100 140,100 120,130"/>
+  <path d="M 100 100 L 150 120 Z"/>
+  <path d="M 100 100 C 120 80 140 80 160 100"/>
+  <text x="5" y="5">a &amp; b</text>
+  <mask id="m"><rect x="1" y="1" width="2" height="2"/></mask>
+</svg>
+<line x1="0" y1="0" x2="1" y2="1"/>`;
+  const parsed = fromSvg(svg, '#000000', 3);
+  const kinds = parsed.marks.map(m => m.kind || 'points');
+  assert.deepEqual(kinds, ['line', 'rect', 'ellipse', 'points', 'points']);
+  assert.equal(parsed.skipped, 3, 'the curve, the text and the mask');
+  assert.equal(parsed.marks[0].color, '#E63946');
+  assert.equal(parsed.marks[0].width, 4);
+  assert.deepEqual(parsed.marks[0].b, { x: 200, y: 150 }, 'single quotes are read too');
+  assert.equal(parsed.marks[1].color, '#000000', 'a named color is not guessed at');
+  assert.equal(parsed.marks[1].width, 3);
+});
+
+test('a foreign SVG with entities is read without expanding them, and quickly', () => {
+  let doctype = '<!DOCTYPE svg [<!ENTITY l0 "lol">';
+  for (let level = 1; level <= 10; level++) {
+    doctype += `<!ENTITY l${level} "${`&l${level - 1};`.repeat(10)}">`;
+  }
+  doctype += ']>';
+  const bomb = `${doctype}<svg xmlns="http://www.w3.org/2000/svg"><text>&l10;</text>` +
+    '<line x1="100" y1="100" x2="200" y2="200"/></svg>';
+  const started = performance.now();
+  const parsed = fromSvg(bomb, '#000000', 3);
+  assert.ok(performance.now() - started < 1000, 'one pass over the text, no expansion');
+  assert.equal(parsed.marks.length, 1);
+  assert.equal(parsed.skipped, 1);
+});
+
+test('text with no svg, nothing to draw, or past the length limit gives nothing', () => {
+  assert.equal(fromSvg('<line x1="1" y1="1" x2="9" y2="9"/>', '#000000', 3), null);
+  assert.equal(fromSvg('<svg><text>hello</text></svg>', '#000000', 3), null);
+  assert.equal(fromSvg('<svg><line x1="1" y1="1"', '#000000', 3), null, 'a torn tag draws nothing');
+  const long = '<svg><line x1="1" y1="1" x2="9" y2="9"/>' + ' '.repeat(2000000) + '</svg>';
+  assert.equal(fromSvg(long, '#000000', 3), null);
+  assert.equal(fromSvg(null, '#000000', 3), null);
+});
+
+test('stray closing tags and many short declarations take one quick pass', () => {
+  const line = '<line x1="100" y1="100" x2="120" y2="120"/>';
+  const stray = '<svg>' + line + '<g>'.repeat(200) + '</x>'.repeat(450000) + line + '</svg>';
+  let started = performance.now();
+  assert.equal(fromSvg(stray, '#000000', 3).marks.length, 2, 'read past every stray tag');
+  assert.ok(performance.now() - started < 1000);
+
+  const declarations = '<!a>'.repeat(450000) + '<svg>' + line + '</svg>[';
+  started = performance.now();
+  assert.equal(fromSvg(declarations, '#000000', 3).marks.length, 1);
+  assert.ok(performance.now() - started < 1000);
+});
+
+test('a path with relative or H and V commands is skipped, not drawn wrong', () => {
+  const svg = '<svg><path d="m 30,80 h 40 v 20 l -20,10 z"/><path d="M 100 100 H 200 V 200 Z"/>' +
+    '<path d="M30-10L70-20"/><path d="M 100,100 L 150,120 L 120,160 Z"/></svg>';
+  const parsed = fromSvg(svg, '#000000', 3);
+  assert.equal(parsed.marks.length, 1);
+  assert.equal(parsed.marks[0].points.length, 3);
+  assert.equal(parsed.skipped, 3);
+});
+
+test('a polyline of hundreds of thousands of points is read without overflowing', () => {
+  const svg = '<svg><polyline points="' + '100 120 '.repeat(200000) + '"/></svg>';
+  const parsed = fromSvg(svg, '#000000', 3);
+  assert.equal(parsed.marks[0].points.length, 200000);
+});
+
+test('reading stops at the nesting limit', () => {
+  const line = '<line x1="100" y1="100" x2="120" y2="120"/>';
+  const deep = '<svg>' + line + '<g>'.repeat(300) + line + '</svg>';
+  assert.equal(fromSvg(deep, '#000000', 3).marks.length, 1);
+});
+
+test('a script or a handler in a foreign SVG is never more than text that is skipped', () => {
+  const svg = '<svg><script>throw new Error("ran")</script><image href="x" onerror="throw 1"/>' +
+    '<line x1="100" y1="100" x2="120" y2="120" onclick="throw 2"/></svg>';
+  const parsed = fromSvg(svg, '#000000', 3);
+  assert.equal(parsed.marks.length, 1);
+  assert.deepEqual(Object.keys(parsed.marks[0]).sort(), ['a', 'b', 'color', 'kind', 'width']);
+  assert.equal(parsed.skipped, 1, 'the image');
 });
 
 test('a fill is exported as the area it carries, whatever drew the outline', () => {
