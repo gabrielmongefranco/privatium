@@ -2,7 +2,7 @@
 // crates/privatium-core/src/wire/mod.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-03
-// Last Modified: 2026-12-19
+// Last Modified: 2026-12-20
 // Summary: core::handle(Request) -> Response (ADR 0003): the one entry point for application traffic.
 //          Bodies are streams in both directions. The router is built from Node::mounts(); the
 //          auth layer runs here so every adapter gets it; the §9.3 headers go on every
@@ -1035,14 +1035,17 @@ impl Handler {
 
     /// `POST /settings/apps/<slug>/seed`: the owner's explicit act
     /// (`spec/app-contract.md §9`), behind `csrf()` — the launcher's offer of example
-    /// records. On success the owner lands on the app, where the records now are; a
-    /// refusal shows the launcher again with the reason.
+    /// records. The owner alone: a session is refused whatever its token, since the
+    /// records reach every paired device. On success the owner lands on the app, where the
+    /// records now are; a refusal shows the launcher again with the reason.
     async fn seed(&self, slug: &str, path: &str, request: Request) -> Response {
+        if !Self::is_owner(&request) {
+            return headers::text(StatusCode::FORBIDDEN, owner::OWNER_ONLY);
+        }
         let device = request
             .extensions()
             .get::<Device>()
             .map(|device| device.0.as_str().to_owned());
-        let owner = Self::is_owner(&request);
         if let Err(refusal) = self.form_with_token(path, request).await {
             return refusal;
         }
@@ -1082,7 +1085,7 @@ impl Handler {
                     kind: NoticeKind::Warn,
                     text: error.to_string(),
                 };
-                self.launcher_with(owner, status, &notice)
+                self.launcher_with(status, &notice)
             }
         }
     }
@@ -1092,13 +1095,16 @@ impl Handler {
     /// app that ships one and holds no record, then returns to the launcher; a seed that
     /// fails is named there. `answer=adding` loads nothing and goes to the form that joins
     /// another node's cluster. A question already settled — answered, or this node joined
-    /// a cluster — loads nothing whatever the answer.
+    /// a cluster — loads nothing whatever the answer. The owner alone: a session is
+    /// refused whatever its token, since the question is about this computer.
     async fn welcome(&self, path: &str, request: Request) -> Response {
+        if !Self::is_owner(&request) {
+            return headers::text(StatusCode::FORBIDDEN, owner::OWNER_ONLY);
+        }
         let device = request
             .extensions()
             .get::<Device>()
             .map(|device| device.0.as_str().to_owned());
-        let owner = Self::is_owner(&request);
         let form = match self.form_with_token(path, request).await {
             Ok(form) => form,
             Err(refusal) => return refusal,
@@ -1146,7 +1152,7 @@ impl Handler {
                 kind: NoticeKind::Warn,
                 text: failures.join(" "),
             };
-            return self.launcher_with(owner, StatusCode::OK, &notice);
+            return self.launcher_with(StatusCode::OK, &notice);
         }
         match answer {
             Welcome::FirstComputer => headers::redirect(StatusCode::SEE_OTHER, "/"),
@@ -1157,15 +1163,16 @@ impl Handler {
         }
     }
 
-    /// The launcher with `notice` at its top, as the answer to a form posted from it.
-    fn launcher_with(&self, owner: bool, status: StatusCode, notice: &Notice) -> Response {
+    /// The launcher with `notice` at its top, as the answer to a form posted from it. Only
+    /// the owner may post those forms, so the page is the owner's.
+    fn launcher_with(&self, status: StatusCode, notice: &Notice) -> Response {
         let page = {
             let node = self.lock();
             let cx = Context {
                 node: &node,
                 report: &self.report,
                 csrf: &self.csrf,
-                owner,
+                owner: true,
             };
             shell::launcher(&cx, Some(notice))
         };

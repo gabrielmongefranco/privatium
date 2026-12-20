@@ -3,7 +3,7 @@ This file is part of Privatium
 spec/app-contract.md
 Author(s): Gabriel Mongefranco
 Created: 2026-08-28
-Last Modified: 2026-12-19
+Last Modified: 2026-12-20
 Summary: NORMATIVE. What an app is, the three tiers of app, and the three deployment modes. The
          declarative tier is one option, not the model.
 Notes: See README file for documentation and full license information.
@@ -659,7 +659,9 @@ loads again; the events of the earlier load stay in the log beneath their tombst
 A seed's events sync like any other, so a node MUST NOT load one because an app is new or
 empty. Before it pairs, a new node cannot tell whether the owner's other nodes already
 hold records for the app, and seeded rows would reach them. Two owner actions load a
-seed, and the launcher presents both:
+seed, and the launcher presents both to the owner alone (`spec/protocol.md §9.2`): a
+paired device's session is shown neither, and the node refuses its post with 403 whatever
+form token it carries.
 
 - **The first-start question.** A node's first start, the one that finds its own `_sys`
   log empty and writes the node's identity into it (`spec/protocol.md §2.1`), leaves one

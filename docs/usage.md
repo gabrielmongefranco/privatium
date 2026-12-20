@@ -3,7 +3,7 @@ This file is part of Privatium
 docs/usage.md
 Author(s): Gabriel Mongefranco
 Created: 2026-10-04
-Last Modified: 2026-12-19
+Last Modified: 2026-12-20
 Summary: What the bar at the top and the footer at the bottom of every app do: the way back to
          the launcher, the Apps link, the Menu with the app's own items and the settings
          pages, and the status line that says when the node is offline or still sending.
@@ -120,6 +120,9 @@ app, yours included.
 The launcher does not ask on a computer whose apps already hold records, such as one
 where you copied your `data/` folder back from a backup, or after
 `privatium restore`.
+
+The question and the buttons appear only on the computer that runs Privatium. A phone or
+another browser you paired sees the list of apps without them.
 
 ### Conclusion
 

@@ -2,7 +2,7 @@
 // crates/privatium-core/src/http/shell.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-03
-// Last Modified: 2026-12-19
+// Last Modified: 2026-12-20
 // Summary: The framework's own pages — launcher, settings, errors — and the frame a Tier 1 view
 //          renders inside, as server-rendered HTML with HTMX and inlined Bootstrap Icons
 //          (docs/architecture.md §2.5, docs/icons.md). The frame is the standard chrome of
@@ -535,12 +535,13 @@ fn current(active: bool) -> &'static str {
 /// (`spec/data-dictionary.md §3.4`). Above the apps, the first-start question while it
 /// waits; below them, otherwise, the offer of example records for each app that holds
 /// none (`spec/app-contract.md §9`). `notice` reports what an answer or an offer did.
+/// A session is shown neither, since only the owner may answer or load.
 pub fn launcher(cx: &Context<'_>, notice: Option<&Notice>) -> Result<String> {
     let mut body = String::new();
     if let Some(notice) = notice {
         write_notice(&mut body, notice);
     }
-    let welcome = cx.node.welcome_asked();
+    let welcome = cx.owner && cx.node.welcome_asked();
     if welcome {
         welcome_section(cx, &mut body);
     }
@@ -571,7 +572,7 @@ pub fn launcher(cx: &Context<'_>, notice: Option<&Notice>) -> Result<String> {
         let glyph = glyph.as_deref().unwrap_or(crate::icons::FALLBACK);
         match cx.node.app(&slug).and_then(|app| app.mount()) {
             Some(mount) => {
-                if !welcome && offers_examples(cx, &slug) {
+                if cx.owner && !welcome && offers_examples(cx, &slug) {
                     offers.push((slug.clone(), title.clone()));
                 }
                 let description = cx
