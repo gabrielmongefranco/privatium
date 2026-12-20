@@ -3,7 +3,7 @@ This file is part of Privatium
 spec/protocol.md
 Author(s): Gabriel Mongefranco
 Created: 2026-08-28
-Last Modified: 2026-12-07
+Last Modified: 2026-12-19
 Summary: NORMATIVE. Wire formats, event log, discovery, pairing, session crypto, sync.
 Notes: See README file for documentation and full license information.
 
@@ -288,7 +288,8 @@ write beside its executable except into such a folder the owner made.
 │       └── snap/<snapshot-id>/
 ├── local/                       node-local state, NEVER synced, NOT required for restore
 │   ├── lock                     held exclusively by the process that has this root open (§3.1)
-│   └── state.jsonl              per-app counters, and the peer hints of spec/data-dictionary.md §3.7
+│   └── state.jsonl              per-app counters, the peer hints of spec/data-dictionary.md §3.7,
+│                                and the first-start question of spec/app-contract.md §9
 └── cache/                       fully disposable
     ├── <slug>.sqlite
     └── ...

@@ -2,7 +2,7 @@
 // crates/privatium/tests/cli.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-04
-// Last Modified: 2026-10-16
+// Last Modified: 2026-12-19
 // Summary: spec/cli.md against the real binary, section by section: the qualified --version (§1) and
 //          the exit codes; the flags, which are exactly the spec's synopsis lines (§1–§9, both
 //          directions); a node on loopback with --port, --solo and --no-discovery (§2); dev
@@ -1084,6 +1084,13 @@ fn test_spec_cli_7_restore_from_backup_reports_tier() {
             .join(format!("{dev}.jsonl"))
             .exists()
     );
+    // The dry run was node B's first start, so its first-start question waits
+    // (spec/app-contract.md §9).
+    let state = Path::new(&b).join("local").join("state.jsonl");
+    assert!(
+        fs::read_to_string(&state).unwrap().contains("\"welcome\""),
+        "a first start asks"
+    );
 
     // The real thing: hello's cache comes from the snapshot, tier 1.
     let (code, out, err) = privatium(
@@ -1106,10 +1113,18 @@ fn test_spec_cli_7_restore_from_backup_reports_tier() {
             .join(format!("{dev}.jsonl"))
             .is_file()
     );
+    // A node holding a restored backup is not a first computer: it asks nothing.
+    assert!(
+        !fs::read_to_string(&state).unwrap().contains("\"welcome\""),
+        "a restore settles the first-start question"
+    );
     let node = Running::start(&["--data-dir", &b, "--port", "0"]);
     let (status, body) = node.get("/a/hello/");
     assert_eq!(status, 200);
     assert!(body.contains("Backed Up"), "{body}");
+    let (status, body) = node.get("/");
+    assert_eq!(status, 200);
+    assert!(!body.contains("Welcome to Privatium"), "{body}");
     drop(node);
 
     // The same backup again is all "keep"; one narrowed to an app that is not in it is nothing.
@@ -1238,7 +1253,8 @@ fn test_spec_cli_10_absent_commands() {
 }
 
 /// `§2` — a run whose `apps/` holds no app folder writes the example apps there before
-/// loading, so a release download's launcher is never empty: on a data directory that
+/// loading, with no records in them until the owner answers the launcher's first-start
+/// question, so a release download's launcher is never empty: on a data directory that
 /// does not exist, and on one used before the binary carried the examples; the second
 /// run writes nothing, and an `apps/` with any folder in it gets nothing. The test-only
 /// `PRIVATIUM_TEST_NO_CHECKOUT` stands in for a binary with no checkout beside it;
@@ -1267,6 +1283,26 @@ fn test_spec_cli_2_first_run_writes_the_example_apps() {
     assert!(body.contains("We haven't met yet."), "{body}");
     let (status, body) = node.get("/a/sketch/");
     assert_eq!(status, 200, "{body}");
+    // The examples arrive with no records: the launcher asks whether this is the owner's
+    // first computer before any example record is added (spec/app-contract.md §9).
+    let (status, body) = node.get("/");
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains("Welcome to Privatium"), "{body}");
+    for slug in ["animals", "pantry"] {
+        let log_dir = Path::new(&dir).join("data").join(slug).join("log");
+        let lines: usize = fs::read_dir(&log_dir).map_or(0, |entries| {
+            entries
+                .flatten()
+                .map(|entry| {
+                    fs::read_to_string(entry.path())
+                        .unwrap_or_default()
+                        .lines()
+                        .count()
+                })
+                .sum()
+        });
+        assert_eq!(lines, 0, "{slug} took its seed without an answer");
+    }
     drop(node);
 
     // The second run is not a first run: an edit to a written copy survives it.

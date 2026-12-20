@@ -2,7 +2,7 @@
 // crates/privatium/tests/channel.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-05
-// Last Modified: 2026-12-07
+// Last Modified: 2026-12-20
 // Summary: Actual WebSocket pairing, authenticated routing, streaming and refusal (§8); the owner-only
 //          acts a session is refused (§9.2), the session device an app sees, and the refusal a
 //          paired client makes of a re-keyed node (§8.1).
@@ -858,6 +858,60 @@ async fn test_spec_9_2_pair_route_refuses_a_session() {
     );
     assert!(!page.contains("/revoke\""), "{page}");
     assert!(page.contains("only the owner"), "{page}");
+}
+
+/// `spec/app-contract.md §9`, `spec/protocol.md §9.2` — answering the first-start question
+/// and loading example records are the owner's alone. A paired session's launcher shows
+/// neither, and its post is refused even with a valid form token: nothing loads, and the
+/// question still waits for the owner at the node.
+#[tokio::test]
+async fn test_spec_app_contract_9_a_session_can_neither_answer_nor_load_examples() {
+    let f = Fixture::new().await;
+    let paired = f.pair().await;
+    let mut c = f.connect(&paired).await;
+
+    let id = c.request("GET", "/", "").await;
+    let (status, page) = c.response(id).await;
+    assert_eq!(status, 200, "{page}");
+    assert!(!page.contains("/settings/welcome"), "{page}");
+    assert!(!page.contains("/seed\""), "{page}");
+
+    for (path, fields) in [
+        ("/settings/welcome", "answer=first"),
+        ("/settings/welcome", "answer=adding"),
+        ("/settings/apps/animals/seed", ""),
+        ("/settings/apps/pantry/seed", ""),
+    ] {
+        let token = f.handler.csrf().token(path);
+        let id = c
+            .request("POST", path, &format!("{fields}&_csrf={token}"))
+            .await;
+        let (status, body) = c.response(id).await;
+        assert_eq!(status, 403, "{path} {fields}: {body}");
+        assert!(body.contains("owner"), "{body}");
+    }
+    {
+        let node = f.handler.node().lock().unwrap();
+        assert!(node.welcome_asked(), "the question still waits");
+        for slug in ["animals", "pantry"] {
+            assert_eq!(node.app(slug).unwrap().log().seq(), 0, "{slug} loaded");
+        }
+    }
+
+    // Once the owner settles the question, the offer is still the owner's alone.
+    f.handler.node().lock().unwrap().dismiss_welcome().unwrap();
+    let id = c.request("GET", "/", "").await;
+    let (_, page) = c.response(id).await;
+    assert!(!page.contains("/seed\""), "{page}");
+    let page = f.handler.handle(owner_request("GET", "/", "")).await;
+    let page = axum::body::to_bytes(page.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let page = String::from_utf8_lossy(&page);
+    assert!(
+        page.contains("action=\"/settings/apps/animals/seed\""),
+        "{page}"
+    );
 }
 
 /// `spec/lua-api.md §3.1`, `§3.4`, `spec/data-api.md §4` — through a channel, `req.device`,

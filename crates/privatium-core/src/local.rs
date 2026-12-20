@@ -2,11 +2,12 @@
 // crates/privatium-core/src/local.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-01
-// Last Modified: 2026-09-07
+// Last Modified: 2026-12-19
 // Summary: local/state.jsonl — the node-local state of spec/protocol.md §3. Never synced, never backed
 //          up, and never required for restore. It holds one record per app — the Lamport
-//          counter and the highest `seq` seen per device — and the peer hints of
-//          spec/data-dictionary.md §3.7.
+//          counter and the highest `seq` seen per device — the peer hints of
+//          spec/data-dictionary.md §3.7, and whether the first-start question of
+//          spec/app-contract.md §9 still waits for the owner's answer.
 // Notes: See README file for documentation and full license information.
 //
 // Copyright © 2026 Gabriel Mongefranco
@@ -101,6 +102,28 @@ struct PeersLine {
     at: String,
 }
 
+/// The `welcome` line of `local/state.jsonl`, present only while the first-start question
+/// of `spec/app-contract.md §9` waits for the owner's answer.
+///
+/// Unlike the rest of this file it cannot be rebuilt from the logs. Losing it only means
+/// the question is not asked, and no example record is ever added without an answer, so
+/// a lost line costs the owner a question and never adds data.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct WelcomeLine {
+    welcome: WelcomeState,
+    /// When the line was written. For a human reading the file; nothing parses it.
+    #[serde(default)]
+    at: String,
+}
+
+/// The one value a `welcome` line holds. Any other value fails to parse, so the line is
+/// skipped as unreadable and the question is not asked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum WelcomeState {
+    Pending,
+}
+
 /// `local/state.jsonl`, loaded.
 ///
 /// One JSON object per line, last record wins per app — which is what the extension means.
@@ -108,12 +131,14 @@ struct PeersLine {
 /// line per app, a full rewrite compacts it for free, and `AGENTS.md` invariant 3's
 /// append-only rule governs **log files** under `data/`, not this. One further line,
 /// present only once a peer is known, holds the peer hints of
-/// `spec/data-dictionary.md §3.7`.
+/// `spec/data-dictionary.md §3.7`, and another, present only while the first-start
+/// question waits for an answer, is the [`WelcomeLine`].
 #[derive(Debug, Clone)]
 pub struct State {
     path: PathBuf,
     records: BTreeMap<String, Record>,
     peers: Vec<PeerHint>,
+    welcome_pending: bool,
     dirty: bool,
 }
 
@@ -128,6 +153,7 @@ impl State {
             path: path.to_path_buf(),
             records: BTreeMap::new(),
             peers: Vec::new(),
+            welcome_pending: false,
             dirty: false,
         };
 
@@ -139,6 +165,7 @@ impl State {
 
         let mut lines = 0usize;
         let mut peer_lines = 0usize;
+        let mut welcome_lines = 0usize;
         for line in text.lines().filter(|line| !line.trim().is_empty()) {
             lines += 1;
             if let Ok(record) = serde_json::from_str::<Record>(line) {
@@ -146,12 +173,15 @@ impl State {
             } else if let Ok(peers) = serde_json::from_str::<PeersLine>(line) {
                 state.peers = peers.peers;
                 peer_lines += 1;
+            } else if serde_json::from_str::<WelcomeLine>(line).is_ok() {
+                state.welcome_pending = true;
+                welcome_lines += 1;
             }
         }
 
         // More lines than records means an older build appended rather than rewrote, or a
         // record was dropped. Marking it dirty makes the next flush compact the file.
-        state.dirty = lines != state.records.len() + peer_lines.min(1);
+        state.dirty = lines != state.records.len() + peer_lines.min(1) + welcome_lines.min(1);
         Ok(state)
     }
 
@@ -184,6 +214,21 @@ impl State {
             self.peers.sort_by(|a, b| a.id.cmp(&b.id));
         }
         self.dirty = true;
+    }
+
+    /// Whether the first-start question of `spec/app-contract.md §9` waits for the
+    /// owner's answer.
+    #[must_use]
+    pub fn welcome_pending(&self) -> bool {
+        self.welcome_pending
+    }
+
+    /// Mark the first-start question as waiting for an answer, or as settled.
+    pub fn set_welcome_pending(&mut self, pending: bool) {
+        if self.welcome_pending != pending {
+            self.welcome_pending = pending;
+            self.dirty = true;
+        }
     }
 
     /// Record what is now known about one app's log.
@@ -251,6 +296,13 @@ impl State {
         if !self.peers.is_empty() {
             out.push_str(&serde_json::to_string(&PeersLine {
                 peers: self.peers.clone(),
+                at: crate::log::now(),
+            })?);
+            out.push('\n');
+        }
+        if self.welcome_pending {
+            out.push_str(&serde_json::to_string(&WelcomeLine {
+                welcome: WelcomeState::Pending,
                 at: crate::log::now(),
             })?);
             out.push('\n');
@@ -373,6 +425,39 @@ mod tests {
             Some("http://192.0.2.5:8420")
         );
         assert_eq!(fs::read_to_string(&path).unwrap().lines().count(), 2);
+    }
+
+    /// The welcome line survives a reload beside the other lines and disappears once the
+    /// question is settled (`spec/app-contract.md §9`).
+    #[test]
+    fn the_welcome_line_round_trips_and_is_removed_once_settled() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.jsonl");
+        let mut state = State::load(&path).unwrap();
+        state.set("_sys", 3, BTreeMap::new());
+        state.set_welcome_pending(true);
+        state.flush().unwrap();
+
+        let mut reloaded = State::load(&path).unwrap();
+        assert!(reloaded.welcome_pending());
+        assert!(!reloaded.dirty, "a clean reload must not rewrite the file");
+        assert_eq!(fs::read_to_string(&path).unwrap().lines().count(), 2);
+
+        reloaded.set_welcome_pending(false);
+        reloaded.flush().unwrap();
+        let settled = State::load(&path).unwrap();
+        assert!(!settled.welcome_pending());
+        assert_eq!(settled.get("_sys").unwrap().lam, 3);
+        assert_eq!(fs::read_to_string(&path).unwrap().lines().count(), 1);
+    }
+
+    /// A `welcome` line with a value this build does not know asks nothing.
+    #[test]
+    fn an_unknown_welcome_value_is_skipped() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.jsonl");
+        fs::write(&path, "{\"welcome\":\"answered\",\"at\":\"x\"}\n").unwrap();
+        assert!(!State::load(&path).unwrap().welcome_pending());
     }
 
     #[test]

@@ -3,7 +3,7 @@ This file is part of Privatium
 spec/data-dictionary.md
 Author(s): Gabriel Mongefranco
 Created: 2026-08-28
-Last Modified: 2026-12-07
+Last Modified: 2026-12-19
 Summary: NORMATIVE. System tables, app index, type mappings, and field definitions.
 Notes: See README file for documentation and full license information.
 
@@ -28,7 +28,7 @@ the type system apps are written against.
 | Store | Path | Synced | In backup | Contents |
 |---|---|---|---|---|
 | **Replicated** | `data/_sys/log/<dev>.jsonl` | ✔ | ✔ | Device registry, app index, settings, grants, audit |
-| **Local** | `local/state.jsonl` | ✘ | ✘ | Pairing codes, sync cursors, the highest `seq` this node has issued per app (`spec/protocol.md §4.1`), peer addresses, cache watermarks |
+| **Local** | `local/state.jsonl` | ✘ | ✘ | Pairing codes, sync cursors, the highest `seq` this node has issued per app (`spec/protocol.md §4.1`), peer addresses, cache watermarks, whether the first-start question of `spec/app-contract.md §9` waits for an answer |
 
 Anything an owner would expect to see on all their devices is replicated. Anything that
 would be actively wrong to copy to another machine is local. Getting this split wrong is

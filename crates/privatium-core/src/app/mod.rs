@@ -2,7 +2,7 @@
 // crates/privatium-core/src/app/mod.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-02
-// Last Modified: 2026-12-08
+// Last Modified: 2026-12-19
 // Summary: The app loader — the lifecycle of spec/app-contract.md §8 up to and including mount.
 //          Discovers app folders, refuses per app and loudly (§3.1), keeps sys_app as events
 //          (§3.4), and owns each app's log, store and — for Tier 1 — its Lua host. The node's
@@ -25,7 +25,7 @@
 // You should have received a copy of the GNU General Public License along
 // with this program. If not, see <https://www.gnu.org/licenses/>.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -234,13 +234,6 @@ pub enum Warning {
         /// The tag that was not found: `</head>`, `<body>` or `</body>`.
         anchor: &'static str,
     },
-    /// `sample/seed.jsonl` could not be loaded during a new app's installation.
-    SeedLoadFailed {
-        /// The app.
-        slug: String,
-        /// Why the seed could not be loaded.
-        reason: String,
-    },
 }
 
 impl Warning {
@@ -253,8 +246,7 @@ impl Warning {
             | Self::SoloAppNotLoaded { slug }
             | Self::RouteShadowed { slug, .. }
             | Self::UnknownIcon { slug, .. }
-            | Self::ChromeAnchorMissing { slug, .. }
-            | Self::SeedLoadFailed { slug, .. } => slug,
+            | Self::ChromeAnchorMissing { slug, .. } => slug,
         }
     }
 
@@ -317,9 +309,6 @@ impl fmt::Display for Warning {
                  document is served as written; add the tag, or set [ui] chrome = \"none\" \
                  (spec/app-contract.md §5)"
             ),
-            Self::SeedLoadFailed { slug, reason } => {
-                write!(f, "{slug}: sample/seed.jsonl could not be loaded: {reason}")
-            }
         }
     }
 }
@@ -386,6 +375,39 @@ pub struct Seeded {
     /// The batch as written, for whatever reacts to an append — `pv.on('append')` in a
     /// Tier 1 app. `None` when the seed was empty.
     pub appended: Option<Appended>,
+}
+
+/// The owner's answer to the first-start question (`spec/app-contract.md §9`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Welcome {
+    /// This is the owner's first computer running Privatium: every loaded app that ships
+    /// `sample/seed.jsonl` and holds no record takes its seed.
+    FirstComputer,
+    /// The owner already uses Privatium on another computer and is adding this one:
+    /// nothing is loaded, because the owner's records arrive once this node joins.
+    AddingComputer,
+}
+
+/// An app whose seed [`Node::answer_welcome`] could not load.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SeedFailure {
+    /// The app.
+    pub slug: String,
+    /// Why, as the error describes it.
+    pub reason: String,
+}
+
+/// What [`Node::answer_welcome`] did.
+#[derive(Debug, Default)]
+pub struct Welcomed {
+    /// Whether the launcher was asking the question ([`Node::welcome_asked`]). An answer
+    /// to a question that was not being asked loads nothing, so a form sent twice loads
+    /// no seed the second time.
+    pub answered: bool,
+    /// Each seed loaded, in slug order.
+    pub seeded: Vec<Seeded>,
+    /// Each seed that could not be loaded. The other apps' seeds load regardless.
+    pub failed: Vec<SeedFailure>,
 }
 
 /// One event to append (`spec/app-contract.md §2.3`, `§6`): a `put` with `d`, or a
@@ -749,8 +771,8 @@ impl Node {
     /// root are marked `last_error = "folder missing"` (`§3.4`) — so pass every root at
     /// once rather than one call per root.
     ///
-    /// If a newly installed app ships `sample/seed.jsonl` and its event log is empty, the
-    /// seed is loaded during installation (`§9`). Previously indexed apps are not reseeded.
+    /// Nothing here loads `sample/seed.jsonl`. That is [`load_seed`](Self::load_seed), on
+    /// the owner's say-so (`§9`).
     pub fn load_apps(&mut self, roots: &[AppRoot]) -> Result<LoadReport> {
         let cutoff = store::cutoff_now();
         // `sys.sys_app` and `sys.sys_audit` have to be current: the upsert compares
@@ -758,7 +780,6 @@ impl Node {
         self.store.refresh(&cutoff).map_err(boxed)?;
 
         let mut report = LoadReport::default();
-        let previously_indexed: BTreeSet<String> = self.indexed_slugs()?.into_iter().collect();
         let mut claimed: BTreeMap<String, PathBuf> = BTreeMap::new();
         for root in roots {
             for candidate in discover(root)? {
@@ -788,21 +809,7 @@ impl Node {
                     Outcome::Loaded(app) => {
                         report.warnings.extend(app.warnings.iter().cloned());
                         report.loaded.push(candidate.folder.clone());
-                        let slug = candidate.folder.clone();
-                        let is_new_install = !previously_indexed.contains(&slug);
-                        let has_seed = app.seed_path().is_some();
-                        let is_empty = app.log.seq() == 0 && app.log.heads().is_empty();
                         self.apps.insert(candidate.folder, *app);
-                        if is_new_install
-                            && has_seed
-                            && is_empty
-                            && let Err(error) = self.auto_seed_app(&slug)
-                        {
-                            report.warnings.push(Warning::SeedLoadFailed {
-                                slug,
-                                reason: error.to_string(),
-                            });
-                        }
                     }
                     Outcome::Disabled => report.disabled.push(candidate.folder),
                     Outcome::Refused(failure) => report.failed.push(failure),
@@ -854,7 +861,8 @@ impl Node {
             .filter_map(|app| app.mount.as_deref().map(|mount| (mount, app)))
     }
 
-    /// `sample/seed.jsonl` for a loaded app, if it ships one.
+    /// `sample/seed.jsonl` for a loaded app, if it ships one — the offer
+    /// `spec/app-contract.md §9` describes, for whichever surface makes it.
     #[must_use]
     pub fn seed_available(&self, slug: &str) -> Option<PathBuf> {
         self.apps.get(slug).and_then(App::seed_path)
@@ -905,7 +913,12 @@ impl Node {
         })
     }
 
-    /// Load sample records at installation or on explicit request.
+    /// Load `sample/seed.jsonl` into `slug`, on the owner's explicit say-so: the offer on
+    /// the launcher, or the first-start answer ([`answer_welcome`](Self::answer_welcome)).
+    ///
+    /// Never called by [`load_apps`](Self::load_apps). Refused when the app holds a
+    /// record, so a seed populates an app with no records or nothing. An app the owner
+    /// cleared ([`clear_app`](Self::clear_app)) holds none and takes the seed again.
     /// Every line is appended through the app's own log as one batch of **this node's**
     /// events — fresh `seq`, `lam`, `ts` and `dev` — and applied to the cache
     /// incrementally; the seed's own envelope fields are discarded (`seed`).
@@ -954,16 +967,79 @@ impl Node {
         })
     }
 
-    /// Load an installation seed and queue its append for Lua listeners.
-    fn auto_seed_app(&mut self, slug: &str) -> Result<()> {
-        let seeded = self.load_seed(slug)?;
-        if let Some(appended) = seeded.appended
-            && let Some(app) = self.apps.get_mut(slug)
-        {
-            let dev = appended.dev.clone();
-            app.unfired.push((appended, dev));
+    /// Whether the first-start question of `spec/app-contract.md §9` waits for the
+    /// owner's answer. It is set when this node first starts and settled by the answer
+    /// ([`answer_welcome`](Self::answer_welcome)), by joining another node's cluster, or
+    /// by a restore ([`dismiss_welcome`](Self::dismiss_welcome)).
+    #[must_use]
+    pub fn welcome_pending(&self) -> bool {
+        self.state.welcome_pending()
+    }
+
+    /// Whether the launcher asks the first-start question now: it waits for an answer
+    /// and no loaded app's log holds an event from any device. A node whose apps already
+    /// hold events, such as one whose `data/` folder was copied back from a backup, is
+    /// not new, so the launcher offers example records app by app instead. Reads only
+    /// what each log keeps in memory.
+    #[must_use]
+    pub fn welcome_asked(&self) -> bool {
+        self.state.welcome_pending()
+            && self
+                .apps
+                .values()
+                .all(|app| app.log.seq() == 0 && app.log.heads().is_empty())
+    }
+
+    /// Record the owner's answer to the first-start question (`spec/app-contract.md §9`).
+    ///
+    /// [`Welcome::FirstComputer`] loads the seed of every loaded app that ships one,
+    /// through [`load_seed`](Self::load_seed); a seed that fails is reported without
+    /// stopping the others. [`Welcome::AddingComputer`] loads nothing. Either answer
+    /// settles the question. When the launcher was not asking it
+    /// ([`welcome_asked`](Self::welcome_asked)), nothing is loaded, the question is
+    /// settled if it was waiting, and [`Welcomed::answered`] is false. That is what keeps
+    /// a node that has joined another's cluster, or holds a restored backup, from adding
+    /// example records to the owner's own.
+    pub fn answer_welcome(&mut self, answer: Welcome) -> Result<Welcomed> {
+        if !self.welcome_asked() {
+            if self.state.welcome_pending() {
+                self.dismiss_welcome()?;
+            }
+            return Ok(Welcomed::default());
         }
-        Ok(())
+        let mut welcomed = Welcomed {
+            answered: true,
+            ..Welcomed::default()
+        };
+        if answer == Welcome::FirstComputer {
+            let slugs: Vec<String> = self
+                .apps
+                .values()
+                .filter(|app| app.seed_path().is_some())
+                .map(|app| app.slug().to_owned())
+                .collect();
+            for slug in slugs {
+                match self.load_seed(&slug) {
+                    Ok(seeded) => welcomed.seeded.push(seeded),
+                    // An app with rows takes no example, as for the launcher's offer.
+                    Err(Error::SeedRefused { .. }) => {}
+                    Err(error) => welcomed.failed.push(SeedFailure {
+                        slug,
+                        reason: error.to_string(),
+                    }),
+                }
+            }
+        }
+        self.dismiss_welcome()?;
+        Ok(welcomed)
+    }
+
+    /// Settle the first-start question without loading anything. Joining another node's
+    /// cluster and `privatium restore` both do this, because afterwards this node holds
+    /// the owner's own records, or will once it syncs (`spec/app-contract.md §9`).
+    pub fn dismiss_welcome(&mut self) -> Result<()> {
+        self.state.set_welcome_pending(false);
+        self.state.flush()
     }
 
     /// `ui.date_format` as the typed writes read it (`spec/lua-api.md §3.3`): whether a

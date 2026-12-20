@@ -3,7 +3,7 @@ This file is part of Privatium
 docs/README.md
 Author(s): Gabriel Mongefranco
 Created: 2026-09-06
-Last Modified: 2026-10-04
+Last Modified: 2026-12-19
 Summary: Index of every Privatium document — guides for people running a node, guides for people
          building apps, the normative specification, and decision records.
 Notes: See README file for documentation and full license information.
@@ -29,7 +29,7 @@ For anyone running a node and using apps on it. No programming needed.
 
 | Document | What it covers |
 |---|---|
-| [Using your apps](usage.md) | What the bar at the top and the footer at the bottom of every app do: the Apps link, the Menu, and the status line. |
+| [Using your apps](usage.md) | What the bar at the top and the footer at the bottom of every app do: the Apps link, the Menu, and the status line. Also the launcher's first question on a new computer and how to add example records. |
 | [Backup and restore](backup-and-restore.md) | How to save your data and get it back. Written to be usable under stress, by someone who is not a developer. |
 | [Connectivity](connectivity.md) | How each kind of device reaches your node, and what each route costs you. |
 | [Deployment](deployment.md) | Running a node on an always-on machine, and what each operating system's firewall does. |

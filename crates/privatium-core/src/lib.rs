@@ -2,7 +2,7 @@
 // crates/privatium-core/src/lib.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-08-31
-// Last Modified: 2026-12-06
+// Last Modified: 2026-12-19
 // Summary: Crate root. The error type, the engine linkage probe, `Node::open` and the bootstrap order
 //          it follows, the sink that turns what a log scan found into sys_audit rows
 //          (spec/protocol.md §4.4), and the node-level API of spec/app-contract.md §6 —
@@ -65,7 +65,7 @@ pub mod zip;
 
 pub use app::{
     App, AppRoot, Appended, Cleared, Csp, Event, LoadFailure, LoadReport, Manifest, Permissions,
-    RecordSummary, Seeded, Source, Stage, StreamEvent, Warning,
+    RecordSummary, SeedFailure, Seeded, Source, Stage, StreamEvent, Warning, Welcome, Welcomed,
 };
 pub use config::{Config, LuaConfig, Mode, NodeConfig, PORTABLE_DIR, Paths, RootSource};
 pub use discover::Discovered;
@@ -632,6 +632,13 @@ impl Node {
         }
         note_health(&store, &store, sys::SLUG)?;
         store.reset_peers().map_err(boxed)?;
+
+        // A node starting for the first time asks its owner once whether this is their
+        // first computer, and loads no example record until they answer
+        // (spec/app-contract.md §9).
+        if first_run {
+            state.set_welcome_pending(true);
+        }
 
         // 7. Record what we now know.
         sys.save_to(&mut state);

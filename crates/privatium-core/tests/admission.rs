@@ -2,12 +2,13 @@
 // crates/privatium-core/tests/admission.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-07
-// Last Modified: 2026-12-07
+// Last Modified: 2026-12-19
 // Summary: Node admission against spec/protocol.md §2.3–§2.3.4, §6.1 and §7.4.2: two nodes in one
 //          process, each in its own data root, the eight messages driven as data through
 //          Node::pairing_* on the window's side and Node::join_* on the dialer's, in both
 //          directions; disposability, the swap, the expired state, re-admission, renewal at
-//          runtime, revocation, and the cluster filter.
+//          runtime, revocation, the cluster filter, and the first-start question a join
+//          settles (spec/app-contract.md §9).
 // Notes: See README file for documentation and full license information.
 //
 // Copyright © 2026 Gabriel Mongefranco
@@ -42,7 +43,7 @@ use privatium_core::identity::Identity;
 use privatium_core::pair::handshake::Client;
 use privatium_core::pair::join::JoinStep;
 use privatium_core::pair::{Code, Joined, PairError, PairOutcome};
-use privatium_core::{Error, Node, Standing, sys};
+use privatium_core::{AppRoot, Error, Node, Standing, Welcome, sys};
 use serde_json::{Value, json};
 
 /// TEST-NET-1 (RFC 5737): never loopback, never a real peer.
@@ -333,6 +334,43 @@ fn test_spec_2_3_1_the_established_node_admits_the_disposable_one_whichever_dial
     assert_eq!(hints.len(), 1);
     assert_eq!(hints[0].id, established.id().as_str());
     assert!(hints[0].url.is_none());
+}
+
+/// `spec/app-contract.md §9` — a node that joins another's cluster is not asked the
+/// first-start question again, even after a restart, and an answer sent anyway loads no
+/// seed: the owner's records arrive from the cluster, and example records written here
+/// would be synced into them.
+#[test]
+fn test_spec_app_contract_9_joining_a_cluster_settles_the_first_start_question() {
+    let (root_a, root_b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let mut a = open(&root_a);
+    let mut b = open(&root_b);
+    common::write_lua_app(
+        &b.paths().apps_dir(),
+        "seeded",
+        &[
+            ("schema.sql", common::HELLO_DDL),
+            (
+                "sample/seed.jsonl",
+                "{\"op\":\"put\",\"tbl\":\"profile\",\"id\":\"a\",\"d\":{\"display_name\":\"Ada\"}}\n",
+            ),
+        ],
+    );
+    b.load_apps(&[AppRoot::local(b.paths().apps_dir())])
+        .unwrap();
+    assert!(a.welcome_pending() && b.welcome_pending());
+
+    let outcome = admit(&mut a, &mut b, now()).unwrap();
+    assert!(outcome.client.joined);
+    assert!(!b.welcome_pending(), "the node that joined is not asked");
+    assert!(a.welcome_pending(), "the node it joined still is");
+    let welcomed = b.answer_welcome(Welcome::FirstComputer).unwrap();
+    assert!(!welcomed.answered);
+    assert!(welcomed.seeded.is_empty());
+    assert!(b.live_records("seeded").unwrap().is_empty());
+
+    drop(b);
+    assert!(!open(&root_b).welcome_pending(), "nor after a restart");
 }
 
 /// `§2.3.1` — two fresh nodes: the dialer joins the node whose owner opened the window.

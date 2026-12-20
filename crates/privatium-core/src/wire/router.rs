@@ -2,7 +2,7 @@
 // crates/privatium-core/src/wire/router.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-03
-// Last Modified: 2026-12-08
+// Last Modified: 2026-12-19
 // Summary: The route namespaces of spec/protocol.md §9.1 as one function from a path to a Route.
 //          Framework prefixes win in both modes; everything else belongs to whichever app is
 //          mounted there, and the mount table is Node::mounts(). This is the only place host
@@ -90,7 +90,8 @@ pub enum Route {
     Launcher,
     /// One of the settings pages.
     Settings(SettingsPage),
-    /// `/settings/apps/<slug>/seed` — an explicit POST that loads the app seed.
+    /// `/settings/apps/<slug>/seed` — the launcher's offer of example records
+    /// (`spec/app-contract.md §9`), a POST.
     Seed {
         /// The app.
         slug: String,
@@ -116,6 +117,9 @@ pub enum Route {
     AdmitNode,
     /// `POST /settings/join` — join another node's cluster (`spec/protocol.md §2.3.1`).
     Join,
+    /// `POST /settings/welcome` — the owner's answer to the first-start question
+    /// (`spec/app-contract.md §9`).
+    Welcome,
     /// `GET /settings/devices/pairing` — the code page (`spec/protocol.md §7.2`).
     PairPage,
     /// `POST /settings/devices/pairing/close` — close the open window.
@@ -223,6 +227,7 @@ impl Router {
                 "/devices" | "/devices/" => Route::Settings(SettingsPage::Devices),
                 "/name" => Route::NodeName,
                 "/join" => Route::Join,
+                "/welcome" => Route::Welcome,
                 "/devices/pair" => Route::PairOpen,
                 "/devices/admit" => Route::AdmitNode,
                 "/devices/pairing" => Route::PairPage,
@@ -473,6 +478,7 @@ mod tests {
             assert_eq!(router.resolve("/settings/apps/Bad/seed"), Route::NotFound);
             assert_eq!(router.resolve("/settings/name"), Route::NodeName);
             assert_eq!(router.resolve("/settings/join"), Route::Join);
+            assert_eq!(router.resolve("/settings/welcome"), Route::Welcome);
             assert_eq!(router.resolve("/settings/devices/pair"), Route::PairOpen);
             assert_eq!(router.resolve("/settings/devices/admit"), Route::AdmitNode);
             assert_eq!(router.resolve("/settings/devices/pairing"), Route::PairPage);

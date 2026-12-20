@@ -2,7 +2,7 @@
 // crates/privatium-core/src/wire/owner.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-06
-// Last Modified: 2026-12-06
+// Last Modified: 2026-12-20
 // Summary: What only the owner may do (spec/protocol.md §9.2, §7.1, §2.3.1): open and close a pairing
 //          window — for devices or for a node — over /api/v1/pair and from the devices page,
 //          join another node's cluster over /api/v1/join and from the node page, name the
@@ -43,7 +43,7 @@ use crate::pair::{Code, Joined};
 use crate::{Error, pair};
 
 /// What a caller with a session reads: the act needs the owner at the node.
-const OWNER_ONLY: &str = "403 Forbidden — only the owner at the node can do this; open the \
+pub(super) const OWNER_ONLY: &str = "403 Forbidden — only the owner at the node can do this; open the \
                           settings on the node itself (spec/protocol.md §9.2).\n";
 
 /// The most a `POST /api/v1/pair` or `/api/v1/join` body may carry: a short object and

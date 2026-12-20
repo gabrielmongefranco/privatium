@@ -3,7 +3,7 @@ This file is part of Privatium
 spec/cli.md
 Author(s): Gabriel Mongefranco
 Created: 2026-08-30
-Last Modified: 2026-12-06
+Last Modified: 2026-12-19
 Summary: NORMATIVE. The command-line interface, including the linter that makes the skills system
          enforceable rather than advisory.
 Notes: See README file for documentation and full license information.
@@ -131,6 +131,11 @@ example the owner edits or deletes stays edited or deleted; `privatium new --exa
 (`§4`) writes them again on request. A binary running from a source checkout already
 mounts the checkout's `apps/` as `bundled` (`spec/app-contract.md §3.1`) and writes
 nothing.
+
+The examples start with no records. A node's first start leaves a question on the
+launcher, whether this is the owner's first computer running Privatium, and no sample data
+is loaded until it is answered (`spec/app-contract.md §9`). While the question waits, each
+start in host mode says so in one line on standard error.
 
 ---
 

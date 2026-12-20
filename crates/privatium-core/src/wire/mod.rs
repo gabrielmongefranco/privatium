@@ -2,7 +2,7 @@
 // crates/privatium-core/src/wire/mod.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-03
-// Last Modified: 2026-12-06
+// Last Modified: 2026-12-20
 // Summary: core::handle(Request) -> Response (ADR 0003): the one entry point for application traffic.
 //          Bodies are streams in both directions. The router is built from Node::mounts(); the
 //          auth layer runs here so every adapter gets it; the §9.3 headers go on every
@@ -36,7 +36,7 @@ use axum::http::{Method, StatusCode};
 use tower::{Layer as _, ServiceExt as _};
 
 use crate::app::manifest::Chrome;
-use crate::app::{Appended, LoadReport, Tier};
+use crate::app::{Appended, LoadReport, Tier, Welcome};
 use crate::config::Mode;
 use crate::http::shell::{Context, Notice, NoticeKind};
 use crate::http::{self, AuthLayer, Csrf, api, apps, assets, headers, shell, skills};
@@ -389,7 +389,7 @@ impl Handler {
                 if !get {
                     return headers::method_not_allowed("GET, HEAD");
                 }
-                self.render(owner, shell::launcher)
+                self.render(owner, |cx| shell::launcher(cx, None))
             }
             Route::Settings(page) => {
                 if !get {
@@ -405,6 +405,12 @@ impl Handler {
                     return headers::method_not_allowed("POST");
                 }
                 return self.seed(&slug, &path, request).await;
+            }
+            Route::Welcome => {
+                if method != Method::POST {
+                    return headers::method_not_allowed("POST");
+                }
+                return self.welcome(&path, request).await;
             }
             Route::AppClear { slug } => {
                 return self.app_clear(&slug, &path, request).await;
@@ -1028,26 +1034,37 @@ impl Handler {
     }
 
     /// `POST /settings/apps/<slug>/seed`: the owner's explicit act
-    /// (`spec/app-contract.md §9`), behind `csrf()`.
+    /// (`spec/app-contract.md §9`), behind `csrf()` — the launcher's offer of example
+    /// records. The owner alone: a session is refused whatever its token, since the
+    /// records reach every paired device. On success the owner lands on the app, where the
+    /// records now are; a refusal shows the launcher again with the reason.
     async fn seed(&self, slug: &str, path: &str, request: Request) -> Response {
+        if !Self::is_owner(&request) {
+            return headers::text(StatusCode::FORBIDDEN, owner::OWNER_ONLY);
+        }
         let device = request
             .extensions()
             .get::<Device>()
             .map(|device| device.0.as_str().to_owned());
-        let owner = Self::is_owner(&request);
         if let Err(refusal) = self.form_with_token(path, request).await {
             return refusal;
         }
 
-        let outcome = self.lock().load_seed(slug);
+        let outcome = {
+            let mut node = self.lock();
+            node.load_seed(slug).map(|seeded| {
+                let target = node
+                    .app(slug)
+                    .and_then(crate::App::mount)
+                    .map_or_else(|| "/".to_owned(), |mount| router::url(mount, ""));
+                (seeded, target)
+            })
+        };
         match outcome {
-            Ok(seeded) => {
-                let mut response = headers::redirect(
-                    StatusCode::SEE_OTHER,
-                    &format!("{}#app-{slug}", SettingsPage::Apps.path()),
-                );
+            Ok((seeded, target)) => {
+                let mut response = headers::redirect(StatusCode::SEE_OTHER, &target);
                 // htmx follows `HX-Redirect` client-side; a plain form follows `Location`.
-                if let Ok(value) = axum::http::HeaderValue::from_str(SettingsPage::Apps.path()) {
+                if let Ok(value) = axum::http::HeaderValue::from_str(&target) {
                     response.headers_mut().insert("hx-redirect", value);
                 }
                 // The seed is this node's own append, so a Tier 1 app's `pv.on('append')`
@@ -1068,21 +1085,100 @@ impl Handler {
                     kind: NoticeKind::Warn,
                     text: error.to_string(),
                 };
-                let page = {
-                    let node = self.lock();
-                    let cx = Context {
-                        node: &node,
-                        report: &self.report,
-                        csrf: &self.csrf,
-                        owner,
-                    };
-                    shell::settings(&cx, SettingsPage::Apps, Some(&notice))
-                };
-                match page {
-                    Ok(html) => headers::html(status, html),
-                    Err(error) => self.failure(&error),
-                }
+                self.launcher_with(status, &notice)
             }
+        }
+    }
+
+    /// `POST /settings/welcome`: the owner's answer to the first-start question
+    /// (`spec/app-contract.md §9`), behind `csrf()`. `answer=first` loads the seed of every
+    /// app that ships one and holds no record, then returns to the launcher; a seed that
+    /// fails is named there. `answer=adding` loads nothing and goes to the form that joins
+    /// another node's cluster. A question already settled — answered, or this node joined
+    /// a cluster — loads nothing whatever the answer. The owner alone: a session is
+    /// refused whatever its token, since the question is about this computer.
+    async fn welcome(&self, path: &str, request: Request) -> Response {
+        if !Self::is_owner(&request) {
+            return headers::text(StatusCode::FORBIDDEN, owner::OWNER_ONLY);
+        }
+        let device = request
+            .extensions()
+            .get::<Device>()
+            .map(|device| device.0.as_str().to_owned());
+        let form = match self.form_with_token(path, request).await {
+            Ok(form) => form,
+            Err(refusal) => return refusal,
+        };
+        let answer = match form.get("answer").map(String::as_str) {
+            Some("first") => Welcome::FirstComputer,
+            Some("adding") => Welcome::AddingComputer,
+            _ => return headers::text(StatusCode::BAD_REQUEST, WELCOME_SHAPE),
+        };
+
+        let (welcomed, failures) = {
+            let mut node = self.lock();
+            let welcomed = match node.answer_welcome(answer) {
+                Ok(welcomed) => welcomed,
+                Err(error) => return self.failure(&error),
+            };
+            // Named by title, as the launcher names the app.
+            let failures: Vec<String> = welcomed
+                .failed
+                .iter()
+                .map(|failure| {
+                    let title = node
+                        .app(&failure.slug)
+                        .map_or(failure.slug.as_str(), |app| {
+                            app.manifest().app.title.as_str()
+                        });
+                    format!(
+                        "Example records could not be added to {title}: {}. The app works \
+                         without them.",
+                        failure.reason
+                    )
+                })
+                .collect();
+            (welcomed, failures)
+        };
+        // Each seed is this node's own append, as for the launcher's offer.
+        for seeded in welcomed.seeded {
+            if let Some(appended) = seeded.appended.filter(|a| !a.events.is_empty()) {
+                self.fire_append(&seeded.slug, appended, device.clone())
+                    .await;
+            }
+        }
+        if !failures.is_empty() {
+            let notice = Notice {
+                kind: NoticeKind::Warn,
+                text: failures.join(" "),
+            };
+            return self.launcher_with(StatusCode::OK, &notice);
+        }
+        match answer {
+            Welcome::FirstComputer => headers::redirect(StatusCode::SEE_OTHER, "/"),
+            Welcome::AddingComputer => headers::redirect(
+                StatusCode::SEE_OTHER,
+                &format!("{}#join", SettingsPage::Node.path()),
+            ),
+        }
+    }
+
+    /// The launcher with `notice` at its top, as the answer to a form posted from it. Only
+    /// the owner may post those forms, so the page is the owner's.
+    fn launcher_with(&self, status: StatusCode, notice: &Notice) -> Response {
+        let page = {
+            let node = self.lock();
+            let cx = Context {
+                node: &node,
+                report: &self.report,
+                csrf: &self.csrf,
+                owner: true,
+            };
+            shell::launcher(&cx, Some(notice))
+        };
+        match page {
+            Ok(html) => headers::html(status, html),
+            Err(error) => self.failure(&error),
         }
     }
 
@@ -1172,6 +1268,10 @@ struct LuaPlan {
 /// The 413 a Tier 1 request gets for a body past `http::FORM_LIMIT`.
 const TOO_LARGE: &str = "413 Payload Too Large: a Tier 1 request body is at most 64 KiB — \
                          Tier 1 does not stream (docs/plans/phase-1.md §8, R6)";
+
+/// The 400 a first-start answer gets when it is neither of the launcher's two buttons.
+const WELCOME_SHAPE: &str = "400 Bad Request: the answer is first or adding, the value of one of \
+                             the two buttons on the launcher; reload it and choose again\n";
 
 /// The 403 a non-GET Tier 1 request gets without the mount's token.
 const CSRF_REFUSED: &str = "403 Forbidden: the request carries no valid token — a form needs \

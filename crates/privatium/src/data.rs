@@ -2,7 +2,7 @@
 // crates/privatium/src/data.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-04
-// Last Modified: 2026-09-05
+// Last Modified: 2026-12-19
 // Summary: `privatium snapshot` and `privatium restore` (spec/cli.md §7). Snapshot writes the SQLite +
 //          CSV + schema.sql set of spec/protocol.md §5 for one app or all of them, or with
 //          --verify recomputes every existing snapshot's checksums and writes nothing. Restore
@@ -153,6 +153,11 @@ pub fn restore(global: &Global, from: &Path, app: Option<&str>, dry_run: bool) -
     // The rebuild. The node opens after the copy, so the logs it scans are the merged
     // ones — holding the same lock, so nothing else opened them in between.
     let (mut node, report) = node::open_loaded_holding(global, lock)?;
+    // A node that holds a restored backup is not a first computer, so it never offers to
+    // add example records on its own (spec/app-contract.md §9).
+    if !dry_run {
+        node.dismiss_welcome()?;
+    }
     let mut unexpected = false;
     let mut slugs = plan.slugs();
     if let Some(only) = app {

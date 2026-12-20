@@ -1,6 +1,6 @@
 /* Project:  Privatium™  |  File: crates/privatium-core/assets/shell/shell.css
  * Authors:  Gabriel Mongefranco (@gabrielmongefranco)
- * Created:  2026-09-03  |  Modified: 2026-10-04
+ * Created:  2026-09-03  |  Modified: 2026-12-19
  * Summary:  The framework's own pages — launcher, settings, error pages, and the main region
  *           of the frame a Tier 1 view renders inside: body, headings, forms, tables, cards
  *           and notices. The colour tokens, the header, the menu and the footer are in
@@ -93,6 +93,29 @@ main p { max-width: 65ch; }
 /* An unavailable app says so in words; dimming it would take its reason below 4.5:1. */
 .pv-launcher .pv-unavailable { border-style: dashed; }
 .pv-launcher small { display: block; color: var(--pv-muted); font-size: 1rem; font-weight: 400; margin-top: .35rem; }
+
+/* The first-start question above the apps and the offer of example records below them
+   (spec/app-contract.md §9). The two answers share one style, so neither reads as the
+   default, and they stack on a narrow screen. */
+.pv-welcome, .pv-examples {
+  margin: 0 0 2rem;
+  padding: 1.25rem;
+  border: 1px solid var(--pv-line);
+  border-radius: 1rem;
+  background: var(--pv-panel);
+}
+.pv-examples { margin: 2rem 0 0; }
+.pv-welcome h2, .pv-examples h2 { margin-top: 0; }
+.pv-welcome-choices {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 16rem), 1fr));
+  gap: 1rem;
+}
+.pv-welcome-choices .pv-btn { width: 100%; margin: 0; }
+.pv-welcome-choices .pv-help { margin: .5rem 0 0; }
+.pv-examples-list { display: flex; flex-wrap: wrap; gap: .75rem; padding: 0; margin: 0; list-style: none; }
+.pv-examples-list form { margin: 0; }
+.pv-examples-list .pv-btn { margin: 0; }
 
 .pv-subnav {
   display: flex;
