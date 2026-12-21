@@ -356,10 +356,12 @@ function pathPoints(d) {
     if (segment.op !== 'Q') points.push(segment.end);
     else if (steered) points.push(segment.control);
     else {
-      const from = at || segment.control;
+      const [x0, y0] = at || segment.control;
+      const [cx, cy] = segment.control;
+      const [x1, y1] = segment.end;
       for (let k = 1; k <= CURVE_SAMPLES; k++) {
         const t = k / CURVE_SAMPLES, u = 1 - t;
-        points.push([0, 1].map(axis => u * u * from[axis] + 2 * u * t * segment.control[axis] + t * t * segment.end[axis]));
+        points.push([u * u * x0 + 2 * u * t * cx + t * t * x1, u * u * y0 + 2 * u * t * cy + t * t * y1]);
       }
     }
     at = segment.end;
