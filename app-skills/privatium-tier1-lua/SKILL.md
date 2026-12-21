@@ -171,6 +171,9 @@ Guard callbacks against append loops as you do for local events.
   the token with 403; an `hx-delete` button gets it from the page frame's `hx-headers`
 - Give every icon-only control a label: `icon('trash', 'Delete this fill')`
 - Use `pv.batch()` when more than one event must land together
+- Check and write in the same POST handler: an app's POST, PUT, PATCH and DELETE
+  handlers take turns on a node, so "store it if it is missing" stores it once there.
+  Writes from another computer can still arrive in between and merge by the usual rule
 - Expect `NOT NULL` and `CHECK` from `schema.sql` to refuse a `pv.append` that breaks
   them — the whole batch, naming the event — and handle the error where the form is
 - Read the framework's views as `sys.v_app_nav`, `sys.v_device_active`, `sys.v_health`,

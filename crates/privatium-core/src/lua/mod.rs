@@ -2,14 +2,15 @@
 // crates/privatium-core/src/lua/mod.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-03
-// Last Modified: 2026-10-04
+// Last Modified: 2026-12-21
 // Summary: The Lua host (spec/lua-api.md): one pool of sandboxed VMs per Tier 1 app, every VM loading
 //          app.lua identically so the router can hold (method, pattern, index) from VM 0
 //          (§2.4); one request holds one VM on a blocking thread with a read-only connection
 //          of its own; the four limits armed per run; a VM that trips one is discarded and
 //          rebuilt on the next checkout. The app's compiled templates live here too (lsp), and
 //          pv.render is fulfilled inside the same run so a template shares the request's
-//          limits and connection.
+//          limits and connection. An app's handlers for methods other than GET and HEAD
+//          run one at a time.
 // Notes: See README file for documentation and full license information.
 //
 // Copyright © 2026 Gabriel Mongefranco
@@ -443,6 +444,10 @@ pub struct Host {
     templates: Arc<Templates>,
     pool: Mutex<Pool>,
     returned: Condvar,
+    /// Held by a handler for any method but `GET` and `HEAD` while it runs, so the app's
+    /// writing handlers take turns (`spec/lua-api.md §3.3`). Shared with the host that
+    /// replaces this one on a reload.
+    writes: Arc<Mutex<()>>,
 }
 
 impl fmt::Debug for Host {
@@ -486,6 +491,7 @@ impl Host {
                 live: 0,
             }),
             returned: Condvar::new(),
+            writes: Arc::new(Mutex::new(())),
         };
         let size = host.size();
         let mut vms = VecDeque::with_capacity(size);
@@ -506,6 +512,12 @@ impl Host {
             free: vms,
         });
         Ok(host)
+    }
+
+    /// Take turns with `previous`, the host this one replaces on a reload, so a writing
+    /// handler that started on the old one still runs alone (`spec/lua-api.md §3.3`).
+    pub fn take_turns_with(&mut self, previous: &Self) {
+        self.writes = Arc::clone(&previous.writes);
     }
 
     /// `lua.pool_size`, at least one.
@@ -619,13 +631,19 @@ impl Host {
     }
 
     /// Run handler `index` for `request` on a checked-out VM. Blocking: call it from a
-    /// blocking thread, never under the node lock.
+    /// blocking thread, never under the node lock. A handler for any method but `GET`
+    /// and `HEAD` first waits until no other one of this app's is running
+    /// (`spec/lua-api.md §3.3`).
     pub fn run(
         &self,
         index: usize,
         request: LuaRequest,
         ctx: RequestCtx,
     ) -> Result<LuaResponse, RunError> {
+        // The turn is taken before the VM, so a handler waiting for it holds no VM a
+        // reading request could use.
+        let _turn = (!matches!(request.method.as_str(), "GET" | "HEAD"))
+            .then(|| self.writes.lock().unwrap_or_else(PoisonError::into_inner));
         let vm = self.checkout().map_err(RunError::Pool)?;
         // An htmx swap wants the fragment alone; a boosted navigation wants a page, and
         // `is_htmx` is already false for one.

@@ -117,7 +117,9 @@ elements.
 A game with no tree shows the starter tree: two animals and the question that tells them
 apart. Opening the game or **What I know** writes nothing. Your first answer, **Start
 over** or **Forget everything** stores the starter tree as three ordinary `put` events in one batch. `lib/tree.lua` holds the words
-in `STARTER` and the write in `plant(tx)`. After that, nothing is special about those
+in `STARTER` and the write in `plant(tx)`. The framework runs the game's POST requests one
+at a time, so if a form is sent twice, the second request finds the tree the first one
+stored. After that, nothing is special about those
 rows; the first wrong guess turns a leaf into a question the same way it always has.
 
 Because opening the game writes nothing, you can open Animals on a new computer before

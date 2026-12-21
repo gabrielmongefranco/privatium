@@ -2,7 +2,7 @@
 // crates/privatium-core/src/app/mod.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-02
-// Last Modified: 2026-12-19
+// Last Modified: 2026-12-21
 // Summary: The app loader — the lifecycle of spec/app-contract.md §8 up to and including mount.
 //          Discovers app folders, refuses per app and loudly (§3.1), keeps sys_app as events
 //          (§3.4), and owns each app's log, store and — for Tier 1 — its Lua host. The node's
@@ -1535,7 +1535,11 @@ impl Node {
         app.mount = prepared.mount;
         app.csp = prepared.csp;
         app.warnings = prepared.warnings;
-        app.lua = prepared.lua;
+        let mut lua = prepared.lua;
+        if let (Some(new), Some(old)) = (lua.as_mut().and_then(Arc::get_mut), &app.lua) {
+            new.take_turns_with(old);
+        }
+        app.lua = lua;
         if let Some(store) = store {
             app.store = store;
         }

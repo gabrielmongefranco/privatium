@@ -2,7 +2,7 @@
 -- apps/animals/app.lua
 -- Author(s): Gabriel Mongefranco
 -- Created: 2026-08-28
--- Last Modified: 2026-12-20
+-- Last Modified: 2026-12-21
 -- Summary: The guess-the-animal game. Demonstrates multi-event atomic writes, recursive SQL, stored
 --          session state, and the HTMX/Alpine boundary.
 -- Notes: See README file for documentation and full license information.
@@ -40,7 +40,9 @@ end
 
 -- Store the starter tree if no tree is stored yet. The first answer and Start over call
 -- this, never a page view, so opening the game writes nothing: a second computer opened
--- before it is paired adds no rows for its owner's other computers to receive.
+-- before it is paired adds no rows for its owner's other computers to receive. The check
+-- and the write are safe together because the host runs this app's POST handlers one at a
+-- time (`spec/lua-api.md §3.3`): a form sent twice finds the tree the first send stored.
 --
 -- The three events are real rows in the log like any taught animal. Loading
 -- `sample/seed.jsonl` from the launcher is possible until this runs, because a seed loads

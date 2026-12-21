@@ -3,7 +3,7 @@ This file is part of Privatium
 spec/lua-api.md
 Author(s): Gabriel Mongefranco
 Created: 2026-08-28
-Last Modified: 2026-10-04
+Last Modified: 2026-12-21
 Summary: NORMATIVE. Tier 1 — the Lua application API and LSP template engine.
 Notes: See README file for documentation and full license information.
 
@@ -233,6 +233,17 @@ are the batch — and `pv.batch` does not nest; a `tx` used after its function r
 an error. An error raised anywhere in the function discards the batch. `pv.on('append')`
 handlers run for each event after the batch is written, in the VM that wrote it; a
 handler that errors fails the request, but the batch is already durable.
+
+**Writing handlers take turns.** On one node, an app's handlers for every method except
+`GET` and `HEAD` run one at a time. A second one waits until the first has returned,
+and it holds no VM while it waits (§5). So what a writing handler reads is still true
+when it writes, as far as the app's other writing handlers go, and "store it if it is
+missing" needs no lock of its own. Other writes can still land between the read and the
+write: one made through the data API (`spec/data-api.md §2`), an event received from
+another node (`spec/protocol.md §10.2`), a write from a `pv.on('append')` handler run
+for either, and a write from a `GET` handler. `GET` and `HEAD` handlers do not wait;
+they run alongside each other and alongside a writing handler. A writing handler that
+runs long delays the app's other writes for as long as it runs, up to `lua.max_seconds`.
 
 ### 3.4 Other
 
@@ -501,7 +512,8 @@ that runs entirely inside the interpreter's C code — a pathological `string.fi
 that catches that and lets go of what it held has not exceeded the limit; one that does
 not is refused again. `app.lua` loads under the same limits.
 
-Lua states are not thread-safe. The host maintains a pool; one request holds one VM.
+Lua states are not thread-safe. The host maintains a pool; one request holds one VM. A
+writing handler takes its turn (§3.3) before it takes a VM.
 **Global state.** A global assigned while `app.lua` loads — a helper function, a constant,
 a table — is the VM's baseline and is visible to every request on that VM. A global
 assigned inside a handler, or in a `lib/` module a handler calls, **lives until that
