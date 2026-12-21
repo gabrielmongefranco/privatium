@@ -238,12 +238,17 @@ handler that errors fails the request, but the batch is already durable.
 `GET` and `HEAD` run one at a time. A second one waits until the first has returned,
 and it holds no VM while it waits (§5). So what a writing handler reads is still true
 when it writes, as far as the app's other writing handlers go, and "store it if it is
-missing" needs no lock of its own. Other writes can still land between the read and the
-write: one made through the data API (`spec/data-api.md §2`), an event received from
-another node (`spec/protocol.md §10.2`), a write from a `pv.on('append')` handler run
-for either, and a write from a `GET` handler. `GET` and `HEAD` handlers do not wait;
-they run alongside each other and alongside a writing handler. A writing handler that
-runs long delays the app's other writes for as long as it runs, up to `lua.max_seconds`.
+missing" needs no lock of its own. Only writing handlers take turns, so any other write
+can still land between the read and the write. That includes a write made through the
+data API (`spec/data-api.md §2`), an event received from another node
+(`spec/protocol.md §10.2`), sample data the owner loads (`spec/app-contract.md §9`),
+clearing the app's data, lines the node finds in its log folder, a write from a
+`pv.on('append')` handler run for any of these, and a write from a `GET` handler. `GET`
+and `HEAD` handlers do not wait; they run alongside each other and alongside a writing
+handler. Writing handlers are not promised to run in the order they arrived. A writing
+handler that runs long, or waits for a VM or for the node, delays the app's other writes
+for as long as it does. The time spent waiting for a turn does not count against
+`lua.max_seconds`.
 
 ### 3.4 Other
 

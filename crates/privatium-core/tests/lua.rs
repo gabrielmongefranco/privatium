@@ -1321,10 +1321,13 @@ pv.get('/empty', function() pv.batch(function() end) return pv.text('nothing') e
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn test_spec_lua_3_3_an_apps_writing_handlers_take_turns() {
     let root = tempfile::tempdir().unwrap();
-    // A busy 0.4 s is far more than LUA_CONFIG's instruction budget.
+    // Two VMs: the first post holds one and the read the other, which it can only have
+    // if the post waiting for its turn holds none. A busy second is far more than
+    // LUA_CONFIG's instruction budget; `os.clock` counts the whole process's CPU time, so
+    // it is long enough to outlast the check below even beside other busy tests.
     configure(
         &root,
-        "[lua]\npool_size = 3\nmax_instructions = 5000000000\nmax_memory_mb = 16\nmax_seconds = 20\n",
+        "[lua]\npool_size = 2\nmax_instructions = 50000000000\nmax_memory_mb = 16\nmax_seconds = 20\n",
     );
     app(
         &root,
@@ -1340,7 +1343,7 @@ pv.post('/claim', function(req)
     pv.append('thing', { name = 'second' })
     return nil
   end
-  busy(0.4)
+  busy(1.0)
   pv.append('thing', 'slot', { name = 'first' })
   return nil
 end)
@@ -1366,8 +1369,8 @@ pv.get('/read', function() return pv.text('read') end)
         "read"
     );
     assert!(
-        !(one.is_finished() && two.is_finished()),
-        "the read waited for the posts"
+        !one.is_finished() && !two.is_finished(),
+        "the read waited for a post"
     );
     assert_eq!(one.await.unwrap(), StatusCode::NO_CONTENT);
     assert_eq!(two.await.unwrap(), StatusCode::NO_CONTENT);
