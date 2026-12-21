@@ -791,13 +791,19 @@ test('a mark drawn at the edge of the sheet does not move the paste', () => {
   assert.equal(off.marks[0].a.x, 80, 'geometry off the sheet is still moved onto it');
 });
 
-test('a quadratic path from another program keeps the end points it names', () => {
+test('a quadratic path from another program is sampled along its curve', () => {
   const parsed = fromSvg('<svg><path d="M 100 100 Q 150 200 200 100 Q 260 20 300 100" stroke="#000000"/></svg>', '#000000', 3);
-  assert.deepEqual(parsed.marks[0].points, [[100, 100], [150, 200], [200, 100], [260, 20], [300, 100]]);
+  const points = parsed.marks[0].points;
+  assert.equal(points.length, 17, 'the start, then eight points along each curve');
+  assert.deepEqual(points[4], [150, 150], 'halfway along the first curve');
+  assert.deepEqual(points[8], [200, 100], 'where the first curve ends');
+  assert.deepEqual(points[16], [300, 100]);
   assert.equal(parsed.skipped, 0);
-  // An end halfway to the next steering point is how this app draws freehand, so it is
-  // read as the samples that steer the curve.
-  const smooth = fromSvg('<svg><path d="M 100 300 Q 150 400 200 300 Q 250 200 300 300" stroke="#000000"/></svg>', '#000000', 3);
+  const single = fromSvg('<svg><path d="M 100 100 Q 150 200 200 100" stroke="#000000"/></svg>', '#000000', 3);
+  assert.deepEqual(single.marks[0].points[4], [150, 150], 'one curve alone is not read as steering points');
+  // Every curve ending halfway to the next steering point is how this app draws freehand,
+  // so such a path is read as the samples that steer it.
+  const smooth = fromSvg('<svg><path d="M 100 300 Q 150 400 200 300 Q 250 200 275 250 L 300 300" stroke="#000000"/></svg>', '#000000', 3);
   assert.deepEqual(smooth.marks[0].points, [[100, 300], [150, 400], [250, 200], [300, 300]]);
   for (const broken of ['M 100 100 Q 150 200 200', 'Q 100 100 150 150', 'M 100 100 Z 5']) {
     assert.equal(fromSvg(`<svg><path d="${broken}"/></svg>`, '#000000', 3), null, broken);

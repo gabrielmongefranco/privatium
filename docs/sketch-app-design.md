@@ -366,9 +366,11 @@ or from a group around it, and draws what a browser would:
 - A rectangle drawn first that covers the whole drawing, with a fill and no stroke, is the
   page behind the drawing. It is passed over, so the paste does not cover the sheet.
 - A group with `mix-blend-mode: multiply` makes its marks translucent ink.
-- A quadratic curve is read as the point that steers it, which is how Sketch draws
-  freehand. Its end is kept unless it lies halfway to the next steering point, so
-  Sketch's own freehand comes back as the samples it was drawn from.
+- Sketch draws freehand as quadratic curves that each sample steers, each ending halfway
+  to the next sample. A path whose curves all end that way is read as the points that
+  steer it, so Sketch's own freehand comes back as the samples it was drawn from. Any
+  other path has each curve read as eight points along it, which Sketch draws close to
+  the original curve.
 
 So an SVG file that Sketch exported, or a copy from Sketch in another tab, pastes back
 with its outlines, fills, freehand and translucent ink, including shapes that were

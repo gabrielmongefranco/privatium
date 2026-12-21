@@ -305,19 +305,26 @@ function numbersIn(text) {
 /** Whether two points are the same once each was rounded to a tenth for the file. */
 const near = (p, q) => Math.abs(p[0] - q[0]) <= 0.15 && Math.abs(p[1] - q[1]) <= 0.15;
 
+/** How many points each quadratic of another program's path is sampled at. */
+const CURVE_SAMPLES = 8;
+
 /**
- * The points of a path that uses only absolute M, L, Q and Z, and whether it is closed.
- * A quadratic gives the point that steers it, which is how this app draws freehand: each
- * sample steers a curve that ends halfway to the next. So a curve's end is kept only when
- * it is not that halfway point, and this app's own freehand comes back as its samples.
- * Null for any other path: relative commands, H, V and the other curves need more than
- * pairs of numbers.
+ * The points of a path that uses only absolute M, L, Q and Z, and whether it ends closed.
+ *
+ * This app draws freehand as quadratics that each sample steers, ending halfway to the
+ * next sample. When every curve of a path ends that way, the path is read as the points
+ * that steer it, so this app's own freehand comes back as its samples. Any other path has
+ * each curve sampled at points along it instead, because its steering points drawn this
+ * app's way would make a different curve. Null for any other path: relative commands, H, V
+ * and the other curves need more than pairs of numbers.
  */
 function pathPoints(d) {
   if (/[^MLQZ0-9\s,.eE+-]/.test(d) || d.trim()[0] !== 'M') return null;
   const commands = d.match(/[MLQZ][^MLQZ]*/g).map(command => ({ op: command[0], values: numbersIn(command.slice(1)) }));
   if (commands.some(command => !command.values)) return null;
-  const points = [];
+
+  // Each point to draw to, a curve as its steering point and its end.
+  const segments = [];
   let closed = false;
   for (let c = 0; c < commands.length; c++) {
     const { op, values } = commands[c];
@@ -329,16 +336,33 @@ function pathPoints(d) {
     const step = op === 'Q' ? 4 : 2;
     if (!values.length || values.length % step) return null;
     for (let i = 0; i < values.length; i += step) {
-      if (op !== 'Q') { points.push([values[i], values[i + 1]]); continue; }
-      const control = [values[i], values[i + 1]];
-      const end = [values[i + 2], values[i + 3]];
-      points.push(control);
-      const following = commands[c + 1];
-      const next = i + step < values.length ? [values[i + 4], values[i + 5]]
-        : following && (following.op === 'Q' || following.op === 'L') && following.values.length
-          ? [following.values[0], following.values[1]] : null;
-      if (!next || !near(end, [(control[0] + next[0]) / 2, (control[1] + next[1]) / 2])) points.push(end);
+      segments.push(op === 'Q'
+        ? { op, control: [values[i], values[i + 1]], end: [values[i + 2], values[i + 3]] }
+        : { op, end: [values[i], values[i + 1]] });
     }
+  }
+
+  const steered = segments.some(segment => segment.op === 'Q') && segments.every((segment, i) => {
+    if (segment.op !== 'Q') return true;
+    const next = segments[i + 1];
+    if (!next || next.op === 'M') return false;
+    const q = next.control || next.end;
+    return near(segment.end, [(segment.control[0] + q[0]) / 2, (segment.control[1] + q[1]) / 2]);
+  });
+
+  const points = [];
+  let at = null;
+  for (const segment of segments) {
+    if (segment.op !== 'Q') points.push(segment.end);
+    else if (steered) points.push(segment.control);
+    else {
+      const from = at || segment.control;
+      for (let k = 1; k <= CURVE_SAMPLES; k++) {
+        const t = k / CURVE_SAMPLES, u = 1 - t;
+        points.push([0, 1].map(axis => u * u * from[axis] + 2 * u * t * segment.control[axis] + t * t * segment.end[axis]));
+      }
+    }
+    at = segment.end;
   }
   return { points, closed };
 }
