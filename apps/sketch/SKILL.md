@@ -121,7 +121,9 @@ Ten: Select, Brush, Eraser, Eyedropper, Fill, Line, Rectangle, Ellipse, Text, Pa
 - The reader follows SVG paint: a stroke draws an outline, a fill colours a closed shape,
   and a group passes both to its children. Every fill it makes is tied by `from` and
   `anchor` to an outline, never left on its own, because a fill without an outline cannot
-  be selected or deleted. A full-size rectangle drawn first is the page and is passed
+  be selected or deleted. A rectangle or ellipse fill finds its outline by centre, not by
+  edges, because resizing a filled shape moves the fill's edges further than the
+  outline's. A full-size rectangle drawn first is the page and is passed
   over, so Sketch's own export pastes back without its page colour covering the sheet.
 - **SVG export** writes a fill anchored to a rectangle or an ellipse as that shape's own
   area, inset by half the outline; a fill on the open page has no shape behind it, so it is

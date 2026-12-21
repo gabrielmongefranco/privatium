@@ -840,7 +840,7 @@ document.addEventListener('paste', event => {
   if (!text || !text.includes('<svg')) return;
   const parsed = fromSvg(text, state.color, state.size);
   if (!parsed) {
-    say('That SVG has nothing this sheet can draw — straight lines, rectangles, ellipses and polylines only.');
+    say('That SVG has nothing this sheet can draw. Sketch reads lines, rectangles, ellipses, polygons and simple paths.');
     return;
   }
   event.preventDefault();

@@ -25,7 +25,7 @@
 // with this program. If not, see <https://www.gnu.org/licenses/>.
 
 import { SHEET_W, SHEET_H } from './sheet.js';
-import { areaFilled, areaOf, bounds, moved, textSize } from './strokes.js';
+import { areaFilled, areaOf, moved, textSize } from './strokes.js';
 import { dashFor } from './paint.js';
 
 const STAMP = 'data-sketch-clip';
@@ -148,18 +148,23 @@ const NOT_DRAWN = new Set(['defs', 'clippath', 'mask', 'pattern', 'symbol', 'mar
 
 const isSpace = ch => ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r';
 
+/** The paint properties this reader takes from an element or its parents. */
+const PAINT = ['fill', 'stroke', 'stroke-width', 'opacity', 'fill-opacity', 'stroke-opacity'];
+
 /** The paint properties an element sets, from its attributes and then its `style`, which
- *  takes precedence as it does in a browser. */
+ *  takes precedence as it does in a browser. `inherit` leaves the parent's value. */
 function ownPaint(attrs) {
   const paint = {};
-  for (const name of ['fill', 'stroke', 'stroke-width']) if (name in attrs) paint[name] = attrs[name];
+  const set = (name, raw) => {
+    const value = String(raw).replace(/!important\s*$/i, '').trim();
+    if (value.toLowerCase() === 'inherit') return;
+    if (name === 'mix-blend-mode') paint.blend = value.toLowerCase();
+    else if (PAINT.includes(name)) paint[name] = value;
+  };
+  for (const name of PAINT) if (name in attrs) set(name, attrs[name]);
   for (const declaration of (attrs.style || '').split(';')) {
     const colon = declaration.indexOf(':');
-    if (colon < 0) continue;
-    const name = declaration.slice(0, colon).trim().toLowerCase();
-    const value = declaration.slice(colon + 1).trim();
-    if (name === 'fill' || name === 'stroke' || name === 'stroke-width') paint[name] = value;
-    if (name === 'mix-blend-mode') paint.blend = value.toLowerCase();
+    if (colon >= 0) set(declaration.slice(0, colon).trim().toLowerCase(), declaration.slice(colon + 1));
   }
   return paint;
 }
@@ -264,7 +269,11 @@ function svgElements(text) {
     if (tag === 'svg' && !root) root = attrs;
     const parent = inherited.length ? inherited[inherited.length - 1] : {};
     const own = ownPaint(attrs);
-    const paint = { ...parent, ...own, blend: own.blend === 'multiply' ? 'multiply' : parent.blend };
+    // A group that multiplies composites its children together, so it stays multiplied
+    // whatever a child says. An element that sets nothing shares its parent's paint.
+    const paint = Object.keys(own).length
+      ? { ...parent, ...own, blend: own.blend === 'multiply' ? 'multiply' : parent.blend }
+      : parent;
     if (inside > 0 && hidden === 0 && tag !== 'svg') elements.push({ tag, attrs, paint });
     if (!closed) {
       if (open.length >= SVG_MAX_DEPTH) break;
@@ -314,7 +323,7 @@ function pathPoints(d) {
     const { op, values } = commands[c];
     if (op === 'Z') {
       if (values.length) return null;
-      closed = true;
+      closed = c === commands.length - 1;                // a Z between subpaths closes only the first
       continue;
     }
     const step = op === 'Q' ? 4 : 2;
@@ -350,10 +359,15 @@ function paintOf(value) {
  * What an element draws, by SVG's rules: an outline when a stroke is named, and colour
  * inside when a fill is named. One that names neither is read as an outline in the pen's
  * colour, since its paint most likely comes from a stylesheet this reader does not apply.
+ * An opacity of 0 turns off what it applies to.
  */
 function drawnBy(el) {
-  const fill = paintOf(el.paint.fill);
-  const stroke = paintOf(el.paint.stroke);
+  const clear = name => { const v = parseFloat(el.paint[name]); return Number.isFinite(v) && v <= 0; };
+  const gone = clear('opacity');
+  let fill = gone || clear('fill-opacity') ? null : paintOf(el.paint.fill);
+  const stroke = gone || clear('stroke-opacity') ? null : paintOf(el.paint.stroke);
+  // With its stroke turned off and no fill named, a shape is drawn in SVG's default black.
+  if (fill === undefined && stroke === null && !gone && !clear('fill-opacity')) fill = '#000000';
   return {
     fill, stroke,
     outlined: stroke === undefined ? fill === undefined : stroke !== null,
@@ -361,20 +375,28 @@ function drawnBy(el) {
   };
 }
 
-/** The most outlines a fill is compared with. Outlines that start their inside at the same
- *  place are rare; this keeps a paste of many of them to one quick pass. */
+/** The most outlines a fill is compared with. Outlines that share a centre or a first
+ *  point are rare; this keeps a paste of many of them to one quick pass. */
 const MAX_HOST_CANDIDATES = 32;
 
+/** A shape's box, as [x0, y0, x1, y1]. */
+const boxOf = shape => [Math.min(shape.a.x, shape.b.x), Math.min(shape.a.y, shape.b.y),
+  Math.max(shape.a.x, shape.b.x), Math.max(shape.a.y, shape.b.y)];
+
 /**
- * The outlines read so far, found by where their inside starts, so a fill written apart
- * from its outline (as this app writes one) can be tied back to it without comparing it
- * with every mark.
+ * The outlines read so far, so a fill written apart from its outline (as this app writes
+ * one) can be tied back to it without comparing it with every mark. A rectangle or an
+ * ellipse is found by its centre, because resizing a filled shape moves the fill's edges
+ * by more than its outline's; a freehand outline by its first point, since its fill is its
+ * own samples.
  */
 class Outlines {
-  constructor() { this.byStart = new Map(); this.count = 0; }
+  constructor() { this.byKey = new Map(); this.count = 0; }
 
-  static start(area) {
-    return area.shape === 'free' ? area.points[0] : [area.a.x, area.a.y];
+  static keyPoint(region) {
+    if (region.shape === 'free') return region.points[0];
+    const [x0, y0, x1, y1] = boxOf(region);
+    return [(x0 + x1) / 2, (y0 + y1) / 2];
   }
 
   /** The grid cells a point within a tenth of `point` can fall in. */
@@ -387,28 +409,41 @@ class Outlines {
   }
 
   add(mark) {
-    const inside = areaOf(mark);
-    if (!inside) return;
-    const start = Outlines.start(inside);
-    const key = Math.floor(start[0]) + ',' + Math.floor(start[1]);
-    if (!this.byStart.has(key)) this.byStart.set(key, []);
-    this.byStart.get(key).push({ mark, inside, order: this.count++ });
+    const region = mark.kind === 'rect' || mark.kind === 'ellipse' ? { shape: mark.kind, a: mark.a, b: mark.b }
+      : areaOf(mark);
+    if (!region) return;
+    const point = Outlines.keyPoint(region);
+    const key = Math.floor(point[0]) + ',' + Math.floor(point[1]);
+    if (!this.byKey.has(key)) this.byKey.set(key, []);
+    this.byKey.get(key).push({ mark, region, order: this.count++ });
   }
 
-  /** The latest outline whose inside is `area`, to the tenth the file was written to. */
-  find(area) {
+  /**
+   * The outline `region` is the inside of: for a rectangle or an ellipse, the smallest of
+   * the same kind with the same centre whose box holds it; for freehand, the latest with
+   * the same points. Each to the tenth the file was written to.
+   */
+  find(region) {
     const candidates = [];
-    for (const key of Outlines.cells(Outlines.start(area))) candidates.push(...(this.byStart.get(key) || []).slice(-MAX_HOST_CANDIDATES));
-    candidates.sort((p, q) => q.order - p.order);
-    for (const { mark, inside } of candidates.slice(0, MAX_HOST_CANDIDATES)) {
-      if (inside.shape !== area.shape) continue;
-      if (area.shape !== 'free') {
-        if (near([inside.a.x, inside.a.y], [area.a.x, area.a.y]) && near([inside.b.x, inside.b.y], [area.b.x, area.b.y])) return mark;
-      } else if (inside.points.length === area.points.length && inside.points.every((point, i) => near(point, area.points[i]))) {
-        return mark;
-      }
+    for (const key of Outlines.cells(Outlines.keyPoint(region))) {
+      candidates.push(...(this.byKey.get(key) || []).slice(-MAX_HOST_CANDIDATES));
     }
-    return null;
+    candidates.sort((p, q) => q.order - p.order);
+    let best = null, bestSize = Infinity;
+    for (const { mark, region: own } of candidates.slice(0, MAX_HOST_CANDIDATES)) {
+      if (own.shape !== region.shape) continue;
+      if (region.shape === 'free') {
+        if (own.points.length === region.points.length && own.points.every((point, i) => near(point, region.points[i]))) return mark;
+        continue;
+      }
+      const [x0, y0, x1, y1] = boxOf(own);
+      const [u0, v0, u1, v1] = boxOf(region);
+      const centred = near([(x0 + x1) / 2, (y0 + y1) / 2], [(u0 + u1) / 2, (v0 + v1) / 2]);
+      const holds = u0 >= x0 - 0.15 && v0 >= y0 - 0.15 && u1 <= x1 + 0.15 && v1 <= y1 + 0.15;
+      const size = (x1 - x0) * (y1 - y0);
+      if (centred && holds && size < bestSize) { best = mark; bestSize = size; }
+    }
+    return best;
   }
 }
 
@@ -424,12 +459,13 @@ class Outlines {
  * read as an outline in the pen's colour, since its paint most likely comes from a
  * stylesheet this reader does not apply. A colour inside becomes a fill tied to its
  * outline, so it moves and is deleted with it: the outline drawn with it, the outline
- * earlier in the file it lies inside (which is how this app writes a fill), or else an
- * outline one unit wide in the same colour. A rectangle drawn first that covers the whole
- * drawing is its background and is passed over. A parent group that multiplies its colours
- * makes its marks highlighter marks. Transforms are not applied. Geometry that would land
- * off the sheet is translated onto it. Null when the text is too long, holds no `<svg>`,
- * or has nothing to draw.
+ * earlier in the file it was written for (which is how this app writes a fill), or else an
+ * outline one unit wide in the same colour. Colour in an open shape, or in one too thin to
+ * hold it, is drawn as that thin outline alone. A rectangle drawn first that covers the
+ * whole drawing is its background and is passed over. A parent group that multiplies its
+ * colours makes its marks highlighter marks. Transforms are not applied. Geometry that
+ * would land off the sheet is translated onto it. Null when the text is too long, holds no
+ * `<svg>`, or has nothing to draw.
  */
 export function fromSvg(text, fallbackColor, fallbackWidth) {
   if (typeof text !== 'string' || text.length > SVG_MAX_CHARS) return null;
@@ -450,10 +486,14 @@ export function fromSvg(text, fallbackColor, fallbackWidth) {
   // The first shape drawn, when it is a coloured rectangle as large as the drawing.
   const drawable = ['line', 'rect', 'ellipse', 'circle', 'polyline', 'polygon', 'path'];
   const first = elements.find(el => drawable.includes(el.tag));
+  // The drawing's size: the svg element's own, or its view box's when it names none or a
+  // percentage.
   const size = (name, box) => {
-    const value = (root && root[name]) || '';
-    const view = numbersIn(String((root && root.viewBox) || '').replace(/,/g, ' ')) || [];
-    return value === '100%' ? null : parseFloat(value) || view[box] || null;
+    const value = String((root && root[name]) || '').trim();
+    const number = value.endsWith('%') ? NaN : parseFloat(value);
+    if (Number.isFinite(number) && number > 0) return number;
+    const view = numbersIn(String((root && root.viewBox) || '')) || [];
+    return view.length === 4 && view[box] > 0 ? view[box] : null;
   };
   const covers = (el, name, box) => {
     const value = (el.attrs[name] || '').trim();
@@ -502,29 +542,34 @@ export function fromSvg(text, fallbackColor, fallbackWidth) {
     }
     if (!shape) continue;
 
-    const inside = filled && closed;
-    if (!outlined && !inside) continue;                   // nothing a browser would draw
     let host = null;
     if (outlined) {
       host = { ...shape, ...style };
       marks.push(host);
       outlines.add(host);
     }
-    if (!inside) continue;
+    if (!filled) continue;
 
-    if (!host) {
-      // This app writes a fill as the inside of its outline, apart from it.
+    // The area the colour covers: inside the element's own outline; or, for colour drawn
+    // alone, inside an earlier outline it was written for, as this app writes a fill; or
+    // inside an outline one unit wide in the colour, so the colour can still be selected
+    // and deleted. An open shape, or one too thin to hold colour, is that outline alone.
+    let area = null;
+    if (host) {
+      area = closed ? areaOf(host) : null;
+    } else {
       const region = shape.points ? { shape: 'free', points: shape.points } : { shape: shape.kind, a: shape.a, b: shape.b };
-      host = outlines.find(region);
+      host = closed ? outlines.find(region) : null;
+      if (host) {
+        area = region;
+      } else {
+        host = { ...shape, color: fill || fallbackColor, width: 1 };
+        if (style.blend) host.blend = style.blend;
+        marks.push(host);
+        outlines.add(host);
+        area = closed ? areaOf(host) : null;
+      }
     }
-    if (!host) {
-      host = { ...shape, color: fill || fallbackColor, width: 1 };
-      if (style.blend) host.blend = style.blend;
-      if (!areaOf(host)) continue;                        // too small to hold any colour
-      marks.push(host);
-      outlines.add(host);
-    }
-    const area = areaOf(host);
     if (!area) continue;
     if (!host.from) host.from = 'svg-' + (++tied);
     const mark = { kind: 'fill', shape: area.shape, color: fill || fallbackColor, anchor: host.from };
@@ -535,12 +580,15 @@ export function fromSvg(text, fallbackColor, fallbackWidth) {
 
   if (!marks.length) return null;
 
+  // Where the geometry itself starts, not the padded box a click uses, so a mark drawn at
+  // the edge does not move the paste.
   let x0 = Infinity, y0 = Infinity;
   for (const mark of marks) {
-    const box = bounds(mark);
-    if (!box) continue;
-    x0 = Math.min(x0, box[0]);
-    y0 = Math.min(y0, box[1]);
+    const corners = mark.points || (mark.a && mark.b ? [[mark.a.x, mark.a.y], [mark.b.x, mark.b.y]] : []);
+    for (const [x, y] of corners) {
+      if (x < x0) x0 = x;
+      if (y < y0) y0 = y;
+    }
   }
   const dx = (x0 < 0 || x0 > SHEET_W - 40) ? 80 - x0 : 0;
   const dy = (y0 < 0 || y0 > SHEET_H - 40) ? 80 - y0 : 0;

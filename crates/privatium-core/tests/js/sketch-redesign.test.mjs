@@ -713,7 +713,6 @@ test('paint is read as SVG draws it, from the element or a group around it', () 
 
   // A shape that is only colour becomes an outline one unit wide in that colour, with the
   // fill tied to it, so it can be selected and deleted like any mark.
-  // The frame at the corner moves everything onto the sheet, so shapes are found by colour.
   const square = outlines.find(mark => mark.color === '#336699');
   assert.deepEqual([square.color, square.width], ['#336699', 1]);
   const dot = outlines.find(mark => mark.kind === 'ellipse');
@@ -739,8 +738,57 @@ test('a background is passed over only when it is the first shape and as large a
     '#000000', 3).marks.length, 1, 'the size the view box gives');
   const later = fromSvg('<svg viewBox="0 0 400 300">' + line + '<rect width="400" height="300" fill="#EEE"/></svg>', '#000000', 3);
   assert.equal(later.marks.filter(mark => mark.kind === 'fill').length, 1, 'drawn over other marks, it is a shape');
+  const percent = fromSvg('<svg width="100%" height="100%" viewBox="0 0 400 300"><rect width="400" height="300" fill="#EEE"/>' +
+    line + '</svg>', '#000000', 3);
+  assert.equal(percent.marks.length, 1, 'a drawing sized by percentage takes its size from the view box');
   const smaller = fromSvg('<svg width="400" height="300"><rect width="300" height="300" fill="#EEE"/>' + line + '</svg>', '#000000', 3);
   assert.equal(smaller.marks.filter(mark => mark.kind === 'fill').length, 1);
+});
+
+test('a filled shape that was resized keeps its fill on the outline a person sees', () => {
+  const box = { kind: 'rect', a: { x: 100, y: 100 }, b: { x: 300, y: 200 }, color: '#1D3557', width: 6 };
+  const ring = { kind: 'ellipse', a: { x: 400, y: 300 }, b: { x: 500, y: 380 }, color: '#E63946', width: 6 };
+  const entries = [
+    ['box', box], ['ring', ring],
+    ['f1', { kind: 'fill', ...areaOf(box), color: '#A8DADC', anchor: 'box' }],
+    ['f2', { kind: 'fill', ...areaOf(ring), color: '#F1FAEE', anchor: 'ring' }]
+  ].map(([id, mark]) => [id, scaled(mark, 100, 100, 2, 1.5)]);
+  const parsed = fromSvg(toSvg(entries).text, '#000000', 3);
+  const outlines = parsed.marks.filter(mark => mark.kind !== 'fill');
+  const fills = parsed.marks.filter(mark => mark.kind === 'fill');
+  assert.deepEqual(outlines.map(mark => mark.width), [6, 6], 'no stand-in outline');
+  assert.equal(fills[0].anchor, outlines[0].from);
+  assert.equal(fills[1].anchor, outlines[1].from);
+  assert.deepEqual(fills[0].a, { x: 106, y: 104.5 }, 'the fill keeps the area it was written with');
+});
+
+test('colour a browser would show is never dropped, and colour it would hide is never drawn', () => {
+  const read = body => fromSvg('<svg width="1600" height="1200">' + body + '</svg>', '#000000', 3);
+  const hairline = read('<rect x="10" y="100" width="380" height="1" fill="#CCCCCC"/>');
+  assert.deepEqual(hairline.marks.map(mark => [mark.kind, mark.color, mark.width]), [['rect', '#CCCCCC', 1]],
+    'too thin to hold colour, so drawn as a thin outline');
+  for (const open of ['<path d="M 100 100 L 200 100 L 150 180" fill="#FF0000"/>',
+    '<polyline points="100,100 200,100 150,180" fill="#F00"/>',
+    '<path d="M 100 100 L 200 100 L 200 200 Z M 300 300 L 400 400" fill="#FF0000"/>']) {
+    const parsed = read(open);
+    assert.equal(parsed.marks.length, 1, open);
+    assert.deepEqual([parsed.marks[0].color, parsed.marks[0].width], ['#FF0000', 1], open);
+  }
+  const plain = read('<rect x="100" y="100" width="50" height="50" stroke="none"/>');
+  assert.equal(plain.marks.find(mark => mark.kind === 'fill').color, '#000000', 'SVG fills black by default');
+
+  const hidden = read('<rect x="100" y="100" width="50" height="50" fill="#FF0000" fill-opacity="0" stroke="#000000"/>' +
+    '<g opacity="0"><line x1="100" y1="100" x2="200" y2="200" stroke="#000000"/></g>');
+  assert.deepEqual(hidden.marks.map(mark => mark.kind), ['rect'], 'an invisible fill and a hidden group draw nothing');
+  const inherited = read('<g stroke="#112233"><line x1="100" y1="100" x2="200" y2="200" style="stroke:inherit !important"/></g>');
+  assert.equal(inherited.marks[0].color, '#112233');
+});
+
+test('a mark drawn at the edge of the sheet does not move the paste', () => {
+  const parsed = fromSvg('<svg width="1600" height="1200"><line x1="2" y1="1" x2="200" y2="50" stroke="#000000" stroke-width="6"/></svg>', '#000000', 3);
+  assert.deepEqual([parsed.marks[0].a, parsed.marks[0].b], [{ x: 2, y: 1 }, { x: 200, y: 50 }]);
+  const off = fromSvg('<svg><line x1="-20" y1="100" x2="200" y2="150" stroke="#000000"/></svg>', '#000000', 3);
+  assert.equal(off.marks[0].a.x, 80, 'geometry off the sheet is still moved onto it');
 });
 
 test('a quadratic path from another program keeps the end points it names', () => {
