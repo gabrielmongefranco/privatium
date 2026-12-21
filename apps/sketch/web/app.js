@@ -2,7 +2,7 @@
 // apps/sketch/web/app.js
 // Author(s): Gabriel Mongefranco
 // Created: 2026-08-28
-// Last Modified: 2026-10-04
+// Last Modified: 2026-12-21
 // Summary: Drawing, controls and event replay. Plain ES modules — no build step, no framework, no SQL.
 //          The event log is used directly as a document store, and a mark is one event:
 //          freehand keeps the original { points, color, width }, and the shapes, text, fills
@@ -844,8 +844,10 @@ document.addEventListener('paste', event => {
     return;
   }
   event.preventDefault();
-  const n = parsed.marks.length;
-  pasteMarks(parsed.marks, 'Pasted ' + n + ' mark' + (n === 1 ? '' : 's') + ' from an SVG' +
+  const fills = parsed.marks.filter(mark => mark.kind === 'fill').length;
+  const n = parsed.marks.length - fills;
+  pasteMarks(parsed.marks, 'Pasted ' + n + ' mark' + (n === 1 ? '' : 's') +
+    (fills ? ' with ' + fills + ' fill' + (fills === 1 ? '' : 's') : '') + ' from an SVG' +
     (parsed.skipped ? ', ' + parsed.skipped + (parsed.skipped === 1 ? ' element it cannot draw was' : ' elements it cannot draw were') + ' left out' : '') + '.');
 });
 

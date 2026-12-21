@@ -2,11 +2,12 @@
 // apps/sketch/web/clip.js
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-07
-// Last Modified: 2026-12-20
+// Last Modified: 2026-12-21
 // Summary: Copy, cut and paste over marks, and the SVG the clipboard carries. Our own clipboard SVG is
 //          stamped, so a paste can tell it from a foreign one and use the real marks rather
 //          than a re-read of their outlines. The SVG reader is deliberately small: straight
-//          geometry only, and it says what it left behind.
+//          geometry, the curves this app writes, and colour inside closed shapes, and it says
+//          what it left behind.
 // Notes: See README file for documentation and full license information.
 //
 // Copyright © 2026 Gabriel Mongefranco
@@ -24,7 +25,7 @@
 // with this program. If not, see <https://www.gnu.org/licenses/>.
 
 import { SHEET_W, SHEET_H } from './sheet.js';
-import { areaFilled, bounds, moved, textSize } from './strokes.js';
+import { areaFilled, areaOf, bounds, moved, textSize } from './strokes.js';
 import { dashFor } from './paint.js';
 
 const STAMP = 'data-sketch-clip';
@@ -147,10 +148,28 @@ const NOT_DRAWN = new Set(['defs', 'clippath', 'mask', 'pattern', 'symbol', 'mar
 
 const isSpace = ch => ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r';
 
+/** The paint properties an element sets, from its attributes and then its `style`, which
+ *  takes precedence as it does in a browser. */
+function ownPaint(attrs) {
+  const paint = {};
+  for (const name of ['fill', 'stroke', 'stroke-width']) if (name in attrs) paint[name] = attrs[name];
+  for (const declaration of (attrs.style || '').split(';')) {
+    const colon = declaration.indexOf(':');
+    if (colon < 0) continue;
+    const name = declaration.slice(0, colon).trim().toLowerCase();
+    const value = declaration.slice(colon + 1).trim();
+    if (name === 'fill' || name === 'stroke' || name === 'stroke-width') paint[name] = value;
+    if (name === 'mix-blend-mode') paint.blend = value.toLowerCase();
+  }
+  return paint;
+}
+
 /**
- * The elements inside the first `<svg>` of `text`, in document order, as `{ tag, attrs }`
- * with `tag` lowercased and stripped of any prefix, and nothing inside a NOT_DRAWN
- * element. Null when there is no `<svg>`.
+ * The elements inside the first `<svg>` of `text`, in document order, as `{ tag, attrs,
+ * paint }` with `tag` lowercased and stripped of any prefix, and nothing inside a NOT_DRAWN
+ * element, together with the `<svg>` element's own attributes as `root`. `paint` is the
+ * fill, stroke and stroke width the element draws with, its own or a parent's, and
+ * `blend` when a parent group multiplies. Null when there is no `<svg>`.
  *
  * This reads tags and attributes by hand rather than with DOMParser, because an XML parser
  * expands the entities a DOCTYPE declares, and a few lines of them can expand to gigabytes
@@ -161,6 +180,9 @@ const isSpace = ch => ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r';
 function svgElements(text) {
   const elements = [];
   const open = [];
+  // The paint each open element passes to its children, beside it in `open`.
+  const inherited = [];
+  let root = null;
   // How many of each name are open, so a closing tag for a name that is not open costs
   // nothing and the scan stays one pass however many stray closing tags a paste holds.
   const openCount = new Map();
@@ -193,7 +215,9 @@ function svgElements(text) {
       const gt = text.indexOf('>', lt);
       const name = localName(text.slice(lt + 2, gt < 0 ? text.length : gt).trim());
       if (openCount.get(name)) {
-        for (const closed of open.splice(open.lastIndexOf(name))) {
+        const at = open.lastIndexOf(name);
+        inherited.splice(at);
+        for (const closed of open.splice(at)) {
           openCount.set(closed, openCount.get(closed) - 1);
           if (closed === 'svg') inside--;
           if (NOT_DRAWN.has(closed)) hidden--;
@@ -237,10 +261,15 @@ function svgElements(text) {
     if (!ended) break;
     if (!tag) continue;
     if (tag === 'svg') { found = true; inside++; }
-    if (inside > 0 && hidden === 0 && tag !== 'svg') elements.push({ tag, attrs });
+    if (tag === 'svg' && !root) root = attrs;
+    const parent = inherited.length ? inherited[inherited.length - 1] : {};
+    const own = ownPaint(attrs);
+    const paint = { ...parent, ...own, blend: own.blend === 'multiply' ? 'multiply' : parent.blend };
+    if (inside > 0 && hidden === 0 && tag !== 'svg') elements.push({ tag, attrs, paint });
     if (!closed) {
       if (open.length >= SVG_MAX_DEPTH) break;
       open.push(tag);
+      inherited.push(paint);
       openCount.set(tag, (openCount.get(tag) || 0) + 1);
       if (NOT_DRAWN.has(tag)) hidden++;
     } else if (tag === 'svg') {
@@ -248,7 +277,7 @@ function svgElements(text) {
       if (inside === 0) break;
     }
   }
-  return found ? elements : null;
+  return found ? { root, elements } : null;
 }
 
 /** An element or attribute name, lowercased, without a namespace prefix such as `svg:`. */
@@ -256,69 +285,252 @@ function localName(name) {
   return name.slice(name.indexOf(':') + 1).toLowerCase();
 }
 
+/** The numbers in a list such as `10,20 30 40`, or null when one of them is not a number. */
+function numbersIn(text) {
+  const trimmed = text.trim();
+  if (!trimmed) return [];
+  const values = trimmed.split(/[\s,]+/).map(Number);
+  return values.every(Number.isFinite) ? values : null;
+}
+
+/** Whether two points are the same once each was rounded to a tenth for the file. */
+const near = (p, q) => Math.abs(p[0] - q[0]) <= 0.15 && Math.abs(p[1] - q[1]) <= 0.15;
+
 /**
- * Read marks out of foreign SVG: straight lines, rectangles, ellipses, circles,
- * polylines, polygons, and paths using only absolute M, L and Z. Other paths, and text,
- * image, use, filter, clipPath, mask and pattern elements, are counted as skipped rather
- * than guessed at. Other elements, such as g, title and script, are passed over without
- * being counted, and nothing inside defs, clipPath, mask, pattern, symbol or marker is
- * read. Transforms are not applied. Geometry that would
- * land off the sheet is translated onto it. Null when the text is too long, holds no
- * `<svg>`, or has nothing to draw.
+ * The points of a path that uses only absolute M, L, Q and Z, and whether it is closed.
+ * A quadratic gives the point that steers it, which is how this app draws freehand: each
+ * sample steers a curve that ends halfway to the next. So a curve's end is kept only when
+ * it is not that halfway point, and this app's own freehand comes back as its samples.
+ * Null for any other path: relative commands, H, V and the other curves need more than
+ * pairs of numbers.
+ */
+function pathPoints(d) {
+  if (/[^MLQZ0-9\s,.eE+-]/.test(d) || d.trim()[0] !== 'M') return null;
+  const commands = d.match(/[MLQZ][^MLQZ]*/g).map(command => ({ op: command[0], values: numbersIn(command.slice(1)) }));
+  if (commands.some(command => !command.values)) return null;
+  const points = [];
+  let closed = false;
+  for (let c = 0; c < commands.length; c++) {
+    const { op, values } = commands[c];
+    if (op === 'Z') {
+      if (values.length) return null;
+      closed = true;
+      continue;
+    }
+    const step = op === 'Q' ? 4 : 2;
+    if (!values.length || values.length % step) return null;
+    for (let i = 0; i < values.length; i += step) {
+      if (op !== 'Q') { points.push([values[i], values[i + 1]]); continue; }
+      const control = [values[i], values[i + 1]];
+      const end = [values[i + 2], values[i + 3]];
+      points.push(control);
+      const following = commands[c + 1];
+      const next = i + step < values.length ? [values[i + 4], values[i + 5]]
+        : following && (following.op === 'Q' || following.op === 'L') && following.values.length
+          ? [following.values[0], following.values[1]] : null;
+      if (!next || !near(end, [(control[0] + next[0]) / 2, (control[1] + next[1]) / 2])) points.push(end);
+    }
+  }
+  return { points, closed };
+}
+
+/** A paint value as this reader uses it: undefined when it is not set, null for `none`,
+ *  `#RRGGBB` for a hex colour, and '' for any other colour, which the pen's colour stands
+ *  in for rather than a guess. */
+function paintOf(value) {
+  if (value === undefined) return undefined;
+  const v = String(value).trim().toLowerCase();
+  if (v === 'none' || v === 'transparent') return null;
+  if (/^#[0-9a-f]{6}$/.test(v)) return v.toUpperCase();
+  if (/^#[0-9a-f]{3}$/.test(v)) return ('#' + v[1] + v[1] + v[2] + v[2] + v[3] + v[3]).toUpperCase();
+  return '';
+}
+
+/**
+ * What an element draws, by SVG's rules: an outline when a stroke is named, and colour
+ * inside when a fill is named. One that names neither is read as an outline in the pen's
+ * colour, since its paint most likely comes from a stylesheet this reader does not apply.
+ */
+function drawnBy(el) {
+  const fill = paintOf(el.paint.fill);
+  const stroke = paintOf(el.paint.stroke);
+  return {
+    fill, stroke,
+    outlined: stroke === undefined ? fill === undefined : stroke !== null,
+    filled: fill !== undefined && fill !== null
+  };
+}
+
+/** The most outlines a fill is compared with. Outlines that start their inside at the same
+ *  place are rare; this keeps a paste of many of them to one quick pass. */
+const MAX_HOST_CANDIDATES = 32;
+
+/**
+ * The outlines read so far, found by where their inside starts, so a fill written apart
+ * from its outline (as this app writes one) can be tied back to it without comparing it
+ * with every mark.
+ */
+class Outlines {
+  constructor() { this.byStart = new Map(); this.count = 0; }
+
+  static start(area) {
+    return area.shape === 'free' ? area.points[0] : [area.a.x, area.a.y];
+  }
+
+  /** The grid cells a point within a tenth of `point` can fall in. */
+  static cells(point) {
+    const xs = new Set([Math.floor(point[0] - 0.15), Math.floor(point[0] + 0.15)]);
+    const ys = new Set([Math.floor(point[1] - 0.15), Math.floor(point[1] + 0.15)]);
+    const out = [];
+    for (const x of xs) for (const y of ys) out.push(x + ',' + y);
+    return out;
+  }
+
+  add(mark) {
+    const inside = areaOf(mark);
+    if (!inside) return;
+    const start = Outlines.start(inside);
+    const key = Math.floor(start[0]) + ',' + Math.floor(start[1]);
+    if (!this.byStart.has(key)) this.byStart.set(key, []);
+    this.byStart.get(key).push({ mark, inside, order: this.count++ });
+  }
+
+  /** The latest outline whose inside is `area`, to the tenth the file was written to. */
+  find(area) {
+    const candidates = [];
+    for (const key of Outlines.cells(Outlines.start(area))) candidates.push(...(this.byStart.get(key) || []).slice(-MAX_HOST_CANDIDATES));
+    candidates.sort((p, q) => q.order - p.order);
+    for (const { mark, inside } of candidates.slice(0, MAX_HOST_CANDIDATES)) {
+      if (inside.shape !== area.shape) continue;
+      if (area.shape !== 'free') {
+        if (near([inside.a.x, inside.a.y], [area.a.x, area.a.y]) && near([inside.b.x, inside.b.y], [area.b.x, area.b.y])) return mark;
+      } else if (inside.points.length === area.points.length && inside.points.every((point, i) => near(point, area.points[i]))) {
+        return mark;
+      }
+    }
+    return null;
+  }
+}
+
+/**
+ * Read marks out of SVG: straight lines, rectangles, ellipses, circles, polylines,
+ * polygons, and paths using only absolute M, L, Q and Z. Other paths, and text, image,
+ * use, filter, clipPath, mask and pattern elements, are counted as skipped rather than
+ * guessed at. Other elements, such as g, title and script, are passed over without being
+ * counted, and nothing inside defs, clipPath, mask, pattern, symbol or marker is read.
+ *
+ * Paint follows SVG: an element draws an outline when it or a parent names a stroke, and
+ * a closed shape is coloured inside when a fill is named. A shape that names neither is
+ * read as an outline in the pen's colour, since its paint most likely comes from a
+ * stylesheet this reader does not apply. A colour inside becomes a fill tied to its
+ * outline, so it moves and is deleted with it: the outline drawn with it, the outline
+ * earlier in the file it lies inside (which is how this app writes a fill), or else an
+ * outline one unit wide in the same colour. A rectangle drawn first that covers the whole
+ * drawing is its background and is passed over. A parent group that multiplies its colours
+ * makes its marks highlighter marks. Transforms are not applied. Geometry that would land
+ * off the sheet is translated onto it. Null when the text is too long, holds no `<svg>`,
+ * or has nothing to draw.
  */
 export function fromSvg(text, fallbackColor, fallbackWidth) {
   if (typeof text !== 'string' || text.length > SVG_MAX_CHARS) return null;
-  const elements = svgElements(text);
-  if (!elements) return null;
+  const read = svgElements(text);
+  if (!read) return null;
+  const { root, elements } = read;
 
-  const numbers = value => String(value || '').trim().split(/[\s,]+/).map(Number).filter(Number.isFinite);
   const at = (el, name) => { const n = parseFloat(el.attrs[name]); return Number.isFinite(n) ? n : 0; };
-  const colorOf = el => {
-    const value = (el.attrs.stroke || '').trim();
-    return /^#[0-9a-f]{6}$/i.test(value) ? value.toUpperCase() : fallbackColor;
-  };
   const widthOf = el => {
-    const value = parseFloat(el.attrs['stroke-width']);
+    const value = parseFloat(el.paint['stroke-width']);
     return Number.isFinite(value) && value > 0 ? value : fallbackWidth;
   };
 
   const marks = [];
   let skipped = 0;
+  let tied = 0;
+
+  // The first shape drawn, when it is a coloured rectangle as large as the drawing.
+  const drawable = ['line', 'rect', 'ellipse', 'circle', 'polyline', 'polygon', 'path'];
+  const first = elements.find(el => drawable.includes(el.tag));
+  const size = (name, box) => {
+    const value = (root && root[name]) || '';
+    const view = numbersIn(String((root && root.viewBox) || '').replace(/,/g, ' ')) || [];
+    return value === '100%' ? null : parseFloat(value) || view[box] || null;
+  };
+  const covers = (el, name, box) => {
+    const value = (el.attrs[name] || '').trim();
+    return value === '100%' || (size(name, box) !== null && parseFloat(value) === size(name, box));
+  };
+  const background = first && first.tag === 'rect' && !at(first, 'x') && !at(first, 'y') &&
+    covers(first, 'width', 2) && covers(first, 'height', 3) &&
+    drawnBy(first).filled && !drawnBy(first).outlined ? first : null;
+  const outlines = new Outlines();
 
   for (const el of elements) {
+    if (el === background) continue;
     const tag = el.tag;
+    const { fill, stroke, outlined, filled } = drawnBy(el);
+    const style = { color: stroke || fallbackColor, width: widthOf(el) };
+    if (el.paint.blend === 'multiply') style.blend = 'multiply';
+
+    let shape = null;
+    let closed = false;
     if (tag === 'line') {
-      marks.push({ kind: 'line', a: { x: at(el, 'x1'), y: at(el, 'y1') }, b: { x: at(el, 'x2'), y: at(el, 'y2') },
-        color: colorOf(el), width: widthOf(el) });
+      shape = { kind: 'line', a: { x: at(el, 'x1'), y: at(el, 'y1') }, b: { x: at(el, 'x2'), y: at(el, 'y2') } };
     } else if (tag === 'rect') {
-      marks.push({ kind: 'rect', a: { x: at(el, 'x'), y: at(el, 'y') },
-        b: { x: at(el, 'x') + at(el, 'width'), y: at(el, 'y') + at(el, 'height') },
-        color: colorOf(el), width: widthOf(el) });
+      shape = { kind: 'rect', a: { x: at(el, 'x'), y: at(el, 'y') },
+        b: { x: at(el, 'x') + at(el, 'width'), y: at(el, 'y') + at(el, 'height') } };
+      closed = true;
     } else if (tag === 'ellipse' || tag === 'circle') {
       const rx = tag === 'circle' ? at(el, 'r') : at(el, 'rx');
       const ry = tag === 'circle' ? at(el, 'r') : at(el, 'ry');
-      marks.push({ kind: 'ellipse', a: { x: at(el, 'cx') - rx, y: at(el, 'cy') - ry },
-        b: { x: at(el, 'cx') + rx, y: at(el, 'cy') + ry }, color: colorOf(el), width: widthOf(el) });
+      shape = { kind: 'ellipse', a: { x: at(el, 'cx') - rx, y: at(el, 'cy') - ry },
+        b: { x: at(el, 'cx') + rx, y: at(el, 'cy') + ry } };
+      closed = true;
     } else if (tag === 'polyline' || tag === 'polygon') {
-      const values = numbers(el.attrs.points);
+      const values = numbersIn(el.attrs.points || '') || [];
       const points = [];
       for (let i = 0; i + 1 < values.length; i += 2) points.push([values[i], values[i + 1]]);
       if (tag === 'polygon' && points.length > 2) points.push([points[0][0], points[0][1]]);
-      if (points.length > 1) marks.push({ points, color: colorOf(el), width: widthOf(el) });
+      if (points.length > 1) shape = { points };
+      closed = tag === 'polygon';
     } else if (tag === 'path') {
-      const d = el.attrs.d || '';
-      // Relative commands, H, V and curves would need more than pairs of numbers.
-      if (/[^MLZ0-9\s,.eE+-]/.test(d)) { skipped++; continue; }
-      const tokens = d.replace(/[MLZ]/g, ' ').trim().split(/[\s,]+/).filter(Boolean);
-      const values = tokens.map(Number);
-      if (values.length % 2 || !values.every(Number.isFinite)) { skipped++; continue; }
-      const points = [];
-      for (let i = 0; i + 1 < values.length; i += 2) points.push([values[i], values[i + 1]]);
-      if (points.length > 1) marks.push({ points, color: colorOf(el), width: widthOf(el) });
-      else skipped++;
+      const path = pathPoints(el.attrs.d || '');
+      if (!path || path.points.length < 2) { skipped++; continue; }
+      shape = { points: path.points };
+      closed = path.closed;
     } else if (['text', 'image', 'use', 'filter', 'clippath', 'mask', 'pattern'].includes(tag)) {
       skipped++;
     }
+    if (!shape) continue;
+
+    const inside = filled && closed;
+    if (!outlined && !inside) continue;                   // nothing a browser would draw
+    let host = null;
+    if (outlined) {
+      host = { ...shape, ...style };
+      marks.push(host);
+      outlines.add(host);
+    }
+    if (!inside) continue;
+
+    if (!host) {
+      // This app writes a fill as the inside of its outline, apart from it.
+      const region = shape.points ? { shape: 'free', points: shape.points } : { shape: shape.kind, a: shape.a, b: shape.b };
+      host = outlines.find(region);
+    }
+    if (!host) {
+      host = { ...shape, color: fill || fallbackColor, width: 1 };
+      if (style.blend) host.blend = style.blend;
+      if (!areaOf(host)) continue;                        // too small to hold any colour
+      marks.push(host);
+      outlines.add(host);
+    }
+    const area = areaOf(host);
+    if (!area) continue;
+    if (!host.from) host.from = 'svg-' + (++tied);
+    const mark = { kind: 'fill', shape: area.shape, color: fill || fallbackColor, anchor: host.from };
+    if (area.shape === 'free') mark.points = area.points;
+    else { mark.a = area.a; mark.b = area.b; }
+    marks.push(mark);
   }
 
   if (!marks.length) return null;

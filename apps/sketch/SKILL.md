@@ -115,9 +115,14 @@ Ten: Select, Brush, Eraser, Eyedropper, Fill, Line, Rectangle, Ellipse, Text, Pa
   of straight lines.
 - Copy, cut and paste move marks within the sheet; copying also writes stamped SVG to the
   system clipboard, and a foreign SVG paste is read through a deliberately small subset
-  (straight geometry only) which reports what it left out. `clip.js` scans that SVG's
-  tags itself; do not bring back `DOMParser`, which expands entities a pasted `DOCTYPE`
-  declares and can freeze the tab.
+  (straight geometry and absolute `Q` curves) which reports what it left out. `clip.js`
+  scans that SVG's tags itself; do not bring back `DOMParser`, which expands entities a
+  pasted `DOCTYPE` declares and can freeze the tab.
+- The reader follows SVG paint: a stroke draws an outline, a fill colours a closed shape,
+  and a group passes both to its children. Every fill it makes is tied by `from` and
+  `anchor` to an outline, never left on its own, because a fill without an outline cannot
+  be selected or deleted. A full-size rectangle drawn first is the page and is passed
+  over, so Sketch's own export pastes back without its page colour covering the sheet.
 - **SVG export** writes a fill anchored to a rectangle or an ellipse as that shape's own
   area, inset by half the outline; a fill on the open page has no shape behind it, so it is
   counted and left out. `toSvg` takes `[id, mark]` pairs because a fill has to find the
