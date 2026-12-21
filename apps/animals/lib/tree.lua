@@ -2,7 +2,7 @@
 -- apps/animals/lib/tree.lua
 -- Author(s): Gabriel Mongefranco
 -- Created: 2026-08-28
--- Last Modified: 2026-09-26
+-- Last Modified: 2026-12-20
 -- Summary: Queries over the decision tree. Kept out of app.lua so the routes stay readable — the same
 --          split any growing app should make.
 -- Notes: See README file for documentation and full license information.
@@ -38,6 +38,13 @@ M.STARTER = {
   no       = 'fish',
 }
 
+-- The starter question as a row, for the board to show while no tree is stored, so that
+-- opening the game writes nothing. It has no id because it is never stored: the first
+-- answer stores the real tree before it moves the round.
+function M.starter_root()
+  return { kind = 'q', text = M.STARTER.question }
+end
+
 -- Write the starter tree through `tx`, inside a batch the caller owns. The leaves are
 -- appended first because the question references their minted ids; nothing points at the
 -- question, which is what makes it the root.
@@ -47,24 +54,31 @@ function M.plant(tx)
   tx.append('node', { kind = 'q', text = M.STARTER.question, yes_id = yes, no_id = no })
 end
 
--- The root is the only node nobody points at.
+-- The root is a node nobody points at. Two computers that each stored a tree before they
+-- were paired hold two roots after they sync, and a teach that crossed a Forget
+-- everything can leave animals nobody points at. Every computer picks the same one: a
+-- question before an animal, then the lowest id. Minted ids sort by the time they were
+-- written, so of two stored trees the older wins; the example records' fixed ids sort
+-- before any minted one.
 function M.root_id()
   local r = pv.query1([[
     SELECT n.id FROM node n
     WHERE NOT EXISTS (SELECT 1 FROM node p WHERE p.yes_id = n.id OR p.no_id = n.id)
+    ORDER BY n.kind = 'q' DESC, n.id
     LIMIT 1
   ]])
   return r and r.id
 end
 
--- Every animal with the questions that lead to it.
+-- Every animal with the questions that lead to it. While no tree is stored, the starter's
+-- two animals, so this page agrees with the board.
 --
 -- `id` is selected as well as `text` because views/knowledge.lsp needs a stable,
 -- unique value for the `aria-controls` / `id` pair on each collapsible path. Two
 -- animals can share a name in a tree that has been reset and rebuilt; ULIDs
 -- cannot, so the accessible name never points at the wrong element.
 function M.knowledge()
-  return pv.query([[
+  local rows = pv.query([[
     WITH RECURSIVE walk(id, depth, path) AS (
       SELECT n.id, 0, ''
       FROM node n
@@ -86,14 +100,23 @@ function M.knowledge()
     WHERE n.kind = 'a'
     ORDER BY w.depth, n.text
   ]])
+  if #rows > 0 then return rows end
+  return {
+    { depth = 1, path = M.STARTER.question .. ': yes', animal_id = 'starter-yes', animal = M.STARTER.yes },
+    { depth = 1, path = M.STARTER.question .. ': no',  animal_id = 'starter-no',  animal = M.STARTER.no },
+  }
 end
 
+-- How many animals and questions the tree holds. While no tree is stored, the starter's
+-- counts, since that is the tree the board shows.
 function M.stats()
-  return pv.query1([[
+  local counts = pv.query1([[
     SELECT count(*) FILTER (WHERE kind = 'a') AS animals,
            count(*) FILTER (WHERE kind = 'q') AS questions
     FROM node
   ]])
+  if counts.animals + counts.questions > 0 then return counts end
+  return { animals = 2, questions = 1 }
 end
 
 return M

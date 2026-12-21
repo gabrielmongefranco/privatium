@@ -2,7 +2,7 @@
 // crates/privatium-core/tests/lua.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-03
-// Last Modified: 2026-12-19
+// Last Modified: 2026-12-20
 // Summary: The Lua host against spec/lua-api.md, every test through core::handle with no listener: the
 //          sandbox of §5 and its four limits, adversarially; the stable route index of §2.4;
 //          the pv module of §3 — routing, typed reads, appends and batches, pv.dec; the
@@ -1859,7 +1859,7 @@ async fn test_reference_apps_load_and_route() {
     );
     assert!(text.contains("value=\"Ada\""), "{text}");
 
-    // animals: the first visit plants the starter tree and shows its question inside the
+    // animals: the first visit shows the starter tree's question inside the
     // frame, with the app's own assets from static/, which the frame's head loads from
     // [ui] in app.toml.
     let board = body_of(handler.handle(get("/a/animals/")).await).await;
@@ -1881,19 +1881,21 @@ async fn test_reference_apps_load_and_route() {
     assert!(header(&css, &CONTENT_SECURITY_POLICY).contains("/a/animals/"));
     assert_eq!(header(&css, &CACHE_CONTROL), "no-store");
 
-    // The starter tree is three puts; start a round, walk one step to a leaf, and forget.
-    let lines = log_lines(&animals_log);
-    assert_eq!(lines.len(), 3);
-    assert!(lines.iter().all(|l| l["tbl"] == "node"), "{lines:?}");
-    assert_eq!(
-        lines[0]["d"],
-        serde_json::json!({ "kind": "a", "text": "dog" })
-    );
+    // Showing the board wrote nothing. Starting a round stores the starter tree, three
+    // puts, and the cursor; then walk one step to a leaf, and forget.
+    assert!(log_lines(&animals_log).is_empty());
     let started = handler
         .handle(posted(&handler, "/a/animals/start", ""))
         .await;
     assert_eq!(started.status(), StatusCode::SEE_OTHER);
     assert_eq!(header(&started, &LOCATION), "/a/animals/");
+    let lines = log_lines(&animals_log);
+    assert_eq!(lines.len(), 4);
+    assert!(lines[..3].iter().all(|l| l["tbl"] == "node"), "{lines:?}");
+    assert_eq!(
+        lines[0]["d"],
+        serde_json::json!({ "kind": "a", "text": "dog" })
+    );
     let answered = handler
         .handle(posted(&handler, "/a/animals/answer", "choice=yes"))
         .await;

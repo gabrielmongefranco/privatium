@@ -3,7 +3,7 @@ This file is part of Privatium
 spec/protocol.md
 Author(s): Gabriel Mongefranco
 Created: 2026-08-28
-Last Modified: 2026-12-19
+Last Modified: 2026-12-20
 Summary: NORMATIVE. Wire formats, event log, discovery, pairing, session crypto, sync.
 Notes: See README file for documentation and full license information.
 
@@ -1330,6 +1330,21 @@ Such a proxy has to run on another machine and pass `Host` through unchanged, be
 the paragraph above refuses a request that connects from this machine and names another
 host.
 
+A proxy, tunnel or port forward on the node's own machine connects from loopback for
+whoever reached it, so its requests would otherwise pass for the owner's. A request from
+this machine MUST answer 403, whatever its `Host`, when it carries a header such a
+program adds. Those headers are `Forwarded`, `Via`, `X-Forwarded-For`,
+`X-Forwarded-Host`, `X-Forwarded-Proto`, `X-Real-IP` and `CF-Connecting-IP`. The refusal
+MUST say that the proxy has to run on another machine.
+
+The node can recognize such a program only by those headers. One that adds none of them
+lets any visitor take owner standing. If it rewrites `Host` to this machine's name, as an
+nginx `proxy_pass` does by default, every request it carries is the owner's. If it passes
+`Host` through, as port forwards such as `ssh -R` and `socat` and tunnels in TCP mode do,
+a visitor gets it by sending this machine's name as `Host`. While owner standing rests on
+the peer address and `Host`, a node cannot tell such a program from the owner's own
+browser, so the documentation tells owners never to run one on the node's machine.
+
 ---
 
 ## 9. HTTP interface
@@ -1789,6 +1804,7 @@ An implementation claiming `pv/1` conformance MUST satisfy all of:
 - [ ] Pinned key mismatch has no override path (§8.1)
 - [ ] Session layer never skipped on plain HTTP (§8.2)
 - [ ] Plain HTTP from a non-loopback peer serves only the bootstrap set (§8.4)
+- [ ] A request from this machine that carries a proxy's forwarding header is refused, whatever its `Host` (§8.4)
 - [ ] Framework-named scripts and stylesheets carry integrity through the channel (§8.3)
 - [ ] Unauthenticated endpoints leak no app data (§9.2)
 - [ ] Sync rejects `seq` gaps (§10.2)

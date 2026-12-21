@@ -114,10 +114,17 @@ elements.
 
 ## The starter tree
 
-The first visit to the game finds no tree and writes one: two animals and the question
-that tells them apart, as three ordinary `put` events in one batch. `lib/tree.lua` holds
-the words in `STARTER` and the write in `plant(tx)`. Nothing is special about those rows
-afterwards; the first wrong guess turns a leaf into a question the same way it always has.
+A game with no tree shows the starter tree: two animals and the question that tells them
+apart. Opening the game or **What I know** writes nothing. Your first answer, **Start
+over** or **Forget everything** stores the starter tree as three ordinary `put` events in one batch. `lib/tree.lua` holds the words
+in `STARTER` and the write in `plant(tx)`. After that, nothing is special about those
+rows; the first wrong guess turns a leaf into a question the same way it always has.
+
+Because opening the game writes nothing, you can open Animals on a new computer before
+you pair it, and nothing reaches your other computers. If you play on two computers
+before you pair them, each one stores its own tree, and after they sync you have both.
+Each new round starts from the same tree on every computer: the older of the two, or the
+example records if one computer loaded them. **What I know** lists the animals of both.
 
 **Forget everything**, on the What I know page, tombstones every node and plants the same
 starter tree in the same batch, so the game goes back to its first question rather than
@@ -157,11 +164,11 @@ the launcher while the game holds no records. The events are appended as this no
 with fresh envelopes. There is no `cursor` row in it, so the first round starts at the
 root.
 
-Load it before you open the game. Opening the game plants the starter tree, and a seed
-loads only while the app holds no records, so once the game holds those three records the
-offer is gone. To try the seed after that, choose **Clear data** for the game on the
-settings page, then add the example records from the launcher before you open the game
-again.
+Load it before you play. Your first answer, **Start over** or **Forget everything**
+stores the starter tree, and a seed loads only while the app holds no records, so once
+the game holds those three records the offer is gone. To try the seed after that,
+choose **Clear data** for the game on the settings page, then add the example records
+from the launcher before you play again.
 
 ## Reading your own game history
 

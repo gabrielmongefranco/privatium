@@ -2,7 +2,7 @@
 // crates/privatium-core/tests/reference.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-04
-// Last Modified: 2026-12-19
+// Last Modified: 2026-12-20
 // Summary: The three reference apps end to end through core::handle with no listener, exactly as their
 //          READMEs describe them: hello (write, amend, break the cache, and the README's own
 //          `echo >>` line run for real), animals (the seed, a round over htmx and over plain
@@ -876,11 +876,107 @@ async fn test_animals_end_to_end() {
     let fresh = body_of(handler.handle(get("/a/animals/")).await).await;
     assert!(fresh.contains("<h1>Does it have legs?</h1>"), "{fresh}");
     assert!(fresh.contains("2 animals, 1 question<"), "{fresh}");
-    assert_eq!(
-        log_lines(&log).len(),
-        26,
-        "a tree already there is not planted twice"
+    assert_eq!(log_lines(&log).len(), 26, "a page view writes nothing");
+}
+
+/// `apps/animals/README.md` — opening the game, its knowledge page and its teach page
+/// writes nothing, and they show the starter tree, so a computer opened before it is
+/// paired sends its owner's other computers nothing. Two computers that each play before
+/// they are paired keep both trees after one receives the other's log, and the game
+/// starts from the older tree.
+#[tokio::test]
+async fn test_animals_opening_the_game_writes_nothing_and_two_trees_both_stay() {
+    let first_root = tempfile::tempdir().unwrap();
+    configure(&first_root, LUA_CONFIG);
+    let first = handler_for(&first_root);
+    let second_root = tempfile::tempdir().unwrap();
+    configure(&second_root, LUA_CONFIG);
+    let second = handler_for(&second_root);
+
+    for handler in [&first, &second] {
+        for path in [
+            "/a/animals/",
+            "/a/animals/knowledge",
+            "/a/animals/teach",
+            "/a/animals/won",
+        ] {
+            handler.handle(get(path)).await;
+        }
+        assert!(
+            log_lines(&log_path(handler, "animals")).is_empty(),
+            "opening the game writes nothing"
+        );
+    }
+    let board = body_of(first.handle(get("/a/animals/")).await).await;
+    assert!(board.contains("<h1>Does it have legs?</h1>"), "{board}");
+    assert!(board.contains("2 animals, 1 question<"), "{board}");
+    let knowledge = body_of(first.handle(get("/a/animals/knowledge")).await).await;
+    assert!(knowledge.contains("<td>dog</td>"), "{knowledge}");
+    assert!(knowledge.contains("<td>fish</td>"), "{knowledge}");
+    assert!(
+        !knowledge.contains("/a/animals/reset"),
+        "nothing to forget yet: {knowledge}"
     );
+    // A refused answer writes nothing either.
+    let refused = first
+        .handle(posted(&first, "/a/animals/answer", "choice=maybe"))
+        .await;
+    assert!(body_of(refused).await.contains("Answer yes or no."));
+    assert!(log_lines(&log_path(&first, "animals")).is_empty());
+
+    for handler in [&first, &second] {
+        let answered = handler
+            .handle(posted(handler, "/a/animals/answer", "choice=yes"))
+            .await;
+        assert_eq!(answered.status(), StatusCode::SEE_OTHER);
+        let lines = log_lines(&log_path(handler, "animals"));
+        assert_eq!(lines.len(), 4, "the starter tree, then the cursor");
+        assert_starter_tree(&lines[..3]);
+        // Minted ids order by time, so the first computer's tree is the older one.
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let older_root = log_lines(&log_path(&first, "animals"))[2]["id"].clone();
+
+    for (receiver, sender) in [(&first, &second), (&second, &first)] {
+        let bytes = fs::read(log_path(sender, "animals")).unwrap();
+        receiver
+            .node()
+            .lock()
+            .unwrap()
+            .receive("animals", &node_id(sender), &bytes)
+            .unwrap();
+        let knowledge = body_of(receiver.handle(get("/a/animals/knowledge")).await).await;
+        assert_eq!(knowledge.matches("<td>dog</td>").count(), 2, "{knowledge}");
+        let started = receiver
+            .handle(posted(receiver, "/a/animals/start", ""))
+            .await;
+        assert_eq!(started.status(), StatusCode::SEE_OTHER);
+        let lines = log_lines(&log_path(receiver, "animals"));
+        assert_eq!(
+            lines.last().unwrap()["d"]["node_id"],
+            older_root,
+            "both computers start from the older tree"
+        );
+    }
+
+    // An animal nobody points at, with an id older than any tree, as a teach that
+    // crossed a reset can leave: a round still starts from a question.
+    first
+        .node()
+        .lock()
+        .unwrap()
+        .append(
+            "animals",
+            privatium_core::Event::put(
+                "node",
+                "01000000000000000000000000",
+                json!({ "kind": "a", "text": "cat" }),
+            ),
+        )
+        .unwrap();
+    first.handle(posted(&first, "/a/animals/start", "")).await;
+    let lines = log_lines(&log_path(&first, "animals"));
+    assert_eq!(lines.last().unwrap()["d"]["node_id"], older_root);
 }
 
 /// The three `put` events of the starter tree, in the order `lib/tree.lua` writes them:
@@ -901,7 +997,7 @@ fn assert_starter_tree(events: &[Value]) {
 }
 
 /// Every write in animals as a plain form post with no
-/// `HX-Request`: the first GET plants the starter tree, each write answers 303 to the
+/// `HX-Request`: Start over stores the starter tree, each write answers 303 to the
 /// board and the next GET shows the state; the error branch renders the page with
 /// `role="alert"`; every board form carries `method` and `action` beside `hx-post`; the
 /// reset form is a real form with `csrf()`; the `<noscript>` sheet is linked and reveals
@@ -920,11 +1016,13 @@ async fn test_animals_works_with_javascript_disabled() {
     };
     let board = || async { body_of(handler.handle(get("/a/animals/")).await).await };
 
-    // The first visit plants the starter tree: three puts, then a question on screen.
+    // The first visit shows the starter question and writes nothing; Start over stores
+    // the starter tree, three puts, and moves the round to its question.
     assert!(board().await.contains("<h1>Does it have legs?</h1>"));
-    assert_starter_tree(&log_lines(&log));
+    assert!(log_lines(&log).is_empty());
     let started = handler.handle(plain("/a/animals/start", "")).await;
     redirected(&started);
+    assert_starter_tree(&log_lines(&log)[..3]);
     assert!(board().await.contains("<h1>Does it have legs?</h1>"));
     let answered = handler
         .handle(plain("/a/animals/answer", "choice=yes"))

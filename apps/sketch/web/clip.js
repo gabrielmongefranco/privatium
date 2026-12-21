@@ -2,7 +2,7 @@
 // apps/sketch/web/clip.js
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-07
-// Last Modified: 2026-09-07
+// Last Modified: 2026-12-20
 // Summary: Copy, cut and paste over marks, and the SVG the clipboard carries. Our own clipboard SVG is
 //          stamped, so a paste can tell it from a foreign one and use the real marks rather
 //          than a re-read of their outlines. The SVG reader is deliberately small: straight
@@ -136,33 +136,157 @@ export function isOurs(text, stamp) {
   return !!stamp && !!text && text.includes(STAMP + '="' + stamp + '"');
 }
 
+/** The longest foreign SVG a paste reads; anything longer is refused unread. */
+const SVG_MAX_CHARS = 2000000;
+
+/** The deepest nesting a paste reads. Drawings nest far less; reading stops here. */
+const SVG_MAX_DEPTH = 256;
+
+/** Elements whose content is not drawn where it stands. Nothing inside them is read. */
+const NOT_DRAWN = new Set(['defs', 'clippath', 'mask', 'pattern', 'symbol', 'marker']);
+
+const isSpace = ch => ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r';
+
+/**
+ * The elements inside the first `<svg>` of `text`, in document order, as `{ tag, attrs }`
+ * with `tag` lowercased and stripped of any prefix, and nothing inside a NOT_DRAWN
+ * element. Null when there is no `<svg>`.
+ *
+ * This reads tags and attributes by hand rather than with DOMParser, because an XML parser
+ * expands the entities a DOCTYPE declares, and a few lines of them can expand to gigabytes
+ * and freeze the tab. Here a DOCTYPE, a comment, CDATA and a processing instruction are
+ * stepped over unread, and `&` means nothing, so every pass is one walk along the text.
+ * Attribute values are kept as written; the caller accepts only numbers and #RRGGBB.
+ */
+function svgElements(text) {
+  const elements = [];
+  const open = [];
+  // How many of each name are open, so a closing tag for a name that is not open costs
+  // nothing and the scan stays one pass however many stray closing tags a paste holds.
+  const openCount = new Map();
+  let inside = 0;
+  let hidden = 0;
+  let found = false;
+  let i = 0;
+  const skipTo = (from, marker) => {
+    const at = text.indexOf(marker, from);
+    return at < 0 ? text.length : at + marker.length;
+  };
+  while (i < text.length) {
+    const lt = text.indexOf('<', i);
+    if (lt < 0) break;
+    if (text.startsWith('<!--', lt)) { i = skipTo(lt + 4, '-->'); continue; }
+    if (text.startsWith('<![CDATA[', lt)) { i = skipTo(lt + 9, ']]>'); continue; }
+    if (text.startsWith('<?', lt)) { i = skipTo(lt + 2, '?>'); continue; }
+    if (text.startsWith('<!', lt)) {
+      // A DOCTYPE may hold an internal subset in brackets, with `>` inside it.
+      // Look for `[` only inside this declaration, so a paste of many short ones stays
+      // one pass.
+      const gt = text.indexOf('>', lt);
+      const end = gt < 0 ? text.length : gt;
+      let bracket = -1;
+      for (let k = lt + 2; k < end; k++) if (text[k] === '[') { bracket = k; break; }
+      i = bracket >= 0 ? skipTo(skipTo(bracket, ']'), '>') : skipTo(lt, '>');
+      continue;
+    }
+    if (text[lt + 1] === '/') {
+      const gt = text.indexOf('>', lt);
+      const name = localName(text.slice(lt + 2, gt < 0 ? text.length : gt).trim());
+      if (openCount.get(name)) {
+        for (const closed of open.splice(open.lastIndexOf(name))) {
+          openCount.set(closed, openCount.get(closed) - 1);
+          if (closed === 'svg') inside--;
+          if (NOT_DRAWN.has(closed)) hidden--;
+        }
+        if (found && inside === 0) break;
+      }
+      i = gt < 0 ? text.length : gt + 1;
+      continue;
+    }
+
+    let j = lt + 1;
+    while (j < text.length && !isSpace(text[j]) && text[j] !== '>' && text[j] !== '/') j++;
+    const tag = localName(text.slice(lt + 1, j));
+    const attrs = {};
+    let closed = false;
+    let ended = false;
+    while (j < text.length) {
+      while (j < text.length && isSpace(text[j])) j++;
+      if (text[j] === '>') { j++; ended = true; break; }
+      if (text[j] === '/') { closed = true; j++; continue; }
+      const nameStart = j;
+      while (j < text.length && !isSpace(text[j]) && !'=>/'.includes(text[j])) j++;
+      const name = text.slice(nameStart, j);
+      while (j < text.length && isSpace(text[j])) j++;
+      if (text[j] !== '=') { if (name) attrs[name] = ''; continue; }
+      j++;
+      while (j < text.length && isSpace(text[j])) j++;
+      let value;
+      if (text[j] === '"' || text[j] === "'") {
+        const quote = text.indexOf(text[j], j + 1);
+        value = text.slice(j + 1, quote < 0 ? text.length : quote);
+        j = quote < 0 ? text.length : quote + 1;
+      } else {
+        const valueStart = j;
+        while (j < text.length && !isSpace(text[j]) && text[j] !== '>') j++;
+        value = text.slice(valueStart, j);
+      }
+      if (name) attrs[name] = value;
+    }
+    i = j;
+    if (!ended) break;
+    if (!tag) continue;
+    if (tag === 'svg') { found = true; inside++; }
+    if (inside > 0 && hidden === 0 && tag !== 'svg') elements.push({ tag, attrs });
+    if (!closed) {
+      if (open.length >= SVG_MAX_DEPTH) break;
+      open.push(tag);
+      openCount.set(tag, (openCount.get(tag) || 0) + 1);
+      if (NOT_DRAWN.has(tag)) hidden++;
+    } else if (tag === 'svg') {
+      inside--;
+      if (inside === 0) break;
+    }
+  }
+  return found ? elements : null;
+}
+
+/** An element or attribute name, lowercased, without a namespace prefix such as `svg:`. */
+function localName(name) {
+  return name.slice(name.indexOf(':') + 1).toLowerCase();
+}
+
 /**
  * Read marks out of foreign SVG: straight lines, rectangles, ellipses, circles,
- * polylines, polygons, and paths using only M, L and Z. Curves, text, images, groups with
- * transforms and everything else are counted and skipped rather than guessed at. Geometry
- * that would land off the sheet is translated onto it.
+ * polylines, polygons, and paths using only absolute M, L and Z. Other paths, and text,
+ * image, use, filter, clipPath, mask and pattern elements, are counted as skipped rather
+ * than guessed at. Other elements, such as g, title and script, are passed over without
+ * being counted, and nothing inside defs, clipPath, mask, pattern, symbol or marker is
+ * read. Transforms are not applied. Geometry that would
+ * land off the sheet is translated onto it. Null when the text is too long, holds no
+ * `<svg>`, or has nothing to draw.
  */
 export function fromSvg(text, fallbackColor, fallbackWidth) {
-  let doc;
-  try { doc = new DOMParser().parseFromString(text, 'image/svg+xml'); } catch { return null; }
-  if (!doc || doc.querySelector('parsererror') || !doc.querySelector('svg')) return null;
+  if (typeof text !== 'string' || text.length > SVG_MAX_CHARS) return null;
+  const elements = svgElements(text);
+  if (!elements) return null;
 
   const numbers = value => String(value || '').trim().split(/[\s,]+/).map(Number).filter(Number.isFinite);
-  const at = (el, name) => { const n = parseFloat(el.getAttribute(name)); return Number.isFinite(n) ? n : 0; };
+  const at = (el, name) => { const n = parseFloat(el.attrs[name]); return Number.isFinite(n) ? n : 0; };
   const colorOf = el => {
-    const value = (el.getAttribute('stroke') || '').trim();
+    const value = (el.attrs.stroke || '').trim();
     return /^#[0-9a-f]{6}$/i.test(value) ? value.toUpperCase() : fallbackColor;
   };
   const widthOf = el => {
-    const value = parseFloat(el.getAttribute('stroke-width'));
+    const value = parseFloat(el.attrs['stroke-width']);
     return Number.isFinite(value) && value > 0 ? value : fallbackWidth;
   };
 
   const marks = [];
   let skipped = 0;
 
-  for (const el of doc.querySelector('svg').querySelectorAll('*')) {
-    const tag = el.tagName.toLowerCase();
+  for (const el of elements) {
+    const tag = el.tag;
     if (tag === 'line') {
       marks.push({ kind: 'line', a: { x: at(el, 'x1'), y: at(el, 'y1') }, b: { x: at(el, 'x2'), y: at(el, 'y2') },
         color: colorOf(el), width: widthOf(el) });
@@ -176,20 +300,23 @@ export function fromSvg(text, fallbackColor, fallbackWidth) {
       marks.push({ kind: 'ellipse', a: { x: at(el, 'cx') - rx, y: at(el, 'cy') - ry },
         b: { x: at(el, 'cx') + rx, y: at(el, 'cy') + ry }, color: colorOf(el), width: widthOf(el) });
     } else if (tag === 'polyline' || tag === 'polygon') {
-      const values = numbers(el.getAttribute('points'));
+      const values = numbers(el.attrs.points);
       const points = [];
       for (let i = 0; i + 1 < values.length; i += 2) points.push([values[i], values[i + 1]]);
       if (tag === 'polygon' && points.length > 2) points.push([points[0][0], points[0][1]]);
       if (points.length > 1) marks.push({ points, color: colorOf(el), width: widthOf(el) });
     } else if (tag === 'path') {
-      const d = el.getAttribute('d') || '';
-      if (/[csqtaCSQTA]/.test(d)) { skipped++; continue; }
-      const values = numbers(d.replace(/[MmLlZz]/g, ' '));
+      const d = el.attrs.d || '';
+      // Relative commands, H, V and curves would need more than pairs of numbers.
+      if (/[^MLZ0-9\s,.eE+-]/.test(d)) { skipped++; continue; }
+      const tokens = d.replace(/[MLZ]/g, ' ').trim().split(/[\s,]+/).filter(Boolean);
+      const values = tokens.map(Number);
+      if (values.length % 2 || !values.every(Number.isFinite)) { skipped++; continue; }
       const points = [];
       for (let i = 0; i + 1 < values.length; i += 2) points.push([values[i], values[i + 1]]);
       if (points.length > 1) marks.push({ points, color: colorOf(el), width: widthOf(el) });
       else skipped++;
-    } else if (['text', 'image', 'use', 'tspan', 'clipPath', 'mask', 'filter', 'pattern'].includes(tag)) {
+    } else if (['text', 'image', 'use', 'filter', 'clippath', 'mask', 'pattern'].includes(tag)) {
       skipped++;
     }
   }

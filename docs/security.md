@@ -3,7 +3,7 @@ This file is part of Privatium
 docs/security.md
 Author(s): Gabriel Mongefranco
 Created: 2026-08-28
-Last Modified: 2026-12-07
+Last Modified: 2026-12-20
 Summary: Threat model, protections, and honest statements of what is not protected.
 Notes: See README file for documentation and full license information.
 
@@ -135,13 +135,18 @@ that holds a certificate serves the node at an HTTPS address. Privatium does not
 this up for you, and no proxy product has been tested with it yet. The node expects
 three things of the proxy:
 
-- The proxy runs on a different machine from the node. The node treats a request that
-  connects from its own machine as the owner only when the request names that machine,
-  and answers 403 otherwise (`spec/protocol.md §8.4`). A proxy or a tunnel program that
-  runs beside the node is refused for this reason.
-- The proxy passes the `Host` header through unchanged. Never make a proxy on the
-  node's own machine send the machine's own name or address as `Host`, or no `Host` at
-  all. The node would treat every visitor as its owner, with no pairing.
+- The proxy runs on a different machine from the node. Never run a proxy, tunnel or port
+  forward on the node's own machine. It connects to the node from that machine, so the
+  node may treat every visitor as its owner, with no pairing.
+  - When the program adds a header proxies add, such as `X-Forwarded-For`, `Via` or
+    `Forwarded`, the node answers 403 with a message that says the proxy has to run on
+    another computer (`spec/protocol.md §8.4`).
+  - When it adds none of them, the node cannot tell it from your own browser. Many
+    programs add none by default: an nginx `proxy_pass`, port forwards such as `ssh -R`
+    and `socat`, and tunnels in TCP mode. If the program sends this machine's own name
+    or address as `Host`, as nginx does by default, every visitor is treated as the
+    owner. If it passes `Host` through, a visitor only has to send that name.
+- The proxy passes the `Host` header through unchanged.
 - The proxy passes WebSocket connections through, including the `Origin` header.
 
 The proxy still reads the pages from the node over plain HTTP. The certificate protects

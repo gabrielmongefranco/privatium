@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Project:  Privatium™  |  File: .github/scripts/conformance.sh
 # Authors:  Gabriel Mongefranco (@gabrielmongefranco)
-# Created:  2026-09-05  |  Modified: 2026-12-07
+# Created:  2026-09-05  |  Modified: 2026-12-20
 # Summary:  The conformance checklist of spec/protocol.md §13, asserted by test name: every
 #           item this build can satisfy, plus the two docs/roadmap.md bullets that are easy
 #           to lose (every route through core::handle; bodies stream both ways). The test
@@ -154,8 +154,9 @@ run privatium-core discover \
 # `sys_device.replica` is declared accurately for a node (§10.7).
 run privatium-core admission   test_spec_2_3_3_the_cluster_key_goes_to_a_node_and_never_to_a_browser   test_spec_2_3_3_cluster_private_key_is_absent_from_every_event_snapshot_and_backup   test_spec_2_3_1_certificate_renews_at_runtime_under_ninety_days_and_never_at_expiry   test_spec_6_1_peers_are_the_clusters_nodes_and_strangers_are_kept_apart_by_id   test_spec_2_3_1_the_joiner_and_the_admitter_write_the_same_device_facts
 
-# The owner's standing is a request from this machine, held to its Host (§8.4).
-run privatium-core wire   test_spec_8_4_a_request_from_this_machines_own_address_is_the_owner
+# The owner's standing is a request from this machine, held to its Host and refused
+# when it came through a proxy on this machine (§8.4).
+run privatium-core wire   test_spec_8_4_a_request_from_this_machines_own_address_is_the_owner   test_spec_8_4_a_request_through_a_proxy_on_this_machine_is_refused
 
 # Raw synchronization, causal folding and app delivery (§4, §10.2).
 run privatium-core sync \
