@@ -182,7 +182,8 @@ run privatium-core sync \
   test_spec_4_5_a_lower_ranked_received_event_does_not_overwrite_the_winner \
   test_spec_4_6_a_synced_tombstone_and_a_later_put_from_another_device_resolve_by_rank \
   test_spec_3_1_delete_cache_loses_nothing_with_three_writers \
-  test_spec_4_5_rank_table_survives_a_rebuild_and_a_schema_change
+  test_spec_4_5_rank_table_survives_a_rebuild_and_a_schema_change \
+  test_spec_4_4_a_received_event_inside_the_horizon_later_is_applied_by_the_next_receive
 # The conditional append reads the row's rank from the cache and answers as the log
 # would (§10.6).
 run privatium-core data test_spec_10_6_conditional_append_ranks_against_synced_events

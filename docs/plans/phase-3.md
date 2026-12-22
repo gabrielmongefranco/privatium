@@ -1359,7 +1359,12 @@ rank table and the tombstone set are rebuilt together from one ranking on every 
 (`materialize::rebuild_winners`). `Store::apply_batch` and `Store::apply` take the rank
 of the batch's first event, since this node's own events are recorded without being
 compared. `Node::receive` applies by rank only when the cache matched the log before the
-copy; a cache that was already behind, or an apply that fails, is rebuilt as before. The
+copy; a cache that was already behind, or an apply that fails, is rebuilt as before.
+The cache also records the earliest `ts` it left out for being past `§4.4`'s horizon
+(`Materialized::deferred`, kept in `local/state.jsonl`), and counts as stale once the
+clock reaches it, so such an event is applied by the next rebuild even though no
+segment changed
+(`test_spec_4_4_a_received_event_inside_the_horizon_later_is_applied_by_the_next_receive`). The
 `_sys` receive path still rebuilds, as `_sys` does after its own writes, which reach its
 cache through `Store::refresh` rather than an incremental apply; its cache carries
 `pv_rank` like every other, and making `_sys` incremental is a separate change. The conditional append reads the row's rank

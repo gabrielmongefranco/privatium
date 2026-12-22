@@ -103,6 +103,21 @@ struct Line<'a> {
 /// No audit row is written from here. The log reader's `recover()` reports each rejection
 /// and each short batch once.
 pub(crate) fn read_log(log_dir: &Path, app: &str, cutoff: &str) -> Result<Vec<Event>, StoreError> {
+    read_log_deferring(log_dir, app, cutoff).map(|(events, _)| events)
+}
+
+/// [`read_log`], together with the earliest `ts` among the events left out because they
+/// were past `cutoff` (`§4.4`), or `None` when none was.
+///
+/// An event left out today is in the replay once the clock reaches it, and the segment
+/// that holds it may never grow again to say so. The cache records this instant so it
+/// can tell when it has fallen behind a replay without anything on disk changing
+/// (`Materialized::deferred`).
+pub(crate) fn read_log_deferring(
+    log_dir: &Path,
+    app: &str,
+    cutoff: &str,
+) -> Result<(Vec<Event>, Option<String>), StoreError> {
     let mut segments: Vec<(PathBuf, u64)> = match fs::read_dir(log_dir) {
         Ok(entries) => entries
             .filter_map(Result::ok)
@@ -112,7 +127,9 @@ pub(crate) fn read_log(log_dir: &Path, app: &str, cutoff: &str) -> Result<Vec<Ev
                 (entry.path(), len)
             })
             .collect(),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok((Vec::new(), None));
+        }
         Err(error) => {
             return Err(StoreError::Schema {
                 problem: format!("{}: {error}", log_dir.display()),
@@ -120,7 +137,9 @@ pub(crate) fn read_log(log_dir: &Path, app: &str, cutoff: &str) -> Result<Vec<Ev
         }
     };
     segments.sort();
-    read_log_upto(&segments, app, cutoff)
+    let mut deferred = None;
+    let events = read_upto(&segments, app, cutoff, &mut deferred)?;
+    Ok((events, deferred.map(crate::log::format_ts)))
 }
 
 /// [`read_log`] over segments named with a byte length each: every line inside the
@@ -136,6 +155,17 @@ pub(crate) fn read_log_upto(
     segments: &[(PathBuf, u64)],
     app: &str,
     cutoff: &str,
+) -> Result<Vec<Event>, StoreError> {
+    read_upto(segments, app, cutoff, &mut None)
+}
+
+/// [`read_log_upto`], lowering `deferred` to the `ts` of every event it leaves out for
+/// being past `cutoff`.
+fn read_upto(
+    segments: &[(PathBuf, u64)],
+    app: &str,
+    cutoff: &str,
+    deferred: &mut Option<jiff::Timestamp>,
 ) -> Result<Vec<Event>, StoreError> {
     let horizon: Option<jiff::Timestamp> = cutoff.parse().ok();
     let mut events = Vec::new();
@@ -166,7 +196,7 @@ pub(crate) fn read_log_upto(
             if batch::covered(&short, index) {
                 continue;
             }
-            if let Some(event) = sane(line, app, horizon) {
+            if let Some(event) = sane(line, app, horizon, deferred) {
                 events.push(event);
             }
         }
@@ -189,7 +219,12 @@ fn read_prefix(path: &Path, len: u64) -> std::io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn sane(line: Line<'_>, app: &str, horizon: Option<jiff::Timestamp>) -> Option<Event> {
+fn sane(
+    line: Line<'_>,
+    app: &str,
+    horizon: Option<jiff::Timestamp>,
+    deferred: &mut Option<jiff::Timestamp>,
+) -> Option<Event> {
     if line.app.as_deref() != Some(app) {
         return None;
     }
@@ -198,6 +233,7 @@ fn sane(line: Line<'_>, app: &str, horizon: Option<jiff::Timestamp>) -> Option<E
         && let Ok(at) = ts.parse::<jiff::Timestamp>()
         && at > horizon
     {
+        *deferred = Some(deferred.map_or(at, |earliest| earliest.min(at)));
         return None;
     }
     let op = match line.op.as_deref() {

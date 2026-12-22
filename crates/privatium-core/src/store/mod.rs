@@ -138,6 +138,14 @@ pub struct Materialized {
     /// Which restore tier built the tables. `None` in a record that predates the field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub restore: Option<RestoreRecord>,
+    /// The earliest `ts` among the events the tables leave out because it was more than
+    /// `spec/protocol.md §4.4`'s horizon ahead when they were read, or `None`.
+    ///
+    /// Once the clock brings it inside the horizon, a replay would include that event
+    /// although no segment changed, so the tables are stale from then on
+    /// ([`Store::is_stale`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deferred: Option<String>,
 }
 
 impl Materialized {
@@ -148,6 +156,20 @@ impl Materialized {
     #[must_use]
     pub fn same_inputs(&self, other: &Self) -> bool {
         self.schema_hash == other.schema_hash && self.segments == other.segments
+    }
+
+    /// Whether an event the tables left out for being too far ahead is now inside the
+    /// horizon `cutoff`, so a replay would include it.
+    #[must_use]
+    pub fn deferred_due(&self, cutoff: &str) -> bool {
+        let (Some(deferred), Ok(horizon)) =
+            (self.deferred.as_deref(), cutoff.parse::<jiff::Timestamp>())
+        else {
+            return false;
+        };
+        deferred
+            .parse::<jiff::Timestamp>()
+            .is_ok_and(|at| at <= horizon)
     }
 
     /// Bytes across every segment — `v_health`'s `log_bytes`.
@@ -249,8 +271,10 @@ impl Store {
     /// snapshot tiers in [`restore`](Self::restore) are optimizations that must agree with
     /// it (`docs/plans/phase-1.md §2.5`), and when in doubt this is the one that is right.
     pub fn materialize(&mut self, cutoff: &str) -> Result<(), StoreError> {
-        let events = self.read_log(cutoff)?;
-        self.replay_events(&events)
+        let (events, deferred) = self.read_log_deferring(cutoff)?;
+        self.replay_events(&events)?;
+        self.watermark.deferred = deferred;
+        Ok(())
     }
 
     /// The replay over an already-staged log, in one transaction.
@@ -293,10 +317,14 @@ impl Store {
     }
 
     /// Whether [`refresh`](Self::refresh) would rebuild: the log or `schema.sql` has moved
-    /// since the tables were built, or nothing has been built yet. A stat, no SQL.
+    /// since the tables were built, nothing has been built yet, or an event the tables
+    /// left out for being too far ahead is now inside `spec/protocol.md §4.4`'s horizon
+    /// ([`Materialized::deferred`]). A stat and a clock read, no SQL.
     pub fn is_stale(&self) -> Result<bool, StoreError> {
         let current = self.take_inputs()?;
-        Ok(!current.same_inputs(&self.watermark) || self.watermark.schema_hash.is_empty())
+        Ok(!current.same_inputs(&self.watermark)
+            || self.watermark.schema_hash.is_empty()
+            || self.watermark.deferred_due(&cutoff_now()))
     }
 
     /// Apply one event this node just appended, without replaying the log. `rank` is the
@@ -360,12 +388,21 @@ impl Store {
     /// transaction, and the same failure rule as [`apply_batch`](Self::apply_batch).
     ///
     /// The caller passes only events the log did not hold when the tables were last
-    /// current, read by [`events::read_log`] so a batch that reached the disk short and a
-    /// line past `§4.4`'s horizon are left out exactly as the replay leaves them out.
-    pub(crate) fn apply_received<'a, I>(&mut self, received: I) -> Result<(), StoreError>
+    /// current, read by [`events::read_log_deferring`] so a batch that reached the disk
+    /// short and a line past `§4.4`'s horizon are left out exactly as the replay leaves
+    /// them out, and `deferred` is what that read of the whole log reported. Call it only
+    /// while [`is_stale`](Self::is_stale) was false before the new lines arrived: an event
+    /// that was left out earlier and has since come inside the horizon is not new, and
+    /// only a rebuild brings it in.
+    pub(crate) fn apply_received<'a, I>(
+        &mut self,
+        received: I,
+        deferred: Option<String>,
+    ) -> Result<(), StoreError>
     where
         I: IntoIterator<Item = &'a Event>,
     {
+        self.watermark.deferred = deferred;
         self.in_apply(|store| {
             for event in received {
                 materialize::apply(
@@ -515,9 +552,24 @@ impl Store {
         self.restored = Some(restored);
     }
 
+    /// Record what the read that built the tables left out for being too far ahead
+    /// ([`Materialized::deferred`]).
+    pub(crate) fn set_deferred(&mut self, deferred: Option<String>) {
+        self.watermark.deferred = deferred;
+    }
+
     /// Every sane event of this app, read from the log once (`events::read_log`).
     pub(crate) fn read_log(&self, cutoff: &str) -> Result<Vec<Event>, StoreError> {
         events::read_log(&self.log_dir, &self.slug, cutoff)
+    }
+
+    /// [`read_log`](Self::read_log), with the earliest `ts` it left out for being past
+    /// `cutoff` (`events::read_log_deferring`).
+    pub(crate) fn read_log_deferring(
+        &self,
+        cutoff: &str,
+    ) -> Result<(Vec<Event>, Option<String>), StoreError> {
+        events::read_log_deferring(&self.log_dir, &self.slug, cutoff)
     }
 
     /// Every segment of this app's log with its length now — a stat per file, no read.
@@ -545,6 +597,7 @@ impl Store {
                 snapshot,
                 at: crate::log::now(),
             }),
+            deferred: None,
         };
         self.fresh = false;
     }
@@ -739,6 +792,7 @@ impl Store {
             schema_hash: self.schema.hash.clone(),
             segments,
             restore: None,
+            deferred: None,
         })
     }
 

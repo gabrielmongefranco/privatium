@@ -85,7 +85,8 @@ impl Node {
         };
         // Whether the tables matched the log before the copy. Only then do the events the
         // copy adds, applied by rank, bring them level with the log again; a cache that
-        // was already behind (a line appended by hand, a failed apply) is rebuilt.
+        // was already behind (a line appended by hand, a failed apply, a future-dated
+        // event the clock has since reached) is rebuilt.
         let current = match self.apps.get(app) {
             Some(loaded) => !loaded.store.is_stale().map_err(boxed)?,
             None => false,
@@ -135,20 +136,20 @@ impl Node {
         } else if let Some(loaded) = self.apps.get_mut(app) {
             let recovered = loaded.log.rescan()?;
             audit_recovery(&mut self.sys, app, &recovered)?;
-            let accepted: BTreeMap<(String, u64), events::Event> =
-                events::read_log(loaded.log.log_dir(), app, &cutoff)
-                    .map_err(boxed)?
-                    .into_iter()
-                    .filter(|event| {
-                        ranges.contains_key(&event.dev)
-                            && !before.contains(&(event.dev.clone(), event.seq))
-                    })
-                    .map(|event| ((event.dev.clone(), event.seq), event))
-                    .collect();
+            let (after, deferred) =
+                events::read_log_deferring(loaded.log.log_dir(), app, &cutoff).map_err(boxed)?;
+            let accepted: BTreeMap<(String, u64), events::Event> = after
+                .into_iter()
+                .filter(|event| {
+                    ranges.contains_key(&event.dev)
+                        && !before.contains(&(event.dev.clone(), event.seq))
+                })
+                .map(|event| ((event.dev.clone(), event.seq), event))
+                .collect();
             // A received event may rank below the row's winner, so each is compared
             // before it is applied (store/materialize.rs, `apply`). The order they are
             // applied in does not matter: each row ends at its highest rank either way.
-            match current.then(|| loaded.store.apply_received(accepted.values())) {
+            match current.then(|| loaded.store.apply_received(accepted.values(), deferred)) {
                 Some(Ok(())) => {}
                 Some(Err(apply)) => {
                     loaded

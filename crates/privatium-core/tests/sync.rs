@@ -1018,3 +1018,44 @@ fn test_spec_4_5_rank_table_survives_a_rebuild_and_a_schema_change() {
     assert_eq!(name_of(&node, "synthetic-1"), before);
     assert_eq!(digests(&node), replayed(&node, wider));
 }
+
+/// `spec/protocol.md §4.4`, `§4.5` — an event received while it was more than the horizon
+/// ahead is left out, and once the clock brings it inside, the cache counts as behind the
+/// log although no file changed. The next range that arrives rebuilds instead of applying
+/// only its own lines, so the event is in the tables as a replay would put it there.
+#[test]
+fn test_spec_4_4_a_received_event_inside_the_horizon_later_is_applied_by_the_next_receive() {
+    const AHEAD_SECS: i64 = 24 * 3600 + 2;
+    let root = tempfile::tempdir().unwrap();
+    let mut node = Node::open(root.path()).unwrap();
+    node.open_app(APP, DDL).unwrap();
+    let stale = |node: &Node| node.app(APP).unwrap().store().is_stale().unwrap();
+
+    let ahead = common::ts_offset_secs(AHEAD_SECS);
+    node.receive(
+        APP,
+        ALPHA,
+        named(1, 1, &ahead, ALPHA, "ahead", "later").as_bytes(),
+    )
+    .unwrap();
+    assert_eq!(name_of(&node, "ahead"), None, "past the horizon, left out");
+    assert!(!stale(&node), "nothing a replay would add yet");
+
+    std::thread::sleep(std::time::Duration::from_secs(4));
+    assert!(
+        stale(&node),
+        "the clock has reached the event that was left out"
+    );
+
+    let now = common::ts_offset_secs(0);
+    node.receive(
+        APP,
+        BRAVO,
+        named(1, 2, &now, BRAVO, "other", "now").as_bytes(),
+    )
+    .unwrap();
+    assert_eq!(name_of(&node, "ahead").as_deref(), Some("later"));
+    assert_eq!(name_of(&node, "other").as_deref(), Some("now"));
+    assert!(!stale(&node));
+    assert_eq!(digests(&node), replayed(&node, DDL));
+}

@@ -457,7 +457,8 @@ appended or as they arrive from another device — MUST give the same result as 
 It MUST compare each event's `(lam, ts, dev)` against the current winner of its row and
 apply the event only when it ranks later, for a `del` as for a `put`. An event this node
 has just written needs no comparison, because §4.3 gives it the highest `lam` the app has
-seen.
+seen. An event left out under §4.4 for being too far ahead MUST be applied once the clock
+brings it inside the horizon, because a replay at that moment would include it.
 
 ### 4.6 Deletion
 
