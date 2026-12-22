@@ -2,7 +2,7 @@
 // crates/privatium-core/tests/common/mod.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-02
-// Last Modified: 2026-10-04
+// Last Modified: 2026-12-22
 // Summary: What tests/store.rs, tests/snapshot.rs and tests/apps.rs share: a node plus one app store,
 //          the event line of spec/protocol.md §4.1 spelled by hand, `echo >>`, the digests the
 //          §2.5 comparisons are made with, app folders written into a data root, and the sys
@@ -186,10 +186,20 @@ impl Fixture {
         digest_via(self.store.conn(), table)
     }
 
-    /// The table's digest and the tombstone digest together — what every `§2.5`
-    /// comparison is made on.
-    pub fn digests(&self, table: &str) -> (String, String) {
-        (self.digest(table), self.tombstone_digest())
+    /// A deterministic fingerprint of every row's recorded winning rank
+    /// (`spec/protocol.md §4.5`).
+    pub fn rank_digest(&self) -> String {
+        rank_digest(self.store.conn())
+    }
+
+    /// The table's digest, the tombstone digest and the rank digest together — what
+    /// every `§2.5` comparison is made on.
+    pub fn digests(&self, table: &str) -> (String, String, String) {
+        (
+            self.digest(table),
+            self.tombstone_digest(),
+            self.rank_digest(),
+        )
     }
 }
 
@@ -411,6 +421,14 @@ pub fn tree(root: &Path) -> BTreeSet<String> {
 
 /// A deterministic fingerprint of a table's contents through any connection — every
 /// column of every row, typed, in `id` order; `empty` for no rows.
+/// A fingerprint of `pv_rank`, every row's winning `(lam, ts, dev, seq)` in key order.
+pub fn rank_digest(conn: &rusqlite::Connection) -> String {
+    digest_rows(
+        conn,
+        "SELECT tbl, id, lam, ts, dev, seq FROM pv_rank ORDER BY tbl, id",
+    )
+}
+
 pub fn digest_via(conn: &rusqlite::Connection, table: &str) -> String {
     digest_rows(conn, &format!("SELECT * FROM \"{table}\" ORDER BY id"))
 }

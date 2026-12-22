@@ -179,7 +179,8 @@ per event, a `base`: `{"lam", "ts", "dev"}`, the rank of the row's winning event
 page last saw it, from `/api/row`, `/api/events`, the stream, or this response. With
 either present the node decides, under the lock in which it appends, what
 `spec/protocol.md §10.6` says. For each event it reads the row's events ranked past
-`base`, or past `since` where the event has none. One equal to the event — compared as the
+`base`, or past `since` where the event has none; it may learn that there are none from
+the rank of the row's winner in its cache, which gives the same answer. One equal to the event — compared as the
 node would store it, so a typed app's normalization does not tell them apart — means it
 landed; any other means the row moved, and the whole batch is 409 with the event's
 `index` and `conflict: {tbl, id}`, nothing appended; none means it is fresh. A batch every

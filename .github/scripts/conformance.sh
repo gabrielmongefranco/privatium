@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Project:  Privatium™  |  File: .github/scripts/conformance.sh
 # Authors:  Gabriel Mongefranco (@gabrielmongefranco)
-# Created:  2026-09-05  |  Modified: 2026-12-20
+# Created:  2026-09-05  |  Modified: 2026-12-22
 # Summary:  The conformance checklist of spec/protocol.md §13, asserted by test name: every
 #           item this build can satisfy, plus the two docs/roadmap.md bullets that are easy
 #           to lose (every route through core::handle; bodies stream both ways). The test
@@ -175,6 +175,17 @@ run privatium-core sync \
   test_spec_data_3_stream_carries_synced_events \
   test_spec_data_3_live_sse_delivers_below_the_resume_mark \
   test_spec_lua_3_4_on_append_fires_for_synced_events_with_the_origin_device
+# Materialization with more than one writer: incremental equals replay, rank decides,
+# tombstones included, and the rank table is rebuilt with the tables (§3.1, §4.5, §4.6).
+run privatium-core sync \
+  test_spec_4_5_incremental_apply_of_interleaved_devices_equals_replay \
+  test_spec_4_5_a_lower_ranked_received_event_does_not_overwrite_the_winner \
+  test_spec_4_6_a_synced_tombstone_and_a_later_put_from_another_device_resolve_by_rank \
+  test_spec_3_1_delete_cache_loses_nothing_with_three_writers \
+  test_spec_4_5_rank_table_survives_a_rebuild_and_a_schema_change
+# The conditional append reads the row's rank from the cache and answers as the log
+# would (§10.6).
+run privatium-core data test_spec_10_6_conditional_append_ranks_against_synced_events
 run privatium-core lib \
   sync::tests::test_spec_10_2_sync_state_is_never_an_event \
   sync::tests::test_sync_inbox_is_drained_by_refresh_and_by_sync_now \

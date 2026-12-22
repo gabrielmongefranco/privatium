@@ -3,7 +3,7 @@ This file is part of Privatium
 docs/architecture.md
 Author(s): Gabriel Mongefranco
 Created: 2026-08-28
-Last Modified: 2026-12-20
+Last Modified: 2026-12-22
 Summary: Explanatory architecture overview. Non-normative; see spec/ for the contract.
 Notes: See README file for documentation and full license information.
 
@@ -59,6 +59,11 @@ numeric collation with `decimal_sum()` and friends registered on every connectio
 and timestamps are ISO 8601 text, which SQLite's date functions understand and which
 compares as time. The materializer is a Rust reader over the log and a bound `INSERT`,
 not a subsystem.
+
+Between rebuilds, each new event is applied as it is written or as it arrives from
+another device. The cache records the rank of every row's winning event, so an event from
+another device that ranks below the winner changes nothing. The result is the same as
+replaying the whole log.
 
 The database file lives in `cache/` and is rebuilt on demand. Its format compatibility
 across engine versions is therefore irrelevant — though SQLite's file format has not

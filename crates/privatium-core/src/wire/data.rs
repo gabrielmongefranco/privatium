@@ -2,7 +2,7 @@
 // crates/privatium-core/src/wire/data.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-03
-// Last Modified: 2026-09-07
+// Last Modified: 2026-12-22
 // Summary: The data API of spec/data-api.md beneath an app's mount — the one namespace the framework
 //          reserves there (spec/protocol.md §9.1). Reads run on the sandboxed connection off
 //          the node lock; writes go through Node::append like every other writer; /api/events
@@ -517,10 +517,10 @@ struct Base {
 }
 
 impl Base {
-    /// Whether `line` ranks after this base — a change the client did not see.
-    fn precedes(&self, line: &RawLine) -> bool {
-        (line.lam, line.ts.as_deref(), line.dev.as_str())
-            > (self.lam, self.ts.as_deref(), self.dev.as_str())
+    /// Whether an event of rank `(lam, ts, dev)` ranks after this base — a change the
+    /// client did not see.
+    fn precedes(&self, lam: u64, ts: Option<&str>, dev: &str) -> bool {
+        (lam, ts, dev) > (self.lam, self.ts.as_deref(), self.dev.as_str())
     }
 }
 
@@ -1094,8 +1094,15 @@ impl Handler {
             // anything else there is a change the client did not see, and the whole batch
             // is refused; nothing there is fresh. A batch every event of which landed
             // appends nothing.
+            //
+            // Whether anything is there is read from the row's rank in the cache when the
+            // cache matches the log: some event ranks past `base` exactly when the
+            // winner does, and some `lam` is past `since` exactly when the winner's is,
+            // because the winner holds the highest rank, and `lam` leads it. Only a row
+            // that moved is read from the log, to tell a copy from a change.
             if since.is_some() || parsed.iter().any(|item| item.base.is_some()) {
-                let lines = read_lines(app.log().log_dir(), slug);
+                let cached = !app.store().is_stale().unwrap_or(true);
+                let mut lines: Option<Vec<RawLine>> = None;
                 let order = match node.date_order() {
                     Ok(order) => order,
                     Err(error) => {
@@ -1109,13 +1116,25 @@ impl Handler {
                 let mut landed = 0;
                 for (index, item) in parsed.iter().enumerate() {
                     let Event { tbl, id, d } = &item.change;
+                    let past = |lam: u64, ts: Option<&str>, dev: &str| match &item.base {
+                        Some(base) => base.precedes(lam, ts, dev),
+                        None => since.is_some_and(|since| lam > since),
+                    };
+                    let rank = if cached {
+                        app.store().rank(tbl, id).ok()
+                    } else {
+                        None
+                    };
+                    if let Some(rank) = rank
+                        && rank.is_none_or(|rank| !past(rank.lam, rank.ts.as_deref(), &rank.dev))
+                    {
+                        continue;
+                    }
+                    let lines = lines.get_or_insert_with(|| read_lines(app.log().log_dir(), slug));
                     let unseen: Vec<&RawLine> = lines
                         .iter()
                         .filter(|line| line.tbl == *tbl && line.id == *id)
-                        .filter(|line| match &item.base {
-                            Some(base) => base.precedes(line),
-                            None => since.is_some_and(|since| line.lam > since),
-                        })
+                        .filter(|line| past(line.lam, line.ts.as_deref(), &line.dev))
                         .collect();
                     if unseen.is_empty() {
                         continue;

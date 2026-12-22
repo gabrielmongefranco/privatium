@@ -2,9 +2,9 @@
 // crates/privatium-core/tests/sync.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-07
-// Last Modified: 2026-12-06
-// Summary: Foreign log integrity, causal ordering, and synchronization contracts in spec/protocol.md
-//          §10.2 and §4.3.
+// Last Modified: 2026-12-22
+// Summary: Foreign log integrity, causal ordering, synchronization, and the rank-aware apply with
+//          more than one writer, in spec/protocol.md §10.2, §4.3, §4.5 and §4.6.
 // Notes: See README file for documentation and full license information.
 //
 // Copyright © 2026 Gabriel Mongefranco
@@ -584,4 +584,437 @@ fn test_spec_10_2_a_torn_foreign_segment_is_completed_by_its_suffix_never_trunca
     torn.complete_torn(&first).unwrap();
     assert_eq!(fs::read(path(&node)).unwrap(), first);
     assert_eq!(torn.head(), 1);
+}
+
+// ---------------------------------------------------------------------------------------
+// spec/protocol.md §4.5 with more than one writer
+// ---------------------------------------------------------------------------------------
+
+const ALPHA: &str = "aaaaaaaa";
+const BRAVO: &str = "bbbbbbbb";
+const ZULU: &str = "zzzzzzzz";
+
+/// A line another device wrote, spelled as `spec/protocol.md §4.1` spells one. `op` is
+/// taken as given, so an `op` this version does not know can be sent too; `d` is left
+/// out when it is `None`.
+#[allow(clippy::too_many_arguments)]
+fn line(
+    seq: u64,
+    lam: u64,
+    ts: &str,
+    dev: &str,
+    op: &str,
+    tbl: &str,
+    id: &str,
+    d: Option<&str>,
+) -> String {
+    let d = d.map(|d| format!(",\"d\":{d}")).unwrap_or_default();
+    format!(
+        "{{\"seq\":{seq},\"lam\":{lam},\"ts\":\"{ts}\",\"dev\":\"{dev}\",\"app\":\"{APP}\",\"op\":\"{op}\",\"tbl\":\"{tbl}\",\"id\":\"{id}\"{d}}}\n"
+    )
+}
+
+/// A put of `name` into `profile`, from another device.
+fn named(seq: u64, lam: u64, ts: &str, dev: &str, id: &str, name: &str) -> String {
+    line(
+        seq,
+        lam,
+        ts,
+        dev,
+        "put",
+        "profile",
+        id,
+        Some(&format!("{{\"display_name\":\"{name}\"}}")),
+    )
+}
+
+/// `profile`'s `display_name` for `id`, or `None` when there is no such row.
+fn name_of(node: &Node, id: &str) -> Option<String> {
+    node.app(APP)
+        .unwrap()
+        .store()
+        .conn()
+        .query_row(
+            "SELECT display_name FROM profile WHERE id = ?",
+            [id],
+            |row| row.get(0),
+        )
+        .ok()
+}
+
+/// Put a row in the cache that no log holds. Only a rebuild from the log removes it, so
+/// finding it again later shows that every event since was applied one by one.
+fn mark(node: &Node) {
+    node.app(APP)
+        .unwrap()
+        .store()
+        .conn()
+        .execute(
+            "INSERT INTO profile (id, display_name) VALUES ('marker', 'not in any log')",
+            [],
+        )
+        .unwrap();
+}
+
+/// Remove the row [`mark`] put in, and say whether it was still there.
+fn unmark(node: &Node) -> bool {
+    node.app(APP)
+        .unwrap()
+        .store()
+        .conn()
+        .execute("DELETE FROM profile WHERE id = 'marker'", [])
+        .unwrap()
+        == 1
+}
+
+/// The table, the tombstone set and the rank table of the node's cache, as digests.
+fn digests(node: &Node) -> (String, String, String) {
+    let conn = node.app(APP).unwrap().store().conn();
+    (
+        common::digest_via(conn, "profile"),
+        common::digest_rows(conn, "SELECT tbl, id FROM pv_tombstone ORDER BY tbl, id"),
+        common::rank_digest(conn),
+    )
+}
+
+/// The same three digests from a full replay of the node's log (`§4.5`, the definition),
+/// built in a second store over a copy of the data root, so the node's own cache is
+/// untouched.
+fn replayed(node: &Node, ddl: &str) -> (String, String, String) {
+    let copy = tempfile::tempdir().unwrap();
+    let paths = privatium_core::Paths::rooted(copy.path());
+    let from = node.paths().app_log_dir(APP);
+    let to = paths.app_log_dir(APP);
+    fs::create_dir_all(&to).unwrap();
+    for entry in fs::read_dir(&from).unwrap() {
+        let entry = entry.unwrap();
+        fs::copy(entry.path(), to.join(entry.file_name())).unwrap();
+    }
+    let mut store = privatium_core::store::Store::open(&paths, APP, ddl).unwrap();
+    store
+        .materialize(&privatium_core::store::cutoff_now())
+        .unwrap();
+    let conn = store.conn();
+    (
+        common::digest_via(conn, "profile"),
+        common::digest_rows(conn, "SELECT tbl, id FROM pv_tombstone ORDER BY tbl, id"),
+        common::rank_digest(conn),
+    )
+}
+
+/// Three writers — this node and two others — writing the same few rows of a declared
+/// table and of one `schema.sql` does not declare, with `lam` values that collide across
+/// devices so `ts` and then `dev` decide, a `del` now and then, an `op` this version does
+/// not know, and batches. The other devices' lines arrive in small ranges, interleaved
+/// with this node's own writes, in an order that is not their rank order. Returns the
+/// node and its data root once every line has arrived, with [`mark`]'s row in its cache.
+fn three_writers(seed: u64) -> (tempfile::TempDir, Node) {
+    let root = tempfile::tempdir().unwrap();
+    let mut node = Node::open(root.path()).unwrap();
+    node.open_app(APP, DDL).unwrap();
+    mark(&node);
+
+    // A tiny xorshift, so the stream is identical on every platform and every run.
+    let mut state = seed;
+    let mut next = move || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    let stamps = [
+        "2026-09-01T00:00:00.000Z",
+        "2026-09-01T00:00:01.000Z",
+        "2026-09-01T00:00:02.000Z",
+    ];
+    // Per other device: its next `seq` and the `lam` it last wrote.
+    let mut heads = [(ALPHA, 0_u64, 0_u64), (BRAVO, 0, 0)];
+    let mut clock = 0_u64;
+    for _ in 0..120 {
+        let roll = next();
+        clock += 1;
+        let id = format!("synthetic-{}", roll % 6);
+        let tbl = if (roll >> 40) % 4 == 0 {
+            "ghost"
+        } else {
+            "profile"
+        };
+        if roll % 5 == 0 {
+            // This node's own write, which takes the next `lam` above everything it has seen.
+            let event = if (roll >> 8) % 4 == 0 {
+                privatium_core::Event::del(tbl, &id)
+            } else {
+                privatium_core::Event::put(
+                    tbl,
+                    &id,
+                    serde_json::json!({ "display_name": format!("own-{clock}") }),
+                )
+            };
+            node.append(APP, event).unwrap();
+            continue;
+        }
+        let head = &mut heads[usize::from((roll >> 16) % 2 == 0)];
+        let (dev, seq, lam) = (head.0, &mut head.1, &mut head.2);
+        // A `lam` near the shared clock, often equal to another device's, and always
+        // above this device's last one (`§4.3`).
+        let wanted = clock.saturating_sub((roll >> 20) % 3).max(*lam + 1);
+        let ts = stamps[usize::try_from((roll >> 24) % 3).unwrap()];
+        let count = if (roll >> 28) % 6 == 0 { 3 } else { 1 };
+        let mut bytes = String::new();
+        for offset in 0..count {
+            *seq += 1;
+            *lam = wanted + offset;
+            let op = match (roll >> 32).wrapping_add(offset) % 7 {
+                0 | 1 => "del",
+                2 => "amend",
+                _ => "put",
+            };
+            let d = (op != "del").then(|| format!("{{\"display_name\":\"{dev}-{seq}\"}}"));
+            let id = format!("synthetic-{}", (roll >> 36).wrapping_add(offset) % 6);
+            let mut text = line(*seq, *lam, ts, dev, op, tbl, &id, d.as_deref());
+            if count > 1 && offset == 0 {
+                text = text.replacen('{', &format!("{{\"batch\":{count},"), 1);
+            }
+            bytes.push_str(&text);
+        }
+        node.receive(APP, dev, bytes.as_bytes()).unwrap();
+    }
+    (root, node)
+}
+
+/// `spec/protocol.md §4.5`, `docs/plans/phase-1.md §2.5` — with three writers, applying
+/// each event as it arrives, in arrival order, leaves exactly what a full replay of the
+/// same logs builds: the table, the tombstone set and every row's winning rank. The
+/// replay is the definition; any difference means the incremental path is wrong.
+///
+/// Four fixed seeds by default; `PRIVATIUM_PROPERTY_SEEDS=<n>` runs `n` derived seeds.
+#[test]
+fn test_spec_4_5_incremental_apply_of_interleaved_devices_equals_replay() {
+    let seeds: Vec<u64> = match std::env::var("PRIVATIUM_PROPERTY_SEEDS") {
+        Ok(count) => {
+            let count: u64 = count.parse().expect("PRIVATIUM_PROPERTY_SEEDS is a number");
+            (0..count)
+                .map(|i| 0x2026_1222_u64.wrapping_add(i.wrapping_mul(0x9E37_79B9_7F4A_7C15)))
+                .collect()
+        }
+        Err(_) => vec![0x2026_1222, 0x2026_1223, 0x0BAD_5EED, 0xDEAD_BEEF],
+    };
+    for seed in &seeds {
+        let (_root, node) = three_writers(*seed);
+        assert!(
+            unmark(&node),
+            "seed {seed:#x}: every line was applied as it arrived, without a rebuild"
+        );
+        assert_eq!(
+            digests(&node),
+            replayed(&node, DDL),
+            "seed {seed:#x}: the incremental path and the full replay disagree \
+             (table, tombstones, ranks); §4.5 says the replay is right"
+        );
+    }
+    println!("§4.5 with three writers held over {} seed(s)", seeds.len());
+}
+
+/// `spec/protocol.md §4.5` — an event from another device that ranks below the row's
+/// winner changes nothing, whichever key decides: a lower `lam`, an equal `lam` with an
+/// earlier `ts`, an equal `lam` and `ts` with a lower `dev`. An event for a row with no
+/// rank recorded yet is applied.
+#[test]
+fn test_spec_4_5_a_lower_ranked_received_event_does_not_overwrite_the_winner() {
+    let early = "2026-09-01T00:00:00.000Z";
+    let late = "2026-09-01T00:00:05.000Z";
+    let root = tempfile::tempdir().unwrap();
+    let mut node = Node::open(root.path()).unwrap();
+    node.open_app(APP, DDL).unwrap();
+    mark(&node);
+
+    // No rank yet: the first event for a row wins it.
+    node.receive(
+        APP,
+        ZULU,
+        named(1, 10, late, ZULU, "by-lam", "winner").as_bytes(),
+    )
+    .unwrap();
+    assert_eq!(name_of(&node, "by-lam").as_deref(), Some("winner"));
+
+    // A lower `lam`, arriving later.
+    node.receive(
+        APP,
+        ALPHA,
+        named(1, 9, late, ALPHA, "by-lam", "loser").as_bytes(),
+    )
+    .unwrap();
+    assert_eq!(name_of(&node, "by-lam").as_deref(), Some("winner"));
+
+    // An equal `lam`, broken by `ts`.
+    node.receive(
+        APP,
+        ZULU,
+        named(2, 20, late, ZULU, "by-ts", "winner").as_bytes(),
+    )
+    .unwrap();
+    node.receive(
+        APP,
+        ALPHA,
+        named(2, 20, early, ALPHA, "by-ts", "loser").as_bytes(),
+    )
+    .unwrap();
+    assert_eq!(name_of(&node, "by-ts").as_deref(), Some("winner"));
+
+    // An equal `lam` and `ts`, broken by `dev`.
+    node.receive(
+        APP,
+        ZULU,
+        named(3, 30, early, ZULU, "by-dev", "winner").as_bytes(),
+    )
+    .unwrap();
+    node.receive(
+        APP,
+        ALPHA,
+        named(3, 30, early, ALPHA, "by-dev", "loser").as_bytes(),
+    )
+    .unwrap();
+    assert_eq!(name_of(&node, "by-dev").as_deref(), Some("winner"));
+
+    // And the other way round, so a later rank arriving later does win.
+    node.receive(
+        APP,
+        BRAVO,
+        named(1, 31, early, BRAVO, "by-dev", "newer").as_bytes(),
+    )
+    .unwrap();
+    assert_eq!(name_of(&node, "by-dev").as_deref(), Some("newer"));
+
+    let rank = node
+        .app(APP)
+        .unwrap()
+        .store()
+        .rank("profile", "by-lam")
+        .unwrap()
+        .unwrap();
+    assert_eq!((rank.lam, rank.dev.as_str(), rank.seq), (10, ZULU, 1));
+    assert!(unmark(&node), "no event here needed a rebuild");
+    assert_eq!(digests(&node), replayed(&node, DDL));
+}
+
+/// `spec/protocol.md §4.5`, `§4.6` — a tombstone is ranked like any other event. A put
+/// from another device that ranks after a synced `del` brings the row back and clears
+/// the tombstone, whichever arrives first; a `del` that ranks before a put removes
+/// nothing.
+#[test]
+fn test_spec_4_6_a_synced_tombstone_and_a_later_put_from_another_device_resolve_by_rank() {
+    let ts = "2026-09-01T00:00:00.000Z";
+    let del = |seq: u64, lam: u64, dev: &str, id: &str| {
+        line(seq, lam, ts, dev, "del", "profile", id, None)
+    };
+    let root = tempfile::tempdir().unwrap();
+    let mut node = Node::open(root.path()).unwrap();
+    node.open_app(APP, DDL).unwrap();
+    mark(&node);
+    let tombstoned = |node: &Node, id: &str| {
+        node.app(APP)
+            .unwrap()
+            .store()
+            .is_tombstoned("profile", id)
+            .unwrap()
+    };
+
+    // The tombstone first, then the later put.
+    node.receive(APP, ALPHA, del(1, 5, ALPHA, "first-del").as_bytes())
+        .unwrap();
+    assert!(tombstoned(&node, "first-del"));
+    node.receive(
+        APP,
+        BRAVO,
+        named(1, 6, ts, BRAVO, "first-del", "back").as_bytes(),
+    )
+    .unwrap();
+    assert_eq!(name_of(&node, "first-del").as_deref(), Some("back"));
+    assert!(!tombstoned(&node, "first-del"));
+
+    // The later put first, then the tombstone that ranks before it.
+    node.receive(
+        APP,
+        BRAVO,
+        named(2, 8, ts, BRAVO, "first-put", "kept").as_bytes(),
+    )
+    .unwrap();
+    node.receive(APP, ALPHA, del(2, 7, ALPHA, "first-put").as_bytes())
+        .unwrap();
+    assert_eq!(name_of(&node, "first-put").as_deref(), Some("kept"));
+    assert!(!tombstoned(&node, "first-put"));
+
+    // A tombstone that ranks after the put removes the row, arriving after it.
+    node.receive(APP, ALPHA, del(3, 9, ALPHA, "first-put").as_bytes())
+        .unwrap();
+    assert_eq!(name_of(&node, "first-put"), None);
+    assert!(tombstoned(&node, "first-put"));
+
+    assert!(unmark(&node), "no event here needed a rebuild");
+    assert_eq!(digests(&node), replayed(&node, DDL));
+}
+
+/// `spec/protocol.md §3.1` — with three writers, deleting `cache/` loses nothing: a
+/// restart rebuilds the same table, tombstones and ranks from the logs alone.
+#[test]
+fn test_spec_3_1_delete_cache_loses_nothing_with_three_writers() {
+    let (root, node) = three_writers(0x2026_1222);
+    assert!(unmark(&node));
+    let before = digests(&node);
+    let cache = node.paths().app_cache_db(APP);
+    drop(node);
+    fs::remove_dir_all(cache.parent().unwrap()).unwrap();
+    let mut node = Node::open(root.path()).unwrap();
+    node.open_app(APP, DDL).unwrap();
+    assert_eq!(digests(&node), before);
+}
+
+/// `spec/protocol.md §4.5` — the rank table is rebuilt with the tables: a restore, and a
+/// changed `schema.sql`, which rematerializes (`spec/app-contract.md §4.5`), both leave
+/// every row's winning rank as the events applied one by one left it, and the next
+/// received event is still judged against it.
+#[test]
+fn test_spec_4_5_rank_table_survives_a_rebuild_and_a_schema_change() {
+    let (root, node) = three_writers(0x0BAD_5EED);
+    assert!(unmark(&node));
+    let ranks = digests(&node).2;
+    let cache = node.paths().app_cache_db(APP);
+    drop(node);
+
+    // A rebuild from the logs alone.
+    fs::remove_file(&cache).unwrap();
+    let mut node = Node::open(root.path()).unwrap();
+    node.open_app(APP, DDL).unwrap();
+    assert_eq!(digests(&node).2, ranks, "after a rebuild");
+    drop(node);
+
+    let wider = "CREATE TABLE profile (id TEXT PRIMARY KEY, display_name TEXT, note TEXT);";
+    let mut node = Node::open(root.path()).unwrap();
+    node.open_app(APP, wider).unwrap();
+    assert_eq!(digests(&node).2, ranks, "after a changed schema.sql");
+    assert_eq!(digests(&node), replayed(&node, wider));
+
+    // A received event that ranks below a winner the rebuild recorded changes nothing.
+    let rank = node
+        .app(APP)
+        .unwrap()
+        .store()
+        .rank("profile", "synthetic-1")
+        .unwrap()
+        .expect("the stream wrote synthetic-1");
+    let before = name_of(&node, "synthetic-1");
+    let head = fs::read_to_string(node.paths().app_log_dir(APP).join(format!("{ZULU}.jsonl")))
+        .map(|text| text.lines().count() as u64)
+        .unwrap_or(0);
+    let loser = named(
+        head + 1,
+        rank.lam.saturating_sub(1).max(1),
+        "2026-09-01T00:00:00.000Z",
+        ZULU,
+        "synthetic-1",
+        "loser",
+    );
+    node.receive(APP, ZULU, loser.as_bytes()).unwrap();
+    assert_eq!(name_of(&node, "synthetic-1"), before);
+    assert_eq!(digests(&node), replayed(&node, wider));
 }

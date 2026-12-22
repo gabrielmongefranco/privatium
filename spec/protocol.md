@@ -3,7 +3,7 @@ This file is part of Privatium
 spec/protocol.md
 Author(s): Gabriel Mongefranco
 Created: 2026-08-28
-Last Modified: 2026-12-20
+Last Modified: 2026-12-22
 Summary: NORMATIVE. Wire formats, event log, discovery, pairing, session crypto, sync.
 Notes: See README file for documentation and full license information.
 
@@ -451,6 +451,13 @@ engine.
 
 Last-write-wins is at **row** granularity, not field granularity. An app that requires
 field-level merge MUST model each field as its own row.
+
+An implementation that applies events one at a time instead of replaying — as they are
+appended or as they arrive from another device — MUST give the same result as the replay.
+It MUST compare each event's `(lam, ts, dev)` against the current winner of its row and
+apply the event only when it ranks later, for a `del` as for a `put`. An event this node
+has just written needs no comparison, because §4.3 gives it the highest `lam` the app has
+seen.
 
 ### 4.6 Deletion
 
@@ -1660,7 +1667,10 @@ entry carries the Lamport high-water mark the client held when it queued it and,
 row the client had read or written, the rank `(lam, ts, dev)` of that row's winning event
 as the client last saw it; the replay carries both (`spec/data-api.md §2`, `since` and
 `base`). For each event the node reads the row's events ranked past its `base`, or past
-the mark where the client never saw the row. An exact copy of the client's event means it
+the mark where the client never saw the row. It MAY first read the rank of the row's
+current winner from its cache, while the cache matches the log: an event ranks past `base`
+exactly when the winner does, and a `lam` is past the mark exactly when the winner's is,
+so a row whose winner is not past either has nothing to read. An exact copy of the client's event means it
 landed — the node wrote it and the response was lost — and nothing is appended. Another
 event on one of its rows means a newer change the client did not see, and the whole entry
 is refused and reported to the app, never written over that change — a row the client

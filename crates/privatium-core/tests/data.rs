@@ -2,7 +2,7 @@
 // crates/privatium-core/tests/data.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-03
-// Last Modified: 2026-12-06
+// Last Modified: 2026-12-22
 // Summary: The data API against spec/data-api.md, every test through core::handle with no listener: the
 //          client's four fields and nothing stamped (§2, PV304), batches all or nothing with
 //          the offending index, the limits, ad-hoc SQL behind its permission with bound
@@ -644,6 +644,101 @@ async fn test_spec_10_6_conditional_append_lands_conflicts_or_appends() {
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+}
+
+/// `spec/protocol.md §10.6`, `spec/data-api.md §2` — the node judges a replay against
+/// events other devices wrote as it judges one against its own, with the row's rank read
+/// from the cache: an event that ranks past the page's `base` is a change it did not see
+/// (409); a synced event the page did see, or one whose `lam` is not past `since`, leaves
+/// the write fresh (appended); a write that landed before a synced event moved the mark
+/// is still landed. Each answer is the one reading the log gives.
+#[tokio::test]
+async fn test_spec_10_6_conditional_append_ranks_against_synced_events() {
+    const OTHER: &str = "aaaaaaaa";
+    let earlier = "2026-09-01T00:00:00.000Z";
+    let root = tempfile::tempdir().unwrap();
+    let handler = handler(&root);
+    let post = |body: Value| post_json("/a/sketch/api/events", &body);
+    let put = |id: &str, d: &Value| json!({ "op": "put", "tbl": "stroke", "id": id, "d": d });
+    let d1 = json!({ "points": [[0, 0]], "color": "#00274C" });
+    let synced = |seq: u64, lam: u64, id: &str| {
+        format!(
+            "{{\"seq\":{seq},\"lam\":{lam},\"ts\":\"{earlier}\",\"dev\":\"{OTHER}\",\"app\":\"sketch\",\"op\":\"put\",\"tbl\":\"stroke\",\"id\":\"{id}\",\"d\":{{\"points\":[[9,9]],\"color\":\"#333333\"}}}}\n"
+        )
+    };
+    let receive = |line: String| {
+        handler
+            .node()
+            .lock()
+            .unwrap()
+            .receive("sketch", OTHER, line.as_bytes())
+            .unwrap();
+    };
+    let seen_by_page = |lam: u64| json!({ "lam": lam, "ts": earlier, "dev": OTHER });
+
+    // Fresh: the page saw the other device's write and builds on it.
+    let x = ulid();
+    receive(synced(1, 3, &x));
+    let mut write = put(&x, &d1);
+    write["base"] = seen_by_page(3);
+    let (status, body) = json_of(handler.handle(post(json!({ "events": [write] }))).await).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["appended"], 1, "{body}");
+    let mine = body;
+
+    // Moved: the other device wrote the row again, past the rank the page saw.
+    let lines = raw_lines(&handler, "sketch").len();
+    let base = json!({ "lam": mine["lam"], "ts": mine["ts"], "dev": mine["dev"] });
+    receive(synced(2, mine["lam"].as_u64().unwrap() + 10, &x));
+    let mut stale = put(&x, &d1);
+    stale["base"] = base;
+    let (status, body) = json_of(handler.handle(post(json!({ "events": [stale] }))).await).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["conflict"], json!({ "tbl": "stroke", "id": x }));
+    assert_eq!(
+        raw_lines(&handler, "sketch").len(),
+        lines,
+        "nothing appended"
+    );
+
+    // Landed: this node's write, and then a synced event elsewhere moves the mark.
+    let y = ulid();
+    let (status, written) = json_of(
+        handler
+            .handle(post(json!({ "events": [put(&y, &d1)] })))
+            .await,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{written}");
+    let since = written["lam"].as_u64().unwrap() - 1;
+    receive(synced(3, since + 50, &ulid()));
+    let lines = raw_lines(&handler, "sketch").len();
+    let (status, body) = json_of(
+        handler
+            .handle(post(json!({ "events": [put(&y, &d1)], "since": since })))
+            .await,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["appended"], 0, "{body}");
+    assert_eq!(
+        raw_lines(&handler, "sketch").len(),
+        lines,
+        "a landed write appends nothing"
+    );
+
+    // Fresh again: a synced event on a row the page never saw, arriving late with a `lam`
+    // that is not past the page's mark, is not a change after the mark.
+    let z = ulid();
+    receive(synced(4, since, &z));
+    let (status, body) = json_of(
+        handler
+            .handle(post(json!({ "events": [put(&z, &d1)], "since": since })))
+            .await,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["appended"], 1, "{body}");
 }
 
 /// `§10.6` with `spec/lua-api.md §3.3` — a typed app normalizes what it stores, so the

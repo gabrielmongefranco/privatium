@@ -2,7 +2,7 @@
 // crates/privatium-core/src/store/events.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-03
-// Last Modified: 2026-09-07
+// Last Modified: 2026-12-22
 // Summary: The staged log: every sane event of one app, read from data/<slug>/log/*.jsonl once, and
 //          spec/protocol.md §4.5's ranking over it. The materializer, the three restore tiers
 //          and the snapshot writer all work from this one reading, which is what keeps the
@@ -63,8 +63,8 @@ pub(crate) struct Event {
 impl Event {
     /// `§4.5` step 3: `(lam, ts, dev)` ascending, and the last wins. `seq` is a final
     /// tie-break so two lines from one device that agree on all three still order the
-    /// same way every time.
-    fn rank(&self) -> (u64, Option<&str>, &str, u64) {
+    /// same way every time. The same key as [`Rank::key`](super::materialize::Rank).
+    pub(crate) fn rank(&self) -> (u64, Option<&str>, &str, u64) {
         (self.lam, self.ts.as_deref(), &self.dev, self.seq)
     }
 }

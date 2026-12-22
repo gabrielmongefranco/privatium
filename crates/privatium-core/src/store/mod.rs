@@ -2,10 +2,11 @@
 // crates/privatium-core/src/store/mod.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-01
-// Last Modified: 2026-09-07
+// Last Modified: 2026-12-22
 // Summary: One app's cache/<slug>.sqlite: the framework's connection that materializes it from the log
 //          or from a snapshot (spec/protocol.md §5.3), the read-only sandboxed connection app
-//          SQL gets (spec/app-contract.md §7), the watermark that notices a log someone
+//          SQL gets (spec/app-contract.md §7), the incremental apply of this node's events
+//          and, by rank, of other devices' (§4.5), the watermark that notices a log someone
 //          appended to by hand, and the record of which restore tier built the tables.
 // Notes: See README file for documentation and full license information.
 //
@@ -48,6 +49,7 @@ pub mod snapshot;
 pub mod validate;
 
 pub use decimal::Decimal;
+pub use materialize::Rank;
 pub use params::Params;
 pub use restore::{Restored, SkipReason, Skipped, Tier};
 pub use schema::{Column, Index, Kind, Schema, Table, View};
@@ -257,7 +259,7 @@ impl Store {
             .execute_batch("BEGIN IMMEDIATE")
             .map_err(StoreError::Sql)?;
         let built = materialize::replay(&self.conn, &self.schema.tables, events)
-            .and_then(|()| materialize::rebuild_tombstones(&self.conn, events))
+            .and_then(|()| materialize::rebuild_winners(&self.conn, events))
             .and_then(|()| self.create_indexes())
             .and_then(|()| self.create_views());
         match built {
@@ -297,39 +299,97 @@ impl Store {
         Ok(!current.same_inputs(&self.watermark) || self.watermark.schema_hash.is_empty())
     }
 
-    /// Apply one event this node just appended, without replaying the log.
+    /// Apply one event this node just appended, without replaying the log. `rank` is the
+    /// event's own (`spec/protocol.md §4.5`).
     ///
-    /// See [`materialize::apply`] for why overwriting blindly is correct, and for the exact
-    /// moment — a second writer — when it stops being.
+    /// See [`materialize::apply`] for why this node's own event is applied without
+    /// comparing ranks.
     pub fn apply<D: Serialize>(
         &mut self,
+        rank: &Rank,
         tbl: &str,
         id: &str,
         d: Option<&D>,
     ) -> Result<(), StoreError> {
-        self.apply_batch([(tbl, id, d)])
+        self.apply_batch(rank, [(tbl, id, d)])
     }
 
     /// Apply a batch this node just appended — `(tbl, id, d)` per event — without
     /// replaying the log, in one transaction: a reader on the sandboxed connection sees
     /// the batch whole or not at all, never a row between its `DELETE` and its `INSERT`
-    /// and never half a batch.
+    /// and never half a batch. `first` is the rank of the batch's first event; the others
+    /// follow it by `spec/protocol.md §4.1` ([`Rank::nth`]).
     ///
     /// When the transaction fails, the log already holds the batch and the tables no
     /// longer match it. The watermark is cleared, so [`is_stale`](Self::is_stale) says so
     /// and the next [`refresh`](Self::refresh) rebuilds from the log; nothing is left to
     /// describe a cache that is wrong as one that is current.
-    pub fn apply_batch<'a, D, I>(&mut self, changes: I) -> Result<(), StoreError>
+    pub fn apply_batch<'a, D, I>(&mut self, first: &Rank, changes: I) -> Result<(), StoreError>
     where
         D: Serialize + 'a,
         I: IntoIterator<Item = (&'a str, &'a str, Option<&'a D>)>,
     {
+        self.in_apply(|store| {
+            for (offset, (tbl, id, d)) in (0_u64..).zip(changes) {
+                let text = d.map(serde_json::to_string).transpose().map_err(|source| {
+                    StoreError::Schema {
+                        problem: source.to_string(),
+                    }
+                })?;
+                let rank = first.nth(offset);
+                let change = materialize::Change {
+                    tbl,
+                    id,
+                    op: if text.is_some() {
+                        events::Op::Put
+                    } else {
+                        events::Op::Del
+                    },
+                    d: text.as_deref(),
+                    rank: rank.key(),
+                };
+                materialize::apply(&store.conn, store.schema.table(tbl), &change, false)?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Apply events other devices wrote, which arrived since the tables were last
+    /// current, without replaying the log: each changes its row only when it ranks after
+    /// the row's recorded winner (`spec/protocol.md §4.5`, [`materialize::apply`]). One
+    /// transaction, and the same failure rule as [`apply_batch`](Self::apply_batch).
+    ///
+    /// The caller passes only events the log did not hold when the tables were last
+    /// current, read by [`events::read_log`] so a batch that reached the disk short and a
+    /// line past `§4.4`'s horizon are left out exactly as the replay leaves them out.
+    pub(crate) fn apply_received<'a, I>(&mut self, received: I) -> Result<(), StoreError>
+    where
+        I: IntoIterator<Item = &'a Event>,
+    {
+        self.in_apply(|store| {
+            for event in received {
+                materialize::apply(
+                    &store.conn,
+                    store.schema.table(&event.tbl),
+                    &event.change(),
+                    true,
+                )?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Run `body` in one immediate transaction, then move the watermark to the log as it
+    /// now stands; on failure, roll back and clear the watermark.
+    fn in_apply(
+        &mut self,
+        body: impl FnOnce(&Self) -> Result<(), StoreError>,
+    ) -> Result<(), StoreError> {
         self.conn
             .execute_batch("BEGIN IMMEDIATE")
             .map_err(StoreError::Sql)?;
-        let applied = self
-            .apply_each(changes)
-            .and_then(|()| self.conn.execute_batch("COMMIT").map_err(StoreError::Sql));
+        let applied =
+            body(self).and_then(|()| self.conn.execute_batch("COMMIT").map_err(StoreError::Sql));
         match applied {
             Ok(()) => {
                 // The inputs move; how the tables were originally built does not.
@@ -346,23 +406,11 @@ impl Store {
         }
     }
 
-    /// Every event of a batch through [`materialize::apply`], inside the caller's
-    /// transaction.
-    fn apply_each<'a, D, I>(&self, changes: I) -> Result<(), StoreError>
-    where
-        D: Serialize + 'a,
-        I: IntoIterator<Item = (&'a str, &'a str, Option<&'a D>)>,
-    {
-        for (tbl, id, d) in changes {
-            let text =
-                d.map(serde_json::to_string)
-                    .transpose()
-                    .map_err(|source| StoreError::Schema {
-                        problem: source.to_string(),
-                    })?;
-            materialize::apply(&self.conn, self.schema.table(tbl), tbl, id, text.as_deref())?;
-        }
-        Ok(())
+    /// The rank of `(tbl, id)`'s winning event (`spec/protocol.md §4.5`), or `None` when
+    /// the log names no such row. Read from the cache, so it answers for the log only
+    /// while [`is_stale`](Self::is_stale) is false.
+    pub fn rank(&self, tbl: &str, id: &str) -> Result<Option<Rank>, StoreError> {
+        materialize::stored_rank(&self.conn, tbl, id)
     }
 
     /// Whether `(tbl, id)`'s winning event is a tombstone (`spec/protocol.md §4.6`).
