@@ -118,6 +118,9 @@ input.
 - No GET writes. While no tree is stored, `here()` returns `tree.starter_root()`, and
   `tree.stats()` and `tree.knowledge()` describe the starter tree. `POST /answer`, after
   its allowlist check, and `POST /start` store it with `ensure_tree()`. Every write is a POST behind `csrf()`.
+  `ensure_tree()` checks and plants inside one POST handler, and the host runs the app's
+  POST handlers one at a time (`spec/lua-api.md §3.3`), so two sent together store one
+  tree. Keep the check and the plant in the same handler.
 - `root_id()` picks a question before an animal, then the lowest id, so every computer
   starts a round from the same root: of two trees stored before pairing, the older one,
   and a question rather than an animal that a teach crossing a reset left with nothing

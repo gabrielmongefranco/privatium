@@ -3,7 +3,7 @@ This file is part of Privatium
 docs/sketch-app-design.md
 Author(s): Gabriel Mongefranco
 Created: 2026-09-07
-Last Modified: 2026-12-20
+Last Modified: 2026-12-21
 Summary: The design of the Sketch reference app: its coordinate model, its layout, what each tool
          writes to the log, the keyboard map, and the accessibility and colour rules the
          implementation is held to.
@@ -342,18 +342,50 @@ Copying also writes the selection to the **system clipboard as SVG**, stamped
 `data-sketch-clip`. On paste, a clipboard payload carrying the current stamp uses the
 internal marks so nothing is lost — per-point widths, blend, dash. Anything else goes
 through a deliberately small **SVG reader**: `line`, `rect`, `ellipse`, `circle`,
-`polyline`, `polygon`, and `path` with only absolute `M`, `L` and `Z`, taking `stroke` and
-`stroke-width` where they are plain values. Curves, text, images, clip paths, masks and
-patterns are skipped and the count is reported in `#status`. Nothing inside `defs` is
-read, and transforms are not applied. Foreign geometry outside the sheet is translated
-onto it.
+`polyline`, `polygon`, and `path` with only absolute `M`, `L`, `Q` and `Z`. Other curves,
+text, images, clip paths, masks and patterns are skipped and the count is reported in
+`#status`. Nothing inside `defs` is read, and transforms are not applied. Geometry that
+starts left of or above the sheet, or near its far edges, is translated onto it; a mark
+drawn right at the edge is left where it is.
+
+The reader takes `fill`, `stroke` and `stroke-width` from an element, from its `style`,
+or from a group around it, and draws what a browser would:
+
+- An element with a stroke becomes an outline in that colour. One that names no stroke and
+  no fill becomes an outline in the pen's colour, because its colours most likely come
+  from a stylesheet the reader does not apply. One whose stroke is `none` and that names
+  no fill is filled in black, as SVG does. An opacity of 0 turns off what it applies to.
+- A closed shape with a fill gets a fill mark tied to an outline, so the colour moves and
+  is deleted with it. The outline is the element's own. For colour drawn on its own, which
+  is how Sketch writes a fill, it is an earlier outline the colour was written for: a
+  rectangle or an ellipse of the same kind with the same centre whose box holds the
+  colour, the smallest if there are several, or a freehand outline with the same points.
+  Otherwise it is a new outline 1 unit wide in the fill's colour.
+- Colour in a line, a polyline, an open path, or a shape too thin to hold it is drawn as
+  that thin outline alone, so nothing a browser shows is lost.
+- A rectangle drawn first that covers the whole drawing, with a fill and no stroke, is the
+  page behind the drawing. It is passed over, so the paste does not cover the sheet.
+- A group with `mix-blend-mode: multiply` makes its marks translucent ink.
+- Sketch draws freehand as quadratic curves that each sample steers, each ending halfway
+  to the next sample. A path whose curves all end that way is read as the points that
+  steer it, so Sketch's own freehand comes back as the samples it was drawn from. Any
+  other path has each curve read as eight points along it, which Sketch draws close to
+  the original curve.
+
+So an SVG file that Sketch exported, or a copy from Sketch in another tab, pastes back
+with its outlines, fills, freehand and translucent ink, including shapes that were
+resized after they were filled. Text and dashes are not read back. A pressure stroke comes
+back as the short lines the file draws it with, so a fill inside one is tied to a new thin
+outline instead.
 
 The reader scans tags and attributes itself instead of using the browser's XML parser.
 An XML parser expands the entities a `DOCTYPE` declares, and a paste of a few hundred
 characters can expand to gigabytes and freeze the tab. The reader steps over a
 `DOCTYPE`, comments and CDATA without reading them, never expands an entity, refuses a
 paste longer than 2,000,000 characters, and stops at 256 levels of nesting. Nothing it
-reads is ever placed in the page; only numbers and `#RRGGBB` colors reach a mark.
+reads is ever placed in the page; only numbers and `#RRGGBB` colors reach a mark. A fill
+compares itself with at most 32 earlier outlines when it looks for the one it lies inside,
+so a paste of many shapes stays one quick pass.
 
 Paste is handled on the DOM `paste` event rather than a `Ctrl+V` key branch, so it needs
 no clipboard permission and also catches menu-driven paste. Pastes into the hex or text
@@ -579,10 +611,15 @@ is outstanding.** It is:
 6. The eyedropper on a HiDPI display, where the device scale is not 1.
 7. A paste of SVG copied from another drawing program, such as Inkscape, which draws its
    straight shapes and reports what it left out.
+8. An SVG file downloaded from Sketch, opened in a text editor, copied and pasted into a
+   new sketch: the outlines, fills, freehand and translucent ink come back, and the page
+   colour does not cover the sheet.
 
 `fromSvg` in `clip.js` reads SVG without the browser's XML parser, and `node --test`
 covers it: the shapes it reads and skips, entities left unexpanded, the length and
-nesting limits, a torn tag, stray closing tags, and script and handler attributes.
+nesting limits, a torn tag, stray closing tags, script and handler attributes, paint from
+an element and from a group, the background, quadratic paths, Sketch's own SVG read back,
+and the bounded search for a fill's outline.
 
 ---
 

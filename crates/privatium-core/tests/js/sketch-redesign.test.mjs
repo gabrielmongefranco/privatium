@@ -1,6 +1,6 @@
 // Project: Privatium™ | File: crates/privatium-core/tests/js/sketch-redesign.test.mjs
 // Authors: Gabriel Mongefranco (@gabrielmongefranco)
-// Created: 2026-09-07 | Modified: 2026-12-20
+// Created: 2026-09-07 | Modified: 2026-12-21
 // Summary: The Sketch modules that carry no DOM: the fixed sheet's coordinate mapping and
 //          zoom, mark geometry and hit testing, the tool and contrast tables, the SVG the
 //          clipboard and the export write, redo, and the batch ceiling a write is chunked
@@ -651,6 +651,180 @@ test('the sheet\'s own colour becomes the background, and is never a shape in th
   assert.match(tinted.text, /<rect width="1600" height="1200" fill="#F6F1EE"\/>/);
   assert.equal(tinted.skipped, 0, 'the sheet is the surface, not something left out');
   assert.equal((tinted.text.match(/<rect /g) || []).length, 1, 'and it is written once');
+});
+
+// ---- this app's own SVG, read back as a foreign one ------------------------------------
+test('an SVG this app wrote comes back as its marks and fills, without the page behind them', () => {
+  const box = { kind: 'rect', a: { x: 100, y: 100 }, b: { x: 300, y: 200 }, color: '#1D3557', width: 6 };
+  const ring = { kind: 'ellipse', a: { x: 400, y: 100 }, b: { x: 500, y: 180 }, color: '#E63946', width: 4 };
+  const loop = { points: [[600.04, 100], [700, 120.06], [690, 220], [610, 210]], color: '#2A9D8F', width: 6 };
+  const marker = { points: [[100, 400], [200, 420], [300, 400]], color: '#FFB703', width: 12, blend: 'multiply' };
+  const entries = [
+    ['box', box], ['ring', ring], ['loop', loop], ['marker', marker],
+    ['label', { kind: 'text', x: 100, y: 600, text: 'Plan', color: '#000000', width: 6 }],
+    // Each fill written after other marks, as a person colours them in later.
+    ['f1', { kind: 'fill', ...areaOf(box), color: '#A8DADC', anchor: 'box' }],
+    ['f2', { kind: 'fill', ...areaOf(ring), color: '#F1FAEE', anchor: 'ring' }],
+    ['f3', { kind: 'fill', ...areaOf(loop), color: '#E9C46A', anchor: 'loop' }]
+  ];
+  const { text } = toSvg(entries, null, '#F6F1EE');
+
+  const parsed = fromSvg(text, '#000000', 3);
+  assert.equal(parsed.skipped, 1, 'the text');
+  const outlines = parsed.marks.filter(mark => mark.kind !== 'fill');
+  const fills = parsed.marks.filter(mark => mark.kind === 'fill');
+  assert.equal(outlines.length, 4, 'no outline for the page or for a fill');
+  assert.ok(outlines.every(mark => mark.width > 1), 'no stand-in outlines were needed');
+  assert.deepEqual(outlines.map(mark => mark.color), ['#1D3557', '#E63946', '#2A9D8F', '#FFB703']);
+  assert.deepEqual(outlines[2].points, [[600, 100], [700, 120.1], [690, 220], [610, 210]],
+    'the freehand outline comes back as its samples');
+  assert.equal(outlines[3].blend, 'multiply', 'a highlighter stays a highlighter');
+  assert.equal(outlines[0].blend, undefined);
+
+  assert.deepEqual(fills.map(fill => fill.color), ['#A8DADC', '#F1FAEE', '#E9C46A']);
+  assert.deepEqual(fills.map(fill => fill.shape), ['rect', 'ellipse', 'free']);
+  for (const [fill, host] of [[fills[0], outlines[0]], [fills[1], outlines[1]], [fills[2], outlines[2]]]) {
+    assert.ok(host.from, 'the outline carries a key for the fill');
+    assert.equal(fill.anchor, host.from, 'each fill is tied to the outline it lies inside');
+  }
+  assert.deepEqual(fills[0].a, { x: 103, y: 103 });
+  assert.deepEqual(fills[2].points, outlines[2].points);
+});
+
+test('paint is read as SVG draws it, from the element or a group around it', () => {
+  const svg = `<svg width="800" height="600">
+  <rect width="800" height="600" fill="#FFFFFF" stroke="#000000"/>
+  <g stroke="#112233" stroke-width="5"><line x1="100" y1="100" x2="200" y2="100"/></g>
+  <g style="fill:none;stroke:#445566"><polygon points="100,200 200,200 150,260"/></g>
+  <rect x="300" y="100" width="80" height="60" fill="#336699"/>
+  <circle cx="500" cy="150" r="40" style="fill:#abc;stroke:none"/>
+  <rect x="300" y="300" width="80" height="60" fill="none" stroke="none"/>
+  <polyline points="100,400 200,450 300,400" fill="#FF0000" stroke="#00FF00"/>
+  <path d="M 400 400 L 500 400 L 450 480 Z" fill="#123456" stroke="#654321" stroke-width="2"/>
+</svg>`;
+  const parsed = fromSvg(svg, '#000000', 3);
+  const outlines = parsed.marks.filter(mark => mark.kind !== 'fill');
+  const fills = parsed.marks.filter(mark => mark.kind === 'fill');
+
+  assert.equal(outlines[0].kind, 'rect', 'a full-size rectangle with an outline is a frame, not the page');
+  assert.deepEqual([outlines[1].color, outlines[1].width], ['#112233', 5], 'the group\'s stroke and width');
+  assert.equal(outlines[2].color, '#445566', 'a group\'s style is read too');
+  assert.ok(!fills.some(fill => fill.anchor === outlines[2].from && outlines[2].from), 'fill:none fills nothing');
+
+  // A shape that is only colour becomes an outline one unit wide in that colour, with the
+  // fill tied to it, so it can be selected and deleted like any mark.
+  const square = outlines.find(mark => mark.color === '#336699');
+  assert.deepEqual([square.color, square.width], ['#336699', 1]);
+  const dot = outlines.find(mark => mark.kind === 'ellipse');
+  assert.deepEqual([dot.color, dot.width], ['#AABBCC', 1], 'a short hex colour is read in full');
+  assert.equal(fills.find(fill => fill.anchor === square.from).color, '#336699');
+  assert.equal(fills.find(fill => fill.anchor === dot.from).color, '#AABBCC');
+
+  assert.equal(outlines.filter(mark => mark.kind === 'rect').length, 2, 'no paint at all draws nothing');
+  const open = outlines.find(mark => mark.color === '#00FF00');
+  assert.equal(open.color, '#00FF00');
+  assert.ok(!fills.some(fill => fill.anchor && fill.anchor === open.from), 'an open line is not filled');
+  const triangle = outlines.find(mark => mark.color === '#654321');
+  assert.equal(fills.find(fill => fill.anchor === triangle.from).color, '#123456', 'a closed path is');
+  assert.equal(fills.find(fill => fill.anchor === outlines[0].from).color, '#FFFFFF', 'the frame is white inside');
+  assert.equal(fills.length, 4);
+});
+
+test('a background is passed over only when it is the first shape and as large as the drawing', () => {
+  const page = '<rect width="100%" height="100%" fill="#EEEEEE"/>';
+  const line = '<line x1="100" y1="100" x2="200" y2="200" stroke="#000000"/>';
+  assert.equal(fromSvg('<svg viewBox="0 0 400 300">' + page + line + '</svg>', '#000000', 3).marks.length, 1);
+  assert.equal(fromSvg('<svg viewBox="0 0 400 300"><rect width="400" height="300" fill="#EEE"/>' + line + '</svg>',
+    '#000000', 3).marks.length, 1, 'the size the view box gives');
+  const later = fromSvg('<svg viewBox="0 0 400 300">' + line + '<rect width="400" height="300" fill="#EEE"/></svg>', '#000000', 3);
+  assert.equal(later.marks.filter(mark => mark.kind === 'fill').length, 1, 'drawn over other marks, it is a shape');
+  const percent = fromSvg('<svg width="100%" height="100%" viewBox="0 0 400 300"><rect width="400" height="300" fill="#EEE"/>' +
+    line + '</svg>', '#000000', 3);
+  assert.equal(percent.marks.length, 1, 'a drawing sized by percentage takes its size from the view box');
+  const smaller = fromSvg('<svg width="400" height="300"><rect width="300" height="300" fill="#EEE"/>' + line + '</svg>', '#000000', 3);
+  assert.equal(smaller.marks.filter(mark => mark.kind === 'fill').length, 1);
+});
+
+test('a filled shape that was resized keeps its fill on the outline a person sees', () => {
+  const box = { kind: 'rect', a: { x: 100, y: 100 }, b: { x: 300, y: 200 }, color: '#1D3557', width: 6 };
+  const ring = { kind: 'ellipse', a: { x: 400, y: 300 }, b: { x: 500, y: 380 }, color: '#E63946', width: 6 };
+  const entries = [
+    ['box', box], ['ring', ring],
+    ['f1', { kind: 'fill', ...areaOf(box), color: '#A8DADC', anchor: 'box' }],
+    ['f2', { kind: 'fill', ...areaOf(ring), color: '#F1FAEE', anchor: 'ring' }]
+  ].map(([id, mark]) => [id, scaled(mark, 100, 100, 2, 1.5)]);
+  const parsed = fromSvg(toSvg(entries).text, '#000000', 3);
+  const outlines = parsed.marks.filter(mark => mark.kind !== 'fill');
+  const fills = parsed.marks.filter(mark => mark.kind === 'fill');
+  assert.deepEqual(outlines.map(mark => mark.width), [6, 6], 'no stand-in outline');
+  assert.equal(fills[0].anchor, outlines[0].from);
+  assert.equal(fills[1].anchor, outlines[1].from);
+  assert.deepEqual(fills[0].a, { x: 106, y: 104.5 }, 'the fill keeps the area it was written with');
+});
+
+test('colour a browser would show is never dropped, and colour it would hide is never drawn', () => {
+  const read = body => fromSvg('<svg width="1600" height="1200">' + body + '</svg>', '#000000', 3);
+  const hairline = read('<rect x="10" y="100" width="380" height="1" fill="#CCCCCC"/>');
+  assert.deepEqual(hairline.marks.map(mark => [mark.kind, mark.color, mark.width]), [['rect', '#CCCCCC', 1]],
+    'too thin to hold colour, so drawn as a thin outline');
+  for (const open of ['<path d="M 100 100 L 200 100 L 150 180" fill="#FF0000"/>',
+    '<polyline points="100,100 200,100 150,180" fill="#F00"/>',
+    '<path d="M 100 100 L 200 100 L 200 200 Z M 300 300 L 400 400" fill="#FF0000"/>']) {
+    const parsed = read(open);
+    assert.equal(parsed.marks.length, 1, open);
+    assert.deepEqual([parsed.marks[0].color, parsed.marks[0].width], ['#FF0000', 1], open);
+  }
+  const plain = read('<rect x="100" y="100" width="50" height="50" stroke="none"/>');
+  assert.equal(plain.marks.find(mark => mark.kind === 'fill').color, '#000000', 'SVG fills black by default');
+
+  const hidden = read('<rect x="100" y="100" width="50" height="50" fill="#FF0000" fill-opacity="0" stroke="#000000"/>' +
+    '<g opacity="0"><line x1="100" y1="100" x2="200" y2="200" stroke="#000000"/></g>');
+  assert.deepEqual(hidden.marks.map(mark => mark.kind), ['rect'], 'an invisible fill and a hidden group draw nothing');
+  const inherited = read('<g stroke="#112233"><line x1="100" y1="100" x2="200" y2="200" style="stroke:inherit !important"/></g>');
+  assert.equal(inherited.marks[0].color, '#112233');
+});
+
+test('a mark drawn at the edge of the sheet does not move the paste', () => {
+  const parsed = fromSvg('<svg width="1600" height="1200"><line x1="2" y1="1" x2="200" y2="50" stroke="#000000" stroke-width="6"/></svg>', '#000000', 3);
+  assert.deepEqual([parsed.marks[0].a, parsed.marks[0].b], [{ x: 2, y: 1 }, { x: 200, y: 50 }]);
+  const off = fromSvg('<svg><line x1="-20" y1="100" x2="200" y2="150" stroke="#000000"/></svg>', '#000000', 3);
+  assert.equal(off.marks[0].a.x, 80, 'geometry off the sheet is still moved onto it');
+});
+
+test('a quadratic path from another program is sampled along its curve', () => {
+  const parsed = fromSvg('<svg><path d="M 100 100 Q 150 200 200 100 Q 260 20 300 100" stroke="#000000"/></svg>', '#000000', 3);
+  const points = parsed.marks[0].points;
+  assert.equal(points.length, 17, 'the start, then eight points along each curve');
+  assert.deepEqual(points[4], [150, 150], 'halfway along the first curve');
+  assert.deepEqual(points[8], [200, 100], 'where the first curve ends');
+  assert.deepEqual(points[16], [300, 100]);
+  assert.equal(parsed.skipped, 0);
+  const single = fromSvg('<svg><path d="M 100 100 Q 150 200 200 100" stroke="#000000"/></svg>', '#000000', 3);
+  assert.deepEqual(single.marks[0].points[4], [150, 150], 'one curve alone is not read as steering points');
+  // Every curve ending halfway to the next steering point is how this app draws freehand,
+  // so such a path is read as the samples that steer it.
+  const smooth = fromSvg('<svg><path d="M 100 300 Q 150 400 200 300 Q 250 200 275 250 L 300 300" stroke="#000000"/></svg>', '#000000', 3);
+  assert.deepEqual(smooth.marks[0].points, [[100, 300], [150, 400], [250, 200], [300, 300]]);
+  for (const broken of ['M 100 100 Q 150 200 200', 'Q 100 100 150 150', 'M 100 100 Z 5']) {
+    assert.equal(fromSvg(`<svg><path d="${broken}"/></svg>`, '#000000', 3), null, broken);
+  }
+});
+
+test('a fill looks for its outline among a bounded few, however many start in one place', () => {
+  const shapes = [];
+  for (let i = 0; i < 4000; i++) {
+    shapes.push(`<polygon points="100,100 ${200 + i},100 150,${200 + i}" fill="none" stroke="#000000"/>`);
+  }
+  for (let i = 0; i < 4000; i++) {
+    shapes.push(`<polygon points="100,100 ${200 + i},100 150,${200 + i}" fill="#FF0000"/>`);
+  }
+  const started = performance.now();
+  const parsed = fromSvg('<svg>' + shapes.join('') + '</svg>', '#000000', 3);
+  assert.ok(performance.now() - started < 1500, 'the search for an outline is bounded');
+  const keys = new Set(parsed.marks.map(mark => mark.from).filter(Boolean));
+  const fills = parsed.marks.filter(mark => mark.kind === 'fill');
+  assert.equal(fills.length, 4000);
+  assert.ok(fills.every(fill => keys.has(fill.anchor)), 'each is tied to an outline all the same');
 });
 
 // ---- writing at the node's ceiling --------------------------------------------------------

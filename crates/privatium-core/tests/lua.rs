@@ -2,7 +2,7 @@
 // crates/privatium-core/tests/lua.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-03
-// Last Modified: 2026-12-20
+// Last Modified: 2026-12-21
 // Summary: The Lua host against spec/lua-api.md, every test through core::handle with no listener: the
 //          sandbox of §5 and its four limits, adversarially; the stable route index of §2.4;
 //          the pv module of §3 — routing, typed reads, appends and batches, pv.dec; the
@@ -1313,6 +1313,76 @@ pv.get('/empty', function() pv.batch(function() end) return pv.text('nothing') e
         "nothing"
     );
     assert_eq!(log_lines(&log).len(), 3);
+}
+
+/// `spec/lua-api.md §3.3` — an app's handlers for methods other than GET and HEAD take
+/// turns: two posts that each look for a row and write it when it is missing store it
+/// once, and a GET still answers while a post runs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_spec_lua_3_3_an_apps_writing_handlers_take_turns() {
+    let root = tempfile::tempdir().unwrap();
+    // Two VMs: the first post holds one and the read the other, which it can only have
+    // if the post waiting for its turn holds none. A busy second is far more than
+    // LUA_CONFIG's instruction budget; `os.clock` counts the whole process's CPU time, so
+    // it is long enough to outlast the check below even beside other busy tests.
+    configure(
+        &root,
+        "[lua]\npool_size = 2\nmax_instructions = 50000000000\nmax_memory_mb = 16\nmax_seconds = 20\n",
+    );
+    app(
+        &root,
+        "turns",
+        r#"
+local pv = require 'privatium'
+local function busy(seconds)
+  local t = os.clock() + seconds
+  while os.clock() < t do end
+end
+pv.post('/claim', function(req)
+  if pv.get_row('thing', 'slot') then
+    pv.append('thing', { name = 'second' })
+    return nil
+  end
+  busy(1.0)
+  pv.append('thing', 'slot', { name = 'first' })
+  return nil
+end)
+pv.get('/read', function() return pv.text('read') end)
+"#,
+        &[(
+            "schema.sql",
+            "CREATE TABLE thing (id VARCHAR PRIMARY KEY, name VARCHAR);",
+        )],
+    );
+    let handler = std::sync::Arc::new(handler_for(&root));
+    let claim = || {
+        let handler = std::sync::Arc::clone(&handler);
+        let request = posted(&handler, "/a/turns/claim", "");
+        tokio::spawn(async move { handler.handle(request).await.status() })
+    };
+    let (one, two) = (claim(), claim());
+    // Both posts are under way; a read is not held behind them.
+    tokio::task::yield_now().await;
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    assert_eq!(
+        body_of(handler.handle(get("/a/turns/read")).await).await,
+        "read"
+    );
+    assert!(
+        !one.is_finished() && !two.is_finished(),
+        "the read waited for a post"
+    );
+    assert_eq!(one.await.unwrap(), StatusCode::NO_CONTENT);
+    assert_eq!(two.await.unwrap(), StatusCode::NO_CONTENT);
+
+    let lines = log_lines(&log_path(&handler, "turns"));
+    let names: Vec<&str> = lines
+        .iter()
+        .map(|line| line["d"]["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["first", "second"], "{lines:?}");
+    assert_eq!(lines[0]["id"], "slot");
+    assert_ne!(lines[1]["id"], "slot");
 }
 
 /// `spec/lua-api.md §3.3`, `spec/data-dictionary.md §2.1` — typed writes: a Lua integer for

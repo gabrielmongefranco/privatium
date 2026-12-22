@@ -2,7 +2,7 @@
 // crates/privatium-core/tests/reference.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-04
-// Last Modified: 2026-12-20
+// Last Modified: 2026-12-21
 // Summary: The three reference apps end to end through core::handle with no listener, exactly as their
 //          READMEs describe them: hello (write, amend, break the cache, and the README's own
 //          `echo >>` line run for real), animals (the seed, a round over htmx and over plain
@@ -977,6 +977,34 @@ async fn test_animals_opening_the_game_writes_nothing_and_two_trees_both_stay() 
     first.handle(posted(&first, "/a/animals/start", "")).await;
     let lines = log_lines(&log_path(&first, "animals"));
     assert_eq!(lines.last().unwrap()["d"]["node_id"], older_root);
+}
+
+/// `spec/lua-api.md §3.3` — the first answer and Start over, sent together on a fresh
+/// game (a double submit with JavaScript off), store one starter tree: the writing
+/// handlers take turns, so the later one finds the tree the earlier one stored.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_animals_first_posts_sent_together_store_one_tree() {
+    let root = tempfile::tempdir().unwrap();
+    configure(&root, LUA_CONFIG);
+    let handler = std::sync::Arc::new(handler_for(&root));
+    let sends: Vec<_> = ["/a/animals/answer", "/a/animals/start"]
+        .into_iter()
+        .cycle()
+        .take(6)
+        .map(|path| {
+            let handler = std::sync::Arc::clone(&handler);
+            let request = posted(&handler, path, "choice=yes");
+            tokio::spawn(async move { handler.handle(request).await.status() })
+        })
+        .collect();
+    for send in sends {
+        assert_eq!(send.await.unwrap(), StatusCode::SEE_OTHER);
+    }
+    let nodes: Vec<Value> = log_lines(&log_path(&handler, "animals"))
+        .into_iter()
+        .filter(|line| line["tbl"] == "node")
+        .collect();
+    assert_starter_tree(&nodes);
 }
 
 /// The three `put` events of the starter tree, in the order `lib/tree.lua` writes them:
