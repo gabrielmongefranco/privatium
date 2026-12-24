@@ -3,7 +3,7 @@ This file is part of Privatium
 spec/app-contract.md
 Author(s): Gabriel Mongefranco
 Created: 2026-08-28
-Last Modified: 2026-12-20
+Last Modified: 2026-12-23
 Summary: NORMATIVE. What an app is, the three tiers of app, and the three deployment modes. The
          declarative tier is one option, not the model.
 Notes: See README file for documentation and full license information.
@@ -557,8 +557,11 @@ would believe it was syncing.
 `start_sync` and `sync_now` are implemented; both refuse expired or revoked membership.
 `sync_now` uses the running engine, or a temporary thread and runtime if it is stopped.
 It drains all incoming ranges before returning. `refresh`, `refresh_app` and the append
-methods also drain pending ranges before using the cache; `query` reads the cache as it
-stands and drains nothing. An idle embedder sees incoming data at its next draining call;
+methods also drain pending ranges before using the cache. `query` brings the app up to
+date first, as a request does: it drains pending ranges and checks the app's log folder,
+so a log another computer delivered by file sync since the last call is read
+(`spec/protocol.md §10.5`). It therefore fails, as a request does, while an edited app
+does not load. An idle embedder sees incoming data at its next draining call;
 subscribe to `sync_events()` and refresh on each wake to receive it promptly. `subscribe(app)` includes accepted synced events, even below a
 previous Lamport mark. Lua callbacks run outside the node lock through
 `Handler::fire_pending` or `Handler::drain_sync`. Closing or dropping the node stops

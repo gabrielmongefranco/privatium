@@ -2,7 +2,7 @@
 // crates/privatium-core/src/app/mod.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-02
-// Last Modified: 2026-12-21
+// Last Modified: 2026-12-23
 // Summary: The app loader — the lifecycle of spec/app-contract.md §8 up to and including mount.
 //          Discovers app folders, refuses per app and loudly (§3.1), keeps sys_app as events
 //          (§3.4), and owns each app's log, store and — for Tier 1 — its Lua host. The node's
@@ -41,7 +41,8 @@ use crate::log::{self, AppLog, Durability};
 use crate::lua::Host;
 use crate::store::{self, Schema, Store, StoreError};
 use crate::{
-    Error, Node, Result, audit_recovery, audit_restore, boxed, io_at, new_ulid, note_health, sys,
+    Error, Node, Result, audit_recovery, audit_replaced, audit_restore, boxed, io_at, new_ulid,
+    note_health, sys,
 };
 
 pub mod csp;
@@ -1085,6 +1086,13 @@ impl Node {
     /// Once written, each line goes out on the app's stream ([`App::stream`]).
     pub fn append_batch(&mut self, slug: &str, events: Vec<Event>) -> Result<Appended> {
         self.drain()?;
+        // A log that moved since the last request is read before this node writes after
+        // it, so the new events take the next `seq` in a file that grew, rank after the
+        // lines another computer delivered, and are not lost into a file a syncer
+        // replaced (`spec/protocol.md §3.1`, `§10.5`).
+        if self.catch_up_log(slug)? {
+            self.announce_rematerialized(slug)?;
+        }
         let mut changes = events;
         let order = self.date_order()?;
         let bound = crate::wire::ApiSettings::read(self).max_body;
@@ -1133,7 +1141,7 @@ impl Node {
 
         let mut ts = String::new();
         app.log.set_append_bound(bound);
-        let lines = app.log.batch(|batch| {
+        let written = app.log.batch(|batch| {
             ts = batch.ts().to_owned();
             for change in &changes {
                 match &change.d {
@@ -1142,7 +1150,19 @@ impl Node {
                 }
             }
             Ok(())
-        })?;
+        });
+        let lines = match written {
+            Ok(lines) => lines,
+            Err(error) => {
+                // The append that found this node's own file replaced is the first to
+                // know, when no request re-read the log first (`spec/protocol.md §3.1`).
+                if let Some(reason) = app.log.newly_replaced() {
+                    audit_replaced(&mut self.sys, slug, &reason)?;
+                    self.flush()?;
+                }
+                return Err(error);
+            }
+        };
         let count = changes.len() as u64;
         let seq = app.log.seq().saturating_add(1).saturating_sub(count);
         let lam = app.log.lam().saturating_add(1).saturating_sub(count);
@@ -1395,34 +1415,48 @@ impl Node {
                 reason: error.reason().to_owned(),
             });
         }
-        if app.store.is_stale().map_err(boxed)? {
-            // The log moved behind the tables — a line appended by hand, a copy restored
-            // — so the counters follow it first (`spec/protocol.md §4.1`, `§4.3`): the
-            // next event this node writes takes the next `seq` in its own file and a
-            // `lam` past everything the file now holds.
-            let recovered = app.log.rescan()?;
-            audit_recovery(&mut self.sys, slug, &recovered)?;
-            let previous = app.store.restore_record().cloned();
-            app.store.refresh(&store::cutoff_now()).map_err(boxed)?;
-            if let Some(restored) = app.store.restored().cloned() {
-                audit_restore(&mut self.sys, slug, &restored, previous.as_ref(), false)?;
-                note_health(&self.store, &app.store, slug)?;
-            }
-            self.flush()?;
-            rebuilt = true;
-        }
+        rebuilt |= self.catch_up_log(slug)?;
         if rebuilt {
-            // The tables changed underneath every reader (`docs/plans/phase-1.md §8`, R5):
-            // a hand-appended line, a restore, a new `schema.sql`. The stream says so.
-            let app = self.apps.get(slug).ok_or_else(|| Error::AppNotLoaded {
-                slug: slug.to_owned(),
-            })?;
-            let _ = app.stream.send(StreamEvent::Resync {
-                reason: "rematerialized",
-                lam: app.log.lam(),
-            });
+            self.announce_rematerialized(slug)?;
         }
         Ok(rebuilt)
+    }
+
+    /// Rebuild the cache when the log moved behind the tables — a line appended by hand,
+    /// a copy restored, a file another program copied in (`spec/protocol.md §10.5`).
+    /// The counters follow the log first (`§4.1`, `§4.3`): the next event this node
+    /// writes takes the next `seq` in its own file and a `lam` past everything the file
+    /// now holds. Returns whether it rebuilt. A stat when nothing moved.
+    fn catch_up_log(&mut self, slug: &str) -> Result<bool> {
+        let app = self.apps.get_mut(slug).ok_or_else(|| Error::AppNotLoaded {
+            slug: slug.to_owned(),
+        })?;
+        if !app.store.is_stale().map_err(boxed)? {
+            return Ok(false);
+        }
+        let recovered = app.log.rescan()?;
+        audit_recovery(&mut self.sys, slug, &recovered)?;
+        let previous = app.store.restore_record().cloned();
+        app.store.refresh(&store::cutoff_now()).map_err(boxed)?;
+        if let Some(restored) = app.store.restored().cloned() {
+            audit_restore(&mut self.sys, slug, &restored, previous.as_ref(), false)?;
+            note_health(&self.store, &app.store, slug)?;
+        }
+        self.flush()?;
+        Ok(true)
+    }
+
+    /// The tables changed underneath every reader (`docs/plans/phase-1.md §8`, R5): a
+    /// hand-appended line, a restore, a new `schema.sql`. The stream says so.
+    fn announce_rematerialized(&self, slug: &str) -> Result<()> {
+        let app = self.apps.get(slug).ok_or_else(|| Error::AppNotLoaded {
+            slug: slug.to_owned(),
+        })?;
+        let _ = app.stream.send(StreamEvent::Resync {
+            reason: "rematerialized",
+            lam: app.log.lam(),
+        });
+        Ok(())
     }
 
     /// A template edit that did not compile: `sys_app.last_error` says so, and the audit

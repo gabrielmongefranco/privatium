@@ -2,7 +2,7 @@
 // crates/privatium-core/tests/embedded.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-05
-// Last Modified: 2026-09-07
+// Last Modified: 2026-12-23
 // Summary: spec/app-contract.md §2.3 and §6 against the crate as a library: a node opened with no app
 //          folders, an app this binary owns with its schema inline, append, append_batch,
 //          query with bound parameters and the data API's typing, subscribe, snapshot and
@@ -202,7 +202,7 @@ fn test_spec_app_contract_2_3_embedded_app_survives_restart_and_a_cache_delete()
         node.close().unwrap();
     }
     fs::remove_dir_all(root.path().join("cache")).unwrap();
-    let node = open(root.path());
+    let mut node = open(root.path());
     let rows = node
         .query(APP, "SELECT player FROM score ORDER BY points", &[])
         .unwrap();
@@ -451,7 +451,7 @@ async fn test_spec_app_contract_6_auth_layer_wraps_an_embedders_router() {
 #[test]
 fn test_spec_app_contract_7_query_cannot_write() {
     let root = tempfile::tempdir().unwrap();
-    let node = open(root.path());
+    let mut node = open(root.path());
     for sql in [
         "INSERT INTO score (id, player) VALUES ('x', 'y')",
         "DELETE FROM score",

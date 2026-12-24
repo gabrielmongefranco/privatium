@@ -2,7 +2,7 @@
 // crates/privatium-core/src/lib.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-08-31
-// Last Modified: 2026-12-19
+// Last Modified: 2026-12-23
 // Summary: Crate root. The error type, the engine linkage probe, `Node::open` and the bootstrap order
 //          it follows, the sink that turns what a log scan found into sys_audit rows
 //          (spec/protocol.md §4.4), and the node-level API of spec/app-contract.md §6 —
@@ -282,6 +282,21 @@ pub enum Error {
         /// The log file.
         path: PathBuf,
         /// What failed.
+        reason: String,
+    },
+
+    /// This node's own log file is no longer the one it has been appending to: another
+    /// program renamed a different file over it, shortened it, or removed it
+    /// (`spec/protocol.md §3.1`). The usual cause is a second computer running a copy of
+    /// this node's data folder under the same ID, with a file syncer between the two. The
+    /// node appends nothing more to that file while it runs.
+    #[error(
+        "{path}: this node's own log was changed by another program ({reason}); nothing more is written to it. Stop any other computer that runs a copy of this data folder, then restore the file from a backup"
+    )]
+    LogReplaced {
+        /// The log file.
+        path: PathBuf,
+        /// What was found.
         reason: String,
     },
 
@@ -1003,7 +1018,18 @@ impl Node {
     /// `sys` attached read-only (`spec/data-dictionary.md §4`), and runs the statement
     /// under `lua.max_seconds`. Opened per call; a program that queries per request does
     /// what the framework's own routes do.
-    pub fn query(&self, app: &str, sql: &str, params: &[Value]) -> Result<Vec<Map<String, Value>>> {
+    ///
+    /// The app is brought up to date first, as a request is ([`refresh_app`](Self::refresh_app)):
+    /// ranges sync received are applied, and a log another program copied into `data/`
+    /// since the last call is read (`spec/protocol.md §10.5`). So `query` fails as a
+    /// request does while an edited app does not load.
+    pub fn query(
+        &mut self,
+        app: &str,
+        sql: &str,
+        params: &[Value],
+    ) -> Result<Vec<Map<String, Value>>> {
+        self.refresh_app(app)?;
         let loaded = self.apps.get(app).ok_or_else(|| Error::AppNotLoaded {
             slug: app.to_owned(),
         })?;
@@ -1601,7 +1627,32 @@ fn audit_recovery(sys_log: &mut AppLog, app: &str, recovered: &log::Recovered) -
         )?;
     }
 
+    if let Some(reason) = &recovered.replaced {
+        audit_replaced(sys_log, app, reason)?;
+    }
+
     Ok(())
+}
+
+/// Tell the owner, once, that another program replaced this node's own log file for
+/// `app` and the node stopped writing to it (`spec/protocol.md §3.1`): an `alert`, which
+/// the node page shows. The writer already said so on standard error when it found it,
+/// which is all there is when the file replaced is `_sys`'s own and the row cannot be
+/// written.
+fn audit_replaced(sys_log: &mut AppLog, app: &str, reason: &str) -> Result<()> {
+    let detail = serde_json::to_string(&serde_json::json!({
+        "app": app,
+        "reason": reason,
+    }))?;
+    let at = log::now();
+    match sys_log.put(
+        sys::AUDIT,
+        &new_ulid(),
+        &sys::AuditRow::alert(&at, sys::KIND_LOG_REPLACED, Some(app), &detail),
+    ) {
+        Err(Error::LogReplaced { .. }) if app == sys::SLUG => Ok(()),
+        other => other.map(|_| ()),
+    }
 }
 
 /// Turn what a `spec/protocol.md §5.3` restore did into a `sys_audit` row, when it is

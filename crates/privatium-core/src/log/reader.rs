@@ -2,7 +2,7 @@
 // crates/privatium-core/src/log/reader.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-01
-// Last Modified: 2026-12-06
+// Last Modified: 2026-12-23
 // Summary: Reading an app's log: the segment list of spec/protocol.md §3.2, a line iterator per
 //          segment, and the one startup scan that recovers `seq` and the Lamport counter and
 //          applies §4.4's clock hygiene.
@@ -255,7 +255,7 @@ impl Reader {
 /// `.tmp` from a half-finished copy, a directory. Being incurious here is deliberate: this
 /// function decides what counts as history, and a permissive answer would let a stray file
 /// become part of it.
-fn parse_segment_name(name: &str) -> Option<(&str, u32)> {
+pub(crate) fn parse_segment_name(name: &str) -> Option<(&str, u32)> {
     let stem = name.strip_suffix(EXTENSION)?.strip_suffix('.')?;
     if stem.is_empty() {
         return None;
@@ -362,6 +362,10 @@ pub struct Recovered {
     pub incomplete: Vec<Incomplete>,
     /// Set when this node's own clock looks to have gone backwards.
     pub skew: Option<Skew>,
+    /// Set by [`AppLog::rescan`](super::AppLog::rescan), once, when it found that another
+    /// program replaced this node's own file (`§3.1`): why. The log refuses appends from
+    /// then on.
+    pub replaced: Option<String>,
 }
 
 /// One envelope of a segment, as recovery reads it: owned, so a whole segment can be

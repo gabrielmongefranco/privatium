@@ -3,7 +3,7 @@ This file is part of Privatium
 docs/deployment.md
 Author(s): Gabriel Mongefranco
 Created: 2026-08-28
-Last Modified: 2026-12-20
+Last Modified: 2026-12-23
 Summary: Topologies, the always-on node, and per-OS firewall behaviour.
 Notes: See README file for documentation and full license information.
 
@@ -41,9 +41,14 @@ Pick by what the owner actually has, not by what is most impressive.
 | **Household** | desktop + laptop | VPN, or a tunnel on a machine other than the node's | pair the second node once |
 | **Household + always-on** | desktop + laptop + VPS | free, always | ~$5/month |
 | **Backup-only** | one node, file sync on `data/` | none | install Syncthing |
+| **File sync** | two nodes never joined into one cluster, Syncthing on `data/` | Syncthing's own | install Syncthing on both |
 
 Nodes are peers. There is no primary and no server role
-(`spec/protocol.md §10.3`). For which client kinds work under which network conditions, see
+(`spec/protocol.md §10.3`). Two nodes are kept in step by file sync or by network sync,
+never both, because the two would be two writers of one node's log
+(`spec/protocol.md §10.5`). Network sync runs only between nodes joined into one cluster
+(§3.1); a `data/` folder that Syncthing shares holds a `.stfolder`. The **Devices** page
+cannot tell them apart, because file sync copies the list too. For which client kinds work under which network conditions, see
 `docs/connectivity.md`.
 
 ## 2. The always-on machine — four separable jobs
@@ -93,7 +98,7 @@ All legitimate, all retained, none removed by peer-to-peer:
 | Mesh VPN | account, client on every device |
 | Tunnel service | account; a domain for a stable name; its client runs on a machine other than the node's (`docs/security.md §2.3`) |
 | DDNS + port forward + DNS-01 certificate | router configuration, a domain. Required for browsers and PWAs. |
-| Syncthing on `data/` | an external tool; global discovery servers and a relay pool. Backup, not a transport. |
+| Syncthing on `data/` | an external tool; global discovery servers and a relay pool. A backup, or a transport between two nodes never joined into one cluster; never both transports between the same nodes (§1). |
 | Nothing | LAN works; remote is offline-cached with an outbox |
 
 ## 3. Cluster growth

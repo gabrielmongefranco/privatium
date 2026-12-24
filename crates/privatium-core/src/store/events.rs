@@ -2,7 +2,7 @@
 // crates/privatium-core/src/store/events.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-03
-// Last Modified: 2026-12-22
+// Last Modified: 2026-12-23
 // Summary: The staged log: every sane event of one app, read from data/<slug>/log/*.jsonl once, and
 //          spec/protocol.md §4.5's ranking over it. The materializer, the three restore tiers
 //          and the snapshot writer all work from this one reading, which is what keeps the
@@ -121,7 +121,7 @@ pub(crate) fn read_log_deferring(
     let mut segments: Vec<(PathBuf, u64)> = match fs::read_dir(log_dir) {
         Ok(entries) => entries
             .filter_map(Result::ok)
-            .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "jsonl"))
+            .filter(is_segment)
             .map(|entry| {
                 let len = entry.metadata().map(|meta| meta.len()).unwrap_or(u64::MAX);
                 (entry.path(), len)
@@ -140,6 +140,18 @@ pub(crate) fn read_log_deferring(
     let mut deferred = None;
     let events = read_upto(&segments, app, cutoff, &mut deferred)?;
     Ok((events, deferred.map(crate::log::format_ts)))
+}
+
+/// Whether a directory entry in `log/` is a segment (`spec/protocol.md §3.2`): a file
+/// named `<dev>.jsonl` or `<dev>.<n>.jsonl`. Everything else beside the logs — a file
+/// syncer's temporary file or conflict copy, an editor's backup, a directory — is not
+/// history, by the same rule [`crate::log::Reader`] applies.
+pub(crate) fn is_segment(entry: &fs::DirEntry) -> bool {
+    entry
+        .file_name()
+        .to_str()
+        .is_some_and(|name| crate::log::parse_segment_name(name).is_some())
+        && entry.file_type().is_ok_and(|kind| kind.is_file())
 }
 
 /// [`read_log`] over segments named with a byte length each: every line inside the

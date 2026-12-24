@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Project:  Privatium™  |  File: .github/scripts/conformance.sh
 # Authors:  Gabriel Mongefranco (@gabrielmongefranco)
-# Created:  2026-09-05  |  Modified: 2026-12-22
+# Created:  2026-09-05  |  Modified: 2026-12-23
 # Summary:  The conformance checklist of spec/protocol.md §13, asserted by test name: every
 #           item this build can satisfy, plus the two docs/roadmap.md bullets that are easy
 #           to lose (every route through core::handle; bodies stream both ways). The test
@@ -187,6 +187,17 @@ run privatium-core sync \
 # The conditional append reads the row's rank from the cache and answers as the log
 # would (§10.6).
 run privatium-core data test_spec_10_6_conditional_append_ranks_against_synced_events
+# Logs that another program copies into data/, with network sync never started: they
+# converge, stray files are ignored, a torn copy is completed, and a file under this
+# node's own ID that it did not write is refused (§3.1, §3.2, §10.5).
+run privatium-core filesync \
+  test_spec_10_5_copied_logs_converge_with_sync_disabled \
+  test_spec_10_5_a_temp_file_beside_a_log_is_ignored \
+  test_spec_10_5_a_foreign_segment_that_grows_on_disk_is_applied_on_the_next_request \
+  test_spec_10_5_a_foreign_segment_that_arrives_torn_is_read_to_its_last_whole_line_and_completed_later \
+  test_spec_app_contract_6_query_sees_a_segment_that_appeared_on_disk \
+  test_spec_10_5_a_segment_named_for_this_node_that_was_not_written_by_it_is_refused \
+  test_spec_10_5_an_own_log_that_grew_elsewhere_is_continued_and_nothing_is_lost
 run privatium-core lib \
   sync::tests::test_spec_10_2_sync_state_is_never_an_event \
   sync::tests::test_sync_inbox_is_drained_by_refresh_and_by_sync_now \

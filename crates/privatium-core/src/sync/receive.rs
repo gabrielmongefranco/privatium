@@ -2,7 +2,7 @@
 // crates/privatium-core/src/sync/receive.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-07
-// Last Modified: 2026-12-22
+// Last Modified: 2026-12-23
 // Summary: Foreign log validation, the rank-aware cache apply, and notification delivery for
 //          spec/protocol.md §10.2, §4.3, §4.5 and spec/lua-api.md §3.4.
 // Notes: See README file for documentation and full license information.
@@ -149,7 +149,13 @@ impl Node {
             // A received event may rank below the row's winner, so each is compared
             // before it is applied (store/materialize.rs, `apply`). The order they are
             // applied in does not matter: each row ends at its highest rank either way.
-            match current.then(|| loaded.store.apply_received(accepted.values(), deferred)) {
+            match current.then(|| {
+                loaded.store.apply_received(
+                    accepted.values(),
+                    deferred,
+                    ranges.keys().map(String::as_str),
+                )
+            }) {
                 Some(Ok(())) => {}
                 Some(Err(apply)) => {
                     loaded

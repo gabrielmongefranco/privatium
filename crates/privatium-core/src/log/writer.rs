@@ -2,7 +2,7 @@
 // crates/privatium-core/src/log/writer.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-01
-// Last Modified: 2026-09-06
+// Last Modified: 2026-12-23
 // Summary: The single writer of one data/<slug>/log/<dev>.jsonl (AGENTS.md 2). Appends puts,
 //          tombstones, and all-or-nothing batches, with `seq` gapless per spec/protocol.md
 //          §4.1 and the clock read here rather than taken from a caller.
@@ -23,6 +23,7 @@
 // with this program. If not, see <https://www.gnu.org/licenses/>.
 
 use std::fs;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
@@ -66,6 +67,13 @@ pub enum Durability {
 /// line. So the writer refuses every append until [`AppLog`](super::AppLog) has re-read
 /// the file and told it where the file now ends ([`reconcile`](Self::reconcile)) — which
 /// happens on the next append, and succeeds whenever the file ends on a line boundary.
+///
+/// **A file another program replaced closes the writer for good** (`§3.1`). A file
+/// syncer can rename a file over this node's own — a second computer running a copy of
+/// this node's data folder writes under the same ID. Before each append, and whenever the
+/// log is re-read, the writer checks that the file still holds what it last saw there
+/// ([`Known`]); a file that is shorter, gone, or different at that place is not this
+/// node's history, and the writer appends nothing to it again while the node runs.
 #[derive(Debug)]
 pub struct Writer {
     sink: Box<dyn Sink>,
@@ -76,8 +84,82 @@ pub struct Writer {
     durability: Durability,
     /// Why the last append failed, while it stands.
     poisoned: Option<String>,
+    /// What the file held when this writer last looked; `None` for a test's sink, which
+    /// has no file to look at.
+    known: Option<Known>,
+    /// Why the file is no longer this writer's, once found. Never cleared.
+    replaced: Option<String>,
     /// The most one append may write, so sync can carry it whole (`spec/protocol.md §10.2`).
     append_bound: usize,
+}
+
+/// How many bytes before the end of what the writer knows it compares. Every line holds
+/// its own `seq`, `lam` and a millisecond `ts`, so another writer's line at the same place
+/// differs within these bytes.
+const KNOWN_TAIL: usize = 256;
+
+/// The length of the file as this writer last saw it, and up to [`KNOWN_TAIL`] bytes
+/// that end there.
+#[derive(Debug, Clone, Default)]
+struct Known {
+    len: u64,
+    tail: Vec<u8>,
+}
+
+impl Known {
+    /// Read `path`'s length and the bytes before it. `None` when there is no file.
+    fn read(path: &Path) -> Result<Option<Self>> {
+        let mut file = match fs::File::open(path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(io_at(path)(error)),
+        };
+        let len = file.metadata().map_err(io_at(path))?.len();
+        let tail = read_at(&mut file, len, KNOWN_TAIL).map_err(io_at(path))?;
+        Ok(Some(Self { len, tail }))
+    }
+
+    /// Why the file at `path` no longer holds what this describes, or `None` when it does.
+    /// Bytes past [`len`](Self::len) are allowed: a line appended by hand is the owner's.
+    fn changed(&self, path: &Path) -> Result<Option<String>> {
+        let mut file = match fs::File::open(path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(Some("the file is gone".to_owned()));
+            }
+            Err(error) => return Err(io_at(path)(error)),
+        };
+        let len = file.metadata().map_err(io_at(path))?.len();
+        if len < self.len {
+            return Ok(Some(format!(
+                "the file holds {len} bytes, fewer than the {} this node wrote",
+                self.len
+            )));
+        }
+        let found = read_at(&mut file, self.len, self.tail.len()).map_err(io_at(path))?;
+        if found != self.tail {
+            return Ok(Some(format!(
+                "the bytes before offset {} are not the ones this node wrote",
+                self.len
+            )));
+        }
+        Ok(None)
+    }
+
+    /// Advance past `bytes`, just appended after `len` bytes.
+    fn appended(&mut self, len: u64, bytes: &[u8]) {
+        self.len = len + bytes.len() as u64;
+        self.tail = bytes[bytes.len().saturating_sub(KNOWN_TAIL)..].to_vec();
+    }
+}
+
+/// Up to `most` bytes of `file` that end at offset `end`.
+fn read_at(file: &mut fs::File, end: u64, most: usize) -> std::io::Result<Vec<u8>> {
+    let start = end.saturating_sub(most as u64);
+    file.seek(SeekFrom::Start(start))?;
+    let mut bytes = vec![0; usize::try_from(end - start).unwrap_or(most)];
+    file.read_exact(&mut bytes)?;
+    Ok(bytes)
 }
 
 /// What the writer needs of its file, so a test can hand it one that fails part-way.
@@ -86,13 +168,27 @@ pub(crate) trait Sink: std::fmt::Debug + Send + Sync {
     fn sync_all(&self) -> std::io::Result<()>;
 }
 
-impl Sink for fs::File {
+/// The log file, opened again for each append.
+///
+/// A handle kept open would follow the file it was opened on. When a file syncer renames
+/// another file over this path, the handle's file is no longer in `log/` — on Linux and
+/// macOS it lives on with no name — and every line written through it would be lost
+/// without an error. Opening the path each time writes to the file a reader sees.
+#[derive(Debug)]
+struct PathSink {
+    path: PathBuf,
+    /// The handle the last append went through, for its flush.
+    file: fs::File,
+}
+
+impl Sink for PathSink {
     fn write_all(&mut self, bytes: &[u8]) -> std::io::Result<()> {
-        std::io::Write::write_all(self, bytes)
+        self.file = fs::OpenOptions::new().append(true).open(&self.path)?;
+        std::io::Write::write_all(&mut self.file, bytes)
     }
 
     fn sync_all(&self) -> std::io::Result<()> {
-        fs::File::sync_all(self)
+        self.file.sync_all()
     }
 }
 
@@ -120,14 +216,13 @@ impl Writer {
             .map_err(io_at(&path))?;
         sync_parent(&path, durability)?;
 
-        Ok(Self::assembled(
-            Box::new(file),
-            path,
-            app,
-            dev,
-            0,
-            durability,
-        ))
+        let sink = Box::new(PathSink {
+            path: path.clone(),
+            file,
+        });
+        let mut writer = Self::assembled(sink, path, app, dev, 0, durability);
+        writer.known = Some(Known::default());
+        Ok(writer)
     }
 
     /// Attach to an existing log, resuming from `seq`.
@@ -159,14 +254,14 @@ impl Writer {
             sync_parent(&path, durability)?;
         }
 
-        Ok(Self::assembled(
-            Box::new(file),
-            path,
-            app,
-            dev,
-            seq,
-            durability,
-        ))
+        let known = Known::read(&path)?.unwrap_or_default();
+        let sink = Box::new(PathSink {
+            path: path.clone(),
+            file,
+        });
+        let mut writer = Self::assembled(sink, path, app, dev, seq, durability);
+        writer.known = Some(known);
+        Ok(writer)
     }
 
     fn assembled(
@@ -185,6 +280,8 @@ impl Writer {
             seq,
             durability,
             poisoned: None,
+            known: None,
+            replaced: None,
             append_bound: crate::wire::ApiSettings::default().max_body,
         }
     }
@@ -326,6 +423,7 @@ impl Writer {
                 reason: reason.clone(),
             });
         }
+        self.check_still_ours()?;
         // A batch crosses to a peer whole or not at all, and a line crosses whole
         // (`spec/protocol.md §4.1`, `§10.2`). Bytes a peer's request body cannot hold
         // would sit in this log forever, so they are refused before they are written.
@@ -348,7 +446,47 @@ impl Writer {
                 return Err(io_at(&self.path)(error));
             }
         }
+        // Measured after the write, so a line appended by hand since the last scan is
+        // counted too: the bytes just written are the last in the file. If the length
+        // cannot be read, what was known still describes the start of the file.
+        if let (Some(known), Ok(meta)) = (&mut self.known, fs::metadata(&self.path)) {
+            known.appended(meta.len().saturating_sub(bytes.len() as u64), bytes);
+        }
         Ok(())
+    }
+
+    /// Refuse when the file is no longer the one this writer has been appending to
+    /// (`§3.1`), recording why the first time.
+    fn check_still_ours(&mut self) -> Result<()> {
+        if self.replaced.is_none()
+            && let Some(known) = &self.known
+        {
+            self.replaced = known.changed(&self.path)?;
+            if let Some(reason) = &self.replaced {
+                // Said here, where it is found, so it reaches the owner even for `_sys`,
+                // whose audit row cannot be written once its own file is replaced.
+                eprintln!(
+                    "privatium: {}: this node's own log was changed by another program \
+                     ({reason}). The node writes nothing more to it. Stop any other computer \
+                     that runs a copy of this data folder, then restore the file from a backup.",
+                    self.path.display()
+                );
+            }
+        }
+        match &self.replaced {
+            Some(reason) => Err(Error::LogReplaced {
+                path: self.path.clone(),
+                reason: reason.clone(),
+            }),
+            None => Ok(()),
+        }
+    }
+
+    /// Why the file is no longer this writer's, once that has been found: another
+    /// program replaced or shortened it. The writer refuses every append from then on.
+    #[must_use]
+    pub fn replaced(&self) -> Option<&str> {
+        self.replaced.as_deref()
     }
 
     /// The `seq` of the last event written.
@@ -373,9 +511,27 @@ impl Writer {
     /// The file has been re-read to its end and ends on a line boundary: continue from
     /// the `seq` it holds, and take appends again. What a failed commit left is now
     /// either a whole line the scan counted or nothing.
-    pub(crate) fn reconcile(&mut self, seq: u64) {
+    ///
+    /// A file another program replaced is not reconciled: the writer stays closed and
+    /// [`replaced`](Self::replaced) says why. Otherwise what the writer knows of the file
+    /// moves to its new end.
+    pub(crate) fn reconcile(&mut self, seq: u64) -> Result<()> {
+        if self.known.is_some() {
+            match self.check_still_ours() {
+                Ok(()) => {}
+                // Every append is refused for this reason from now on, so the reason
+                // the last one failed no longer matters.
+                Err(Error::LogReplaced { .. }) => {
+                    self.poisoned = None;
+                    return Ok(());
+                }
+                Err(error) => return Err(error),
+            }
+            self.known = Some(Known::read(&self.path)?.unwrap_or_default());
+        }
         self.resume(seq);
         self.poisoned = None;
+        Ok(())
     }
 
     /// Poison the writer as a failed commit would, for a test of the recovery path.
@@ -686,7 +842,7 @@ mod tests {
         assert_eq!(writer.seq(), 0);
 
         // Told where the file ends, it takes appends again from there.
-        writer.reconcile(0);
+        writer.reconcile(0).unwrap();
         assert!(writer.poisoned().is_none());
     }
 

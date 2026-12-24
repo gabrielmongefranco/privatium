@@ -2,7 +2,7 @@
 // crates/privatium-core/src/store/mod.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-01
-// Last Modified: 2026-12-22
+// Last Modified: 2026-12-23
 // Summary: One app's cache/<slug>.sqlite: the framework's connection that materializes it from the log
 //          or from a snapshot (spec/protocol.md §5.3), the read-only sandboxed connection app
 //          SQL gets (spec/app-contract.md §7), the incremental apply of this node's events
@@ -271,8 +271,13 @@ impl Store {
     /// snapshot tiers in [`restore`](Self::restore) are optimizations that must agree with
     /// it (`docs/plans/phase-1.md §2.5`), and when in doubt this is the one that is right.
     pub fn materialize(&mut self, cutoff: &str) -> Result<(), StoreError> {
+        // Stat before reading, so a file that grows while it is read — a file syncer
+        // delivering a new copy (`spec/protocol.md §10.5`) — leaves the tables stale
+        // rather than counted as read.
+        let inputs = self.take_inputs()?;
         let (events, deferred) = self.read_log_deferring(cutoff)?;
         self.replay_events(&events)?;
+        self.watermark.segments = inputs.segments;
         self.watermark.deferred = deferred;
         Ok(())
     }
@@ -357,7 +362,7 @@ impl Store {
         D: Serialize + 'a,
         I: IntoIterator<Item = (&'a str, &'a str, Option<&'a D>)>,
     {
-        self.in_apply(|store| {
+        self.in_apply([first.dev.as_str()], |store| {
             for (offset, (tbl, id, d)) in (0_u64..).zip(changes) {
                 let text = d.map(serde_json::to_string).transpose().map_err(|source| {
                     StoreError::Schema {
@@ -393,17 +398,19 @@ impl Store {
     /// them out, and `deferred` is what that read of the whole log reported. Call it only
     /// while [`is_stale`](Self::is_stale) was false before the new lines arrived: an event
     /// that was left out earlier and has since come inside the horizon is not new, and
-    /// only a rebuild brings it in.
+    /// only a rebuild brings it in. `devs` are the devices whose files the new lines
+    /// went into.
     pub(crate) fn apply_received<'a, I>(
         &mut self,
         received: I,
         deferred: Option<String>,
+        devs: impl IntoIterator<Item = &'a str>,
     ) -> Result<(), StoreError>
     where
         I: IntoIterator<Item = &'a Event>,
     {
         self.watermark.deferred = deferred;
-        self.in_apply(|store| {
+        self.in_apply(devs, |store| {
             for event in received {
                 materialize::apply(
                     &store.conn,
@@ -416,10 +423,15 @@ impl Store {
         })
     }
 
-    /// Run `body` in one immediate transaction, then move the watermark to the log as it
-    /// now stands; on failure, roll back and clear the watermark.
-    fn in_apply(
+    /// Run `body` in one immediate transaction, then move the watermark to the files of
+    /// `devs` as they now stand; on failure, roll back and clear the watermark.
+    ///
+    /// Only those files move. Another device's file that a file syncer grew meanwhile
+    /// (`spec/protocol.md §10.5`) keeps its old length in the watermark, so the tables
+    /// stay stale until a rebuild reads its new lines.
+    fn in_apply<'a>(
         &mut self,
+        devs: impl IntoIterator<Item = &'a str>,
         body: impl FnOnce(&Self) -> Result<(), StoreError>,
     ) -> Result<(), StoreError> {
         self.conn
@@ -430,9 +442,23 @@ impl Store {
         match applied {
             Ok(()) => {
                 // The inputs move; how the tables were originally built does not.
-                let inputs = self.take_inputs()?;
-                self.watermark.schema_hash = inputs.schema_hash;
-                self.watermark.segments = inputs.segments;
+                self.watermark.schema_hash = self.schema.hash.clone();
+                for dev in devs {
+                    // `pv/1` rolls nothing, so a device's lines are in `<dev>.jsonl`.
+                    let name = format!("{dev}.jsonl");
+                    // Not followed through a link, as `take_inputs` does not follow one.
+                    match fs::symlink_metadata(self.log_dir.join(&name)) {
+                        Ok(meta) if meta.is_file() => {
+                            self.watermark.segments.insert(name, meta.len());
+                        }
+                        // A file that is gone, or is not a file, matches no entry; one
+                        // that cannot be read leaves the tables stale, and the next refresh
+                        // rebuilds.
+                        _ => {
+                            self.watermark.segments.remove(&name);
+                        }
+                    }
+                }
                 Ok(())
             }
             Err(error) => {
@@ -773,10 +799,10 @@ impl Store {
                     let entry = entry.map_err(|source| StoreError::Schema {
                         problem: format!("{}: {source}", self.log_dir.display()),
                     })?;
-                    let name = entry.file_name().to_string_lossy().into_owned();
-                    if !name.ends_with(".jsonl") {
+                    if !events::is_segment(&entry) {
                         continue;
                     }
+                    let name = entry.file_name().to_string_lossy().into_owned();
                     let len = entry.metadata().map(|meta| meta.len()).unwrap_or_default();
                     segments.insert(name, len);
                 }
