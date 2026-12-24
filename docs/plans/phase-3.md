@@ -3,7 +3,7 @@ This file is part of Privatium
 docs/plans/phase-3.md
 Author(s): Gabriel Mongefranco
 Created: 2026-09-05
-Last Modified: 2026-12-19
+Last Modified: 2026-12-22
 Summary: Implementation plan for Phase 3 — more than one node: node admission over the pairing
          handshake, certificate renewal on sync, the sync protocol over the Phase 2 channel,
          the foreign-log receiver, multi-writer materialization, logs that arrive by file
@@ -726,12 +726,12 @@ rows 1, 2 and 7 below.
 | 16 | `§13` "Never writes to a log file for a device other than as specified in §10.2" — `§10.2` never says the receiver is the *only* such writer | It is: `log::foreign` is the one module that opens another device's file, `Writer` still refuses one, and `restore --from` copies a file rather than writing a line (§2.6) | `protocol.md §10.2` | **Fixed**; M21; `test_spec_10_2_the_receiver_is_the_only_writer_of_another_devices_file` |
 | 17 | `lua-api.md §3.4` "when sync exists it fires for events arriving from other devices too" and `data-api.md §3` "including events arriving via sync" are promises in the future tense, and neither says in which VM a handler runs for a synced event | Both true; the tense changes; `lua-api.md §3.4` says the handler runs in a VM checked out by the drain that landed the event, with `pv.device()` the origin device, and never in a request's own VM | `lua-api.md §3.4`, `data-api.md §3` | **Fixed**; M21; `test_spec_lua_3_4_on_append_fires_for_synced_events_with_the_origin_device` |
 | 18 | `§10.5` "A node MUST watch `data/` for externally-appeared files and re-materialize" reads as a watcher; `docs/backup-and-restore.md §2` says every file syncer works with no configuration, and with network sync on, two writers of one foreign file can exist | The watching is the stat every request and every stream ping already makes (§2.9); a folder is under file sync or network sync, never both, said in both documents with how to tell which is in use | `protocol.md §10.5`, `docs/backup-and-restore.md §2`, `docs/deployment.md §1, §2.3` | M23 |
-| 19 | `§4.5` describes a replay and says nothing about an incremental apply with more than one writer | One sentence: an implementation that applies events incrementally MUST compare `(lam, ts, dev)` against the row's current winner and apply only a later event (§2.7) | `protocol.md §4.5` | M22 |
+| 19 | `§4.5` describes a replay and says nothing about an incremental apply with more than one writer | One sentence: an implementation that applies events incrementally MUST compare `(lam, ts, dev)` against the row's current winner and apply only a later event (§2.7) | `protocol.md §4.5` | **Fixed**; M22; `test_spec_4_5_incremental_apply_of_interleaved_devices_equals_replay` |
 | 20 | `app-contract.md §6` says `query` reads the sandboxed connection and nothing about a segment that appeared on disk since the last request | `query` stats the app first, as a request does, so a log another machine delivered is seen (§2.9) | `app-contract.md §6` | M23 |
 | 21 | `data-dictionary.md §4` `v_health` carries `unsynced peer count` with no definition, and the reference view answers NULL | The count of active `kind = 'node'` peers other than this node that have not completed a pass since this node started; NULL while `start_sync` has not run (§2.13) | `data-dictionary.md §4` | **Fixed**; M21; `test_spec_10_2_sync_state_is_never_an_event` |
 | 22 | `§14` item 8 and the roadmap fix constraints for attachments and no shape | A new `protocol.md §4.7` for the blob directory, the write-verify-rename rule, the `.part` file and the reference; `blob/` in `§3`'s tree; `data-dictionary.md §2` gains `attachment` and `data-dictionary.md §3.6` gains `api.max_blob`; `data-api.md §8` the three routes; `§9.2` the three sync routes; `cli.md §5.1` `PV408` and `cli.md §7` restore copying blobs; `app-contract.md §4, §5` show `blob/` (§2.11) | those files | M25 |
 | 23 | `§8.3` "A `chunk` from the client — a streamed request body — is reserved and refused in `pv/1`" — a 32 MiB blob cannot cross the channel in one `req` bounded by `api.max_body` | A `req` with `streaming: true` and no payload, then client `chunk`s in order and a client `end`; bounded by `api.max_blob` on the blob routes and `api.max_body` elsewhere (§2.11) | `protocol.md §8.3` | M25 |
-| 24 | `§10.6` and `data-api.md §2` have the conditional append read "the row's events ranked past its `base`" from the log | It may read the row's current rank from the cache, provided the answer is the same, which the milestone proves (§2.7) | `protocol.md §10.6`, `data-api.md §2` | M22 |
+| 24 | `§10.6` and `data-api.md §2` have the conditional append read "the row's events ranked past its `base`" from the log | It may read the row's current rank from the cache, provided the answer is the same, which the milestone proves (§2.7) | `protocol.md §10.6`, `data-api.md §2` | **Fixed**; M22; `test_spec_10_6_conditional_append_ranks_against_synced_events` |
 | 25 | `apps/animals/README.md` says the live demo is "one attribute"; `docs/frameworks.md §3` has no row for the htmx SSE extension | The honest count once the file is open (M24), and the extension's row: version, size, no build step | `apps/animals/README.md`, `docs/frameworks.md §3` | M24 |
 | 26 | `app-contract.md §6` `start_sync` / `sync_now` "iroh + LAN peers"; iroh is Phase 5's (`§14` item 6); `sync_now` returns `()` and a program cannot learn what a pass did | LAN peers in `pv/1 (partial: phase 3)`; `sync_now` answers a report; `Error::Unimplemented` is gone from both (§2.13) | `app-contract.md §6` | **Fixed**; M21; `test_spec_app_contract_6_start_sync_and_sync_now_are_real` |
 | 27 | `§10.4` "Re-attempt on: network-change events, application foreground, and explicit user action" is written for a client with a UI; `§13`'s line bundles the timeout and the re-attempt | A node re-attempts on discovery, on the sixty-second timer and on `sync_now`; the network-change and foreground halves are a native client's (Phase 4), and the checklist line says which half a node satisfies (§2.8) | `protocol.md §10.4, §13` | **Fixed**; M21; `test_sync_wakes_an_idle_drain_and_debounces_local_appends` |
@@ -1349,6 +1349,34 @@ stays.
 
 R22 is measured here: a 50,000-line log's rebuild before and after `pv_rank`, recorded
 in the PR.
+
+**Implementation status, 2026-12-22, branch `m22-rank-aware-apply`:** implemented.
+`pv_rank` carries `seq` as well as `(lam, ts, dev)`, because the replay already breaks a
+tie between two lines of one device on `seq` (`store::events`), and the incremental path
+has to agree with it. `lam` and `seq` are stored as the signed integers with the same
+bits, so a hand-written line past `i64::MAX` survives, and are compared in Rust only. The
+rank table and the tombstone set are rebuilt together from one ranking on every tier
+(`materialize::rebuild_winners`). `Store::apply_batch` and `Store::apply` take the rank
+of the batch's first event, since this node's own events are recorded without being
+compared. `Node::receive` applies by rank only when the cache matched the log before the
+copy; a cache that was already behind, or an apply that fails, is rebuilt as before.
+The cache also records the earliest `ts` it left out for being past `§4.4`'s horizon
+(`Materialized::deferred`, kept in `local/state.jsonl`), and counts as stale once the
+clock reaches it, so such an event is applied by the next rebuild even though no
+segment changed
+(`test_spec_4_4_a_received_event_inside_the_horizon_later_is_applied_by_the_next_receive`). The
+`_sys` receive path still rebuilds, as `_sys` does after its own writes, which reach its
+cache through `Store::refresh` rather than an incremental apply; its cache carries
+`pv_rank` like every other, and making `_sys` incremental is a separate change. The conditional append reads the row's rank
+from the cache while the cache matches the log, and reads the log only for a row whose
+winner is past `base` or `since`, to tell a copy from a change. Its test is in
+`tests/data.rs`, beside the other `§10.6` tests, rather than in `tests/sync.rs`. All six
+named tests are in `.github/scripts/conformance.sh`, and each of the four rank tests fails
+both with the old full rebuild on receipt and with a blind overwrite.
+
+R22, one local release-build run, seven rebuilds of a 50,000-line log over 10,000 rows,
+median: 356 ms on `main` and 361 ms with `pv_rank`, about 1.4% slower. No index beyond
+the table's `(tbl, id)` key was needed.
 
 ---
 

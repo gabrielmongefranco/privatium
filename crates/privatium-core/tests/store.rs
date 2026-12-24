@@ -38,7 +38,7 @@ use common::{APP, Fixture, HELLO_DDL, TYPED_DDL, event, flip_byte, hand_append, 
 use privatium_core::Node;
 use privatium_core::local::State;
 use privatium_core::log::{AppLog, Durability};
-use privatium_core::store::{self, Schema, Store, Tier};
+use privatium_core::store::{self, Rank, Schema, Store, Tier};
 
 // ---------------------------------------------------------------------------------------
 // §4.5 — replay and merge
@@ -905,6 +905,8 @@ fn incremental_matches_full_replay(seed: u64) {
     let mut snapshot = None;
     // Events reach the cache in batches of one to four, as `append_batch` applies them.
     let mut pending: Vec<(&str, String, Option<serde_json::Value>)> = Vec::new();
+    // The rank of the first pending event: each event's `seq` and `lam` are both `n`.
+    let mut first = own(1, &ts, &dev);
     for n in 1..200u64 {
         if n == 100 {
             snapshot = Some(fixture.snapshot(now));
@@ -941,11 +943,15 @@ fn incremental_matches_full_replay(seed: u64) {
 
         fixture.append(&event(n, n, &ts, &dev, tbl, &id, put.then_some(d.as_str())));
         let value = put.then(|| serde_json::from_str::<serde_json::Value>(&d).unwrap());
+        if pending.is_empty() {
+            first = own(n, &ts, &dev);
+        }
         pending.push((tbl, id, value));
         if pending.len() as u64 > roll % 4 {
             fixture
                 .store
                 .apply_batch(
+                    &first,
                     pending
                         .iter()
                         .map(|(tbl, id, d)| (*tbl, id.as_str(), d.as_ref())),
@@ -957,6 +963,7 @@ fn incremental_matches_full_replay(seed: u64) {
     fixture
         .store
         .apply_batch(
+            &first,
             pending
                 .iter()
                 .map(|(tbl, id, d)| (*tbl, id.as_str(), d.as_ref())),
@@ -1062,7 +1069,10 @@ fn test_spec_4_5_failed_apply_leaves_no_half_batch_and_a_stale_watermark() {
     let d = serde_json::json!({ "name": "n" });
     let error = fixture
         .store
-        .apply_batch([("ghost", "g1", None), ("thing", "t1", Some(&d))])
+        .apply_batch(
+            &own(1, &ts, &dev),
+            [("ghost", "g1", None), ("thing", "t1", Some(&d))],
+        )
         .unwrap_err();
     assert!(error.to_string().contains("thing"), "{error}");
 
@@ -1136,7 +1146,8 @@ fn test_spec_4_5_a_reader_sees_a_batch_whole_or_not_at_all() {
         .iter()
         .map(|id| ("thing", id.as_str(), Some(&d)))
         .collect();
-    fixture.store.apply_batch(changes).unwrap();
+    let rank = own(1, &ts_offset_secs(-60), &fixture.dev);
+    fixture.store.apply_batch(&rank, changes).unwrap();
 
     stop.store(true, Ordering::Release);
     polling.join().unwrap();
@@ -1196,7 +1207,7 @@ fn test_spec_app_contract_4_5_declared_indexes_exist_in_the_cache() {
     let d = serde_json::json!({ "name": "n", "made_on": "2026-09-01" });
     fixture
         .store
-        .apply_batch([("thing", "t1", Some(&d))])
+        .apply_batch(&own(1, &ts, &dev), [("thing", "t1", Some(&d))])
         .unwrap();
     assert_eq!(
         indexes(&fixture.store),
@@ -1297,13 +1308,16 @@ fn test_spec_4_6_tombstone_reportable_without_schema() {
     // The incremental path, for an event this node wrote.
     fixture
         .store
-        .apply::<serde_json::Value>("stroke", "s2", None)
+        .apply::<serde_json::Value>(&own(3, &ts, &dev), "stroke", "s2", None)
         .unwrap();
     assert!(fixture.store.is_tombstoned("stroke", "s2").unwrap());
 
     // And a re-asserted key clears it, on both paths alike.
     let value = serde_json::json!({"points": []});
-    fixture.store.apply("stroke", "s2", Some(&value)).unwrap();
+    fixture
+        .store
+        .apply(&own(4, &ts, &dev), "stroke", "s2", Some(&value))
+        .unwrap();
     assert!(!fixture.store.is_tombstoned("stroke", "s2").unwrap());
 
     // Still no table: the app has no schema.
@@ -1635,4 +1649,14 @@ fn test_sys_materializes_the_bootstrap_rows() {
     assert_eq!(tier, 3);
     assert_eq!(snapshot, None);
     assert_eq!(node.restore_tier("_sys"), Some(Tier::Replay));
+}
+
+/// The rank of this node's event `n` in a test log, where `seq` and `lam` are both `n`.
+fn own(n: u64, ts: &str, dev: &str) -> Rank {
+    Rank {
+        lam: n,
+        ts: Some(ts.to_owned()),
+        dev: dev.to_owned(),
+        seq: n,
+    }
 }

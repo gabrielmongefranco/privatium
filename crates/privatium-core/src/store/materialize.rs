@@ -2,11 +2,12 @@
 // crates/privatium-core/src/store/materialize.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-01
-// Last Modified: 2026-09-06
+// Last Modified: 2026-12-22
 // Summary: spec/protocol.md §4.5 in Rust over the staged log — the full replay that is the definition,
-//          the incremental apply that has to agree with it byte for byte, the log tail a
-//          restore applies over a snapshot (§5.3), and the one projection from a JSON `d` to
-//          typed columns (spec/data-dictionary.md §2.1) that all three share.
+//          the incremental apply that has to agree with it byte for byte, with or without
+//          comparing each event against the row's stored rank, the log tail a restore
+//          applies over a snapshot (§5.3), and the one projection from a JSON `d` to typed
+//          columns (spec/data-dictionary.md §2.1) that all three share.
 // Notes: See README file for documentation and full license information.
 //
 // Copyright © 2026 Gabriel Mongefranco
@@ -41,6 +42,75 @@ use crate::store::schema::{Column, ID_COLUMN, Kind, Table};
 /// client-supplied ULID that has been deleted. Prefixed `pv_` so it cannot collide with a
 /// table an app declared under `spec/data-dictionary.md §5`'s naming rules.
 pub(crate) const TOMBSTONE_TABLE: &str = "pv_tombstone";
+
+/// The rank of every row's winning event (`spec/protocol.md §4.5`), one row per
+/// `(tbl, id)` the log names, declared or not, whatever the winner's `op`.
+///
+/// What lets an event that arrived from another device be applied without a replay: it
+/// changes the row only when it ranks after the winner recorded here. Derived and
+/// disposable like the tombstone set, rebuilt with it from the whole log on every tier,
+/// and never in a snapshot.
+pub(crate) const RANK_TABLE: &str = "pv_rank";
+
+/// Where one event stands in `spec/protocol.md §4.5`'s order: `(lam, ts, dev)`
+/// ascending, the last one winning, with `seq` as the final tie-break the replay also
+/// uses, so two lines from one device that agree on all three still order the same way
+/// every time. The derived order compares the fields in that sequence, and a missing
+/// `ts` sorts before every present one, as it does in the replay.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Rank {
+    /// The Lamport counter (`§4.3`).
+    pub lam: u64,
+    /// The `ts` as written, compared as text, which for RFC 3339 UTC is time order.
+    pub ts: Option<String>,
+    /// The device that wrote the event.
+    pub dev: String,
+    /// The event's `seq` in its device's log.
+    pub seq: u64,
+}
+
+impl Rank {
+    /// The rank as a borrowed key, the shape the replay compares.
+    pub(crate) fn key(&self) -> (u64, Option<&str>, &str, u64) {
+        (self.lam, self.ts.as_deref(), &self.dev, self.seq)
+    }
+
+    /// The rank of the event `offset` places into a batch that starts at this one:
+    /// `spec/protocol.md §4.1` gives a batch one `ts`, one device, and contiguous `seq`
+    /// and `lam`.
+    #[must_use]
+    pub fn nth(&self, offset: u64) -> Self {
+        Self {
+            lam: self.lam.saturating_add(offset),
+            ts: self.ts.clone(),
+            dev: self.dev.clone(),
+            seq: self.seq.saturating_add(offset),
+        }
+    }
+}
+
+/// One event as the incremental apply takes it.
+pub(crate) struct Change<'a> {
+    pub tbl: &'a str,
+    pub id: &'a str,
+    pub op: Op,
+    /// The raw JSON text of `d`; `None` for a `del`.
+    pub d: Option<&'a str>,
+    pub rank: (u64, Option<&'a str>, &'a str, u64),
+}
+
+impl Event {
+    /// This event as a [`Change`] for [`apply`].
+    pub(crate) fn change(&self) -> Change<'_> {
+        Change {
+            tbl: &self.tbl,
+            id: &self.id,
+            op: self.op,
+            d: self.d.as_deref(),
+            rank: self.rank(),
+        }
+    }
+}
 
 /// `CREATE TABLE` for one declared table: `id` first, then every column with the storage
 /// its kind wants — and no constraint but the key, so a table loaded from a snapshot tier
@@ -121,44 +191,96 @@ pub(crate) fn replay(
     Ok(())
 }
 
-/// The tombstone set, from the same ranking (`spec/protocol.md §4.6`): every `(tbl, id)`
-/// whose winner is a `del`.
+/// The tombstone set and the rank table, from the same ranking (`spec/protocol.md §4.5`,
+/// `§4.6`): every `(tbl, id)` whose winner is a `del`, and every `(tbl, id)`'s winning
+/// rank.
 ///
 /// **Scope is every `tbl` in the app's log, not only the tables `schema.sql` declares.**
 /// `spec/data-api.md §2` accepts writes to an app with no `schema.sql`, so a schema-less
 /// app's tables exist only as `tbl` values in its log, and `§4.6` still requires the data
-/// API to refuse a client-supplied `id` that names a tombstoned row there.
+/// API to refuse a client-supplied `id` that names a tombstoned row there. A received
+/// event for such a table is ranked like any other.
 ///
-/// **A snapshot never carries this set.** `§5.1`'s artefacts are one file per *declared*
-/// table, and this set spans undeclared ones too, so a restore from tier 1 or 2 rebuilds it
-/// from the whole log exactly as tier 3 does — which is what keeps `docs/plans/phase-1.md
-/// §2.5`'s equality true for the tombstones as well as the tables.
-pub(crate) fn rebuild_tombstones(conn: &Connection, events: &[Event]) -> Result<(), StoreError> {
+/// **A snapshot never carries either table.** `§5.1`'s artefacts are one file per
+/// *declared* table, and these span undeclared ones too, so a restore from tier 1 or 2
+/// rebuilds them from the whole log exactly as tier 3 does — which is what keeps
+/// `docs/plans/phase-1.md §2.5`'s equality true for the tombstones and the ranks as well
+/// as the tables.
+pub(crate) fn rebuild_winners(conn: &Connection, events: &[Event]) -> Result<(), StoreError> {
     conn.execute_batch(&format!(
         "DROP TABLE IF EXISTS main.{TOMBSTONE_TABLE};
-         CREATE TABLE {TOMBSTONE_TABLE} (tbl TEXT NOT NULL, id TEXT NOT NULL, PRIMARY KEY (tbl, id));"
+         CREATE TABLE {TOMBSTONE_TABLE} (tbl TEXT NOT NULL, id TEXT NOT NULL, PRIMARY KEY (tbl, id));
+         DROP TABLE IF EXISTS main.{RANK_TABLE};
+         CREATE TABLE {RANK_TABLE} (tbl TEXT NOT NULL, id TEXT NOT NULL, lam INTEGER NOT NULL,
+             ts TEXT, dev TEXT NOT NULL, seq INTEGER NOT NULL, PRIMARY KEY (tbl, id)) WITHOUT ROWID;"
     ))
     .map_err(StoreError::Sql)?;
-    let mut insert = conn
+    let mut tombstone = conn
         .prepare(&format!(
             "INSERT INTO main.{TOMBSTONE_TABLE} (tbl, id) VALUES (?, ?)"
         ))
         .map_err(StoreError::Sql)?;
+    let mut rank = conn.prepare(&insert_rank_sql()).map_err(StoreError::Sql)?;
     for ((tbl, id), event) in winners(events) {
         if event.op == Op::Del {
-            insert
+            tombstone
                 .execute(rusqlite::params![tbl, id])
                 .map_err(StoreError::Sql)?;
         }
+        rank.execute(rank_params(tbl, id, event.rank()))
+            .map_err(StoreError::Sql)?;
     }
     Ok(())
+}
+
+/// Write one row's rank, replacing what was recorded for it.
+fn insert_rank_sql() -> String {
+    format!(
+        "INSERT OR REPLACE INTO main.{RANK_TABLE} (tbl, id, lam, ts, dev, seq) \
+         VALUES (?, ?, ?, ?, ?, ?)"
+    )
+}
+
+/// The bound values for [`insert_rank_sql`]. `lam` and `seq` are stored as the signed
+/// integer with the same bits, which is all SQLite holds, and [`stored_rank`] reads them
+/// back the same way, so a value past `i64::MAX` that a line written by hand may carry
+/// survives the round trip. They are compared only in Rust, never in SQL.
+fn rank_params<'a>(
+    tbl: &'a str,
+    id: &'a str,
+    (lam, ts, dev, seq): (u64, Option<&'a str>, &'a str, u64),
+) -> impl rusqlite::Params + 'a {
+    (tbl, id, lam.cast_signed(), ts, dev, seq.cast_signed())
+}
+
+/// The rank recorded for `(tbl, id)`, or `None` when the log names no such row.
+pub(crate) fn stored_rank(
+    conn: &Connection,
+    tbl: &str,
+    id: &str,
+) -> Result<Option<Rank>, StoreError> {
+    use rusqlite::OptionalExtension as _;
+    conn.query_row(
+        &format!("SELECT lam, ts, dev, seq FROM main.{RANK_TABLE} WHERE tbl = ? AND id = ?"),
+        rusqlite::params![tbl, id],
+        |row| {
+            Ok(Rank {
+                lam: row.get::<_, i64>(0)?.cast_unsigned(),
+                ts: row.get(1)?,
+                dev: row.get(2)?,
+                seq: row.get::<_, i64>(3)?.cast_unsigned(),
+            })
+        },
+    )
+    .optional()
+    .map_err(StoreError::Sql)
 }
 
 /// The log tail over loaded tables (`§5.3`): every event with `lam > hi_lam`, applied as
 /// delete-then-insert of each table's `§4.5` winner among the tail.
 ///
-/// Overwriting is correct for the same reason it is in [`apply`]: every tail event is
-/// causally after everything the snapshot holds — the applicability checks in `restore`
+/// Overwriting without comparing is correct for the same reason it is for this node's
+/// own events in [`apply`]: every tail event is causally after everything the snapshot holds — the applicability checks in `restore`
 /// guarantee that, and a snapshot for which they do not hold is never loaded.
 pub(crate) fn apply_tail(
     conn: &Connection,
@@ -197,31 +319,48 @@ pub(crate) fn apply_tail(
     Ok(())
 }
 
-/// Apply one event this node just wrote, without re-reading the log
-/// (`docs/plans/phase-1.md §2.3`).
+/// Apply one event without re-reading the log (`docs/plans/phase-1.md §2.3`), and say
+/// whether it changed the row.
 ///
 /// **This is a `DELETE` followed by an `INSERT`, and that is not a violation of
 /// `AGENTS.md` invariant 3.** Invariant 3 governs **log files**, which are never touched
 /// here; `cache/<slug>.sqlite` is a derived artefact that `spec/protocol.md §3.1` says may
 /// be deleted entirely without losing anything. Do not "fix" this into an append.
 ///
-/// **Why it is correct to overwrite blindly.** The event was written by this node a moment
-/// ago, so `§4.3` gives it `max(lam_local, lam_max_seen) + 1` — the highest `lam` in the
-/// app — and `§4.5` therefore makes it the winner for its `id` no matter what else the log
-/// holds. That reasoning is the whole licence for skipping the replay, and it expires the
-/// moment a second writer exists: a sync receiver ingests events whose `lam` may
-/// be lower than ours, and must either compare `(lam, ts, dev)` here or fall back to a
-/// full rematerialize.
+/// **When the comparison is skipped.** An event this node just wrote gets `§4.3`'s
+/// `max(lam_local, lam_max_seen) + 1`, the highest `lam` in the app, so `§4.5` makes it
+/// the winner for its `id` whatever else the log holds, and `compare` is `false`: its
+/// rank is recorded and nothing is read. An event another device wrote may rank below
+/// the row's current winner, so a received event is applied with `compare` set: it is
+/// read against the rank recorded in [`RANK_TABLE`] and changes nothing unless it ranks
+/// after it, for a `put`, a `del` and an `op` this version does not know alike
+/// (`spec/protocol.md §4.5`). A row with no recorded rank has no event yet, so anything
+/// wins it.
 pub(crate) fn apply(
     conn: &Connection,
     table: Option<&Table>,
-    tbl: &str,
-    id: &str,
-    d: Option<&str>,
-) -> Result<(), StoreError> {
-    // The tombstone set first, and for **every** table, declared or not — it mirrors
-    // `rebuild_tombstones`, whose scope is every `tbl` in the log. Delete before insert,
-    // so a second `del` on the same id does not add a second row: the replay produces one
+    change: &Change<'_>,
+    compare: bool,
+) -> Result<bool, StoreError> {
+    let Change {
+        tbl,
+        id,
+        op,
+        d,
+        rank,
+    } = *change;
+    if compare
+        && let Some(current) = stored_rank(conn, tbl, id)?
+        && current.key() >= rank
+    {
+        return Ok(false);
+    }
+    conn.execute(&insert_rank_sql(), rank_params(tbl, id, rank))
+        .map_err(StoreError::Sql)?;
+
+    // The tombstone set, for **every** table, declared or not — it mirrors
+    // `rebuild_winners`, whose scope is every `tbl` in the log. Delete before insert, so
+    // a second `del` on the same id does not add a second row: the replay produces one
     // row per *currently* tombstoned id, and `docs/plans/phase-1.md §2.5` requires this
     // path to match it.
     conn.execute(
@@ -229,7 +368,7 @@ pub(crate) fn apply(
         rusqlite::params![tbl, id],
     )
     .map_err(StoreError::Sql)?;
-    if d.is_none() {
+    if op == Op::Del {
         conn.execute(
             &format!("INSERT INTO main.{TOMBSTONE_TABLE} (tbl, id) VALUES (?, ?)"),
             rusqlite::params![tbl, id],
@@ -239,8 +378,9 @@ pub(crate) fn apply(
 
     // The table itself, only if `schema.sql` declares one. An event for a table it does
     // not is ordinary: a schema-less app has none at all (`spec/app-contract.md §5.3`).
+    // A winning `op` this version does not know leaves no row, as in the replay.
     let Some(table) = table else {
-        return Ok(());
+        return Ok(true);
     };
     conn.execute(
         &format!(
@@ -250,14 +390,14 @@ pub(crate) fn apply(
         rusqlite::params![id],
     )
     .map_err(StoreError::Sql)?;
-    if d.is_some() {
+    if op == Op::Put {
         conn.execute(
             &insert_sql(table),
             rusqlite::params_from_iter(project(table, id, d)),
         )
         .map_err(StoreError::Sql)?;
     }
-    Ok(())
+    Ok(true)
 }
 
 // ---------------------------------------------------------------------------------------

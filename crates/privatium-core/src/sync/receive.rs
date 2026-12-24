@@ -2,9 +2,9 @@
 // crates/privatium-core/src/sync/receive.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-07
-// Last Modified: 2026-09-07
-// Summary: Foreign log validation, cache rebuilds, and notification delivery for spec/protocol.md
-//          §10.2, §4.3 and spec/lua-api.md §3.4.
+// Last Modified: 2026-12-22
+// Summary: Foreign log validation, the rank-aware cache apply, and notification delivery for
+//          spec/protocol.md §10.2, §4.3, §4.5 and spec/lua-api.md §3.4.
 // Notes: See README file for documentation and full license information.
 //
 // Copyright © 2026 Gabriel Mongefranco
@@ -49,7 +49,9 @@ impl Node {
     /// Validates and durably copies `bytes` into `app`'s log owned by `dev`. The range
     /// must be contiguous and within `api.max_body` per line. A torn foreign tail must
     /// match the prefix of the first supplied line. Refuses this node's own device.
-    /// Rebuilds loaded caches, folds causal counters, and queues origin-aware callbacks.
+    /// Applies the new events to a loaded app's cache by rank (`spec/protocol.md §4.5`),
+    /// rebuilding it instead when it was not current or the apply fails, folds causal
+    /// counters, and queues origin-aware callbacks.
     /// Validation errors leave the file unchanged; an I/O failure may leave a prefix.
     pub fn receive(&mut self, app: &str, dev: &str, bytes: &[u8]) -> Result<ReceiveReport> {
         let reports =
@@ -80,6 +82,14 @@ impl Node {
                 .collect()
         } else {
             BTreeSet::new()
+        };
+        // Whether the tables matched the log before the copy. Only then do the events the
+        // copy adds, applied by rank, bring them level with the log again; a cache that
+        // was already behind (a line appended by hand, a failed apply, a future-dated
+        // event the clock has since reached) is rebuilt.
+        let current = match self.apps.get(app) {
+            Some(loaded) => !loaded.store.is_stale().map_err(boxed)?,
+            None => false,
         };
         let mut reports = BTreeMap::new();
         let mut touched = false;
@@ -126,20 +136,38 @@ impl Node {
         } else if let Some(loaded) = self.apps.get_mut(app) {
             let recovered = loaded.log.rescan()?;
             audit_recovery(&mut self.sys, app, &recovered)?;
-            // Foreign causal ranks can be below cached winners; blind incremental apply
-            // would overwrite them (store/materialize.rs, spec/protocol.md §4.5).
-            loaded.store.restore(&cutoff).map_err(boxed)?;
+            let (after, deferred) =
+                events::read_log_deferring(loaded.log.log_dir(), app, &cutoff).map_err(boxed)?;
+            let accepted: BTreeMap<(String, u64), events::Event> = after
+                .into_iter()
+                .filter(|event| {
+                    ranges.contains_key(&event.dev)
+                        && !before.contains(&(event.dev.clone(), event.seq))
+                })
+                .map(|event| ((event.dev.clone(), event.seq), event))
+                .collect();
+            // A received event may rank below the row's winner, so each is compared
+            // before it is applied (store/materialize.rs, `apply`). The order they are
+            // applied in does not matter: each row ends at its highest rank either way.
+            match current.then(|| loaded.store.apply_received(accepted.values(), deferred)) {
+                Some(Ok(())) => {}
+                Some(Err(apply)) => {
+                    loaded
+                        .store
+                        .restore(&cutoff)
+                        .map_err(|rebuild| store::StoreError::Schema {
+                            problem: format!(
+                                "the received events could not be applied ({apply}) and \
+                                 the rebuild that followed failed too: {rebuild}"
+                            ),
+                        })
+                        .map_err(boxed)?;
+                }
+                None => {
+                    loaded.store.restore(&cutoff).map_err(boxed)?;
+                }
+            }
             note_health(&self.store, &loaded.store, app)?;
-            let accepted: BTreeMap<(String, u64), events::Event> =
-                events::read_log(loaded.log.log_dir(), app, &cutoff)
-                    .map_err(boxed)?
-                    .into_iter()
-                    .filter(|event| {
-                        ranges.contains_key(&event.dev)
-                            && !before.contains(&(event.dev.clone(), event.seq))
-                    })
-                    .map(|event| ((event.dev.clone(), event.seq), event))
-                    .collect();
             let mut batch: Option<Appended> = None;
             for segment in loaded
                 .log

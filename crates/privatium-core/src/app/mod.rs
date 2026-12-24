@@ -1143,10 +1143,20 @@ impl Node {
             }
             Ok(())
         })?;
+        let count = changes.len() as u64;
+        let seq = app.log.seq().saturating_add(1).saturating_sub(count);
+        let lam = app.log.lam().saturating_add(1).saturating_sub(count);
         // The batch is durable; now the cache, in one transaction. This is the mutation of
         // a derived table that `docs/plans/phase-1.md §2.3` describes, not a write to a
         // log — no code here touches one.
+        let first = store::Rank {
+            lam,
+            ts: Some(ts.clone()),
+            dev: dev.clone(),
+            seq,
+        };
         let applied = app.store.apply_batch(
+            &first,
             changes
                 .iter()
                 .map(|change| (change.tbl.as_str(), change.id.as_str(), change.d.as_ref())),
@@ -1175,9 +1185,6 @@ impl Node {
         app.store.save_to(&mut self.state);
         self.state.flush()?;
 
-        let count = changes.len() as u64;
-        let seq = app.log.seq().saturating_add(1).saturating_sub(count);
-        let lam = app.log.lam().saturating_add(1).saturating_sub(count);
         // Durable now, so the stream may say so. No subscriber is not an error. A cache
         // that had to be rebuilt says `resync` — the tables changed underneath every
         // reader — rather than handing out lines the rebuild already reflects.

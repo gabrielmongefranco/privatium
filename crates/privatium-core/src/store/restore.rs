@@ -2,7 +2,7 @@
 // crates/privatium-core/src/store/restore.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-02
-// Last Modified: 2026-09-05
+// Last Modified: 2026-12-22
 // Summary: spec/protocol.md §5.3 — the three-tier read. The snapshot's SQLite files plus the log tail,
 //          then CSV plus schema.sql plus the tail, then the full replay; which tier succeeded,
 //          and why the ones before it did not.
@@ -231,12 +231,12 @@ impl Store {
     ///
     /// **Unconditional** (`docs/plans/phase-1.md §2.5`): nothing in the existing cache is
     /// trusted or kept. The tiers decide where the rows come from, not whether the rebuild
-    /// is partial. The tombstone set is rebuilt from the whole log on every tier, because
-    /// a snapshot never carries it (`materialize::rebuild_tombstones`).
+    /// is partial. The tombstone set and the rank table are rebuilt from the whole log on
+    /// every tier, because a snapshot never carries them (`materialize::rebuild_winners`).
     ///
     /// The log is read once, here, and every tier and check works from that reading.
     pub fn restore(&mut self, cutoff: &str) -> Result<Restored, StoreError> {
-        let events = self.read_log(cutoff)?;
+        let (events, deferred) = self.read_log_deferring(cutoff)?;
         let attempt = self.attempt(&events, true)?;
         let restored = match attempt.loaded {
             Some(tier) => {
@@ -260,6 +260,7 @@ impl Store {
             }
         };
         self.record_restore(&restored);
+        self.set_deferred(deferred);
         Ok(restored)
     }
 
@@ -521,10 +522,10 @@ impl Store {
             .map_err(|error| unreadable("", error.to_string()))
     }
 
-    /// After a tier loaded the tables: the tombstone set from the whole log, the declared
-    /// indexes, and the views — the same tail `materialize` has.
+    /// After a tier loaded the tables: the tombstone set and the rank table from the whole
+    /// log, the declared indexes, and the views — the same tail `materialize` has.
     fn finish(&self, events: &[Event]) -> Result<(), StoreError> {
-        materialize::rebuild_tombstones(self.conn(), events)?;
+        materialize::rebuild_winners(self.conn(), events)?;
         self.create_indexes()?;
         self.create_views()
     }
