@@ -197,7 +197,9 @@ run privatium-core filesync \
   test_spec_10_5_a_foreign_segment_that_arrives_torn_is_read_to_its_last_whole_line_and_completed_later \
   test_spec_app_contract_6_query_sees_a_segment_that_appeared_on_disk \
   test_spec_10_5_a_segment_named_for_this_node_that_was_not_written_by_it_is_refused \
-  test_spec_10_5_an_own_log_that_grew_elsewhere_is_continued_and_nothing_is_lost
+  test_spec_10_5_an_own_log_that_grew_elsewhere_is_continued_and_nothing_is_lost \
+  test_spec_10_5_a_replaced_own_log_of_the_same_length_is_refused \
+  test_spec_10_5_a_replaced_own_log_that_ends_mid_line_is_reported
 run privatium-core lib \
   sync::tests::test_spec_10_2_sync_state_is_never_an_event \
   sync::tests::test_sync_inbox_is_drained_by_refresh_and_by_sync_now \

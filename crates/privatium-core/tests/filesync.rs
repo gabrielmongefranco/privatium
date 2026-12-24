@@ -353,3 +353,69 @@ fn test_spec_10_5_an_own_log_that_grew_elsewhere_is_continued_and_nothing_is_los
     node.refresh().unwrap();
     assert!(common::audit_rows(&node, "log.replaced").is_empty());
 }
+
+/// `spec/protocol.md §3.1`: a replacement of exactly the same length, whose last line
+/// differs from this node's only in its envelope — another row's `id` — before a value
+/// long enough to fill the end of the line, is still found, and nothing is appended.
+#[test]
+fn test_spec_10_5_a_replaced_own_log_of_the_same_length_is_refused() {
+    let (_root, mut node) = node();
+    let long = "x".repeat(400);
+    put(&mut node, "synthetic-1", &long);
+    let own = node.paths().app_log(APP, node.id());
+    let ours = fs::read_to_string(&own).unwrap();
+    let theirs = ours.replace("synthetic-1", "synthetic-9");
+    assert_eq!(theirs.len(), ours.len());
+    deliver(&node, &format!("{}.jsonl", node.id()), theirs.as_bytes());
+
+    let refused = node
+        .append(
+            APP,
+            Event::put(
+                "profile",
+                "synthetic-2",
+                json!({ "display_name": "refused" }),
+            ),
+        )
+        .unwrap_err();
+    assert!(matches!(refused, Error::LogReplaced { .. }), "{refused}");
+    assert_eq!(
+        fs::read_to_string(&own).unwrap(),
+        theirs,
+        "nothing appended"
+    );
+    node.refresh().unwrap();
+    assert_eq!(common::audit_rows(&node, "log.replaced").len(), 1);
+}
+
+/// `spec/protocol.md §3.1`, `§4.1`: a replacement that ends in the middle of a line cannot
+/// be read to its end, and this node's own torn tail stops its reads and writes until the
+/// owner acts. The owner is still told that the file was replaced, once.
+#[test]
+fn test_spec_10_5_a_replaced_own_log_that_ends_mid_line_is_reported() {
+    let (_root, mut node) = node();
+    put(&mut node, "synthetic-1", "written here");
+    put(&mut node, "synthetic-2", "written here too");
+    let own = node.paths().app_log(APP, node.id());
+    let ours = fs::read(&own).unwrap();
+    let torn = &ours[..ours.len() / 2];
+    deliver(&node, &format!("{}.jsonl", node.id()), torn);
+
+    for _ in 0..2 {
+        assert!(node.query(APP, "SELECT 1", &[]).is_err());
+        assert!(
+            node.append(
+                APP,
+                Event::put(
+                    "profile",
+                    "synthetic-3",
+                    json!({ "display_name": "refused" })
+                ),
+            )
+            .is_err()
+        );
+    }
+    assert_eq!(fs::read(&own).unwrap(), torn, "nothing appended");
+    node.refresh().unwrap();
+    assert_eq!(common::audit_rows(&node, "log.replaced").len(), 1);
+}

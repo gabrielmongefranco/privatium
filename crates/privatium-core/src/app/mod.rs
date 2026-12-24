@@ -1434,7 +1434,17 @@ impl Node {
         if !app.store.is_stale().map_err(boxed)? {
             return Ok(false);
         }
-        let recovered = app.log.rescan()?;
+        let recovered = match app.log.rescan() {
+            Ok(recovered) => recovered,
+            Err(error) => {
+                // A replaced file that cannot be read to its end is still reported.
+                if let Some(reason) = app.log.newly_replaced() {
+                    audit_replaced(&mut self.sys, slug, &reason)?;
+                    self.flush()?;
+                }
+                return Err(error);
+            }
+        };
         audit_recovery(&mut self.sys, slug, &recovered)?;
         let previous = app.store.restore_record().cloned();
         app.store.refresh(&store::cutoff_now()).map_err(boxed)?;

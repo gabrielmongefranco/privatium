@@ -250,7 +250,12 @@ impl AppLog {
     /// appends again if a failed commit had closed it, since the scan reached the end of
     /// the file on a line boundary. What the scan found that the owner should hear about
     /// comes back, as at open.
+    ///
+    /// Whether another program replaced this node's own file is decided before the scan,
+    /// because a replacement that ends mid-line stops the scan (`§4.1`); the report then
+    /// waits for [`newly_replaced`](Self::newly_replaced).
     pub fn rescan(&mut self) -> Result<Recovered> {
+        self.writer.note_if_replaced()?;
         let mut recovered = self.scan()?;
         recovered.replaced = self.newly_replaced();
         Ok(recovered)

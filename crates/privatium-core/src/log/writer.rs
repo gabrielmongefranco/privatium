@@ -93,21 +93,33 @@ pub struct Writer {
     append_bound: usize,
 }
 
-/// How many bytes before the end of what the writer knows it compares. Every line holds
-/// its own `seq`, `lam` and a millisecond `ts`, so another writer's line at the same place
-/// differs within these bytes.
-const KNOWN_TAIL: usize = 256;
-
-/// The length of the file as this writer last saw it, and up to [`KNOWN_TAIL`] bytes
-/// that end there.
-#[derive(Debug, Clone, Default)]
+/// Where this writer knows the file's last whole write starts and ends, and a SHA-256 of
+/// those bytes: the last append this writer made, or the last line when it re-read the
+/// file. A whole line from its first byte holds its `seq`, `lam`, `ts` and `id`, so
+/// another writer's line at the same place differs here even when its value is the same.
+#[derive(Debug, Clone)]
 struct Known {
+    start: u64,
     len: u64,
-    tail: Vec<u8>,
+    digest: [u8; 32],
+}
+
+impl Default for Known {
+    /// An empty file.
+    fn default() -> Self {
+        let mut empty = Self {
+            start: 0,
+            len: 0,
+            digest: [0; 32],
+        };
+        empty.appended(0, &[]);
+        empty
+    }
 }
 
 impl Known {
-    /// Read `path`'s length and the bytes before it. `None` when there is no file.
+    /// What `path` holds now, its last line taken as the last write. `None` when there is
+    /// no file.
     fn read(path: &Path) -> Result<Option<Self>> {
         let mut file = match fs::File::open(path) {
             Ok(file) => file,
@@ -115,8 +127,9 @@ impl Known {
             Err(error) => return Err(io_at(path)(error)),
         };
         let len = file.metadata().map_err(io_at(path))?.len();
-        let tail = read_at(&mut file, len, KNOWN_TAIL).map_err(io_at(path))?;
-        Ok(Some(Self { len, tail }))
+        let start = last_line_start(&mut file, len).map_err(io_at(path))?;
+        let digest = digest_of(&mut file, start, len).map_err(io_at(path))?;
+        Ok(Some(Self { start, len, digest }))
     }
 
     /// Why the file at `path` no longer holds what this describes, or `None` when it does.
@@ -136,30 +149,58 @@ impl Known {
                 self.len
             )));
         }
-        let found = read_at(&mut file, self.len, self.tail.len()).map_err(io_at(path))?;
-        if found != self.tail {
+        if digest_of(&mut file, self.start, self.len).map_err(io_at(path))? != self.digest {
             return Ok(Some(format!(
-                "the bytes before offset {} are not the ones this node wrote",
-                self.len
+                "the bytes from offset {} to {} are not the ones this node wrote",
+                self.start, self.len
             )));
         }
         Ok(None)
     }
 
-    /// Advance past `bytes`, just appended after `len` bytes.
-    fn appended(&mut self, len: u64, bytes: &[u8]) {
-        self.len = len + bytes.len() as u64;
-        self.tail = bytes[bytes.len().saturating_sub(KNOWN_TAIL)..].to_vec();
+    /// Advance past `bytes`, just appended after `start` bytes.
+    fn appended(&mut self, start: u64, bytes: &[u8]) {
+        use sha2::Digest as _;
+        self.start = start;
+        self.len = start + bytes.len() as u64;
+        self.digest = sha2::Sha256::digest(bytes).into();
     }
 }
 
-/// Up to `most` bytes of `file` that end at offset `end`.
-fn read_at(file: &mut fs::File, end: u64, most: usize) -> std::io::Result<Vec<u8>> {
-    let start = end.saturating_sub(most as u64);
+/// SHA-256 of `file`'s bytes from `start` to `end`, read in pieces.
+fn digest_of(file: &mut fs::File, start: u64, end: u64) -> std::io::Result<[u8; 32]> {
+    use sha2::Digest as _;
     file.seek(SeekFrom::Start(start))?;
-    let mut bytes = vec![0; usize::try_from(end - start).unwrap_or(most)];
-    file.read_exact(&mut bytes)?;
-    Ok(bytes)
+    let mut hasher = sha2::Sha256::new();
+    let mut left = end - start;
+    let mut buffer = [0_u8; 8192];
+    while left > 0 {
+        let want = usize::try_from(left).map_or(buffer.len(), |left| left.min(buffer.len()));
+        file.read_exact(&mut buffer[..want])?;
+        hasher.update(&buffer[..want]);
+        left -= want as u64;
+    }
+    Ok(hasher.finalize().into())
+}
+
+/// Where the last line of `file`'s first `len` bytes starts: just after the newline
+/// before the one that ends it, or 0. Read backwards in pieces, so a long log is not
+/// read whole.
+fn last_line_start(file: &mut fs::File, len: u64) -> std::io::Result<u64> {
+    const PIECE: u64 = 4096;
+    // The newline that ends the last line is not the one being looked for.
+    let mut end = len.saturating_sub(1);
+    while end > 0 {
+        let start = end.saturating_sub(PIECE);
+        file.seek(SeekFrom::Start(start))?;
+        let mut bytes = vec![0; usize::try_from(end - start).unwrap_or(0)];
+        file.read_exact(&mut bytes)?;
+        if let Some(at) = bytes.iter().rposition(|byte| *byte == b'\n') {
+            return Ok(start + at as u64 + 1);
+        }
+        end = start;
+    }
+    Ok(0)
 }
 
 /// What the writer needs of its file, so a test can hand it one that fails part-way.
@@ -482,6 +523,15 @@ impl Writer {
         }
     }
 
+    /// Look at the file now and record, as [`replaced`](Self::replaced), whether another
+    /// program replaced it. An error is a failure to read it, never the replacement.
+    pub(crate) fn note_if_replaced(&mut self) -> Result<()> {
+        match self.check_still_ours() {
+            Ok(()) | Err(Error::LogReplaced { .. }) => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
+
     /// Why the file is no longer this writer's, once that has been found: another
     /// program replaced or shortened it. The writer refuses every append from then on.
     #[must_use]
@@ -517,15 +567,12 @@ impl Writer {
     /// moves to its new end.
     pub(crate) fn reconcile(&mut self, seq: u64) -> Result<()> {
         if self.known.is_some() {
-            match self.check_still_ours() {
-                Ok(()) => {}
+            self.note_if_replaced()?;
+            if self.replaced.is_some() {
                 // Every append is refused for this reason from now on, so the reason
                 // the last one failed no longer matters.
-                Err(Error::LogReplaced { .. }) => {
-                    self.poisoned = None;
-                    return Ok(());
-                }
-                Err(error) => return Err(error),
+                self.poisoned = None;
+                return Ok(());
             }
             self.known = Some(Known::read(&self.path)?.unwrap_or_default());
         }
