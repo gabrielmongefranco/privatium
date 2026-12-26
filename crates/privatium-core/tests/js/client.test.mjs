@@ -239,9 +239,11 @@ function sseExtension() {
     trigger(elt, name, detail) { triggered.push({ elt, name, detail }); },
   };
   vm.runInContext(code, vm.createContext({ htmx, EventSource: { CLOSED: 2 }, window: { setTimeout: (fn, ms) => timers.push({ fn, ms }) } }));
-  const internal = new Map();
+  // htmx keeps an element's internal data in this property, which client.js reads.
+  assert.ok(readFileSync(new URL('../../assets/shell/htmx.min.js', import.meta.url), 'utf8').includes('"htmx-internal-data"'));
+  const internal = { get: elt => elt['htmx-internal-data'] };
   const api = {
-    getInternalData: elt => { if (!internal.has(elt)) internal.set(elt, {}); return internal.get(elt); },
+    getInternalData: elt => (elt['htmx-internal-data'] ||= {}),
     getAttributeValue: (elt, name) => elt.attrs[name] ?? null,
     getClosestMatch: (elt, match) => { for (let at = elt; at; at = at.parent) if (match(at)) return at; return null; },
     getTriggerSpecs: elt => elt.attrs['hx-trigger'].split(',').map(spec => ({ trigger: spec.trim().split(' ')[0] })),
@@ -329,23 +331,22 @@ test('test_spec_8_3_a_reconnect_for_a_removed_panel_opens_no_stream', async () =
   await tick();
   assert.deepEqual(sse.timers.map(t => t.ms), [500], 'a failed stream schedules a reconnect');
 
-  // A swap removes the panel before the timer fires: the reconnect opens nothing.
-  doc.live = [];
-  sse.timers[0].fn();
-  await tick();
-  assert.equal(socket.sent.length, 1);
-  assert.equal(sse.internal.get(section).sseEventSource.readyState, 2);
-
-  // The person comes back to the page: the new panel gets its stream, and a timer left
-  // over from the old one does not open a second.
+  // A swap removes the panel, as htmx does: its internal data is cleared. The replacement
+  // panel is already in the document, not yet processed, when the old timer fires.
+  delete section['htmx-internal-data'];
   const again = panelPage();
   doc.live = [again.section];
-  sse.extension.onEvent('htmx:afterProcessNode', { target: again.section });
-  await tick();
-  assert.equal(socket.sent.length, 2);
   sse.timers[0].fn();
   await tick();
-  assert.equal(socket.sent.length, 2, 'one panel, one stream');
+  assert.equal(socket.sent.length, 1, 'the removed panel sends nothing');
+  assert.equal(sse.internal.get(section).sseEventSource.readyState, 2);
+  assert.equal(sse.timers.length, 1, 'and schedules no further reconnect');
+
+  // htmx processes the replacement: it gets its stream, and keeps it.
+  sse.extension.onEvent('htmx:afterProcessNode', { target: again.section });
+  await tick();
+  assert.deepEqual(socket.sent.map(x => [x.head.id, x.head.kind]), [[1, 'req'], [2, 'req']]);
+  assert.notEqual(sse.internal.get(again.section).sseEventSource.readyState, 2);
   transport.close();
 });
 

@@ -23,6 +23,11 @@ cp package/dist/sse.js apps/animals/static/htmx-ext-sse.js
 sha256sum apps/animals/static/*.js
 ```
 
+The `@alpinejs/csp` package declares the MIT License but ships no licence file, so the
+text from `LICENSE.md` in <https://github.com/alpinejs/alpine> is kept beside the script as
+`alpine-csp.min.js.LICENSE.txt`. The MIT License requires that notice to travel with every
+copy, and this folder is built into the program.
+
 `htmx-ext-sse` is published from the `src/sse/` folder of
 <https://github.com/bigskysoftware/htmx-extensions>. Its licence is the Zero-Clause BSD
 License in that folder's `LICENSE` file, the same text the npm package carries. The

@@ -77,13 +77,6 @@ export function bridgeHtmx(detail, fetcher = channelFetch) {
 
 const CHANNEL_SOURCE = Symbol('channel event source');
 
-/** A source that never connects: what a reconnect for a removed element receives. */
-function refusedSource(url) {
-  const source = new EventTarget();
-  source.url = url; source.readyState = 2; source.close = () => {};
-  return source;
-}
-
 /**
  * Make the htmx SSE extension read its streams through the channel. The extension opens
  * each stream with `htmx.createEventSource(url)` and sets that function only when it is
@@ -94,22 +87,25 @@ function refusedSource(url) {
  *
  * The extension's reconnect timer cannot be cancelled, so it can fire after a page swap
  * removed the element it was for. Each open stream holds one of the device's stream slots
- * (`spec/data-api.md §3`), so a stream is opened only while the document holds more
- * elements naming that address in `sse-connect` than there are open streams to it.
- * `doc` is the document, replaceable by a test.
+ * (`spec/data-api.md §3`), so once the extension has stored a new source on its element,
+ * the source sends nothing and is closed, with no `error` event to retry on, unless an
+ * element still in the document holds it. htmx keeps that store on the element as
+ * `htmx-internal-data`, and clears it when a swap removes the element. `doc` is the
+ * document, replaceable by a test.
  */
 export function provideEventSource(htmx, fetcher = channelFetch, doc = globalThis.document) {
   if (!htmx || htmx.createEventSource?.[CHANNEL_SOURCE]) return;
-  const open = new Set();
   const create = url => {
-    for (const source of open) if (source.readyState === 2) open.delete(source);
-    const wanted = doc
-      ? [...doc.querySelectorAll('[sse-connect], [data-sse-connect]')]
-        .filter(element => (element.getAttribute('sse-connect') ?? element.getAttribute('data-sse-connect')) === url).length
-      : 1;
-    if ([...open].filter(source => source.url === url).length >= wanted) return refusedSource(url);
-    const source = eventSource(url, fetcher);
-    open.add(source);
+    let source;
+    // Settled after the extension has stored the source, which it does as soon as this returns.
+    const owned = new Promise(resolve => queueMicrotask(() => resolve(!doc ||
+      [...doc.querySelectorAll('[sse-connect], [data-sse-connect]')]
+        .some(element => element['htmx-internal-data']?.sseEventSource === source))));
+    source = eventSource(url, async (path, init) => {
+      if (await owned) return fetcher(path, init);
+      source.close();
+      throw new Error('No element on this page wants this stream.');
+    });
     return source;
   };
   create[CHANNEL_SOURCE] = true;

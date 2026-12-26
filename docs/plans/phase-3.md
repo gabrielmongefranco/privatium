@@ -1521,8 +1521,10 @@ tests paragraph and the checklist above now name the real test,
 fragment as well. A review of the change found two more things the browser side needed.
 The extension's reconnect timer cannot be cancelled, so after a page swap it could open a
 stream for a panel no longer on the page and hold one of the device's stream slots; the
-channel's factory now opens a stream only while the page holds an element that still
-wants one (`test_spec_8_3_a_reconnect_for_a_removed_panel_opens_no_stream`). And a
+channel's factory now sends a stream's request only once htmx has stored the source on an
+element still in the document. A first version counted the elements naming the address
+instead, and the pull request's review showed that a removed panel's timer firing before
+htmx processed its replacement took the replacement's stream (`test_spec_8_3_a_reconnect_for_a_removed_panel_opens_no_stream`). And a
 refresh of the list that the channel could not send showed the warning meant for a form,
 with focus moved to it; a GET that htmx started on its own now fails quietly
 (`test_spec_8_3_a_background_refresh_that_cannot_be_sent_shows_no_warning`). In `test_reference_apps_converge_across_two_nodes` both passes are

@@ -29,6 +29,11 @@ CONSEQUENTIAL DAMAGES OR ANY DAMAGES WHATSOEVER RESULTING FROM LOSS OF USE, DATA
 PROFITS, WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 
+Alpine.js CSP build (https://github.com/alpinejs/alpine, package @alpinejs/csp), v3.17.1,
+vendored at apps/animals/static/alpine-csp.min.js and embedded in the binary with the
+reference apps. Copyright (c) 2019-2025 Caleb Porzio and contributors. Licensed under the
+MIT License; the full text is in apps/animals/static/alpine-csp.min.js.LICENSE.txt.
+
 htmx SSE extension (https://github.com/bigskysoftware/htmx-extensions, src/sse), v2.2.4,
 vendored at apps/animals/static/htmx-ext-sse.js and embedded in the binary with the
 reference apps. Copyright (c) 2023 Alexander Petros. Licensed under the Zero-Clause BSD
