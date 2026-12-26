@@ -2,7 +2,7 @@
 // crates/privatium-core/src/http/shell.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-03
-// Last Modified: 2026-12-20
+// Last Modified: 2026-12-26
 // Summary: The framework's own pages — launcher, settings, errors — and the frame a Tier 1 view
 //          renders inside, as server-rendered HTML with HTMX and inlined Bootstrap Icons
 //          (docs/architecture.md §2.5, docs/icons.md). The frame is the standard chrome of
@@ -954,13 +954,8 @@ fn apps_page(cx: &Context<'_>, body: &mut String) -> Result<()> {
 
         // Clear data is a link to its own page, which asks for the app's name
         // (`clear_page`); the owner alone can clear, so a session is not shown the link.
-        let _ = write!(
-            body,
-            "<div class=\"pv-actions\">\
-             <a href=\"/settings/apps/{slug}/backup.zip\" class=\"pv-btn\">{} Backup data</a>",
-            icon("download"),
-            slug = escape(&row.slug)
-        );
+        body.push_str("<div class=\"pv-actions\">");
+        body.push_str(&backup_link(&row.slug));
         if cx.owner && loaded.is_some() {
             let _ = write!(
                 body,
@@ -972,6 +967,7 @@ fn apps_page(cx: &Context<'_>, body: &mut String) -> Result<()> {
             );
         }
         body.push_str("</div>\n");
+        body.push_str(&backup_note(&row.slug));
 
         // Permission widenings read as a privacy warning (`spec/app-contract.md §5.4`);
         // warnings about the app's shape keep their own box, so the two are not confused.
@@ -1138,9 +1134,9 @@ pub fn clear_page(cx: &Context<'_>, slug: &str, error: Option<&str>) -> Result<S
          folder until you delete that folder. Anyone who can read the folder can still read \
          them.</p>\
          <p>Save a copy first if you might want the records later.</p>\
-         <div class=\"pv-actions\"><a href=\"/settings/apps/{safe_slug}/backup.zip\" \
-         class=\"pv-btn\">{} Backup data</a></div>",
-        icon("download")
+         <div class=\"pv-actions\">{}</div>{}",
+        backup_link(slug),
+        backup_note(slug)
     );
     let (invalid, message) = match error {
         Some(text) => (
@@ -1242,6 +1238,33 @@ fn data_page(cx: &Context<'_>, body: &mut String) {
         folder_link(&paths.data_dir(), "data"),
         PROJECT_URL
     );
+}
+
+/// The **Backup data** link for `slug`, described by [`backup_note`], which the page must
+/// also carry.
+fn backup_link(slug: &str) -> String {
+    format!(
+        "<a href=\"/settings/apps/{slug}/backup.zip\" class=\"pv-btn\" \
+         aria-describedby=\"backup-note-{slug}\">{} Backup data</a>",
+        icon("download"),
+        slug = escape(slug)
+    )
+}
+
+/// What the backup file holds. The zip is the app's log files, unencrypted, and it lands
+/// in a downloads folder that is easy to sync, attach or forget, so the warning sits
+/// beside the button rather than only in the documentation.
+fn backup_note(slug: &str) -> String {
+    format!(
+        "<p id=\"backup-note-{slug}\" class=\"pv-help\">{} The backup file holds this \
+         app's records as plain text, with no password. Anyone who opens the file can read \
+         them. Keep it somewhere private, as you would other personal papers, and delete \
+         copies you no longer need. <a href=\"{PROJECT_URL}/blob/main/docs/\
+         backup-and-restore.md#the-backup-data-button\">How to keep a backup file \
+         safe</a>.</p>\n",
+        icon("exclamation-triangle"),
+        slug = escape(slug)
+    )
 }
 
 /// Collect each directory's size in one traversal, without following symlinks.
