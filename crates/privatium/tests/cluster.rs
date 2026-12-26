@@ -847,12 +847,22 @@ struct Running {
     child: Child,
     port: u16,
     dir: String,
+    /// What the node wrote to its standard error, shown when the test fails.
+    stderr: std::sync::Arc<std::sync::Mutex<String>>,
 }
 
 impl Drop for Running {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
+        if std::thread::panicking() {
+            let text = self
+                .stderr
+                .lock()
+                .map(|text| text.clone())
+                .unwrap_or_default();
+            eprintln!("--- standard error of the node in {} ---\n{text}", self.dir);
+        }
     }
 }
 
@@ -894,13 +904,26 @@ impl Running {
             let mut sink = String::new();
             let _ = reader.read_to_string(&mut sink);
         });
-        let stderr = child.stderr.take().unwrap();
-        std::thread::spawn(move || {
-            let mut sink = String::new();
-            let _ = BufReader::new(stderr).read_to_string(&mut sink);
-        });
+        let stderr = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        {
+            let pipe = child.stderr.take().unwrap();
+            let stderr = std::sync::Arc::clone(&stderr);
+            std::thread::spawn(move || {
+                for line in BufReader::new(pipe).lines().map_while(Result::ok) {
+                    if let Ok(mut text) = stderr.lock() {
+                        text.push_str(&line);
+                        text.push('\n');
+                    }
+                }
+            });
+        }
         std::thread::sleep(Duration::from_millis(200));
-        Self { child, port, dir }
+        Self {
+            child,
+            port,
+            dir,
+            stderr,
+        }
     }
 
     fn id(&self) -> String {
@@ -1034,12 +1057,14 @@ fn http(port: u16, method: &str, path: &str, body: &str) -> (u16, String) {
 type Ws =
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
-async fn next(socket: &mut Ws) -> tokio_tungstenite::tungstenite::Message {
+/// The next message on `socket`, waiting at most 10 s. `step` names the message in a
+/// failure.
+async fn next(socket: &mut Ws, step: &str) -> tokio_tungstenite::tungstenite::Message {
     use futures_util::StreamExt as _;
     tokio::time::timeout(Duration::from_secs(10), socket.next())
         .await
-        .unwrap()
-        .unwrap()
+        .unwrap_or_else(|_| panic!("no {step} within 10 s"))
+        .unwrap_or_else(|| panic!("the socket closed before the {step}"))
         .unwrap()
 }
 
@@ -1064,13 +1089,13 @@ fn pair_a_browser(port: u16) -> String {
             tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{port}/ws/pair"))
                 .await
                 .unwrap();
-        let hello = next(&mut socket).await.into_text().unwrap();
+        let hello = next(&mut socket, "hello").await.into_text().unwrap();
         let (mut client, start) = Client::start(&hello, code, "browser").unwrap();
         socket.send(Message::Text(start.into())).await.unwrap();
-        let reply = next(&mut socket).await.into_text().unwrap();
+        let reply = next(&mut socket, "reply").await.into_text().unwrap();
         let confirm = client.reply(&reply).unwrap();
         socket.send(Message::Text(confirm.into())).await.unwrap();
-        let sealed = next(&mut socket).await.into_data();
+        let sealed = next(&mut socket, "sealed message").await.into_data();
         let (paired, finish) = client
             .finish(
                 &sealed,
@@ -1080,7 +1105,7 @@ fn pair_a_browser(port: u16) -> String {
             )
             .unwrap();
         socket.send(Message::Binary(finish.into())).await.unwrap();
-        let _ = next(&mut socket).await;
+        let _ = next(&mut socket, "last message").await;
         paired.device
     })
 }
