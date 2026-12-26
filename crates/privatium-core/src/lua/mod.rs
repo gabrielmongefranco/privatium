@@ -2,7 +2,7 @@
 // crates/privatium-core/src/lua/mod.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-03
-// Last Modified: 2026-12-21
+// Last Modified: 2026-12-26
 // Summary: The Lua host (spec/lua-api.md): one pool of sandboxed VMs per Tier 1 app, every VM loading
 //          app.lua identically so the router can hold (method, pattern, index) from VM 0
 //          (§2.4); one request holds one VM on a blocking thread with a read-only connection
@@ -555,14 +555,17 @@ impl Host {
     /// sees the edit. A template that fails to compile, or to parse in a VM, is the
     /// error — nothing is published, and what was current stays current, unserved
     /// behind the error page until the next save loads (`spec/cli.md §3`).
+    ///
+    /// The caller holds the node lock, so this never waits for a VM from the pool: a
+    /// handler holding one may be waiting for that same lock to write.
     pub fn reload_views(&self) -> Result<(), String> {
         let candidate = self.templates.prepare()?;
         // Parse every chunk once, as the load did, so a syntax error is found here and
         // named — not by whichever request first renders it — and before anything is
         // published.
-        let vm = self.checkout()?;
-        let checked = lsp::preload(&vm.lua, candidate.views());
-        self.checkin(vm);
+        let checked = self
+            .template_checker()
+            .and_then(|lua| lsp::preload(&lua, candidate.views()));
         match checked {
             Ok(()) => {
                 self.templates.publish(candidate);
@@ -732,6 +735,20 @@ impl Host {
             data.routes.clone()
         };
         Ok((Vm { lua, limits }, routes))
+    }
+
+    /// A state that can parse and load templates and nothing else: `app.lua` is not run
+    /// and no `pv` function is installed. Loading a template only defines its render
+    /// function, but a template can close that function early, so the `[lua]` limits
+    /// apply here too and nothing it runs can hold the node lock past them.
+    fn template_checker(&self) -> Result<Lua, String> {
+        let lua = sandbox::new_state(&self.config).map_err(|error| error.to_string())?;
+        let limits = Arc::new(Limits::new(&self.config));
+        limits.arm();
+        limits::install(&lua, limits).map_err(|error| error.to_string())?;
+        lsp::install(&lua).map_err(|error| error.to_string())?;
+        sandbox::install_env(&lua).map_err(|error| error.to_string())?;
+        Ok(lua)
     }
 
     /// Take a VM: the least recently used free one, or a fresh one while the pool is below

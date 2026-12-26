@@ -2297,6 +2297,102 @@ async fn test_hot_reload_template_next_request() {
     assert!(sys_app_row(&node, "hot").unwrap()["last_error"].is_null());
 }
 
+/// `spec/cli.md §3`, `spec/lua-api.md §3.3` — a template saved while a writing handler
+/// holds the app's only VM is checked and published without waiting for that VM, so the
+/// handler's write and the request that found the edit both finish. The requests run on
+/// a runtime of their own, so a stuck pair fails the test at the time limit instead of
+/// holding the test runner open.
+#[test]
+fn test_spec_cli_3_template_saved_during_a_write_with_one_vm_finishes_both() {
+    let root = tempfile::tempdir().unwrap();
+    configure(
+        &root,
+        "[lua]\npool_size = 1\nmax_instructions = 5000000000\nmax_memory_mb = 16\nmax_seconds = 20\n",
+    );
+    // The busy 0.6 s keeps the VM checked out until the edit's request holds the node
+    // lock; the append then waits for that lock.
+    app(
+        &root,
+        "busy",
+        "local pv = require 'privatium'\n\
+         pv.post('/write', function()\n\
+           local t = os.clock() + 0.6\n\
+           while os.clock() < t do end\n\
+           pv.append('thing', { name = 'written' })\n\
+           return pv.text('written')\n\
+         end)\n\
+         pv.get('/', function() return pv.render('index', {}) end)\n",
+        &[("schema.sql", TYPED_DDL), ("views/index.lsp", "first")],
+    );
+    let handler = std::sync::Arc::new(handler_for(&root));
+    let apps = root.path().to_path_buf();
+    let (done, finished) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(4)
+            .enable_all()
+            .build()
+            .unwrap();
+        let both = runtime.block_on(async move {
+            let write = {
+                let handler = std::sync::Arc::clone(&handler);
+                let request = posted(&handler, "/a/busy/write", "");
+                tokio::spawn(async move { body_of(handler.handle(request).await).await })
+            };
+            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+            fs::write(apps.join("apps/busy/views/index.lsp"), "the second version").unwrap();
+            let read = body_of(handler.handle(get("/a/busy/")).await).await;
+            (write.await.unwrap(), read)
+        });
+        let _ = done.send(both);
+    });
+    let (written, read) = finished
+        .recv_timeout(std::time::Duration::from_secs(15))
+        .expect("the write and the read both finish while a template is saved");
+    assert_eq!(written, "written");
+    assert!(read.contains("the second version"), "{read}");
+}
+
+/// `spec/cli.md §3`, `spec/lua-api.md §5` — a saved template that closes its render
+/// function early and loops while it is checked is stopped by the `[lua]` limits: the
+/// edit is refused and the page says so, and the app answers again after the next save.
+#[tokio::test]
+async fn test_spec_lua_5_a_template_that_loops_while_checked_is_stopped_by_the_limits() {
+    let root = tempfile::tempdir().unwrap();
+    configure(&root, LUA_CONFIG);
+    app(
+        &root,
+        "loops",
+        "local pv = require 'privatium'\n\
+         pv.get('/', function() return pv.render('index', {}) end)\n",
+        &[("views/index.lsp", "first")],
+    );
+    let handler = handler_for(&root);
+    assert!(
+        body_of(handler.handle(get("/a/loops/")).await)
+            .await
+            .contains("first")
+    );
+
+    write_file(
+        &root,
+        "loops",
+        "views/index.lsp",
+        "<? end, (function() while true do end end)(), function() ?>",
+    );
+    let page = handler.handle(get("/a/loops/")).await;
+    assert_eq!(page.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let text = body_of(page).await;
+    assert!(text.contains("views/index.lsp"), "{text}");
+
+    write_file(&root, "loops", "views/index.lsp", "fixed again");
+    assert!(
+        body_of(handler.handle(get("/a/loops/")).await)
+            .await
+            .contains("fixed again")
+    );
+}
+
 /// `spec/cli.md §3`, `spec/lua-api.md §7` — an edited `app.lua` or `lib/` module is
 /// reloaded in place with its routes re-registered, on the next request; a syntax error
 /// just saved is the error page with the offending line, in the browser and on the
