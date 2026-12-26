@@ -2,7 +2,7 @@
 // crates/privatium-core/tests/reference.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-04
-// Last Modified: 2026-12-21
+// Last Modified: 2026-12-26
 // Summary: The three reference apps end to end through core::handle with no listener, exactly as their
 //          READMEs describe them: hello (write, amend, break the cache, and the README's own
 //          `echo >>` line run for real), animals (the seed, a round over htmx and over plain
@@ -2702,6 +2702,15 @@ async fn test_spec_cli_5_pv4xx_app_frame_and_reference_views() {
         "{fragment}"
     );
     assert_clean("_board fragment", &fragment, Unit::Fragment);
+
+    let history = body_of(
+        handler
+            .handle(with_htmx(get("/a/animals/knowledge/history")))
+            .await,
+    )
+    .await;
+    assert!(history.contains("<li>"), "{history}");
+    assert_clean("_history fragment", &history, Unit::Fragment);
 }
 
 /// `PV406` — the declared colour tokens of the chrome's stylesheet, which the shell's
@@ -2916,6 +2925,146 @@ async fn test_animals_win_and_restart() {
     assert!(restarted.contains("<h1>Does it have legs?</h1>"));
     assert!(!restarted.contains("I guessed it!"));
     assert_eq!(log_lines(&log).len(), before.len() + 1);
+}
+
+/// `apps/animals/README.md`, "Watching another device teach": the knowledge page's history
+/// panel opens the app's stream and fetches itself again on every change, and a change
+/// that arrives by sync from another device reaches that stream like one made here. The
+/// other device teaches a wombat in place of the dog; the stream carries its lines, and
+/// the panel's fragment then lists the new question first.
+#[tokio::test]
+async fn test_animals_history_updates_from_a_synced_event() {
+    const OTHER: &str = "aaaaaaaa";
+    let root = tempfile::tempdir().unwrap();
+    configure(&root, LUA_CONFIG);
+    let handler = handler_for(&root);
+    handler
+        .handle(posted(&handler, "/a/animals/start", ""))
+        .await;
+
+    // The panel's markup: the section opens the stream, and the list inside it fetches
+    // the history fragment on an append, a resync, and each time the stream opens.
+    let page = body_of(handler.handle(get("/a/animals/knowledge")).await).await;
+    let parsed = a11y::parse(&page);
+    let all = parsed.descendants();
+    let section = all
+        .iter()
+        .find(|e| e.attr("id") == Some("history"))
+        .unwrap_or_else(|| panic!("no history panel: {page}"));
+    assert_eq!(section.attr("hx-ext"), Some("sse"), "{page}");
+    assert_eq!(
+        section.attr("sse-connect"),
+        Some("/a/animals/api/stream"),
+        "{page}"
+    );
+    let inside = section.descendants();
+    let panel = inside
+        .iter()
+        .find(|e| e.attr("hx-get").is_some())
+        .unwrap_or_else(|| panic!("no element fetches the history: {page}"));
+    assert_eq!(panel.attr("hx-get"), Some("/a/animals/knowledge/history"));
+    let triggers: Vec<&str> = panel
+        .attr("hx-trigger")
+        .unwrap()
+        .split(',')
+        .map(str::trim)
+        .collect();
+    assert_eq!(
+        triggers,
+        ["sse:append", "sse:resync", "htmx:sseOpen from:#history"],
+        "{page}"
+    );
+    assert!(
+        panel.visible_text().contains("Does it have legs?"),
+        "{page}"
+    );
+
+    let mut stream = handler
+        .handle(get("/a/animals/api/stream"))
+        .await
+        .into_body();
+
+    // Another device rewrites the dog into a question with two fresh leaves, as
+    // POST /teach does, and the lines arrive by sync.
+    let dog: String = {
+        let node = handler.node().lock().unwrap();
+        node.app("animals")
+            .unwrap()
+            .store()
+            .conn()
+            .query_row("SELECT id FROM node WHERE text = 'dog'", [], |row| {
+                row.get(0)
+            })
+            .unwrap()
+    };
+    let (wombat, copy) = (ulid(), ulid());
+    let at = privatium_core::log::now();
+    let line = |seq: u64, id: &str, d: Value| {
+        format!(
+            "{}\n",
+            json!({
+                "seq": seq, "lam": 100 + seq, "ts": at, "dev": OTHER, "app": "animals",
+                "op": "put", "tbl": "node", "id": id, "d": d
+            })
+        )
+    };
+    let lines = [
+        line(1, &wombat, json!({ "kind": "a", "text": "wombat" })),
+        line(2, &copy, json!({ "kind": "a", "text": "dog" })),
+        line(
+            3,
+            &dog,
+            json!({
+                "kind": "q", "text": "Does it have cubic droppings?",
+                "yes_id": wombat, "no_id": copy
+            }),
+        ),
+    ]
+    .concat();
+    handler
+        .node()
+        .lock()
+        .unwrap()
+        .receive("animals", OTHER, lines.as_bytes())
+        .unwrap();
+
+    let mut seen = Vec::new();
+    while seen.len() < 3 {
+        let (event, data) = next_frame(&mut stream, 5)
+            .await
+            .expect("the stream carries each synced line");
+        assert_eq!(event, "append", "{data}");
+        seen.push(data);
+    }
+    assert_eq!(
+        seen.join("\n") + "\n",
+        lines,
+        "the frames are the received lines"
+    );
+
+    let fragment = body_of(
+        handler
+            .handle(with_htmx(get("/a/animals/knowledge/history")))
+            .await,
+    )
+    .await;
+    let items: Vec<String> = a11y::parse(&fragment)
+        .find_all("li")
+        .iter()
+        .map(|li| li.visible_text().trim().to_owned())
+        .collect();
+    assert_eq!(
+        items,
+        ["Does it have cubic droppings?", "Does it have legs?"],
+        "{fragment}"
+    );
+    assert!(!fragment.contains("pv-header"), "{fragment}");
+    assert_clean("history fragment", &fragment, Unit::Fragment);
+
+    // Opened as a page, the address leads to the page the panel is on.
+    let direct = handler.handle(get("/a/animals/knowledge/history")).await;
+    assert_eq!(direct.status(), StatusCode::SEE_OTHER);
+    assert_eq!(header(&direct, &LOCATION), "/a/animals/knowledge");
 }
 
 /// The footer's node label, the app's title and a menu item's label are text, whatever

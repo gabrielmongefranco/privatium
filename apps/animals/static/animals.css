@@ -1,6 +1,6 @@
 /* Project:  Privatium™  |  File: apps/animals/static/animals.css
  * Authors:  Gabriel Mongefranco (@gabrielmongefranco)
- * Created:  2026-08-31  |  Modified: 2026-10-04
+ * Created:  2026-08-31  |  Modified: 2026-12-26
  * Summary:  A focused game board and readable question paths, using shell tokens, and
  *           what changes when JavaScript is off. Loaded once by the frame's head, from
  *           [ui] styles in app.toml.
@@ -44,6 +44,8 @@
 .animals td, .animals th { padding: .85rem .5rem; overflow-wrap: anywhere; }
 .animals td:first-child { font-weight: 600; }
 .pv-path > span { display: block; margin: .5rem 0; line-height: 1.7; }
+.animals-history { border-top: 1px solid var(--pv-line); padding-top: 1.25rem; margin-top: 2rem; }
+.animals-history-list li { margin: .35rem 0; }
 .animals-reset { border-top: 1px solid var(--pv-line); padding-top: 1.25rem; margin-top: 2rem; }
 .animals form > input { display: block; }
 

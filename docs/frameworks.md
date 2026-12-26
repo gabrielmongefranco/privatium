@@ -3,7 +3,7 @@ This file is part of Privatium
 docs/frameworks.md
 Author(s): Gabriel Mongefranco
 Created: 2026-08-28
-Last Modified: 2026-10-04
+Last Modified: 2026-12-26
 Summary: Which frameworks, libraries and engines work inside Privatium, which do not, and why.
          Selection criteria are explicit and testable.
 Notes: See README file for documentation and full license information.
@@ -59,6 +59,7 @@ top.
 |---|---|---|
 | **HTMX** | ✅ **Default** | Fragment swaps, `hx-*` attributes. Pairs naturally with LSP partials. |
 | **Alpine.js** | ✅ **Default** | For state that has no business on the server — dropdowns, tabs, toggles. |
+| **htmx SSE extension** | ✅ Supported | `htmx-ext-sse` 2.2.4, 8.9 KB unminified (about 2.5 KB compressed), no build step. Copy `dist/sse.js` into the app's `static/` and list it in `[ui] scripts`. It refreshes a fragment when `/api/stream` reports a change, from this device or by sync. Used in `apps/animals` (the knowledge page's history panel). A `node --test` case runs the vendored file over a paired device's encrypted channel; a check in real browsers on two devices is still owed. |
 | **Datastar** | ✅ Supported alternative | Hypermedia plus signals, and **SSE-native**, which fits `/api/stream` well. Smaller community and less training data than HTMX, so it is documented rather than default. |
 | **VanJS** | ✅ Supported | ~1 KB, function-based components, no JSX. Good when you want composition without a framework. |
 | **Petite-Vue** | ⚠️ Works | ~6 KB, Vue template syntax, no build. Fine; Alpine has more momentum. |

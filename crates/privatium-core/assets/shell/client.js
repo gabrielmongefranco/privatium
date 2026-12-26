@@ -1,9 +1,9 @@
 // Project:  Privatium™  |  File: crates/privatium-core/assets/shell/client.js
 // Authors:  Gabriel Mongefranco (@gabrielmongefranco)
-// Created:  2026-09-05  |  Modified: 2026-12-07
+// Created:  2026-09-05  |  Modified: 2026-12-26
 // Summary:  Bootstrap rendering, the pairing screen (§7.2), the refusal screen (§8.1),
-//           encrypted HTMX, in-document page swaps beneath the mount, and fresh-document
-//           navigation everywhere else (§8.3, §8.3.1).
+//           encrypted HTMX and its server-sent events, in-document page swaps beneath the
+//           mount, and fresh-document navigation everywhere else (§8.3, §8.3.1).
 //           See main README.md for full license information.
 
 import { channel, channelFetch, closeChannel, eventSource, localUrl } from './channel.js';
@@ -73,6 +73,57 @@ export function bridgeHtmx(detail, fetcher = channelFetch) {
     } catch { if (!abort.signal.aborted) xhr.onerror?.(); }
     finally { clearTimeout(timer); }
   };
+}
+
+const CHANNEL_SOURCE = Symbol('channel event source');
+
+/** A source that never connects: what a reconnect for a removed element receives. */
+function refusedSource(url) {
+  const source = new EventTarget();
+  source.url = url; source.readyState = 2; source.close = () => {};
+  return source;
+}
+
+/**
+ * Make the htmx SSE extension read its streams through the channel. The extension opens
+ * each stream with `htmx.createEventSource(url)` and sets that function only when it is
+ * unset, so replacing it at any time before a stream opens is enough; this replaces it
+ * once per htmx. A stream the channel cannot carry fails like any channel request: never
+ * in plaintext, and with an `error` event the extension answers by reconnecting, not with
+ * a message on the page.
+ *
+ * The extension's reconnect timer cannot be cancelled, so it can fire after a page swap
+ * removed the element it was for. Each open stream holds one of the device's stream slots
+ * (`spec/data-api.md §3`), so a stream is opened only while the document holds more
+ * elements naming that address in `sse-connect` than there are open streams to it.
+ * `doc` is the document, replaceable by a test.
+ */
+export function provideEventSource(htmx, fetcher = channelFetch, doc = globalThis.document) {
+  if (!htmx || htmx.createEventSource?.[CHANNEL_SOURCE]) return;
+  const open = new Set();
+  const create = url => {
+    for (const source of open) if (source.readyState === 2) open.delete(source);
+    const wanted = doc
+      ? [...doc.querySelectorAll('[sse-connect], [data-sse-connect]')]
+        .filter(element => (element.getAttribute('sse-connect') ?? element.getAttribute('data-sse-connect')) === url).length
+      : 1;
+    if ([...open].filter(source => source.url === url).length >= wanted) return refusedSource(url);
+    const source = eventSource(url, fetcher);
+    open.add(source);
+    return source;
+  };
+  create[CHANNEL_SOURCE] = true;
+  htmx.createEventSource = create;
+}
+
+/**
+ * Put the channel's event source in place for the htmx SSE extension. htmx loads after
+ * the bootstrap runs, and the extension connects while htmx processes an element, so this
+ * is done just before htmx processes any element. `doc` and `win` are the document and
+ * the window, replaceable by a test.
+ */
+export function installEventSource(doc = document, win = globalThis, fetcher = channelFetch) {
+  doc.addEventListener('htmx:beforeProcessNode', () => provideEventSource(win.htmx, fetcher, doc));
 }
 
 /** Hash a same-origin resource through the channel, or require an authenticated remote hash. */
@@ -261,6 +312,17 @@ function formFailure(error) {
   notice.focus();
 }
 
+/**
+ * Whether a request htmx could not send is one the person has to hear about. A GET that
+ * htmx started on its own, such as a refresh after a server-sent event, changed nothing
+ * and was asked for by nobody, so it fails quietly; anything the person started, and any
+ * request that may have changed something, is reported. `detail` is htmx's event detail.
+ */
+export function sendErrorIsTheirs(detail) {
+  const config = detail?.requestConfig;
+  return !(config?.verb === 'get' && !config.triggeringEvent?.isTrusted);
+}
+
 function installNavigation(node) {
   let leaving = false;
   window.addEventListener('pv:identity-refused', event => showFailure(event.detail));
@@ -285,7 +347,8 @@ function installNavigation(node) {
     if (event.defaultPrevented) return;
     event.preventDefault(); submit(form, event.submitter, node).catch(formFailure);
   });
-  document.addEventListener('htmx:sendError', () => formFailure(uncertainty()));
+  document.addEventListener('htmx:sendError', event => { if (sendErrorIsTheirs(event.detail)) formFailure(uncertainty()); });
+  installEventSource();
 }
 
 /**

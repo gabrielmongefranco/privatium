@@ -42,6 +42,7 @@ finding it requires a traversal.
 | Expand a question path | Alpine | `views/knowledge.lsp` |
 | Confirm before forgetting | Alpine | `views/knowledge.lsp` |
 | Show example questions | Alpine | `views/teach.lsp` |
+| Refresh the newest questions when data changes | HTMX over `/api/stream` | `views/knowledge.lsp`, `views/_history.lsp` |
 
 Two things worth noticing, because both look like exceptions and are not:
 
@@ -92,7 +93,7 @@ Consequences for anything you add:
 `app.toml` sets `[ui] navigation = "swap"`, so a link or form inside the page swaps the
 next page's main region in under a bar that does not move (`spec/lua-api.md §4.1`).
 
-- The stylesheet and both scripts load once, from `[ui] styles` and `[ui] scripts`. A view
+- The stylesheet and the scripts load once, from `[ui] styles` and `[ui] scripts`. A view
   carries no `<script>` or `<link rel="stylesheet">` (`PV111`); a swapped page never runs
   one.
 - `static/animals.js` binds to `document` when it loads and never assumes a fresh page.
@@ -101,13 +102,36 @@ next page's main region in under a bar that does not move (`spec/lua-api.md §4.
 - `board()` answers a fragment only when `req.is_htmx` is true, which a boosted page
   change is not, so every route still renders its whole page for the swap to take from.
 
-See `static/VENDOR.md` for the vendored file and how to reproduce it.
+See `static/VENDOR.md` for the vendored files and how to reproduce them.
+
+## The history panel
+
+The **Newest questions** panel on the knowledge page updates when a change lands, from
+this device or by sync from another. The section carries `hx-ext="sse"` and
+`sse-connect` for `/api/stream`; the list inside it carries `hx-get` for
+`/knowledge/history` and `hx-trigger="sse:append, sse:resync, htmx:sseOpen from:#history"`.
+
+- Keep all three triggers. `sse:resync` means the node rebuilt the app's data, and
+  `htmx:sseOpen` fires on every open and reopen: changes made while the stream was
+  closed are never sent later, so the list fetches itself again (`spec/data-api.md §3`).
+- `GET /knowledge/history` answers `views/_history.lsp` only to htmx. A plain request
+  is redirected to `/knowledge`, because the fragment alone is not a page.
+- `tree.recent(limit)` orders questions by the larger of their two answer ids. Both
+  answers are minted in the teach that created the question, and a leaf keeps its id
+  when it becomes a question, so that id says when the question was learned.
+- Do not make the list a live region. Every answer in a round refreshes it, and a screen
+  reader would read the same list out each time. Keep it free of focusable elements, so
+  a refresh never moves focus.
+- `static/htmx-ext-sse.js` is the htmx SSE extension, unmodified. Do not replace it with
+  hand-written `EventSource` code: on a paired device the stream has to travel through
+  the encrypted channel, and the framework's `client.js` arranges that through the
+  extension's `htmx.createEventSource`.
 
 ## `lib/tree.lua`
 
 Queries live here, not in `app.lua`. `root_id()` finds the node nobody points at.
-`knowledge()` is a recursive CTE over event-sourced rows. `clean()` trims and rejects empty
-input.
+`knowledge()` is a recursive CTE over event-sourced rows. `recent()` lists the newest
+questions. `clean()` trims and rejects empty input.
 
 ## Conventions to preserve
 

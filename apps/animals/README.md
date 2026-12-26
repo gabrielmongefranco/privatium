@@ -21,6 +21,7 @@ It is here because it forces the framework to prove things `hello` does not.
 | **Progressive enhancement** | `app.lua` → `board()` returns a fragment or a redirect |
 | **Swap navigation** | `app.toml` → `[ui] navigation = "swap"`: pages change under a bar that does not move |
 | **A strict CSP, satisfied** | `static/animals.js` — Alpine's CSP build, no `eval` |
+| **Live updates from other devices** | `views/knowledge.lsp` → the history panel, over `/api/stream` |
 
 ## Purpose, in one sentence
 
@@ -180,13 +181,46 @@ jq -r '[.ts, .op, .d.text] | @tsv' data/animals/log/*.jsonl
 
 Every animal you ever taught it, in order, including the ones you reset away.
 
-## Later: the sync demo
+## Watching another device teach
 
-Once sync (`spec/protocol.md §10`) is built, this app becomes the best
-demonstration of sync in the repository. Wire the history fragment to `/api/stream` with the
-HTMX SSE extension — one attribute — and teaching an animal on the desktop updates the
-phone's history live, on screen, with no polling code and no reload. Two devices, one
-visible cause and effect.
+The **What I know** page has a panel called **Newest questions**. Each animal you teach
+adds one question to the tree, and the panel lists the five newest, newest first. Teach
+an animal on your desktop while your phone shows that page, and the phone's list changes
+on its own. If the phone is paired with the desktop, that happens at once. If it is
+paired with another computer in your cluster, it happens when the two computers sync.
+There is no polling code and no reload.
+
+It takes four attributes on two elements, and one vendored file:
+
+```html
+<section id="history" hx-ext="sse" sse-connect="<?= url('/api/stream') ?>">
+  <div hx-get="<?= url('/knowledge/history') ?>"
+       hx-trigger="sse:append, sse:resync, htmx:sseOpen from:#history">
+```
+
+- `hx-ext="sse"` and `sse-connect` open the app's stream of changes, `/api/stream`
+  (`spec/data-api.md §3`). The stream sends an `append` event for every change, made on
+  this device or synced from another.
+- `hx-get` and `hx-trigger` fetch the list again from `/knowledge/history`, which
+  answers with `views/_history.lsp` alone. The list refreshes on each `append`, on a
+  `resync` (the node rebuilt the app's data), and each time the stream opens. The last
+  one matters after a lost connection: changes made while the stream was closed are not
+  sent later, so the list asks for them.
+- `static/htmx-ext-sse.js` is htmx's SSE extension, version 2.2.4, listed in
+  `[ui] scripts` and recorded in `static/VENDOR.md`.
+
+The same markup works on the node's own computer and on a paired phone. On the phone,
+every request travels through the encrypted channel, and the framework's `client.js`
+makes the extension read the stream that way too. The app does nothing different.
+
+Every answer in a round also writes a change, so the list refreshes then as well. That is
+why the panel is not a live region: a screen reader would read the same questions out
+after every answer. The list holds nothing you can focus, so a refresh never moves your
+place on the page. With JavaScript off, the list is part of the page and shows what was
+true when the page loaded.
+
+To try it, pair a phone with the node (**Settings › Devices**), open **What I know** on
+the phone, and teach an animal on the desktop.
 
 ---
 

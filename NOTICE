@@ -29,6 +29,11 @@ CONSEQUENTIAL DAMAGES OR ANY DAMAGES WHATSOEVER RESULTING FROM LOSS OF USE, DATA
 PROFITS, WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
 OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 
+htmx SSE extension (https://github.com/bigskysoftware/htmx-extensions, src/sse), v2.2.4,
+vendored at apps/animals/static/htmx-ext-sse.js and embedded in the binary with the
+reference apps. Copyright (c) 2023 Alexander Petros. Licensed under the Zero-Clause BSD
+License, the same text as htmx's above.
+
 Noble curves, ciphers, and hashes (https://github.com/paulmillr/noble-curves,
 https://github.com/paulmillr/noble-ciphers, https://github.com/paulmillr/noble-hashes),
 version 2.4.0, vendored at crates/privatium-core/assets/shell/vendor/noble/.

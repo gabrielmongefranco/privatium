@@ -2,7 +2,7 @@
 // crates/privatium/tests/common/mod.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-07
-// Last Modified: 2026-09-07
+// Last Modified: 2026-12-26
 // Summary: In-process nodes behind real TCP sockets and TEST-NET peer addresses for encrypted
 //          synchronization tests (spec/protocol.md §8.3 and §10). The nodes run in this
 //          process because a test has to start a pass and then look inside both of them, which
@@ -88,8 +88,20 @@ impl Fixture {
         Self::open(root).await
     }
 
+    /// Like `new`, with the repository's reference apps (`apps/`) mounted beside the
+    /// synthetic one, as a node mounts its bundled apps.
+    pub async fn with_reference_apps() -> Self {
+        let root = Arc::new(tempfile::tempdir().unwrap());
+        Self::open_with(root, true).await
+    }
+
     /// Reopen a synthetic root and serve it; panics on storage or bind failure.
     pub async fn open(root: Arc<tempfile::TempDir>) -> Self {
+        Self::open_with(root, false).await
+    }
+
+    /// Open and serve a synthetic root, with the reference apps when `reference` is set.
+    async fn open_with(root: Arc<tempfile::TempDir>, reference: bool) -> Self {
         let mut node = Node::open(root.path()).unwrap();
         let folder = node.paths().apps_dir().join(APP);
         std::fs::create_dir_all(folder.join("web")).unwrap();
@@ -109,9 +121,12 @@ impl Fixture {
         )
         .unwrap();
         std::fs::write(folder.join("schema.sql"), DDL).unwrap();
-        let report = node
-            .load_apps(&[privatium_core::AppRoot::local(node.paths().apps_dir())])
-            .unwrap();
+        let mut roots = vec![privatium_core::AppRoot::local(node.paths().apps_dir())];
+        if reference {
+            let apps = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../apps");
+            roots.push(privatium_core::AppRoot::bundled(apps));
+        }
+        let report = node.load_apps(&roots).unwrap();
         assert!(report.failed.is_empty(), "{report:?}");
         let handler = Arc::new(Handler::new(node, report));
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

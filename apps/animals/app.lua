@@ -2,7 +2,7 @@
 -- apps/animals/app.lua
 -- Author(s): Gabriel Mongefranco
 -- Created: 2026-08-28
--- Last Modified: 2026-12-21
+-- Last Modified: 2026-12-26
 -- Summary: The guess-the-animal game. Demonstrates multi-event atomic writes, recursive SQL, stored
 --          session state, and the HTMX/Alpine boundary.
 -- Notes: See README file for documentation and full license information.
@@ -155,8 +155,21 @@ pv.post('/teach', function(req)
   return pv.redirect(url('/'))
 end)
 
+-- How many questions the history panel on the knowledge page lists.
+local RECENT = 5
+
 pv.get('/knowledge', function()
-  return pv.render('knowledge', { rows = tree.knowledge(), stored = tree.root_id() ~= nil })
+  return pv.render('knowledge', {
+    rows = tree.knowledge(), recent = tree.recent(RECENT), stored = tree.root_id() ~= nil,
+  })
+end)
+
+-- The history panel alone, which views/knowledge.lsp fetches again whenever the stream
+-- says the app's data changed, on this device or another. Only htmx asks for it; a
+-- browser that opens the address itself gets the whole page, where the panel already is.
+pv.get('/knowledge/history', function(req)
+  if not req.is_htmx then return pv.redirect(url('/knowledge')) end
+  return pv.render('_history', { recent = tree.recent(RECENT) })
 end)
 
 -- Forgetting is tombstones, never a rewrite. The log still holds every round you

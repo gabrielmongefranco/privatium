@@ -1,15 +1,17 @@
 // Project:  Privatium™  |  File: crates/privatium-core/tests/js/client.test.mjs
 // Authors:  Gabriel Mongefranco (@gabrielmongefranco)
-// Created:  2026-09-05  |  Modified: 2026-12-07
+// Created:  2026-09-05  |  Modified: 2026-12-26
 // Summary:  Browser channel framing, streaming, cancellation and origin confinement (§8.3),
 //           what the frame does with a swapped page: focus, title and menu (§8.3.1), and
-//           a session opened with key handles in place of key bytes (§7.6, §8.3).
+//           a session opened with key handles in place of key bytes (§7.6, §8.3), and the
+//           htmx SSE extension apps/animals vendors, reading its stream through the channel.
 //           See main README.md for full license information.
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { Transport, encode, decode, endpoint, eventSource, channel, identityRefusal } from '../../assets/shell/channel.js';
 import { readFileSync } from 'node:fs';
+import vm from 'node:vm';
 import { createHash, webcrypto } from 'node:crypto';
 import { Frame, derive, nodeId } from '../../assets/shell/session.js';
 import { keyHolder } from '../../assets/shell/keys.js';
@@ -224,6 +226,152 @@ test('test_spec_8_3_sse_parser_preserves_events_across_utf8_and_crlf_boundaries'
   await tick();
   for (const byte of utf8.encode('event: append\r\ndata: synthetic 🐙\r\ndata: second line\r\n\r\n')) controller.enqueue(new Uint8Array([byte]));
   await tick(); assert.deepEqual(events, ['synthetic 🐙\nsecond line']); source.close();
+});
+
+// The htmx SSE extension apps/animals vendors, run as the browser runs it, over the
+// channel's event source. Only the few htmx internals it calls are faked.
+function sseExtension() {
+  const code = readFileSync(new URL('../../../../apps/animals/static/htmx-ext-sse.js', import.meta.url), 'utf8');
+  const timers = [], triggered = [], events = [], errors = [];
+  let extension;
+  const htmx = {
+    defineExtension(name, definition) { assert.equal(name, 'sse'); extension = definition; },
+    trigger(elt, name, detail) { triggered.push({ elt, name, detail }); },
+  };
+  vm.runInContext(code, vm.createContext({ htmx, EventSource: { CLOSED: 2 }, window: { setTimeout: (fn, ms) => timers.push({ fn, ms }) } }));
+  const internal = new Map();
+  const api = {
+    getInternalData: elt => { if (!internal.has(elt)) internal.set(elt, {}); return internal.get(elt); },
+    getAttributeValue: (elt, name) => elt.attrs[name] ?? null,
+    getClosestMatch: (elt, match) => { for (let at = elt; at; at = at.parent) if (match(at)) return at; return null; },
+    getTriggerSpecs: elt => elt.attrs['hx-trigger'].split(',').map(spec => ({ trigger: spec.trim().split(' ')[0] })),
+    bodyContains: () => true,
+    triggerEvent: (elt, name) => { events.push(name); return true; },
+    triggerErrorEvent: (elt, name) => { errors.push(name); },
+  };
+  extension.init(api);
+  return { htmx, extension, internal, timers, triggered, events, errors };
+}
+
+/** The elements the knowledge page gives the extension, and a document that holds them. */
+function panelPage() {
+  const element = attrs => ({ attrs, getAttribute: name => attrs[name] ?? null });
+  const section = Object.assign(element({ 'sse-connect': '/a/animals/api/stream' }), { parent: null });
+  const list = Object.assign(element({ 'hx-trigger': 'sse:append, sse:resync, htmx:sseOpen from:#history' }), { parent: section });
+  const listeners = {};
+  const doc = {
+    live: [section],
+    addEventListener(name, fn) { (listeners[name] ||= []).push(fn); },
+    fire(name, detail = {}) { for (const fn of listeners[name] || []) fn({ detail }); },
+    querySelectorAll: () => doc.live,
+  };
+  return { section, list, doc };
+}
+
+test('test_spec_8_3_the_sse_extension_reads_the_stream_through_the_channel_and_reconnects_quietly', async () => {
+  const { installEventSource } = await import('../../assets/shell/client.js');
+  const unhandled = []; const note = reason => unhandled.push(reason);
+  process.on('unhandledRejection', note);
+  try {
+    const sse = sseExtension();
+    const { socket, transport } = connection();
+    const { section, list, doc } = panelPage();
+    const original = sse.htmx.createEventSource;
+    installEventSource(doc, { htmx: sse.htmx }, (path, init) => transport.fetch(path, init));
+    assert.equal(sse.htmx.createEventSource, original, 'nothing changes before htmx processes an element');
+
+    // htmx processes the knowledge page's panel: the section opens the stream, the list listens to it.
+    doc.fire('htmx:beforeProcessNode');
+    assert.notEqual(sse.htmx.createEventSource, original);
+    sse.extension.onEvent('htmx:afterProcessNode', { target: section });
+    sse.extension.onEvent('htmx:afterProcessNode', { target: list });
+    await tick();
+    assert.deepEqual(socket.sent.map(x => [x.head.kind, x.head.path]), [['req', '/a/animals/api/stream']], 'the stream is a channel request');
+    const source = sse.internal.get(section).sseEventSource;
+    assert.equal(source.readyState, 0);
+
+    socket.reply({ id: 1, kind: 'res', status: 200, headers: { 'content-type': 'text/event-stream' } });
+    await tick();
+    assert.equal(source.readyState, 1);
+    assert.deepEqual(sse.events, ['htmx:sseOpen']);
+    socket.reply({ id: 1, kind: 'chunk' }, 'event: append\ndata: {"seq":1}\n\n');
+    await tick();
+    assert.deepEqual(sse.triggered.map(t => [t.elt === list, t.name]), [[true, 'sse:append'], [true, 'htmx:sseMessage']]);
+    assert.equal(sse.triggered[0].detail.data, '{"seq":1}');
+
+    // The channel closes under the page. The stream ends, says it is closed, and the
+    // extension schedules a reconnect; nothing reaches the page but htmx's own error event.
+    transport.close();
+    await tick();
+    assert.equal(source.readyState, 2);
+    assert.deepEqual(sse.errors, ['htmx:sseError']);
+    assert.deepEqual(sse.timers.map(t => t.ms), [500]);
+    // The reconnect finds the channel still closed: the same quiet failure, later again.
+    sse.timers[0].fn();
+    await tick(); await tick();
+    assert.deepEqual(sse.errors, ['htmx:sseError', 'htmx:sseError']);
+    assert.deepEqual(sse.timers.map(t => t.ms), [500, 1000]);
+    assert.equal(socket.sent.length, 1, 'a closed channel sends nothing');
+    assert.deepEqual(unhandled, []);
+  } finally { process.off('unhandledRejection', note); }
+});
+
+test('test_spec_8_3_a_reconnect_for_a_removed_panel_opens_no_stream', async () => {
+  const { installEventSource } = await import('../../assets/shell/client.js');
+  const sse = sseExtension();
+  const { socket, transport } = connection();
+  const { section, doc } = panelPage();
+  installEventSource(doc, { htmx: sse.htmx }, (path, init) => transport.fetch(path, init));
+  doc.fire('htmx:beforeProcessNode');
+  sse.extension.onEvent('htmx:afterProcessNode', { target: section });
+  await tick();
+  socket.reply({ id: 1, kind: 'res', status: 500, headers: {} }); socket.reply({ id: 1, kind: 'end' });
+  await tick();
+  assert.deepEqual(sse.timers.map(t => t.ms), [500], 'a failed stream schedules a reconnect');
+
+  // A swap removes the panel before the timer fires: the reconnect opens nothing.
+  doc.live = [];
+  sse.timers[0].fn();
+  await tick();
+  assert.equal(socket.sent.length, 1);
+  assert.equal(sse.internal.get(section).sseEventSource.readyState, 2);
+
+  // The person comes back to the page: the new panel gets its stream, and a timer left
+  // over from the old one does not open a second.
+  const again = panelPage();
+  doc.live = [again.section];
+  sse.extension.onEvent('htmx:afterProcessNode', { target: again.section });
+  await tick();
+  assert.equal(socket.sent.length, 2);
+  sse.timers[0].fn();
+  await tick();
+  assert.equal(socket.sent.length, 2, 'one panel, one stream');
+  transport.close();
+});
+
+test('test_spec_8_3_a_stream_address_off_this_origin_is_refused_before_anything_is_sent', async () => {
+  const { provideEventSource } = await import('../../assets/shell/client.js');
+  const sse = sseExtension();
+  const { socket, transport } = connection();
+  provideEventSource(sse.htmx, (path, init) => transport.fetch(path, init), null);
+  const away = sse.htmx.createEventSource('http://example.invalid/a/animals/api/stream');
+  let failed = false; away.onerror = () => { failed = true; };
+  await tick();
+  assert.equal(failed, true); assert.equal(away.readyState, 2);
+  assert.equal(socket.sent.length, 0);
+  transport.close();
+});
+
+test('test_spec_8_3_a_background_refresh_that_cannot_be_sent_shows_no_warning', async () => {
+  const { sendErrorIsTheirs } = await import('../../assets/shell/client.js');
+  // htmx.trigger dispatches a script-made event, which is never trusted.
+  const refresh = { requestConfig: { verb: 'get', triggeringEvent: new CustomEvent('sse:append') } };
+  assert.equal(sendErrorIsTheirs(refresh), false);
+  assert.equal(sendErrorIsTheirs({ requestConfig: { verb: 'get' } }), false, 'a load-time GET is nobody\'s');
+  // A click is trusted; a POST may have changed something, however it started.
+  assert.equal(sendErrorIsTheirs({ requestConfig: { verb: 'get', triggeringEvent: { isTrusted: true } } }), true);
+  assert.equal(sendErrorIsTheirs({ requestConfig: { verb: 'post', triggeringEvent: new CustomEvent('submit') } }), true);
+  assert.equal(sendErrorIsTheirs({}), true, 'an unknown request is reported');
 });
 
 test('test_spec_8_3_malformed_response_closes_all_pending_requests_without_plaintext_fallback', async () => {

@@ -2,12 +2,12 @@
 // crates/privatium/tests/cluster.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-07
-// Last Modified: 2026-09-07
+// Last Modified: 2026-12-26
 // Summary: Nodes of one cluster over real sockets: admission as two child binaries (spec/cli.md §8,
 //          spec/protocol.md §2.3.1) — `pair --node` on one and `pair --join` on the other, in
 //          both directions, a wrong code and the usage error — and synchronization between
 //          in-process nodes (spec/protocol.md §10), where a test needs to reach inside each
-//          node as well as across the wire.
+//          node as well as across the wire, including the reference apps under sync.
 // Notes: See README file for documentation and full license information.
 //
 // Copyright © 2026 Gabriel Mongefranco
@@ -689,6 +689,148 @@ async fn test_spec_10_2_short_tail_heads_and_filler_converge_by_sequence() {
     assert!(b.pass().await.peers[0].completed);
     assert_eq!(a.bytes(&id), b.bytes(&id));
     assert_eq!(a.rows(), b.rows());
+}
+
+/// `spec/protocol.md §10.1`: the three reference apps on two nodes of one cluster. Hello's
+/// profile, an animal taught in `animals` and a stroke drawn in `sketch` are written
+/// through each app's own routes on the desktop and read through the same routes on the
+/// laptop after one pass; a stroke drawn on the laptop goes back the other way in the next. Every log
+/// of the three apps then holds the same bytes on both machines.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_reference_apps_converge_across_two_nodes() {
+    let desktop = common::Fixture::with_reference_apps().await;
+    let laptop = common::Fixture::with_reference_apps().await;
+    laptop.join(&desktop).await;
+
+    let named = owner_request(
+        &desktop,
+        owner_post(&desktop, "/a/hello/name", "display_name=Ada"),
+    )
+    .await;
+    assert_eq!(named.0, 303, "{}", named.1);
+    let answered = owner_request(
+        &desktop,
+        owner_post(&desktop, "/a/animals/answer", "choice=yes"),
+    )
+    .await;
+    assert_eq!(answered.0, 303, "{}", answered.1);
+    let taught = owner_request(
+        &desktop,
+        owner_post(
+            &desktop,
+            "/a/animals/teach",
+            "animal=wombat&question=Does+it+dig%3F&answer=yes",
+        ),
+    )
+    .await;
+    assert_eq!(taught.0, 303, "{}", taught.1);
+    let drawn = draw(&desktop).await;
+
+    assert!(laptop.pass().await.peers.iter().any(|p| p.completed));
+
+    let greeting = owner_request(&laptop, owner_get("/a/hello/", false)).await;
+    assert!(greeting.1.contains("Ada"), "{}", greeting.1);
+    let knowledge = owner_request(&laptop, owner_get("/a/animals/knowledge", false)).await;
+    assert!(knowledge.1.contains("wombat"), "{}", knowledge.1);
+    let history = owner_request(&laptop, owner_get("/a/animals/knowledge/history", true)).await;
+    let first = history
+        .1
+        .find("<li>")
+        .map(|at| &history.1[at..])
+        .unwrap_or_default();
+    assert!(first.starts_with("<li>Does it dig?</li>"), "{}", history.1);
+    assert!(strokes(&laptop).await.contains(&drawn));
+
+    // A pass sends as well as receives, so the laptop's next pass carries its stroke back;
+    // the desktop never learned an address to dial the laptop at.
+    let back = draw(&laptop).await;
+    assert!(laptop.pass().await.peers.iter().any(|p| p.completed));
+    let on_desktop = strokes(&desktop).await;
+    assert!(on_desktop.contains(&drawn) && on_desktop.contains(&back));
+
+    for app in ["hello", "animals", "sketch"] {
+        for dev in [desktop.id(), laptop.id()] {
+            // A node may hold an empty log of its own for an app it never wrote to; no
+            // file and an empty one both mean no lines.
+            let file = |f: &common::Fixture| {
+                fs::read(
+                    f.root
+                        .path()
+                        .join("data")
+                        .join(app)
+                        .join("log")
+                        .join(format!("{dev}.jsonl")),
+                )
+                .unwrap_or_default()
+            };
+            assert_eq!(file(&desktop), file(&laptop), "{app} log of {dev}");
+        }
+    }
+}
+
+/// A form POST through `handle` with the mount's token, as the owner's own browser sends it.
+fn owner_post(f: &common::Fixture, path: &str, fields: &str) -> privatium_core::Request {
+    let mount = format!(
+        "/a/{}/",
+        path.trim_start_matches("/a/").split('/').next().unwrap()
+    );
+    let token = f.handler.csrf().token(&mount);
+    axum::http::Request::builder()
+        .method("POST")
+        .uri(path)
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body(privatium_core::Body::from(format!(
+            "{fields}&_csrf={token}"
+        )))
+        .unwrap()
+}
+
+/// A GET through `handle`; `htmx` marks it as a fragment request.
+fn owner_get(path: &str, htmx: bool) -> privatium_core::Request {
+    let mut builder = axum::http::Request::builder().uri(path);
+    if htmx {
+        builder = builder.header("hx-request", "true");
+    }
+    builder.body(privatium_core::Body::empty()).unwrap()
+}
+
+/// Send `request` with the owner's own standing (`spec/protocol.md §8.4`): status and body.
+async fn owner_request(f: &common::Fixture, request: privatium_core::Request) -> (u16, String) {
+    let response = f.handler.handle(request).await;
+    let status = response.status().as_u16();
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    (status, String::from_utf8_lossy(&body).into_owned())
+}
+
+/// Draw one synthetic stroke through sketch's data API, as its page does; returns its ID.
+async fn draw(f: &common::Fixture) -> String {
+    let id = privatium_core::new_ulid();
+    let events = serde_json::json!({ "events": [{
+        "op": "put", "tbl": "stroke", "id": id,
+        "d": { "points": [[10, 10], [40, 90]], "color": "#00274C", "width": 3 }
+    }] });
+    let request = axum::http::Request::builder()
+        .method("POST")
+        .uri("/a/sketch/api/events")
+        .header("content-type", "application/json")
+        .body(privatium_core::Body::from(events.to_string()))
+        .unwrap();
+    let (status, body) = owner_request(f, request).await;
+    assert_eq!(status, 200, "{body}");
+    id
+}
+
+/// The stroke IDs sketch's page would read back from `/api/events`.
+async fn strokes(f: &common::Fixture) -> Vec<String> {
+    let (status, body) =
+        owner_request(f, owner_get("/a/sketch/api/events?tbl=stroke", false)).await;
+    assert_eq!(status, 200, "{body}");
+    body.lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter_map(|event| event["id"].as_str().map(str::to_owned))
+        .collect()
 }
 
 use std::fs;
