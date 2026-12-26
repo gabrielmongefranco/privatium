@@ -2,7 +2,7 @@
 // crates/privatium-core/src/store/mod.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-01
-// Last Modified: 2026-12-23
+// Last Modified: 2026-12-26
 // Summary: One app's cache/<slug>.sqlite: the framework's connection that materializes it from the log
 //          or from a snapshot (spec/protocol.md §5.3), the read-only sandboxed connection app
 //          SQL gets (spec/app-contract.md §7), the incremental apply of this node's events
@@ -803,7 +803,12 @@ impl Store {
                         continue;
                     }
                     let name = entry.file_name().to_string_lossy().into_owned();
-                    let len = entry.metadata().map(|meta| meta.len()).unwrap_or_default();
+                    // Read from the file, not from the folder listing: on Windows a listing
+                    // can give an older length for a file a handle still has open, and
+                    // `in_apply` records the length from the file.
+                    let len = fs::symlink_metadata(entry.path())
+                        .map(|meta| meta.len())
+                        .unwrap_or_default();
                     segments.insert(name, len);
                 }
             }

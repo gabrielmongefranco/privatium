@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Project:  Privatium™  |  File: .github/scripts/conformance.sh
 # Authors:  Gabriel Mongefranco (@gabrielmongefranco)
-# Created:  2026-09-05  |  Modified: 2026-12-23
+# Created:  2026-09-05  |  Modified: 2026-12-26
 # Summary:  The conformance checklist of spec/protocol.md §13, asserted by test name: every
 #           item this build can satisfy, plus the two docs/roadmap.md bullets that are easy
 #           to lose (every route through core::handle; bodies stream both ways). The test
@@ -199,7 +199,8 @@ run privatium-core filesync \
   test_spec_10_5_a_segment_named_for_this_node_that_was_not_written_by_it_is_refused \
   test_spec_10_5_an_own_log_that_grew_elsewhere_is_continued_and_nothing_is_lost \
   test_spec_10_5_a_replaced_own_log_of_the_same_length_is_refused \
-  test_spec_10_5_a_replaced_own_log_that_ends_mid_line_is_reported
+  test_spec_10_5_a_replaced_own_log_that_ends_mid_line_is_reported \
+  test_spec_10_5_an_own_append_leaves_the_cache_current
 run privatium-core lib \
   sync::tests::test_spec_10_2_sync_state_is_never_an_event \
   sync::tests::test_sync_inbox_is_drained_by_refresh_and_by_sync_now \
