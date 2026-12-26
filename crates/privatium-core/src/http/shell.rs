@@ -1258,8 +1258,7 @@ fn backup_note(slug: &str) -> String {
     format!(
         "<p id=\"backup-note-{slug}\" class=\"pv-help\">{} The backup file holds this \
          app's records as plain text, with no password. Anyone who opens the file can read \
-         them. Keep it somewhere private, as you would other personal papers, and delete \
-         copies you no longer need. <a href=\"{PROJECT_URL}/blob/main/docs/\
+         them. Keep it in a private place, and delete copies you no longer need. <a href=\"{PROJECT_URL}/blob/main/docs/\
          backup-and-restore.md#the-backup-data-button\">How to keep a backup file \
          safe</a>.</p>\n",
         icon("exclamation-triangle"),

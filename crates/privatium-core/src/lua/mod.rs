@@ -739,8 +739,9 @@ impl Host {
 
     /// A state that can parse and load templates and nothing else: `app.lua` is not run
     /// and no `pv` function is installed. Loading a template only defines its render
-    /// function, but a template can close that function early, so the `[lua]` limits
-    /// apply here too and nothing it runs can hold the node lock past them.
+    /// function, but a template can close that function early and run code, so the
+    /// `[lua]` limits apply here too. They stop Lua code that loops; like every Lua
+    /// limit, they cannot stop a single library call that runs long (`spec/lua-api.md §5`).
     fn template_checker(&self) -> Result<Lua, String> {
         let lua = sandbox::new_state(&self.config).map_err(|error| error.to_string())?;
         let limits = Arc::new(Limits::new(&self.config));

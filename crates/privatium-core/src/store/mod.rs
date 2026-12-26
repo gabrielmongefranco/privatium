@@ -803,12 +803,8 @@ impl Store {
                         continue;
                     }
                     let name = entry.file_name().to_string_lossy().into_owned();
-                    // Read from the file, not from the folder listing: on Windows a listing
-                    // can give an older length for a file a handle still has open, and
-                    // `in_apply` records the length from the file.
-                    let len = fs::symlink_metadata(entry.path())
-                        .map(|meta| meta.len())
-                        .unwrap_or_default();
+                    // From the file, as `in_apply` and the replay read it.
+                    let len = events::segment_len(&entry).unwrap_or_default();
                     segments.insert(name, len);
                 }
             }

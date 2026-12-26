@@ -2,7 +2,7 @@
 // crates/privatium-core/src/store/events.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-03
-// Last Modified: 2026-12-23
+// Last Modified: 2026-12-26
 // Summary: The staged log: every sane event of one app, read from data/<slug>/log/*.jsonl once, and
 //          spec/protocol.md §4.5's ranking over it. The materializer, the three restore tiers
 //          and the snapshot writer all work from this one reading, which is what keeps the
@@ -123,7 +123,7 @@ pub(crate) fn read_log_deferring(
             .filter_map(Result::ok)
             .filter(is_segment)
             .map(|entry| {
-                let len = entry.metadata().map(|meta| meta.len()).unwrap_or(u64::MAX);
+                let len = segment_len(&entry).unwrap_or(u64::MAX);
                 (entry.path(), len)
             })
             .collect(),
@@ -140,6 +140,16 @@ pub(crate) fn read_log_deferring(
     let mut deferred = None;
     let events = read_upto(&segments, app, cutoff, &mut deferred)?;
     Ok((events, deferred.map(crate::log::format_ts)))
+}
+
+/// A segment's length, read from the file rather than from the folder listing, without
+/// following a link. On Windows a listing can give an older length for a file a handle
+/// still has open; the cache's watermark and the replay must both see the length the
+/// file has, or a replay would stop short of lines the watermark counts as read.
+pub(crate) fn segment_len(entry: &fs::DirEntry) -> Option<u64> {
+    fs::symlink_metadata(entry.path())
+        .ok()
+        .map(|meta| meta.len())
 }
 
 /// Whether a directory entry in `log/` is a segment (`spec/protocol.md §3.2`): a file

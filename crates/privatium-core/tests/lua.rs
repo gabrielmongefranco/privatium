@@ -2309,15 +2309,16 @@ fn test_spec_cli_3_template_saved_during_a_write_with_one_vm_finishes_both() {
         &root,
         "[lua]\npool_size = 1\nmax_instructions = 5000000000\nmax_memory_mb = 16\nmax_seconds = 20\n",
     );
-    // The busy 0.6 s keeps the VM checked out until the edit's request holds the node
-    // lock; the append then waits for that lock.
+    // One to two seconds of wall-clock time keep the VM checked out until the edit's request
+    // holds the node lock; the append then waits for that lock. `os.clock` would not do:
+    // it counts the whole process's CPU time, which other tests running at once use up.
     app(
         &root,
         "busy",
         "local pv = require 'privatium'\n\
          pv.post('/write', function()\n\
-           local t = os.clock() + 0.6\n\
-           while os.clock() < t do end\n\
+           local t = os.time() + 2\n\
+           while os.time() < t do end\n\
            pv.append('thing', { name = 'written' })\n\
            return pv.text('written')\n\
          end)\n\
