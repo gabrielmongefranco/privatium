@@ -3,7 +3,7 @@ This file is part of Privatium
 docs/backup-and-restore.md
 Author(s): Gabriel Mongefranco
 Created: 2026-08-28
-Last Modified: 2026-12-06
+Last Modified: 2026-12-23
 Summary: The backup and restore procedure, written to be usable by a non-technical owner.
 Notes: See README file for documentation and full license information.
 
@@ -77,9 +77,36 @@ remain in the backup without making this installation a member of those clusters
 | **rsync / cron** | One line | People reading this section for fun |
 
 **All of them work.** No configuration in Privatium is required for any of them. This is
-the direct consequence of the single-writer log rule: two devices never edit the same file,
-so a file syncer can never produce a conflict. If your syncer has a "conflicted copy"
-feature, it will never fire on `data/`.
+the direct consequence of the single-writer log rule: each computer writes only its own
+log files, so two computers never edit the same file. When a copy arrives, Privatium reads
+it on the next page load. It ignores the temporary files a syncer leaves beside the logs.
+
+Syncthing can also keep two computers in step, each running Privatium, as long as the two
+were never joined into one cluster. That works the same way, and each computer shows the
+other's records on its next page load.
+
+Use file sync or network sync between two computers, never both. Network sync runs only
+between computers joined into one cluster (`docs/deployment.md §3.1`). Syncthing shares a
+folder when that folder holds a hidden folder named `.stfolder`. So do not share `data/`
+with Syncthing between two computers you joined, because two programs would then write the
+same copy of each computer's log. The **Devices** page does not tell the two apart: it
+lists the other computer as a space either way, because the list itself is copied.
+
+Never run a copy of a whole data folder, `identity/` included, on a second computer. The
+two would write under the same name. If the copy's log then replaces this computer's own,
+Privatium stops writing to that app and shows a `log.replaced` alert on the
+**Space settings** page. To recover:
+
+1. Stop Privatium on both computers, and remove the copy from the second one.
+2. On this computer, move `data/<app>/log/<space ID>.jsonl` out of the folder. The
+   **Space settings** page shows the space ID.
+3. Run `privatium restore --from <the backup> --app <app>`. It copies the missing file
+   back. It stops without writing anything if another log of that app also differs from
+   the backup; move that file out too, then run it again.
+4. Start Privatium.
+
+A "conflicted copy" from your syncer means one of those two mistakes happened. Privatium
+ignores the conflicted copy.
 
 **Do not** point a sync tool at a live database file from any other application; that is
 where the folklore about sync corrupting data comes from, and it does not apply here

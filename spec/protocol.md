@@ -3,7 +3,7 @@ This file is part of Privatium
 spec/protocol.md
 Author(s): Gabriel Mongefranco
 Created: 2026-08-28
-Last Modified: 2026-12-22
+Last Modified: 2026-12-23
 Summary: NORMATIVE. Wire formats, event log, discovery, pairing, session crypto, sync.
 Notes: See README file for documentation and full license information.
 
@@ -305,6 +305,11 @@ write beside its executable except into such a folder the owner made.
   stale behind.
 - A node MUST NOT modify, truncate, reorder, or delete any line of any log file, including
   its own.
+- A node that finds its own log file replaced by one it did not write — shorter than what
+  it wrote, gone, or holding other bytes where its last lines were — MUST NOT append to that
+  file again until it next opens the app's log, and MUST tell the owner with a `log.replaced` audit row
+  (`spec/data-dictionary.md §3.10`). The usual cause is a second computer running a copy
+  of this node's data root under the same ID, with a file syncer between them (§10.5).
 - A node MUST treat `local/` and `cache/` as excluded from sync and from backup.
 - Deleting `cache/` and every `snap/` directory MUST result in zero data loss.
 
@@ -313,7 +318,9 @@ write beside its executable except into such a folder the owner made.
 A node MAY roll its own log at a size threshold, producing
 `log/<device-id>.<n>.jsonl` with `n` starting at `2`. Rolled files are still append-only
 and still immutable. Readers MUST treat `log/<device-id>*.jsonl` as one logical stream
-ordered by `seq`.
+ordered by `seq`. Only those two names are segments: any other entry in `log/` — a file
+syncer's temporary file or conflict copy, an editor's backup, a directory — is not part of
+any stream, and readers MUST ignore it.
 
 ---
 
@@ -1632,7 +1639,13 @@ decrypt nothing; a node holds a full plaintext replica. An owner with one machin
 should run a relay on it before considering a full node there.
 
 File-level sync is a legitimate transport precisely because of the single-writer rule. A
-node MUST watch `data/` for externally-appeared files and re-materialize.
+node MUST notice a segment that another program created, grew or replaced under `data/`,
+and re-materialize, before it next answers a request that reads that app. Comparing the
+size of each segment with what the tables were built from, at each request and at each
+stream keepalive, is enough; no filesystem watcher is required. A segment copied while
+its last line was still being written is read to its last whole line, as any torn tail is
+(§4.1). A folder is kept in step by file sync or by network sync (§10.2), never both,
+because the two would be two writers of one device's file.
 
 **An always-on machine is the RECOMMENDED answer to remote access**, and it can serve up to
 four independent functions. Each is separately enableable; none is a protocol-level role.

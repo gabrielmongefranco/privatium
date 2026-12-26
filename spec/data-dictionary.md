@@ -3,7 +3,7 @@ This file is part of Privatium
 spec/data-dictionary.md
 Author(s): Gabriel Mongefranco
 Created: 2026-08-28
-Last Modified: 2026-12-19
+Last Modified: 2026-12-23
 Summary: NORMATIVE. System tables, app index, type mappings, and field definitions.
 Notes: See README file for documentation and full license information.
 
@@ -442,7 +442,7 @@ Security-relevant events. Replicated, so a pairing on the laptop is visible from
 `device.revoked`, `key.mismatch`, `app.installed`, `app.enabled`, `app.disabled`,
 `app.load_failed`, `lua.limit_exceeded`, `snapshot.created`, `snapshot.pruned`,
 `restore.tier2`, `restore.tier3`, `clock.skew`, `event.rejected`, `batch.incomplete`,
-`sync.peer_seen`, `config.changed`.
+`log.replaced`, `sync.peer_seen`, `config.changed`.
 
 `lua.limit_exceeded` (`spec/lua-api.md §5`) is `warn`, its `subject` the app, and its
 `detail` names the route, which limit (`instructions` | `memory` | `seconds`), and what
@@ -452,8 +452,14 @@ was measured.
 log holds the batch, and its `detail` names the app, the first line's `seq`, the count
 announced and the count found, the segment and the byte offset. Written once per batch.
 
-`key.mismatch`, `node.admitted`, `node.revoked`, `cluster.rotated`, and `restore.tier3`
-MUST be `alert` and MUST surface in the UI, not only in the log.
+`log.replaced` (`spec/protocol.md §3.1`) is written by a node that found its own log file
+for an app replaced by one it did not write and stopped appending to it, once each time it
+opens that app's log. Its `subject` is the app, and its `detail` names the app and what was
+found, such as a file shorter than what the node wrote. When the file replaced is
+`_sys`'s own, the row cannot be written, and the node reports it on standard error only.
+
+`key.mismatch`, `node.admitted`, `node.revoked`, `cluster.rotated`, `restore.tier3` and
+`log.replaced` MUST be `alert` and MUST surface in the UI, not only in the log.
 
 `node.admitted` (`spec/protocol.md §2.3.1`) is written by the admitting node once the
 joiner has answered `joined`; its `subject` is the joiner and its `detail` says whether

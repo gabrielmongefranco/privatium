@@ -78,8 +78,11 @@ would believe it was syncing.
 `start_sync` and `sync_now` are implemented; both refuse expired or revoked membership.
 `sync_now` uses the running engine, or a temporary thread and runtime if it is stopped.
 It drains all incoming ranges before returning. `refresh`, `refresh_app` and the append
-methods also drain pending ranges before using the cache; `query` reads the cache as it
-stands and drains nothing. An idle embedder sees incoming data at its next draining call;
+methods also drain pending ranges before using the cache. `query` brings the app up to
+date first, as a request does: it drains pending ranges and checks the app's log folder,
+so a log another computer delivered by file sync since the last call is read
+(`spec/protocol.md §10.5`). It therefore fails, as a request does, while an edited app
+does not load. An idle embedder sees incoming data at its next draining call;
 subscribe to `sync_events()` and refresh on each wake to receive it promptly. `subscribe(app)` includes accepted synced events, even below a
 previous Lamport mark. Lua callbacks run outside the node lock through
 `Handler::fire_pending` or `Handler::drain_sync`. Closing or dropping the node stops
@@ -112,7 +115,7 @@ pub fn record_pruned( &mut self, app: &str, pruned: &Pruned, retention: &Retenti
 pub fn snapshot_policy(&self) -> Result<SnapshotPolicy>
 pub fn maintain(&mut self, app: &str, now: jiff::Timestamp) -> Result<Maintenance>
 pub fn auth_layer(&self) -> AuthLayer
-pub fn query(&self, app: &str, sql: &str, params: &[Value]) -> Result<Vec<Map<String, Value>>>
+pub fn query( &mut self, app: &str, sql: &str, params: &[Value], ) -> Result<Vec<Map<String, Value>>>
 pub fn close(mut self) -> Result<()>
 pub fn serve_discovery(&mut self) -> Result<()>
 pub fn discovery_status(&self) -> Option<&discover::Status>

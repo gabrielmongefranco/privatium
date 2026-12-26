@@ -2,7 +2,7 @@
 // crates/privatium-core/src/sys.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-01
-// Last Modified: 2026-12-07
+// Last Modified: 2026-12-23
 // Summary: Public node and cluster records, device and app registries, snapshot facts, and audit kinds,
 //          written through the same event log apps use (spec/data-dictionary.md §3).
 // Notes: See README file for documentation and full license information.
@@ -138,6 +138,10 @@ pub const KIND_EVENT_REJECTED: &str = "event.rejected";
 
 /// This node's own clock appears to have moved backwards (`§4.4`, second sentence).
 pub const KIND_CLOCK_SKEW: &str = "clock.skew";
+
+/// Another program replaced this node's own log file (`spec/protocol.md §3.1`); the node
+/// stopped writing to it. An `alert`.
+pub const KIND_LOG_REPLACED: &str = "log.replaced";
 
 /// A batch in a log file has fewer lines than its first line announced
 /// (`spec/protocol.md §4.1`): a crash between the write and the disk. Its lines are

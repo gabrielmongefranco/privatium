@@ -2,7 +2,7 @@
 // crates/privatium-core/src/log/mod.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-01
-// Last Modified: 2026-12-06
+// Last Modified: 2026-12-23
 // Summary: The append-only event log (spec/protocol.md §4). This module is the timestamp printer, the
 //          `op` and envelope types, and AppLog — one app's log, which owns the §4.3 Lamport
 //          counter and the single writer §3.1 allows this node.
@@ -39,7 +39,7 @@ mod envelope;
 pub mod foreign;
 mod lamport;
 mod reader;
-pub(crate) use reader::recover;
+pub(crate) use reader::{parse_segment_name, recover};
 mod writer;
 
 pub use envelope::Op;
@@ -91,6 +91,8 @@ pub struct AppLog {
     writer: Writer,
     lamport: Lamport,
     heads: BTreeMap<String, u64>,
+    /// Whether the owner has been told that the file was replaced.
+    replaced_reported: bool,
 }
 
 impl AppLog {
@@ -150,6 +152,7 @@ impl AppLog {
             writer,
             lamport: recovered.lam,
             heads: recovered.heads.clone(),
+            replaced_reported: false,
         };
         Ok((log, recovered))
     }
@@ -199,7 +202,9 @@ impl AppLog {
     /// writer stays closed, and nothing is appended after the tear.
     fn reconcile_if_poisoned(&mut self) -> Result<()> {
         if self.writer.poisoned().is_some() {
-            self.rescan()?;
+            // The report of a replaced file is left for the caller, who sees the
+            // refusal this scan may lead to ([`newly_replaced`](Self::newly_replaced)).
+            self.scan()?;
         }
         Ok(())
     }
@@ -208,6 +213,24 @@ impl AppLog {
     #[must_use]
     pub fn poisoned(&self) -> Option<&str> {
         self.writer.poisoned()
+    }
+
+    /// Why this node's own file is no longer its own, if another program replaced it —
+    /// see [`Writer::replaced`]. Every append is refused from then on.
+    #[must_use]
+    pub fn replaced(&self) -> Option<&str> {
+        self.writer.replaced()
+    }
+
+    /// [`replaced`](Self::replaced), the first time it is asked after the writer found
+    /// the file replaced, and `None` every other time, so the owner is told once.
+    pub(crate) fn newly_replaced(&mut self) -> Option<String> {
+        if self.replaced_reported {
+            return None;
+        }
+        let reason = self.writer.replaced()?.to_owned();
+        self.replaced_reported = true;
+        Some(reason)
     }
 
     /// A fresh view of every segment on disk.
@@ -227,7 +250,19 @@ impl AppLog {
     /// appends again if a failed commit had closed it, since the scan reached the end of
     /// the file on a line boundary. What the scan found that the owner should hear about
     /// comes back, as at open.
+    ///
+    /// Whether another program replaced this node's own file is decided before the scan,
+    /// because a replacement that ends mid-line stops the scan (`§4.1`); the report then
+    /// waits for [`newly_replaced`](Self::newly_replaced).
     pub fn rescan(&mut self) -> Result<Recovered> {
+        self.writer.note_if_replaced()?;
+        let mut recovered = self.scan()?;
+        recovered.replaced = self.newly_replaced();
+        Ok(recovered)
+    }
+
+    /// [`rescan`](Self::rescan), leaving a replaced file unreported.
+    fn scan(&mut self) -> Result<Recovered> {
         let reader = Reader::open(&self.log_dir)?;
         let recovered = reader::recover(
             &reader,
@@ -238,7 +273,7 @@ impl AppLog {
         )?;
         self.lamport = recovered.lam;
         self.heads = recovered.heads.clone();
-        self.writer.reconcile(recovered.own_seq);
+        self.writer.reconcile(recovered.own_seq)?;
         Ok(recovered)
     }
 
@@ -421,5 +456,31 @@ mod tests {
             log.del("note", "a").unwrap_err(),
             crate::Error::PartialLine { .. }
         ));
+    }
+
+    /// `§3.1`: a writer closed by a failed append whose file is then replaced by one it
+    /// did not write refuses as a replaced file, not as a failed append, and the report
+    /// is left for whoever sees that refusal, once.
+    #[test]
+    fn a_closed_writer_over_a_replaced_file_refuses_and_reports_it_once() {
+        let root = tempfile::tempdir().unwrap();
+        let mut log = a_log(root.path());
+        log.put("note", "a", &serde_json::json!({})).unwrap();
+        let other = r#"{"seq":1,"lam":1,"ts":"2026-09-05T00:00:00.000Z","dev":"DEV","app":"hello","op":"put","tbl":"note","id":"elsewhere","d":{}}"#
+            .replace("DEV", log.dev().as_str());
+        fs::write(log.path(), format!("{other}\n")).unwrap();
+        log.writer
+            .poison_for_test("write failed: no space left on device");
+
+        for _ in 0..2 {
+            let error = log.put("note", "b", &serde_json::json!({})).unwrap_err();
+            assert!(matches!(error, crate::Error::LogReplaced { .. }), "{error}");
+        }
+        assert!(log.newly_replaced().is_some());
+        assert!(log.newly_replaced().is_none());
+        assert_eq!(
+            fs::read_to_string(log.path()).unwrap(),
+            format!("{other}\n")
+        );
     }
 }

@@ -95,8 +95,9 @@ method of `Node` at this version, generated from the source.
   (`spec/protocol.md §2.3.1`, `§2.3.4`), and `pair` for devices refuses on it
 - Handle `subscribe` events from other devices, even below a previously seen Lamport mark
 - Refresh on `sync_events()` wakes for prompt delivery. If you call nothing, incoming
-  pages wait for your next `refresh`, `refresh_app`, append or `sync_now` — `query` reads
-  the cache as it stands and drains nothing; the inbox is bounded
+  pages wait for your next `query`, `refresh`, `refresh_app`, append or `sync_now`; the
+  inbox is bounded. `query` takes `&mut self` because it brings the app up to date first,
+  as a request does, which also reads a log another computer delivered by file sync
 - Deliver Lua callbacks outside the node lock with `Handler::fire_pending`, or use
   `Handler::drain_sync` to refresh apps and deliver their callbacks
 

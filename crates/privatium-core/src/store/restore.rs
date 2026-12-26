@@ -2,7 +2,7 @@
 // crates/privatium-core/src/store/restore.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-02
-// Last Modified: 2026-12-22
+// Last Modified: 2026-12-23
 // Summary: spec/protocol.md §5.3 — the three-tier read. The snapshot's SQLite files plus the log tail,
 //          then CSV plus schema.sql plus the tail, then the full replay; which tier succeeded,
 //          and why the ones before it did not.
@@ -236,6 +236,8 @@ impl Store {
     ///
     /// The log is read once, here, and every tier and check works from that reading.
     pub fn restore(&mut self, cutoff: &str) -> Result<Restored, StoreError> {
+        // Stat before reading, as `materialize` does.
+        let inputs = self.take_inputs()?;
         let (events, deferred) = self.read_log_deferring(cutoff)?;
         let attempt = self.attempt(&events, true)?;
         let restored = match attempt.loaded {
@@ -260,6 +262,7 @@ impl Store {
             }
         };
         self.record_restore(&restored);
+        self.watermark.segments = inputs.segments;
         self.set_deferred(deferred);
         Ok(restored)
     }
