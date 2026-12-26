@@ -2,7 +2,7 @@
 // crates/privatium-core/tests/lua.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-03
-// Last Modified: 2026-12-21
+// Last Modified: 2026-12-26
 // Summary: The Lua host against spec/lua-api.md, every test through core::handle with no listener: the
 //          sandbox of §5 and its four limits, adversarially; the stable route index of §2.4;
 //          the pv module of §3 — routing, typed reads, appends and batches, pv.dec; the
@@ -1836,6 +1836,7 @@ async fn test_reference_apps_load_and_route() {
             "GET /teach",
             "POST /teach",
             "GET /knowledge",
+            "GET /knowledge/history",
             "POST /reset",
         ]
     );

@@ -3,7 +3,7 @@ This file is part of Privatium
 docs/plans/phase-3.md
 Author(s): Gabriel Mongefranco
 Created: 2026-09-05
-Last Modified: 2026-12-23
+Last Modified: 2026-12-26
 Summary: Implementation plan for Phase 3 — more than one node: node admission over the pairing
          handshake, certificate renewal on sync, the sync protocol over the Phase 2 channel,
          the foreign-log receiver, multi-writer materialization, logs that arrive by file
@@ -732,7 +732,7 @@ rows 1, 2 and 7 below.
 | 22 | `§14` item 8 and the roadmap fix constraints for attachments and no shape | A new `protocol.md §4.7` for the blob directory, the write-verify-rename rule, the `.part` file and the reference; `blob/` in `§3`'s tree; `data-dictionary.md §2` gains `attachment` and `data-dictionary.md §3.6` gains `api.max_blob`; `data-api.md §8` the three routes; `§9.2` the three sync routes; `cli.md §5.1` `PV408` and `cli.md §7` restore copying blobs; `app-contract.md §4, §5` show `blob/` (§2.11) | those files | M25 |
 | 23 | `§8.3` "A `chunk` from the client — a streamed request body — is reserved and refused in `pv/1`" — a 32 MiB blob cannot cross the channel in one `req` bounded by `api.max_body` | A `req` with `streaming: true` and no payload, then client `chunk`s in order and a client `end`; bounded by `api.max_blob` on the blob routes and `api.max_body` elsewhere (§2.11) | `protocol.md §8.3` | M25 |
 | 24 | `§10.6` and `data-api.md §2` have the conditional append read "the row's events ranked past its `base`" from the log | It may read the row's current rank from the cache, provided the answer is the same, which the milestone proves (§2.7) | `protocol.md §10.6`, `data-api.md §2` | **Fixed**; M22; `test_spec_10_6_conditional_append_ranks_against_synced_events` |
-| 25 | `apps/animals/README.md` says the live demo is "one attribute"; `docs/frameworks.md §3` has no row for the htmx SSE extension | The honest count once the file is open (M24), and the extension's row: version, size, no build step | `apps/animals/README.md`, `docs/frameworks.md §3` | M24 |
+| 25 | `apps/animals/README.md` says the live demo is "one attribute"; `docs/frameworks.md §3` has no row for the htmx SSE extension | The honest count once the file is open (M24), and the extension's row: version, size, no build step | `apps/animals/README.md`, `docs/frameworks.md §3` | **Fixed**; M24; `test_animals_history_updates_from_a_synced_event` |
 | 26 | `app-contract.md §6` `start_sync` / `sync_now` "iroh + LAN peers"; iroh is Phase 5's (`§14` item 6); `sync_now` returns `()` and a program cannot learn what a pass did | LAN peers in `pv/1 (partial: phase 3)`; `sync_now` answers a report; `Error::Unimplemented` is gone from both (§2.13) | `app-contract.md §6` | **Fixed**; M21; `test_spec_app_contract_6_start_sync_and_sync_now_are_real` |
 | 27 | `§10.4` "Re-attempt on: network-change events, application foreground, and explicit user action" is written for a client with a UI; `§13`'s line bundles the timeout and the re-attempt | A node re-attempts on discovery, on the sixty-second timer and on `sync_now`; the network-change and foreground halves are a native client's (Phase 4), and the checklist line says which half a node satisfies (§2.8) | `protocol.md §10.4, §13` | **Fixed**; M21; `test_sync_wakes_an_idle_drain_and_debounces_local_appends` |
 | 28 | `docs/deployment.md §2` and `docs/connectivity.md §2, §4.4` describe an always-on node in the future tense, and neither says that a VPS reached over plain HTTP from the public internet is `§7.7`'s exposure on an untrusted network | The quickstart of M26; node-to-node sync with a VPS is encrypted by `§8`; a browser pairing to it over plain HTTP across the internet carries `§7.7`'s gap, said plainly, and the certificate host that closes it is Phase 5 | `docs/deployment.md §2`, `docs/connectivity.md §2, §4.4` | M26 |
@@ -1477,7 +1477,7 @@ received batch reaches the stream, and the panel's markup carries the trigger);
 `test_reference_apps_converge_across_two_nodes` (`crates/privatium/tests/cluster.rs`:
 hello's profile, animals' tree, sketch's strokes written on one node, read on the other);
 `test_reference_apps_lint_clean` still passes with the vendored extension (`PV504` sees a
-vendored file, not a CDN); `test_spec_cli_5_pv4xx_reference_apps` still passes with the
+vendored file, not a CDN); `test_spec_cli_5_pv4xx_app_frame_and_reference_views` still passes with the
 panel's new attributes; under `node --test`, `client.test.mjs` — the channel's event
 source feeds the extension and a closed channel ends the stream without an error the
 page shows.
@@ -1491,8 +1491,47 @@ page shows.
   `test_animals_history_updates_from_a_synced_event`,
   `test_reference_apps_converge_across_two_nodes`.
 - [ ] The corpus stays clean and accessible: `test_reference_apps_lint_clean`,
-  `test_spec_cli_5_pv4xx_reference_apps`.
-- [ ] The extension over the channel: `client.test.mjs`.
+  `test_spec_cli_5_pv4xx_app_frame_and_reference_views`.
+- [ ] The extension over the channel: `client.test.mjs`,
+  `test_spec_8_3_the_sse_extension_reads_the_stream_through_the_channel_and_reconnects_quietly`,
+  `test_spec_8_3_a_reconnect_for_a_removed_panel_opens_no_stream`,
+  `test_spec_8_3_a_stream_address_off_this_origin_is_refused_before_anything_is_sent`,
+  `test_spec_8_3_a_background_refresh_that_cannot_be_sent_shows_no_warning`.
+
+**Implementation status, 2026-12-26, branch `m24-animals-live-demo`:** implemented. The
+vendored extension is `htmx-ext-sse` 2.2.4, `dist/sse.js` unmodified, licensed 0BSD in
+`src/sse/LICENSE` of the `htmx-extensions` repository and identical to that folder's
+source; it is listed in `NOTICE` because the reference apps are embedded in the binary.
+`htmx.createEventSource` is still there and is read on every connection, so R25's
+fallback was not needed: `client.js` sets it, just before htmx processes each element, to
+the channel's event source, from `installEventSource`. The extension reconnects only a
+source whose `readyState` says it is closed, and the channel's event source had no `readyState`, so a stream lost
+with its channel would never have come back; it now reports 0, 1 and 2 as
+`EventSource` does, and the `node --test` case fails without it. There was no history
+panel to wire, so the milestone adds one: **Newest questions**, the five questions
+learned most recently, ordered by the larger of each question's two answer ids, since both
+are minted in the teach that made the question. The panel refreshes on `sse:append`, on
+`sse:resync`, and on `htmx:sseOpen`, because `spec/data-api.md §3` requires a client to
+re-read after a reconnect and on a resync; the plan named the first only. The count is
+four attributes on two elements, which `apps/animals/README.md` now says (row 25). The
+list is not a live region, because every answer in a round refreshes it. The plan first named
+the accessibility test `test_spec_cli_5_pv4xx_reference_apps`, which does not exist; the
+tests paragraph and the checklist above now name the real test,
+`test_spec_cli_5_pv4xx_app_frame_and_reference_views`, and it now checks the history
+fragment as well. A review of the change found two more things the browser side needed.
+The extension's reconnect timer cannot be cancelled, so after a page swap it could open a
+stream for a panel no longer on the page and hold one of the device's stream slots; the
+channel's factory now sends a stream's request only once htmx has stored the source on an
+element still in the document. A first version counted the elements naming the address
+instead, and the pull request's review showed that a removed panel's timer firing before
+htmx processed its replacement took the replacement's stream (`test_spec_8_3_a_reconnect_for_a_removed_panel_opens_no_stream`). And a
+refresh of the list that the channel could not send showed the warning meant for a form,
+with focus moved to it; a GET that htmx started on its own now fails quietly
+(`test_spec_8_3_a_background_refresh_that_cannot_be_sent_shows_no_warning`). In `test_reference_apps_converge_across_two_nodes` both passes are
+run from the node that joined, as the other socket tests do, because the node that
+admitted it learns no address to dial in a test without discovery; a pass sends as well
+as receives, so the laptop's stroke still reaches the desktop. The manual demonstration on
+two devices, with the result recorded in the pull request, is still owed.
 
 ---
 
@@ -1786,7 +1825,8 @@ what M23 relies on; the tests reproduce the rename, not Syncthing itself, and th
 pass runs the real thing on two machines.
 
 **R25 — The demo.** `htmx.createEventSource` may not exist in the vendored extension. The
-fallback in M24 keeps the attribute count and is decided with the file open.
+fallback in M24 keeps the attribute count and is decided with the file open. Closed at
+M24: version 2.2.4 has the hook, and the fallback was not built.
 
 **R26 — Blob size over the channel.** A 32 MiB default through the channel's frame loop is
 fine on a LAN and slow on a phone's radio; Phase 5 may lower the default per transport.

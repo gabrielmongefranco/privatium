@@ -3,7 +3,7 @@ This file is part of Privatium
 docs/roadmap.md
 Author(s): Gabriel Mongefranco
 Created: 2026-08-28
-Last Modified: 2026-12-06
+Last Modified: 2026-12-26
 Summary: Build phases with explicit acceptance criteria. Non-normative. Phases 2 and 3 have plans
          under docs/plans/; later phases have stubs there.
 Notes: See README file for documentation and full license information.
@@ -186,7 +186,10 @@ machines is still owed (`docs/plans/phase-3.md`, M20 and M21).
 **Sync demo, once §10 works:** wire `animals` to `/api/stream` with the HTMX SSE extension.
 Teaching an animal on the desktop makes the phone's history update live, on screen, with no
 polling code and no page reload. Two devices, one visible cause and effect — a far better
-demonstration than a passing test, and it costs one attribute.
+demonstration than a passing test. It costs four attributes on two elements and one
+vendored file (`apps/animals/README.md`). The panel is built and tested
+(`test_animals_history_updates_from_a_synced_event`); the demonstration on two real
+devices is still owed.
 
 **Attachments, once §10 works:** a photo of a prescription or a PDF has no home in a JSONL
 line. Phase 3 adds `data/<slug>/blob/<sha256>` — immutable files named by their own hash,

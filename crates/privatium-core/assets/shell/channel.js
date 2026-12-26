@@ -1,6 +1,6 @@
 // Project:  Privatium™  |  File: crates/privatium-core/assets/shell/channel.js
 // Authors:  Gabriel Mongefranco (@gabrielmongefranco)
-// Created:  2026-09-05  |  Modified: 2026-12-07
+// Created:  2026-09-05  |  Modified: 2026-12-26
 // Summary:  Origin-confined encrypted requests and streaming responses (§8.3), over a
 //           session opened with the device's key bytes or, where pairing kept handles in
 //           their place, with a signed confirm (§7.6).
@@ -237,18 +237,24 @@ export async function channel() {
 /** Fetch on the authenticated current-origin session. A failed request is never replayed. */
 export async function channelFetch(path, init) { return (await channel()).fetch(path, init); }
 
-/** EventSource-shaped reader over an encrypted response; caller controls reconnection. */
+/**
+ * EventSource-shaped reader over an encrypted response; caller controls reconnection.
+ * `readyState` uses EventSource's numbers, 0 connecting, 1 open and 2 closed, and is 2
+ * before the `error` event of a stream that failed or ended, because the htmx SSE
+ * extension reconnects only a source that says it is closed.
+ */
 export function eventSource(path, fetcher = channelFetch) {
   const source = new EventTarget(), abort = new AbortController();
   let reader, closed = false;
-  source.close = () => { closed = true; abort.abort(); reader?.cancel().catch(() => {}); };
+  source.url = path; source.readyState = 0;
+  source.close = () => { closed = true; source.readyState = 2; abort.abort(); reader?.cancel().catch(() => {}); };
   const emit = event => { source.dispatchEvent(event); source['on' + event.type]?.(event); };
   (async () => {
     try {
       const response = await fetcher(path, { signal: abort.signal, headers: { accept: 'text/event-stream' } });
       if (!response.ok || !response.headers.get('content-type')?.startsWith('text/event-stream')) throw fail();
       reader = response.body.getReader(); if (closed) { await reader.cancel(); return; }
-      emit(new Event('open'));
+      source.readyState = 1; emit(new Event('open'));
       const decoder = new TextDecoder(); let line = '', data = [], kind = '', cr = false, size = 0;
       function consume() {
         if (!line) { if (data.length) emit(new MessageEvent(kind || 'message', { data: data.join('\n') })); data = []; kind = ''; size = 0; }

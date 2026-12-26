@@ -154,6 +154,16 @@ level, once, works on the first page and silently never again.
 out by the drain, outside the node lock, and `pv.device()` names the origin device.
 Guard callbacks against append loops as you do for local events.
 
+To refresh part of a page when the app's data changes, on this device or by sync from
+another, copy htmx's SSE extension (`htmx-ext-sse`, its `dist/sse.js`) into `static/` and
+list it in `[ui] scripts`. Put `hx-ext="sse"` and `sse-connect="<?= url('/api/stream') ?>"`
+on a container with an `id`, and `hx-get` plus
+`hx-trigger="sse:append, sse:resync, htmx:sseOpen from:#that-id"` on the part that
+refreshes, with a route that answers it a fragment. Keep all three triggers: a stream that
+reconnects never sends what was written while it was closed. On a paired device the frame
+reads the stream through the encrypted channel for you. The knowledge page of
+`apps/animals` is the worked example.
+
 ## MUST
 
 - Bind SQL parameters: `pv.query('... WHERE drug = ?', {name})`

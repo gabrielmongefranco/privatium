@@ -2,7 +2,7 @@
 -- apps/animals/lib/tree.lua
 -- Author(s): Gabriel Mongefranco
 -- Created: 2026-08-28
--- Last Modified: 2026-12-20
+-- Last Modified: 2026-12-26
 -- Summary: Queries over the decision tree. Kept out of app.lua so the routes stay readable — the same
 --          split any growing app should make.
 -- Notes: See README file for documentation and full license information.
@@ -105,6 +105,23 @@ function M.knowledge()
     { depth = 1, path = M.STARTER.question .. ': yes', animal_id = 'starter-yes', animal = M.STARTER.yes },
     { depth = 1, path = M.STARTER.question .. ': no',  animal_id = 'starter-no',  animal = M.STARTER.no },
   }
+end
+
+-- The questions the tree learned most recently, newest first, at most `limit` of them.
+-- Every teach adds exactly one question, and its two answers are leaves minted in that
+-- same batch; a leaf keeps its id when it later becomes a question itself. So the larger
+-- of a question's two answer ids is when the question was learned, on whichever device
+-- taught it, because minted ids sort by the time they were written. While no tree is
+-- stored, the starter question, so this list agrees with the board.
+function M.recent(limit)
+  local rows = pv.query([[
+    SELECT id, text FROM node
+    WHERE kind = 'q'
+    ORDER BY max(yes_id, no_id) DESC, id DESC
+    LIMIT ?
+  ]], { limit })
+  if #rows > 0 then return rows end
+  return { { id = 'starter', text = M.STARTER.question } }
 end
 
 -- How many animals and questions the tree holds. While no tree is stored, the starter's

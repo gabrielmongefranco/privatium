@@ -43,6 +43,27 @@ Notes: See README file for documentation and full license information.
     </tbody>
   </table>
 
+  <?-- HTMX over the stream. The section opens the app's stream of changes once (`hx-ext`,
+       `sse-connect`), and the list fetches itself again (`hx-trigger`, `hx-get`) when a
+       change lands, when the node says it rebuilt the app's data, and when the stream opens
+       or reopens, because nothing written while it was closed is sent afterward. A change
+       synced from another device lands like one made here. On a paired device the stream
+       travels through the encrypted channel (static/VENDOR.md says how).
+
+       There is no live region: every answer in a round, on any device, also refreshes the
+       list, and a screen reader would read the same questions out again each time. The
+       list holds nothing focusable, so a refresh never moves focus. --?>
+  <section id="history" class="animals-history" aria-labelledby="history-heading"
+           hx-ext="sse" sse-connect="<?= url('/api/stream') ?>">
+    <h2 id="history-heading">Newest questions</h2>
+    <p>Each animal you teach adds one question. The newest come first, including the ones
+       you teach on your other devices.</p>
+    <div hx-get="<?= url('/knowledge/history') ?>"
+         hx-trigger="sse:append, sse:resync, htmx:sseOpen from:#history">
+      <?= render('_history', { recent = recent }) ?>
+    </div>
+  </section>
+
   <?-- ALPINE for the confirmation, HTMX-shaped form for the write.
 
        The old version of this used onsubmit="return confirm(...)". That was a bug
