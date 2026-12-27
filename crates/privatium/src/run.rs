@@ -2,7 +2,7 @@
 // crates/privatium/src/run.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-04
-// Last Modified: 2026-12-19
+// Last Modified: 2026-12-27
 // Summary: Bare `privatium` (spec/cli.md §2) and `privatium dev` (§3): write the example apps on a
 //          first run, open the node, apply the run's overrides, load every app, bind the LAN,
 //          start discovery on the bound port, and serve `core::handle` until Ctrl-C. `dev` is
@@ -200,21 +200,21 @@ async fn drain_on_sync(handler: Arc<Handler>, mut wake: Option<tokio::sync::watc
         if wake.is_none() {
             // Re-admission can make a node that started expired a member again.
             // The daemon owns automatic startup; an embedder opts in with start_sync.
-            {
-                let mut node = handler
-                    .node()
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if node
-                    .standing(jiff::Timestamp::now())
-                    .is_ok_and(|s| s == privatium_core::Standing::Member)
-                {
+            // Reading the node's standing reads `_sys`, so it is done on a blocking thread.
+            wake = handler
+                .with_node(|node| {
+                    if !node
+                        .standing(jiff::Timestamp::now())
+                        .is_ok_and(|s| s == privatium_core::Standing::Member)
+                    {
+                        return None;
+                    }
                     if let Err(error) = node.start_sync() {
                         eprintln!("privatium: synchronization did not start: {error}");
                     }
-                    wake = node.sync_events();
-                }
-            }
+                    node.sync_events()
+                })
+                .await;
             if wake.is_none() {
                 tokio::time::sleep(Duration::from_secs(1)).await;
                 continue;

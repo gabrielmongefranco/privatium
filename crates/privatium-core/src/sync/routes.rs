@@ -2,7 +2,7 @@
 // crates/privatium-core/src/sync/routes.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-07
-// Last Modified: 2026-09-07
+// Last Modified: 2026-12-27
 // Summary: Node-only heads, pull, and push routes through core::handle, with bounded input and raw
 //          response streams (spec/protocol.md §9.2 and §10.2).
 // Notes: See README file for documentation and full license information.
@@ -199,7 +199,7 @@ impl Handler {
             return refuse();
         };
         // The body is read to its bound before the lock is taken: the node lock is a
-        // blocking mutex and may not be held across an await.
+        // blocking mutex and is never held across an await.
         let body = match to_bytes(request.into_body(), limit).await {
             Ok(body) => body,
             Err(_) => {
@@ -209,20 +209,38 @@ impl Handler {
                 );
             }
         };
+        // The write and the callbacks it sets off are one piece of work on one blocking
+        // thread, so a sender that stops waiting cannot leave the callbacks unrun.
+        let (app, dev) = (app.clone(), dev.clone());
+        self.blocking(move |handler| handler.push_now(&app, &dev, limit, &session, &body))
+            .await
+    }
+
+    /// The second half of a sync push: the session checked again, the range received,
+    /// the answer, and the app's callbacks for what arrived. Writes the foreign log and
+    /// the cache and runs Lua, so it runs on a blocking thread.
+    fn push_now(
+        &self,
+        app: &str,
+        dev: &str,
+        limit: usize,
+        session: &Session,
+        body: &[u8],
+    ) -> Response {
         let (result, head) = {
             let mut node = self.lock();
-            if !crate::wire::channel::active(&node, &session) {
+            if !crate::wire::channel::active(&node, session) {
                 return refuse();
             }
             let head = match source::app_heads(node.paths(), app, limit) {
                 Ok(heads) => heads.get(dev).copied().unwrap_or(0),
                 Err(_) => return server_error(),
             };
-            (node.receive(app, dev, &body), head)
+            (node.receive(app, dev, body), head)
         };
         match result {
             Ok(received) => {
-                self.fire_pending(app).await;
+                self.fire_pending_now(app);
                 headers::json(StatusCode::OK, &serde_json::json!({"head":received.head}))
             }
             Err(Error::ForeignSeq { found, .. } | Error::ForeignEnvelope { seq: found, .. }) => {

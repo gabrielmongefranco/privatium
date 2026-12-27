@@ -2,7 +2,7 @@
 // crates/privatium-core/src/wire/data.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-03
-// Last Modified: 2026-12-22
+// Last Modified: 2026-12-27
 // Summary: The data API of spec/data-api.md beneath an app's mount — the one namespace the framework
 //          reserves there (spec/protocol.md §9.1). Reads run on the sandboxed connection off
 //          the node lock; writes go through Node::append like every other writer; /api/events
@@ -719,47 +719,65 @@ impl Handler {
         ))
     }
 
+    /// What `GET /api/q/<view>` needs from the node: the view checked against the
+    /// schema, the query's names against the view's placeholders, and a connection with
+    /// those bound. Opens the connection, so it runs on a blocking thread.
+    fn query_plan(
+        &self,
+        slug: &str,
+        view: &str,
+        query: &BTreeMap<String, String>,
+    ) -> Result<(ReadPlan, ApiSettings), Response> {
+        let node = self.lock();
+        let Some(app) = node.app(slug) else {
+            return Err(not_found(&format!("no app is mounted as {slug}")));
+        };
+        let Some(declared) = app
+            .store()
+            .schema()
+            .views
+            .iter()
+            .find(|declared| declared.name == view)
+        else {
+            return Err(not_found(&format!(
+                "{slug} declares no view named {view} in schema.sql"
+            )));
+        };
+        for key in query.keys() {
+            if key != "limit" && key != "offset" && !declared.params.contains(key) {
+                return Err(refuse(
+                    StatusCode::BAD_REQUEST,
+                    format!(
+                        "400 Bad Request: {view} binds no $\u{7b}{key}\u{7d}; its placeholders are {:?} \
+                         (plus limit and offset)",
+                        declared.params
+                    ),
+                ));
+            }
+        }
+        let (plan, params) = self.read_plan(&node, slug)?;
+        for name in &declared.params {
+            if let Some(value) = query.get(name) {
+                params.set(name, value);
+            }
+        }
+        Ok((plan, ApiSettings::read(&node)))
+    }
+
     /// `GET /api/q/<view>` (`spec/data-api.md §1`).
     async fn api_query(&self, slug: &str, view: &str, query: BTreeMap<String, String>) -> Response {
-        let (mut plan, settings) = {
-            let node = self.lock();
-            let Some(app) = node.app(slug) else {
-                return not_found(&format!("no app is mounted as {slug}"));
-            };
-            let Some(declared) = app
-                .store()
-                .schema()
-                .views
-                .iter()
-                .find(|declared| declared.name == view)
-            else {
-                return not_found(&format!(
-                    "{slug} declares no view named {view} in schema.sql"
-                ));
-            };
-            for key in query.keys() {
-                if key != "limit" && key != "offset" && !declared.params.contains(key) {
-                    return refuse(
-                        StatusCode::BAD_REQUEST,
-                        format!(
-                            "400 Bad Request: {view} binds no $\u{7b}{key}\u{7d}; its placeholders are {:?} \
-                             (plus limit and offset)",
-                            declared.params
-                        ),
-                    );
-                }
-            }
-            let (plan, params) = match self.read_plan(&node, slug) {
-                Ok(plan) => plan,
-                Err(response) => return response,
-            };
-            for name in &declared.params {
-                if let Some(value) = query.get(name) {
-                    params.set(name, value);
-                }
-            }
-            (plan, ApiSettings::read(&node))
+        let (slug, view, query) = (slug.to_owned(), view.to_owned(), Arc::new(query));
+        let planned = self
+            .blocking({
+                let (view, query) = (view.clone(), Arc::clone(&query));
+                move |handler| handler.query_plan(&slug, &view, &query)
+            })
+            .await;
+        let (mut plan, settings) = match planned {
+            Ok(planned) => planned,
+            Err(response) => return response,
         };
+        let view = view.as_str();
         let (limit, offset) = match paging(&query, settings.max_rows) {
             Ok(paging) => paging,
             Err(response) => return response,
@@ -793,6 +811,47 @@ impl Handler {
         }
     }
 
+    /// What `POST /api/sql` needs from the node: the app's permission, one token from
+    /// the bucket of `device` (the node itself when the request names none), and a
+    /// connection. Opens the connection, so it runs on a blocking thread.
+    fn sql_plan(
+        &self,
+        slug: &str,
+        device: Option<String>,
+    ) -> Result<(ReadPlan, ApiSettings), Response> {
+        let node = self.lock();
+        let Some(app) = node.app(slug) else {
+            return Err(not_found(&format!("no app is mounted as {slug}")));
+        };
+        if !app.manifest().permissions.sql {
+            return Err(refuse(
+                StatusCode::FORBIDDEN,
+                format!(
+                    "403 Forbidden: {slug} has not declared permissions.sql = true in app.toml \
+                     (spec/data-api.md §1)"
+                ),
+            ));
+        }
+        let settings = ApiSettings::read(&node);
+        let device = device.unwrap_or_else(|| node.id().as_str().to_owned());
+        if !take_token(&self.api.sql, &device, settings.sql_rate) {
+            let mut response = refuse(
+                StatusCode::TOO_MANY_REQUESTS,
+                format!(
+                    "429 Too Many Requests: at most {} ad-hoc SQL requests per second \
+                     (api.sql_rate)",
+                    settings.sql_rate
+                ),
+            );
+            response
+                .headers_mut()
+                .insert(RETRY_AFTER, HeaderValue::from_static("1"));
+            return Err(response);
+        }
+        let (plan, _) = self.read_plan(&node, slug)?;
+        Ok((plan, settings))
+    }
+
     /// `POST /api/sql` (`spec/data-api.md §1`): gated on `permissions.sql`, rate limited,
     /// a single `SELECT` or `WITH … SELECT` with bound parameters only.
     async fn api_sql(&self, slug: &str, request: Request) -> Response {
@@ -802,41 +861,19 @@ impl Handler {
                 "415 Unsupported Media Type: send application/json (spec/data-api.md §2)",
             );
         }
-        let (mut plan, settings) = {
-            let node = self.lock();
-            let Some(app) = node.app(slug) else {
-                return not_found(&format!("no app is mounted as {slug}"));
-            };
-            if !app.manifest().permissions.sql {
-                return refuse(
-                    StatusCode::FORBIDDEN,
-                    format!(
-                        "403 Forbidden: {slug} has not declared permissions.sql = true in app.toml \
-                         (spec/data-api.md §1)"
-                    ),
-                );
-            }
-            let settings = ApiSettings::read(&node);
-            let device = device_of(&request, node.id().as_str());
-            if !take_token(&self.api.sql, &device, settings.sql_rate) {
-                let mut response = refuse(
-                    StatusCode::TOO_MANY_REQUESTS,
-                    format!(
-                        "429 Too Many Requests: at most {} ad-hoc SQL requests per second \
-                         (api.sql_rate)",
-                        settings.sql_rate
-                    ),
-                );
-                response
-                    .headers_mut()
-                    .insert(RETRY_AFTER, HeaderValue::from_static("1"));
-                return response;
-            }
-            let (plan, _) = match self.read_plan(&node, slug) {
-                Ok(plan) => plan,
-                Err(response) => return response,
-            };
-            (plan, settings)
+        let device = request
+            .extensions()
+            .get::<Device>()
+            .map(|device| device.0.as_str().to_owned());
+        let planned = self
+            .blocking({
+                let slug = slug.to_owned();
+                move |handler| handler.sql_plan(&slug, device)
+            })
+            .await;
+        let (mut plan, settings) = match planned {
+            Ok(planned) => planned,
+            Err(response) => return response,
         };
         let body = match json_body(request, settings.max_body).await {
             Ok(body) => body,
@@ -1071,12 +1108,32 @@ impl Handler {
             }
         }
 
+        // The write and the callbacks it sets off are one piece of work on one blocking
+        // thread, so a client that stops waiting cannot leave the callbacks unrun.
+        let slug = slug.to_owned();
+        self.blocking(move |handler| {
+            handler.append_now(&slug, parsed, since, claimed_node.as_deref(), device)
+        })
+        .await
+    }
+
+    /// The second half of `POST /api/append`: the replay preconditions, the append, the
+    /// answer, and this node's `pv.on('append')` callbacks. Writes the log and the
+    /// cache and runs Lua, so it runs on a blocking thread.
+    fn append_now(
+        &self,
+        slug: &str,
+        parsed: Vec<Parsed>,
+        since: Option<u64>,
+        claimed_node: Option<&str>,
+        device: Option<String>,
+    ) -> Response {
         let appended = {
             let mut node = self.lock();
             let Some(app) = node.app(slug) else {
                 return not_found(&format!("no app is mounted as {slug}"));
             };
-            if let Some(claimed) = &claimed_node
+            if let Some(claimed) = claimed_node
                 && claimed != node.id().as_str()
             {
                 return refuse(
@@ -1265,7 +1322,7 @@ impl Handler {
         // (`spec/lua-api.md §3.4`) — after the lock is released, since a handler may
         // append in turn.
         if count > 0 {
-            self.fire_append(slug, appended, device).await;
+            self.fire_append_now(slug, &appended, device);
         }
         response
     }
@@ -1438,22 +1495,35 @@ async fn pump(
                 if notice.is_err() {
                     sync = None;
                 }
-                let refreshed = { handler.lock().refresh_app(&slug) };
-                if refreshed.is_err() {
-                    eprintln!(
-                        "privatium: could not apply synchronized app events; check node storage"
-                    );
-                }
-                handler.fire_pending(&slug).await;
+                // The body of a chosen arm runs to its end before the next choice, so
+                // the stream closing while this waits does not cut it short.
+                let app = slug.clone();
+                handler
+                    .blocking(move |handler| {
+                        let refreshed = { handler.lock().refresh_app(&app) };
+                        if refreshed.is_err() {
+                            eprintln!(
+                                "privatium: could not apply synchronized app events; check node storage"
+                            );
+                        }
+                        handler.fire_pending_now(&app);
+                    })
+                    .await;
             },
             _ = ticker.tick() => {
                 if sync.is_none() { sync = handler.lock().sync_events(); }
-                let lam = {
-                    let mut node = node.lock().unwrap_or_else(PoisonError::into_inner);
-                    let _ = node.refresh_app(&slug);
-                    node.app(&slug).map_or(0, |app| app.log().lam())
-                };
-                handler.fire_pending(&slug).await;
+                let app = slug.clone();
+                let lam = handler
+                    .blocking(move |handler| {
+                        let lam = {
+                            let mut node = handler.lock();
+                            let _ = node.refresh_app(&app);
+                            node.app(&app).map_or(0, |app| app.log().lam())
+                        };
+                        handler.fire_pending_now(&app);
+                        lam
+                    })
+                    .await;
                 sent = sent.max(lam);
                 let data = json!({ "lam": sent }).to_string();
                 if tx.send(frame("ping", data.as_bytes())).await.is_err() {

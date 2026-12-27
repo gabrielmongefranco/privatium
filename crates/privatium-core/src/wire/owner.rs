@@ -2,7 +2,7 @@
 // crates/privatium-core/src/wire/owner.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-06
-// Last Modified: 2026-12-20
+// Last Modified: 2026-12-27
 // Summary: What only the owner may do (spec/protocol.md §9.2, §7.1, §2.3.1): open and close a pairing
 //          window — for devices or for a node — over /api/v1/pair and from the devices page,
 //          join another node's cluster over /api/v1/join and from the node page, name the
@@ -120,10 +120,7 @@ impl Handler {
         match *request.method() {
             Method::GET | Method::HEAD => {
                 let head = request.method() == Method::HEAD;
-                let window = {
-                    let mut node = self.lock();
-                    node.refresh_pairing(now)
-                };
+                let window = self.with_node(move |node| node.refresh_pairing(now)).await;
                 let response = match window {
                     Ok(window) => headers::json(StatusCode::OK, &serde_json::json!(window)),
                     Err(error) => self.failure(&error),
@@ -187,14 +184,16 @@ impl Handler {
                         "400 Bad Request: ttl is between 1 and 120 seconds (spec/protocol.md §7.5)\n",
                     );
                 }
-                let opened = {
-                    let mut node = self.lock();
-                    if asked.node.unwrap_or(false) {
-                        node.pair_node_at(Duration::from_secs(ttl), now)
-                    } else {
-                        node.pair_at(Duration::from_secs(ttl), now)
-                    }
-                };
+                let for_node = asked.node.unwrap_or(false);
+                let opened = self
+                    .with_node(move |node| {
+                        if for_node {
+                            node.pair_node_at(Duration::from_secs(ttl), now)
+                        } else {
+                            node.pair_at(Duration::from_secs(ttl), now)
+                        }
+                    })
+                    .await;
                 match opened {
                     Ok(window) => headers::json(StatusCode::OK, &serde_json::json!(window)),
                     Err(error @ (Error::CertificateExpired | Error::NodeRevoked)) => {
@@ -273,6 +272,9 @@ impl Handler {
 
     /// Join the cluster of the node at `url` (`§2.3.1`) with this handler's node, taking
     /// its lock for the two steps that read or write it and for nothing on the socket.
+    /// Each of the two steps runs on a blocking thread and finishes once started. A
+    /// caller dropped after the second step has still joined; the other node, which then
+    /// hears nothing more, treats the exchange as it treats a connection lost there.
     pub async fn run_join(&self, url: &str, code: Code) -> crate::Result<Joined> {
         let target = join::join_target(url)?;
         let mut node = self.clone();
@@ -282,37 +284,40 @@ impl Handler {
     /// `GET /settings/devices/pairing`: the code page while a window is open, and a card
     /// saying pairing is closed — with the button to open it — otherwise. The owner's
     /// alone: the code is what `§7.1` puts on the screen for the person standing there.
-    pub(super) fn pairing_page(&self, request: &Request) -> Response {
-        if !Self::is_owner(request) {
+    pub(super) async fn pairing_page(&self, request: Request) -> Response {
+        if !Self::is_owner(&request) {
             return headers::text(StatusCode::FORBIDDEN, OWNER_ONLY);
         }
         if request.method() != Method::GET && request.method() != Method::HEAD {
             return headers::method_not_allowed("GET, HEAD");
         }
         let now = jiff::Timestamp::now();
-        let mut node = self.lock();
-        if let Err(error) = node.refresh() {
-            return self.failure(&error);
-        }
-        let window = match node.refresh_pairing(now) {
-            Ok(window) => window,
-            Err(error) => return self.failure(&error),
-        };
-        let cx = Context {
-            node: &node,
-            report: &self.report,
-            csrf: &self.csrf,
-            owner: true,
-        };
-        let card = match devices::pairing_card(&cx, window.as_ref(), now) {
-            Ok(card) => card,
-            Err(error) => return self.failure(&error),
-        };
-        let response =
-            match shell::settings_frame(&cx, SettingsPage::Devices, "Pairing", None, &card) {
-                Ok(html) => headers::html(StatusCode::OK, html),
-                Err(error) => self.failure(&error),
-            };
+        let response = self
+            .blocking(move |handler| {
+                let mut node = handler.lock();
+                if let Err(error) = node.refresh() {
+                    return handler.failure(&error);
+                }
+                let window = match node.refresh_pairing(now) {
+                    Ok(window) => window,
+                    Err(error) => return handler.failure(&error),
+                };
+                let cx = Context {
+                    node: &node,
+                    report: &handler.report,
+                    csrf: &handler.csrf,
+                    owner: true,
+                };
+                let card = match devices::pairing_card(&cx, window.as_ref(), now) {
+                    Ok(card) => card,
+                    Err(error) => return handler.failure(&error),
+                };
+                match shell::settings_frame(&cx, SettingsPage::Devices, "Pairing", None, &card) {
+                    Ok(html) => headers::html(StatusCode::OK, html),
+                    Err(error) => handler.failure(&error),
+                }
+            })
+            .await;
         if request.method() == Method::HEAD {
             headers::strip_body(response)
         } else {
@@ -338,24 +343,30 @@ impl Handler {
             Err(refusal) => return refusal,
         };
         let now = jiff::Timestamp::now();
-        let field = |name: &str| form.get(name).map(String::as_str).unwrap_or_default();
+        let field = |name: &str| form.get(name).cloned().unwrap_or_default();
         let (page, outcome) = match &action {
-            OwnerAction::NodeName => (
-                SettingsPage::Node,
-                self.lock().set_display_name(field("display_name")),
-            ),
+            OwnerAction::NodeName => {
+                let name = field("display_name");
+                (
+                    SettingsPage::Node,
+                    self.with_node(move |node| node.set_display_name(&name))
+                        .await,
+                )
+            }
             OwnerAction::PairOpen => (
                 SettingsPage::Devices,
-                self.lock().pair_at(pair::TTL, now).map(|_| ()),
+                self.with_node(move |node| node.pair_at(pair::TTL, now).map(|_| ()))
+                    .await,
             ),
             OwnerAction::AdmitNode => (
                 SettingsPage::Devices,
-                self.lock().pair_node_at(pair::TTL, now).map(|_| ()),
+                self.with_node(move |node| node.pair_node_at(pair::TTL, now).map(|_| ()))
+                    .await,
             ),
             OwnerAction::Join => {
                 // The socket work runs here with the lock released (§2.3.1); the code is
                 // parsed by shape first so a typo never dials anything.
-                let outcome = match Code::parse(field("code")) {
+                let outcome = match Code::parse(&field("code")) {
                     Ok(code) => self.run_join(field("url").trim(), code).await,
                     Err(error) => Err(Error::InvalidText {
                         field: "code",
@@ -381,40 +392,60 @@ impl Handler {
                                 joined.peer, joined.cluster_id
                             )
                         };
-                        return self.settings_notice(
-                            SettingsPage::Node,
-                            StatusCode::OK,
-                            NoticeKind::Ok,
-                            text,
-                        );
+                        return self
+                            .blocking(move |handler| {
+                                handler.settings_notice(
+                                    SettingsPage::Node,
+                                    StatusCode::OK,
+                                    NoticeKind::Ok,
+                                    text,
+                                )
+                            })
+                            .await;
                     }
                     Err(error) => (SettingsPage::Node, Err(error)),
                 }
             }
             OwnerAction::PairClose => (
                 SettingsPage::Devices,
-                self.lock().close_pairing(now).map(|_| ()),
+                self.with_node(move |node| node.close_pairing(now).map(|_| ()))
+                    .await,
             ),
-            OwnerAction::DeviceLabel(id) => (
-                SettingsPage::Devices,
-                self.lock().label_device(id, field("label")),
-            ),
+            OwnerAction::DeviceLabel(id) => {
+                let (id, label) = (id.clone(), field("label"));
+                (
+                    SettingsPage::Devices,
+                    self.with_node(move |node| node.label_device(&id, &label))
+                        .await,
+                )
+            }
             OwnerAction::DeviceRevoke(id) => {
-                // A node is revoked as a node (`spec/protocol.md §2.3.4`): its device row
-                // and a `sys_node_revocation` row; any other kind as a device.
-                let outcome = {
-                    let mut node = self.lock();
-                    if node.device_is_node(id).unwrap_or(false) {
-                        node.revoke_node(id, None, now)
-                    } else {
-                        node.revoke_device(id, None, now)
-                    }
-                };
-                if outcome.is_ok() {
-                    // The device's open channel closes at once (`spec/data-dictionary.md
-                    // §3.2`, "access denied immediately"); nobody listening is fine.
-                    let _ = self.revoked.send(id.clone());
-                }
+                let id = id.clone();
+                // The revocation and the notice to the open channels are one piece of
+                // work on one thread: a request that stops waiting after the row is
+                // written cannot leave the device's channel open.
+                let outcome = self
+                    .blocking(move |handler| {
+                        // A node is revoked as a node (`spec/protocol.md §2.3.4`): its
+                        // device row and a `sys_node_revocation` row; any other kind as a
+                        // device.
+                        let outcome = {
+                            let mut node = handler.lock();
+                            if node.device_is_node(&id).unwrap_or(false) {
+                                node.revoke_node(&id, None, now)
+                            } else {
+                                node.revoke_device(&id, None, now)
+                            }
+                        };
+                        if outcome.is_ok() {
+                            // The device's open channel closes at once
+                            // (`spec/data-dictionary.md §3.2`, "access denied
+                            // immediately"); nobody listening is fine.
+                            let _ = handler.revoked.send(id);
+                        }
+                        outcome
+                    })
+                    .await;
                 (SettingsPage::Devices, outcome)
             }
         };
@@ -438,7 +469,11 @@ impl Handler {
                     Error::CertificateExpired | Error::NodeRevoked => StatusCode::CONFLICT,
                     _ => StatusCode::INTERNAL_SERVER_ERROR,
                 };
-                self.settings_notice(page, status, NoticeKind::Warn, error.to_string())
+                let text = error.to_string();
+                self.blocking(move |handler| {
+                    handler.settings_notice(page, status, NoticeKind::Warn, text)
+                })
+                .await
             }
         }
     }
@@ -454,9 +489,14 @@ impl Handler {
             return headers::text(StatusCode::FORBIDDEN, OWNER_ONLY);
         }
         let method = request.method().clone();
+        let slug = slug.to_owned();
         if method == Method::GET || method == Method::HEAD {
-            let _ = self.lock().refresh_app(slug);
-            let response = self.render(true, |cx| shell::clear_page(cx, slug, None));
+            let response = self
+                .blocking(move |handler| {
+                    let _ = handler.lock().refresh_app(&slug);
+                    handler.render(true, |cx| shell::clear_page(cx, &slug, None))
+                })
+                .await;
             return if method == Method::HEAD {
                 headers::strip_body(response)
             } else {
@@ -470,54 +510,67 @@ impl Handler {
             Ok(form) => form,
             Err(refusal) => return refusal,
         };
+        let typed = form
+            .get("name")
+            .map(|name| name.trim().to_owned())
+            .unwrap_or_default();
 
-        let title = {
-            let mut node = self.lock();
-            let _ = node.refresh_app(slug);
-            match node.app(slug) {
-                // A browser does not show spaces around a title, so neither side of
-                // the comparison keeps them.
-                Some(app) => app.manifest().app.title.trim().to_owned(),
-                None => {
-                    return self.failure(&Error::AppNotLoaded {
-                        slug: slug.to_owned(),
-                    });
-                }
-            }
-        };
-        let typed = form.get("name").map(|name| name.trim()).unwrap_or_default();
-        if typed != title {
-            let message = format!(
-                "Nothing was deleted, because the name does not match. Type {title} exactly \
-                 as shown, then choose Clear data again."
-            );
-            let mut response = self.render(true, |cx| shell::clear_page(cx, slug, Some(&message)));
-            if response.status() == StatusCode::OK {
-                *response.status_mut() = StatusCode::UNPROCESSABLE_ENTITY;
-            }
-            return response;
-        }
-
-        let outcome = self.lock().clear_app(slug);
-        match outcome {
-            Ok(cleared) => {
-                for appended in cleared.appended {
-                    self.fire_append(slug, appended, None).await;
-                }
-                let text = format!(
-                    "{} record{} deleted from {title}. The old records stay in the history \
-                     files in the data folder until you delete that folder.",
-                    cleared.records,
-                    if cleared.records == 1 {
-                        " was"
-                    } else {
-                        "s were"
+        // The check of the name, the tombstones, the callbacks they set off and the page
+        // that answers all run on one blocking thread, so a browser that stops waiting
+        // cannot leave the callbacks unrun.
+        self.blocking(move |handler| {
+            let title = {
+                let mut node = handler.lock();
+                let _ = node.refresh_app(&slug);
+                match node.app(&slug) {
+                    // A browser does not show spaces around a title, so neither side of
+                    // the comparison keeps them.
+                    Some(app) => app.manifest().app.title.trim().to_owned(),
+                    None => {
+                        return handler.failure(&Error::AppNotLoaded { slug: slug.clone() });
                     }
+                }
+            };
+            if typed != title {
+                let message = format!(
+                    "Nothing was deleted, because the name does not match. Type {title} \
+                     exactly as shown, then choose Clear data again."
                 );
-                self.settings_notice(SettingsPage::Apps, StatusCode::OK, NoticeKind::Ok, text)
+                let mut response =
+                    handler.render(true, |cx| shell::clear_page(cx, &slug, Some(&message)));
+                if response.status() == StatusCode::OK {
+                    *response.status_mut() = StatusCode::UNPROCESSABLE_ENTITY;
+                }
+                return response;
             }
-            Err(error) => self.failure(&error),
-        }
+
+            let outcome = handler.lock().clear_app(&slug);
+            match outcome {
+                Ok(cleared) => {
+                    for appended in &cleared.appended {
+                        handler.fire_append_now(&slug, appended, None);
+                    }
+                    let text = format!(
+                        "{} record{} deleted from {title}. The old records stay in the \
+                         history files in the data folder until you delete that folder.",
+                        cleared.records,
+                        if cleared.records == 1 {
+                            " was"
+                        } else {
+                            "s were"
+                        }
+                    );
+                    handler.settings_notice(
+                        SettingsPage::Apps,
+                        StatusCode::OK,
+                        NoticeKind::Ok,
+                        text,
+                    )
+                }
+                Err(error) => handler.failure(&error),
+            }
+        })
+        .await
     }
 
     /// Read a form body of at most `http::FORM_LIMIT` bytes and verify the token
@@ -585,7 +638,8 @@ impl Handler {
     }
 
     /// A settings page with a notice at the top, under `status` — how a refused form
-    /// answers so the owner reads why on the page they were on.
+    /// answers so the owner reads why on the page they were on. Takes the node lock and
+    /// reads `_sys`, so it runs on a blocking thread.
     pub(super) fn settings_notice(
         &self,
         page: SettingsPage,
@@ -612,19 +666,23 @@ impl Handler {
 }
 
 /// The daemon's node-side steps of a join (`spec/protocol.md §2.3.1`): each takes the
-/// lock for its own duration and nothing on the socket holds it.
+/// lock for its own duration, on a blocking thread, and nothing on the socket holds it.
 impl JoinNode for Handler {
     fn join_start(
         &mut self,
         url: &str,
         code: Code,
         hello: &str,
-    ) -> crate::Result<(JoinClient, String)> {
-        self.lock()
-            .join_start_at(url, code, hello, jiff::Timestamp::now())
+    ) -> impl Future<Output = crate::Result<(JoinClient, String)>> + Send {
+        let (url, hello) = (url.to_owned(), hello.to_owned());
+        self.with_node(move |node| node.join_start_at(&url, code, &hello, jiff::Timestamp::now()))
     }
 
-    fn join_apply(&mut self, outcome: JoinOutcome, now: jiff::Timestamp) -> crate::Result<Joined> {
-        self.lock().join_apply_at(outcome, now)
+    fn join_apply(
+        &mut self,
+        outcome: JoinOutcome,
+        now: jiff::Timestamp,
+    ) -> impl Future<Output = crate::Result<Joined>> + Send {
+        self.with_node(move |node| node.join_apply_at(outcome, now))
     }
 }
