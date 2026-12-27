@@ -190,6 +190,8 @@ def main():
 
         def fetch_jobs(run_id):
             # The jobs of the run's latest attempt, which is the attempt its conclusion reports.
+            # After a rerun of only the failed jobs, that attempt still lists every job: GitHub
+            # lists the jobs it did not run again under the new attempt, with the result they had.
             response = subprocess.check_output([
                 "gh", "api", "--method", "GET", "--paginate", "--slurp",
                 f"repos/{repo}/actions/runs/{int(run_id)}/jobs",
