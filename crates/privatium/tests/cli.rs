@@ -2,7 +2,7 @@
 // crates/privatium/tests/cli.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-04
-// Last Modified: 2026-12-19
+// Last Modified: 2026-12-26
 // Summary: spec/cli.md against the real binary, section by section: the qualified --version (§1) and
 //          the exit codes; the flags, which are exactly the spec's synopsis lines (§1–§9, both
 //          directions); a node on loopback with --port, --solo and --no-discovery (§2); dev
@@ -1725,6 +1725,38 @@ impl Captured {
     fn err(&self) -> String {
         self.stderr.lock().unwrap().clone()
     }
+
+    /// Stdout once it holds `needle`. Fails after `limit`, or soon after the node exits,
+    /// with both streams and the node's state, so a slow start and a failed one read
+    /// differently.
+    fn wait_for_out(&mut self, needle: &str, limit: Duration) -> String {
+        let started = Instant::now();
+        loop {
+            let out = self.out();
+            if out.contains(needle) {
+                return out;
+            }
+            let exited = self.child.try_wait().ok().flatten();
+            if exited.is_some() || started.elapsed() > limit {
+                // The reader threads may still hold the last lines a finished node wrote.
+                std::thread::sleep(Duration::from_millis(200));
+                let out = self.out();
+                if out.contains(needle) {
+                    return out;
+                }
+                let state = match exited {
+                    Some(status) => format!("the node exited with {status}"),
+                    None => "the node is still running".to_owned(),
+                };
+                panic!(
+                    "no {needle:?} on stdout after {:?}; {state}\nstdout:\n{out}\nstderr:\n{}",
+                    started.elapsed(),
+                    self.err()
+                );
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
 }
 
 /// `§2` — `--open` prints a QR code of the LAN URL with the URL in text beside it, and
@@ -1771,15 +1803,14 @@ fn test_spec_cli_2_open_on_an_unpaired_node_opens_one_window() {
     let dir = data_dir_on(&root, port);
     let env = [("PRIVATIUM_TEST_NO_BROWSER", "1")];
     let device = {
-        let node = Captured::start(
+        let mut node = Captured::start(
             &["--data-dir", &dir, "--no-discovery", "--open"],
             &env,
-            Duration::from_millis(1500),
+            Duration::ZERO,
         );
         assert_eq!(node.port, port);
-        let out = node.out();
+        let out = node.wait_for_out("or type these two words: ", Duration::from_secs(30));
         assert!(out.contains("pairing is open for 120 seconds"), "{out}");
-        assert!(out.contains("or type these two words: "), "{out}");
         let (status, body) = http(port, "GET", "/api/v1/pair", "");
         assert_eq!(status, 200);
         let window: serde_json::Value = serde_json::from_str(&body).unwrap();
@@ -1799,16 +1830,18 @@ fn test_spec_cli_2_open_on_an_unpaired_node_opens_one_window() {
         assert_eq!(window["consumed_by"], device);
         device
     };
-    let node = Captured::start(
+    let mut node = Captured::start(
         &["--data-dir", &dir, "--no-discovery", "--open"],
         &env,
         Duration::from_millis(1500),
     );
+    node.wait_for_out("scan this code", Duration::from_secs(30));
+    // The node answers requests only after `--open` has printed everything it prints.
+    let (_, body) = http(port, "GET", "/api/v1/pair", "");
+    assert_eq!(body.trim(), "null", "no window once {device} has paired");
     let out = node.out();
     assert!(out.contains('█'), "{out}");
     assert!(!out.contains("pairing is open"), "{out}");
-    let (_, body) = http(port, "GET", "/api/v1/pair", "");
-    assert_eq!(body.trim(), "null", "no window once {device} has paired");
 }
 
 /// `§8` — `privatium pair` opens a window on the running node, prints the four emoji
