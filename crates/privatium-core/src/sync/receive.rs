@@ -2,7 +2,7 @@
 // crates/privatium-core/src/sync/receive.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-07
-// Last Modified: 2026-12-23
+// Last Modified: 2026-12-27
 // Summary: Foreign log validation, the rank-aware cache apply, and notification delivery for
 //          spec/protocol.md §10.2, §4.3, §4.5 and spec/lua-api.md §3.4.
 // Notes: See README file for documentation and full license information.
@@ -132,7 +132,7 @@ impl Node {
             audit_recovery(&mut self.sys, app, &recovered)?;
             self.store.restore(&cutoff).map_err(boxed)?;
             self.audit_standing(jiff::Timestamp::now())?;
-            self.store.refresh(&cutoff).map_err(boxed)?;
+            self.refresh_sys(&cutoff)?;
         } else if let Some(loaded) = self.apps.get_mut(app) {
             let recovered = loaded.log.rescan()?;
             audit_recovery(&mut self.sys, app, &recovered)?;
@@ -234,7 +234,7 @@ impl Node {
                 let origin = batch.dev.clone();
                 loaded.unfired.push((batch, origin));
             }
-            self.store.refresh(&cutoff).map_err(boxed)?;
+            self.refresh_sys(&cutoff)?;
         } else {
             // Unmounted data participates in the same recovery and audit rules, without
             // creating an app cache or opening a local writer (spec/protocol.md §10.2).
@@ -249,7 +249,7 @@ impl Node {
             )?;
             audit_recovery(&mut self.sys, app, &recovered)?;
             self.state.set(app, recovered.lam.get(), recovered.heads);
-            self.store.refresh(&cutoff).map_err(boxed)?;
+            self.refresh_sys(&cutoff)?;
         }
         self.flush()?;
         self.publish_peers()?;

@@ -2,7 +2,7 @@
 // crates/privatium-core/src/store/materialize.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-01
-// Last Modified: 2026-12-22
+// Last Modified: 2026-12-27
 // Summary: spec/protocol.md §4.5 in Rust over the staged log — the full replay that is the definition,
 //          the incremental apply that has to agree with it byte for byte, with or without
 //          comparing each event against the row's stored rank, the log tail a restore
@@ -336,6 +336,17 @@ pub(crate) fn apply_tail(
 /// after it, for a `put`, a `del` and an `op` this version does not know alike
 /// (`spec/protocol.md §4.5`). A row with no recorded rank has no event yet, so anything
 /// wins it.
+///
+/// The lines the node appended to its own `_sys` file are applied with `compare` set too
+/// ([`Store::refresh_own`](super::Store::refresh_own)), although this node wrote them.
+/// An app's log is scanned again before each append whenever it moved behind the
+/// tables, which is what makes the `max` above true for an app's event. The `_sys` log
+/// is not, so an own `_sys` event can carry a `lam` below one the tables already hold.
+///
+/// **Where the comparison and the replay can part.** An event whose rank equals the
+/// recorded winner's in all four parts changes nothing here. The replay keeps whichever
+/// of two such events it reads first, which depends on the files they are in, so a
+/// caller that must equal the replay rebuilds when it meets one.
 pub(crate) fn apply(
     conn: &Connection,
     table: Option<&Table>,

@@ -2,7 +2,7 @@
 // crates/privatium-core/src/app/mod.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-02
-// Last Modified: 2026-12-23
+// Last Modified: 2026-12-27
 // Summary: The app loader — the lifecycle of spec/app-contract.md §8 up to and including mount.
 //          Discovers app folders, refuses per app and loudly (§3.1), keeps sys_app as events
 //          (§3.4), and owns each app's log, store and — for Tier 1 — its Lua host. The node's
@@ -778,7 +778,7 @@ impl Node {
         let cutoff = store::cutoff_now();
         // `sys.sys_app` and `sys.sys_audit` have to be current: the upsert compares
         // against the row, and the audit is bounded by the last one.
-        self.store.refresh(&cutoff).map_err(boxed)?;
+        self.refresh_sys(&cutoff)?;
 
         let mut report = LoadReport::default();
         let mut claimed: BTreeMap<String, PathBuf> = BTreeMap::new();
@@ -836,7 +836,7 @@ impl Node {
             });
         }
 
-        self.store.refresh(&cutoff).map_err(boxed)?;
+        self.refresh_sys(&cutoff)?;
         // The `apps` key of the TXT record follows what is mounted (`spec/protocol.md §6.1`).
         self.publish_facts()?;
         self.flush()?;

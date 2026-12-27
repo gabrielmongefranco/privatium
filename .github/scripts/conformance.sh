@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Project:  Privatium™  |  File: .github/scripts/conformance.sh
 # Authors:  Gabriel Mongefranco (@gabrielmongefranco)
-# Created:  2026-09-05  |  Modified: 2026-12-26
+# Created:  2026-09-05  |  Modified: 2026-12-27
 # Summary:  The conformance checklist of spec/protocol.md §13, asserted by test name: every
 #           item this build can satisfy, plus the two docs/roadmap.md bullets that are easy
 #           to lose (every route through core::handle; bodies stream both ways). The test
@@ -39,6 +39,25 @@ run privatium-core store \
   test_spec_3_1_delete_cache_loses_nothing \
   test_spec_4_5_lww_by_lam_ts_dev \
   test_spec_4_4_future_event_does_not_win_the_row
+# What a device appended to its own segment is applied to the cache as it stands, with the
+# result of the replay (§4.5); a tail the replay would not read whole, a foreign segment
+# beside it and a changed schema rebuild instead (§4.1, §4.4, §10.5, app contract §4.5).
+run privatium-core store \
+  test_spec_4_5_own_tail_applied_in_place_equals_the_replay \
+  test_spec_4_5_own_event_ranking_below_the_winner_does_not_overwrite_it \
+  test_spec_4_1_a_short_batch_in_an_own_tail_is_rebuilt \
+  test_spec_4_1_an_own_tail_without_its_newline_is_rebuilt \
+  test_spec_4_5_an_own_tail_line_past_the_horizon_is_rebuilt_and_comes_due \
+  test_spec_10_5_a_foreign_segment_beside_an_own_tail_is_rebuilt \
+  test_spec_app_contract_4_5_an_own_tail_under_a_changed_schema_is_rebuilt
+# The node's own `_sys` writes reach the `_sys` tables without a rebuild and leave what
+# the replay would (§4.5); a `_sys` file that another program created, grew or replaced
+# is rebuilt from (§10.5).
+run privatium-core sys_cache \
+  test_spec_4_5_own_sys_writes_are_applied_without_a_rebuild \
+  test_spec_4_5_an_own_sys_event_ranking_below_the_winner_does_not_overwrite_it \
+  test_spec_10_5_a_foreign_sys_segment_that_appears_or_grows_is_rebuilt_from \
+  test_spec_10_5_an_own_sys_file_replaced_by_a_longer_one_is_rebuilt_from
 # Unknown fields byte for byte (§4.2); Lamport monotonic across restart (§4.3, the restart
 # half); events more than 24 h in the future rejected (§4.4, the log-scan half).
 run privatium-core log \
@@ -153,7 +172,7 @@ run privatium-core discover \
 # browser (§2.3.3); a node's certificate renews at runtime under ninety days and never at
 # expiry (§2.3.1, the runtime half); discovery filters to the cluster by `cl` (§6.1);
 # `sys_device.replica` is declared accurately for a node (§10.7).
-run privatium-core admission   test_spec_2_3_3_the_cluster_key_goes_to_a_node_and_never_to_a_browser   test_spec_2_3_3_cluster_private_key_is_absent_from_every_event_snapshot_and_backup   test_spec_2_3_1_certificate_renews_at_runtime_under_ninety_days_and_never_at_expiry   test_spec_6_1_peers_are_the_clusters_nodes_and_strangers_are_kept_apart_by_id   test_spec_2_3_1_the_joiner_and_the_admitter_write_the_same_device_facts
+run privatium-core admission   test_spec_2_3_3_the_cluster_key_goes_to_a_node_and_never_to_a_browser   test_spec_2_3_3_cluster_private_key_is_absent_from_every_event_snapshot_and_backup   test_spec_2_3_1_certificate_renews_at_runtime_under_ninety_days_and_never_at_expiry   test_spec_6_1_peers_are_the_clusters_nodes_and_strangers_are_kept_apart_by_id   test_spec_2_3_1_the_joiner_and_the_admitter_write_the_same_device_facts   test_spec_4_5_sys_tables_after_pairing_labeling_revoking_and_admitting_equal_the_replay
 
 # The owner's standing is a request from this machine, held to its Host and refused
 # when it came through a proxy on this machine (§8.4).

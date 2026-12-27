@@ -2,11 +2,12 @@
 // crates/privatium-core/tests/store.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-01
-// Last Modified: 2026-09-07
+// Last Modified: 2026-12-27
 // Summary: Materialization against spec/protocol.md §4.5 and §4.6 — last-write-wins at row granularity,
 //          tombstones, the §4.4 horizon, the §2.1 encodings, a cache that can be deleted, a
 //          log anyone may append to by hand, and the §2.5 property that the incremental apply,
-//          the full replay, and a restore from a snapshot all agree.
+//          the full replay, and a restore from a snapshot all agree, and the catch-up that
+//          applies this device's own appended lines in place or rebuilds when it cannot.
 // Notes: See README file for documentation and full license information.
 //
 // Copyright © 2026 Gabriel Mongefranco
@@ -34,11 +35,14 @@ use std::fs;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use common::{APP, Fixture, HELLO_DDL, TYPED_DDL, event, flip_byte, hand_append, ts_offset_secs};
+use common::{
+    APP, Fixture, HELLO_DDL, TYPED_DDL, commits_so_far, event, flip_byte, hand_append,
+    ts_offset_secs,
+};
 use privatium_core::Node;
 use privatium_core::local::State;
 use privatium_core::log::{AppLog, Durability};
-use privatium_core::store::{self, Rank, Schema, Store, Tier};
+use privatium_core::store::{self, Rank, Refreshed, Schema, Store, Tier};
 
 // ---------------------------------------------------------------------------------------
 // §4.5 — replay and merge
@@ -1659,4 +1663,524 @@ fn own(n: u64, ts: &str, dev: &str) -> Rank {
         dev: dev.to_owned(),
         seq: n,
     }
+}
+
+// ---------------------------------------------------------------------------------------
+// §4.5 — this device's own appended lines, applied in place
+// ---------------------------------------------------------------------------------------
+
+/// A `profile` row's `d`.
+fn named(name: &str) -> String {
+    format!(r#"{{"display_name":"{name}"}}"#)
+}
+
+/// `line` as the first line of a batch of `n` events (`spec/protocol.md §4.1`).
+fn heading(line: &str, n: u64) -> String {
+    line.replacen(r#""op""#, &format!(r#""batch":{n},"op""#), 1)
+}
+
+/// A store whose tables hold one own event, `profile/a`, and a row no log holds. Only a
+/// rebuild removes that row, so finding it later shows the tables were not rebuilt, and
+/// missing it shows they were. Returns the fixture, a `ts` a minute old, and the device.
+fn marked() -> (Fixture, String, String) {
+    let mut fixture = Fixture::open(HELLO_DDL);
+    let dev = fixture.dev.clone();
+    let ts = ts_offset_secs(-60);
+    fixture.append(&event(
+        1,
+        1,
+        &ts,
+        &dev,
+        "profile",
+        "a",
+        Some(&named("first")),
+    ));
+    fixture.rematerialize();
+    fixture
+        .store
+        .conn()
+        .execute(
+            "INSERT INTO profile (id, display_name) VALUES ('marker', 'not in any log')",
+            [],
+        )
+        .unwrap();
+    (fixture, ts, dev)
+}
+
+/// Whether the row [`marked`] put in is still there.
+fn has_marker(fixture: &Fixture) -> bool {
+    fixture.cell("profile", "marker", "display_name") == "not in any log"
+}
+
+/// Catch up with this device's own file, as a node does after its own writes.
+fn catch_up(fixture: &mut Fixture) -> Refreshed {
+    let dev = fixture.dev.clone();
+    fixture
+        .store
+        .refresh_own(&dev, &store::cutoff_now())
+        .unwrap()
+}
+
+/// The digests of what the tables hold now, and of what a replay of the whole log builds
+/// in the same store (`spec/protocol.md §4.5`, the definition).
+type Digests = (String, String, String);
+fn held_and_replayed(fixture: &mut Fixture) -> (Digests, Digests) {
+    let held = fixture.digests("profile");
+    fixture.rematerialize();
+    (held, fixture.digests("profile"))
+}
+
+/// `spec/protocol.md §4.5` — "An implementation that applies events one at a time instead
+/// of replaying ... MUST give the same result as the replay."
+///
+/// The lines this device appended to its own file are applied to the tables without a
+/// rebuild: the row no log holds is still there, the restore record is the one from
+/// before, and the whole tail costs one commit. The tail holds a put, an amendment, a
+/// delete, events for a table `schema.sql` does not declare, a whole batch, and three
+/// lines the replay skips without a trace. What the tables then hold is what the replay
+/// builds.
+#[test]
+fn test_spec_4_5_own_tail_applied_in_place_equals_the_replay() {
+    let (mut fixture, ts, dev) = marked();
+    let record = fixture.store.restore_record().cloned();
+    let commits = commits_so_far(fixture.store.path());
+
+    fixture.append(&event(
+        2,
+        2,
+        &ts,
+        &dev,
+        "profile",
+        "a",
+        Some(&named("amended")),
+    ));
+    fixture.append(&event(
+        3,
+        3,
+        &ts,
+        &dev,
+        "profile",
+        "b",
+        Some(&named("gone soon")),
+    ));
+    fixture.append(&event(4, 4, &ts, &dev, "profile", "b", None));
+    fixture.append(&event(5, 5, &ts, &dev, "ghost", "g1", Some("{}")));
+    fixture.append(&event(6, 6, &ts, &dev, "ghost", "g2", None));
+    fixture.append("not an envelope");
+    fixture.append(
+        &event(7, 7, &ts, &dev, "profile", "x", Some(&named("another app"))).replacen(
+            r#""app":"hello""#,
+            r#""app":"other""#,
+            1,
+        ),
+    );
+    fixture.append(
+        &event(8, 8, &ts, &dev, "profile", "y", Some(&named("no seq"))).replacen(
+            r#""seq":8,"#,
+            "",
+            1,
+        ),
+    );
+    fixture.append(&heading(
+        &event(8, 8, &ts, &dev, "profile", "c", Some(&named("batched"))),
+        2,
+    ));
+    fixture.append(&event(
+        9,
+        9,
+        &ts,
+        &dev,
+        "profile",
+        "d",
+        Some(&named("batched too")),
+    ));
+
+    assert_eq!(catch_up(&mut fixture), Refreshed::Applied);
+    assert!(has_marker(&fixture), "the tables were rebuilt");
+    assert_eq!(fixture.store.restore_record().cloned(), record);
+    assert_eq!(
+        commits_so_far(fixture.store.path()),
+        commits + 1,
+        "ten appended lines, one transaction"
+    );
+    assert_eq!(fixture.cell("profile", "a", "display_name"), "amended");
+    assert_eq!(fixture.cell("profile", "d", "display_name"), "batched too");
+    assert!(fixture.store.is_tombstoned("profile", "b").unwrap());
+    assert!(fixture.store.is_tombstoned("ghost", "g2").unwrap());
+    assert!(!fixture.store.is_stale().unwrap());
+
+    // Nothing moved since, so nothing is read and nothing is written.
+    assert_eq!(catch_up(&mut fixture), Refreshed::Current);
+    assert_eq!(commits_so_far(fixture.store.path()), commits + 1);
+
+    fixture
+        .store
+        .conn()
+        .execute("DELETE FROM profile WHERE id = 'marker'", [])
+        .unwrap();
+    let (held, replayed) = held_and_replayed(&mut fixture);
+    assert_eq!(held, replayed);
+}
+
+/// `spec/protocol.md §4.5` — "It MUST compare each event's `(lam, ts, dev)` against the
+/// current winner of its row and apply the event only when it ranks later, for a `del` as
+/// for a `put`."
+///
+/// Another device's events hold two rows at `lam` 50. This device then appends a put for
+/// one and a delete for the other at `lam` 5, which a writer that had not read the other
+/// file would do. Applied in place, neither changes its row, and the tables are what the
+/// replay builds.
+#[test]
+fn test_spec_4_5_own_event_ranking_below_the_winner_does_not_overwrite_it() {
+    let (mut fixture, ts, dev) = marked();
+    let log_dir = fixture.log_path().parent().unwrap().to_owned();
+    let other = log_dir.join("zzzzzzzz.jsonl");
+    for (seq, id) in [(1, "kept"), (2, "kept too")] {
+        hand_append(
+            &other,
+            &event(
+                seq,
+                50,
+                &ts,
+                "zzzzzzzz",
+                "profile",
+                id,
+                Some(&named("theirs")),
+            ),
+            "\n",
+        );
+    }
+    fixture.rematerialize();
+
+    fixture.append(&event(
+        2,
+        5,
+        &ts,
+        &dev,
+        "profile",
+        "kept",
+        Some(&named("ours, earlier")),
+    ));
+    fixture.append(&event(3, 6, &ts, &dev, "profile", "kept too", None));
+    assert_eq!(catch_up(&mut fixture), Refreshed::Applied);
+    assert_eq!(fixture.cell("profile", "kept", "display_name"), "theirs");
+    assert_eq!(
+        fixture.cell("profile", "kept too", "display_name"),
+        "theirs"
+    );
+    assert!(!fixture.store.is_tombstoned("profile", "kept too").unwrap());
+    assert_eq!(
+        fixture.store.rank("profile", "kept").unwrap().unwrap().lam,
+        50
+    );
+
+    let (held, replayed) = held_and_replayed(&mut fixture);
+    assert_eq!(held, replayed);
+}
+
+/// `spec/protocol.md §10.5` — "A node MUST notice a segment that another program created,
+/// grew or replaced under `data/`, and re-materialize".
+///
+/// Another device's file that appears, grows or vanishes beside this device's own
+/// appended lines is not an own tail: the tables are rebuilt each time, and hold the
+/// other device's rows as well as this device's.
+#[test]
+fn test_spec_10_5_a_foreign_segment_beside_an_own_tail_is_rebuilt() {
+    let (mut fixture, ts, dev) = marked();
+    let other = fixture.log_path().parent().unwrap().join("zzzzzzzz.jsonl");
+
+    // It appears, while the own file grows too.
+    hand_append(
+        &other,
+        &event(
+            1,
+            20,
+            &ts,
+            "zzzzzzzz",
+            "profile",
+            "theirs",
+            Some(&named("one")),
+        ),
+        "\n",
+    );
+    fixture.append(&event(
+        2,
+        2,
+        &ts,
+        &dev,
+        "profile",
+        "b",
+        Some(&named("ours")),
+    ));
+    assert_eq!(catch_up(&mut fixture), Refreshed::Rebuilt);
+    assert!(!has_marker(&fixture));
+    assert_eq!(fixture.cell("profile", "theirs", "display_name"), "one");
+    assert_eq!(fixture.cell("profile", "b", "display_name"), "ours");
+
+    // It grows, and nothing else moves.
+    hand_append(
+        &other,
+        &event(
+            2,
+            21,
+            &ts,
+            "zzzzzzzz",
+            "profile",
+            "theirs",
+            Some(&named("two")),
+        ),
+        "\n",
+    );
+    assert_eq!(catch_up(&mut fixture), Refreshed::Rebuilt);
+    assert_eq!(fixture.cell("profile", "theirs", "display_name"), "two");
+
+    // It vanishes, while the own file grows.
+    fs::remove_file(&other).unwrap();
+    fixture.append(&event(
+        3,
+        3,
+        &ts,
+        &dev,
+        "profile",
+        "c",
+        Some(&named("ours")),
+    ));
+    assert_eq!(catch_up(&mut fixture), Refreshed::Rebuilt);
+    assert_eq!(
+        fixture.cell("profile", "theirs", "display_name"),
+        "<MISSING>"
+    );
+    assert_eq!(fixture.cell("profile", "c", "display_name"), "ours");
+    assert_eq!(catch_up(&mut fixture), Refreshed::Current);
+}
+
+/// An own file that is shorter than the tables were built from is not an append, and one
+/// the tables were built without is not a tail: both are rebuilt.
+#[test]
+fn test_an_own_file_that_shrank_or_is_new_is_rebuilt() {
+    let (mut fixture, ts, dev) = marked();
+    fixture.append(&event(
+        2,
+        2,
+        &ts,
+        &dev,
+        "profile",
+        "b",
+        Some(&named("second")),
+    ));
+    assert_eq!(catch_up(&mut fixture), Refreshed::Applied);
+    assert!(has_marker(&fixture));
+
+    // An older copy put back: the first line only.
+    let whole = fs::read_to_string(fixture.log_path()).unwrap();
+    let first = whole.split_inclusive('\n').next().unwrap();
+    fs::write(fixture.log_path(), first).unwrap();
+    assert_eq!(catch_up(&mut fixture), Refreshed::Rebuilt);
+    assert!(!has_marker(&fixture));
+    assert_eq!(fixture.cell("profile", "b", "display_name"), "<MISSING>");
+    assert_eq!(fixture.cell("profile", "a", "display_name"), "first");
+
+    // Tables built while this device had no file at all hold no length for it.
+    let mut fresh = Fixture::open(HELLO_DDL);
+    let dev = fresh.dev.clone();
+    fs::remove_file(fresh.log_path()).unwrap();
+    fresh.rematerialize();
+    fresh.append(&event(
+        1,
+        1,
+        &ts,
+        &dev,
+        "profile",
+        "a",
+        Some(&named("first")),
+    ));
+    assert_eq!(catch_up(&mut fresh), Refreshed::Rebuilt);
+    assert_eq!(fresh.cell("profile", "a", "display_name"), "first");
+}
+
+/// `spec/protocol.md §4.1` — a line without its newline is a torn append and no reader
+/// takes it. A tail that ends in one is rebuilt, and so is the tail that later finishes
+/// the line, because it begins inside a line.
+#[test]
+fn test_spec_4_1_an_own_tail_without_its_newline_is_rebuilt() {
+    let (mut fixture, ts, dev) = marked();
+    let line = event(2, 2, &ts, &dev, "profile", "b", Some(&named("torn")));
+    let (head, rest) = line.split_at(line.len() / 2);
+    hand_append(&fixture.log_path(), head, "");
+    assert_eq!(catch_up(&mut fixture), Refreshed::Rebuilt);
+    assert!(!has_marker(&fixture));
+    assert_eq!(fixture.cell("profile", "b", "display_name"), "<MISSING>");
+    assert_eq!(catch_up(&mut fixture), Refreshed::Current);
+
+    hand_append(&fixture.log_path(), rest, "\n");
+    assert_eq!(catch_up(&mut fixture), Refreshed::Rebuilt);
+    assert_eq!(fixture.cell("profile", "b", "display_name"), "torn");
+
+    // A whole JSON object that lacks only its newline is torn all the same.
+    hand_append(
+        &fixture.log_path(),
+        &event(3, 3, &ts, &dev, "profile", "c", Some(&named("no newline"))),
+        "",
+    );
+    assert_eq!(catch_up(&mut fixture), Refreshed::Rebuilt);
+    assert_eq!(fixture.cell("profile", "c", "display_name"), "<MISSING>");
+}
+
+/// `spec/protocol.md §4.1` — "A reader MUST NOT materialize or serve the lines of such a
+/// batch to an app".
+///
+/// A batch that reached the disk short in the own tail is rebuilt, and its lines are in
+/// no table. When the lines that complete it arrive, the tail begins inside the batch;
+/// it is rebuilt again, and the whole batch is in the tables as the replay has it.
+#[test]
+fn test_spec_4_1_a_short_batch_in_an_own_tail_is_rebuilt() {
+    let (mut fixture, ts, dev) = marked();
+    fixture.append(&heading(
+        &event(
+            2,
+            2,
+            &ts,
+            &dev,
+            "profile",
+            "b",
+            Some(&named("one of three")),
+        ),
+        3,
+    ));
+    fixture.append(&event(
+        3,
+        3,
+        &ts,
+        &dev,
+        "profile",
+        "c",
+        Some(&named("two of three")),
+    ));
+    assert_eq!(catch_up(&mut fixture), Refreshed::Rebuilt);
+    assert!(!has_marker(&fixture));
+    assert_eq!(fixture.count("profile"), 1, "a short batch reached a table");
+
+    fixture.append(&event(
+        4,
+        4,
+        &ts,
+        &dev,
+        "profile",
+        "d",
+        Some(&named("three of three")),
+    ));
+    assert_eq!(catch_up(&mut fixture), Refreshed::Rebuilt);
+    assert_eq!(fixture.cell("profile", "b", "display_name"), "one of three");
+    assert_eq!(fixture.cell("profile", "c", "display_name"), "two of three");
+    assert_eq!(
+        fixture.cell("profile", "d", "display_name"),
+        "three of three"
+    );
+
+    // The batch is whole now, so a line after it stands alone and is applied in place.
+    fixture
+        .store
+        .conn()
+        .execute(
+            "INSERT INTO profile (id, display_name) VALUES ('marker', 'not in any log')",
+            [],
+        )
+        .unwrap();
+    fixture.append(&event(
+        5,
+        5,
+        &ts,
+        &dev,
+        "profile",
+        "e",
+        Some(&named("after")),
+    ));
+    assert_eq!(catch_up(&mut fixture), Refreshed::Applied);
+    assert!(has_marker(&fixture));
+    assert_eq!(fixture.cell("profile", "e", "display_name"), "after");
+}
+
+/// `spec/protocol.md §4.5` — "An event left out under §4.4 for being too far ahead MUST be
+/// applied once the clock brings it inside the horizon".
+///
+/// An own tail line more than the horizon ahead is rebuilt, not applied in place: the
+/// rebuild is what records the instant the tables fall behind the replay. The line is in
+/// no table now, and it is in the table once the horizon passes it.
+#[test]
+fn test_spec_4_5_an_own_tail_line_past_the_horizon_is_rebuilt_and_comes_due() {
+    let (mut fixture, _ts, dev) = marked();
+    let ahead = ts_offset_secs(3 * 24 * 60 * 60);
+    fixture.append(&event(
+        2,
+        2,
+        &ahead,
+        &dev,
+        "profile",
+        "b",
+        Some(&named("early")),
+    ));
+    assert_eq!(catch_up(&mut fixture), Refreshed::Rebuilt);
+    assert!(!has_marker(&fixture));
+    assert_eq!(fixture.cell("profile", "b", "display_name"), "<MISSING>");
+    assert_eq!(catch_up(&mut fixture), Refreshed::Current);
+
+    // Four days on, the line is inside the horizon; the cutoff is the clock a test can move.
+    let later = store::cutoff_from(jiff::Timestamp::now() + jiff::SignedDuration::from_hours(96));
+    fixture.store.restore(&later).unwrap();
+    assert_eq!(fixture.cell("profile", "b", "display_name"), "early");
+}
+
+/// `spec/app-contract.md §4.5` — changing `schema.sql` rematerializes from the logs. An
+/// own tail beside a changed schema is rebuilt into the new tables, not applied to the
+/// old ones.
+#[test]
+fn test_spec_app_contract_4_5_an_own_tail_under_a_changed_schema_is_rebuilt() {
+    let (fixture, ts, dev) = marked();
+    let mut state = State::load(&fixture.node.paths().local_state()).unwrap();
+    fixture.store.save_to(&mut state);
+    let recorded = state.get(APP).unwrap().materialized.clone();
+    fixture.append(&event(
+        2,
+        2,
+        &ts,
+        &dev,
+        "profile",
+        "b",
+        Some(r#"{"display_name":"second","nickname":"two"}"#),
+    ));
+    let root = fixture.release();
+
+    let widened = "CREATE TABLE profile (
+        id           VARCHAR PRIMARY KEY,
+        display_name VARCHAR NOT NULL,
+        nickname     VARCHAR
+    );";
+    let mut fixture = Fixture::open_untouched(root, widened);
+    fixture.store.restore_watermark(recorded);
+    assert_eq!(catch_up(&mut fixture), Refreshed::Rebuilt);
+    assert!(!has_marker(&fixture));
+    assert_eq!(fixture.cell("profile", "b", "nickname"), "two");
+    assert_eq!(fixture.cell("profile", "a", "nickname"), "<NULL>");
+}
+
+/// Two lines with one `(lam, ts, dev, seq)` have no order but the order the replay reads
+/// them in, which an event applied in place does not know. A tail line that ties with
+/// its row's winner is rebuilt, and the tables are what the replay builds.
+#[test]
+fn test_an_own_tail_line_that_ties_with_the_winner_is_rebuilt() {
+    let (mut fixture, ts, dev) = marked();
+    fixture.append(&event(
+        1,
+        1,
+        &ts,
+        &dev,
+        "profile",
+        "a",
+        Some(&named("the same rank")),
+    ));
+    assert_eq!(catch_up(&mut fixture), Refreshed::Rebuilt);
+    assert!(!has_marker(&fixture));
+    let (held, replayed) = held_and_replayed(&mut fixture);
+    assert_eq!(held, replayed);
+    assert_eq!(fixture.cell("profile", "a", "display_name"), "first");
 }

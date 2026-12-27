@@ -2,7 +2,7 @@
 // crates/privatium-core/src/lib.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-08-31
-// Last Modified: 2026-12-23
+// Last Modified: 2026-12-27
 // Summary: Crate root. The error type, the engine linkage probe, `Node::open` and the bootstrap order
 //          it follows, the sink that turns what a log scan found into sys_audit rows
 //          (spec/protocol.md §4.4), and the node-level API of spec/app-contract.md §6 —
@@ -78,7 +78,8 @@ pub use store::{Restored, Schema, Snapshot, SnapshotId, SnapshotJob, Store, Stor
 pub use wire::{Body, Handler, Request, Response, url};
 
 use store::{
-    Pruned, RestoreRecord, Retention, SnapshotError, SnapshotPolicy, Verification, snapshot,
+    Moved, Pruned, Refreshed, RestoreRecord, Retention, SnapshotError, SnapshotPolicy,
+    Verification, snapshot,
 };
 
 /// The protocol this build speaks (`spec/protocol.md §12`).
@@ -643,7 +644,11 @@ impl Node {
         if let Some(restored) = store.restored().cloned()
             && audit_restore(&mut sys, sys::SLUG, &restored, previous.as_ref(), first_run)?
         {
-            store.refresh(&store::cutoff_now()).map_err(boxed)?;
+            // The row went through the writer a moment ago, into the file the tables
+            // were just built from, so it is this node's own tail and is applied in place.
+            store
+                .refresh_own(identity.id().as_str(), &store::cutoff_now())
+                .map_err(boxed)?;
         }
         note_health(&store, &store, sys::SLUG)?;
         store.reset_peers().map_err(boxed)?;
@@ -767,13 +772,40 @@ impl Node {
         self.state.flush()
     }
 
-    /// Rematerialize `_sys` if its log has grown behind the tables — the check the read
-    /// path makes per request. Returns whether it rebuilt.
+    /// Bring the `_sys` tables up to date if the `_sys` log has moved behind them — the
+    /// check the read path makes per request. What this node appended to its own `_sys`
+    /// file is applied to the tables as it stands; anything else that moved — another
+    /// device's file, a file replaced, a changed schema — rebuilds them. Returns whether
+    /// the tables changed, either way.
     pub fn refresh(&mut self) -> Result<bool> {
         let drained = self.drain()?;
-        let refreshed = self.store.refresh(&store::cutoff_now()).map_err(boxed)?;
+        let refreshed = self.refresh_sys(&store::cutoff_now())?;
         self.publish_peers()?;
         Ok(drained || refreshed)
+    }
+
+    /// Bring the `_sys` tables up to date with the `_sys` log, and say whether they
+    /// changed. A stat of each segment when nothing moved.
+    ///
+    /// The lines this node appended to its own file since the tables were last current
+    /// are applied to them in place ([`Store::refresh_own`]); anything else that moved
+    /// rebuilds them. A longer file that another program put in place of this node's own
+    /// is not this node's tail (`spec/protocol.md §3.1`): the store sees only that the
+    /// file grew, so the writer, which knows what it last wrote there, is asked before
+    /// the lines are applied, and a file it no longer recognizes is rebuilt from.
+    fn refresh_sys(&mut self, cutoff: &str) -> Result<bool> {
+        let own = self.sys.dev().as_str().to_owned();
+        match self.store.moved(&own).map_err(boxed)? {
+            Moved::Nothing => Ok(false),
+            Moved::OwnTail { .. } if !self.sys.own_file_replaced()? => {
+                let outcome = self.store.refresh_own(&own, cutoff).map_err(boxed)?;
+                Ok(outcome != Refreshed::Current)
+            }
+            Moved::OwnTail { .. } | Moved::Other => {
+                self.store.restore(cutoff).map_err(boxed)?;
+                Ok(true)
+            }
+        }
     }
 
     // -----------------------------------------------------------------------------------
@@ -867,7 +899,7 @@ impl Node {
             .restore(&store::cutoff_now())
             .map_err(boxed)?;
         if audit_restore(&mut self.sys, app, &restored, previous.as_ref(), false)? && !is_app {
-            self.store.refresh(&store::cutoff_now()).map_err(boxed)?;
+            self.refresh_sys(&store::cutoff_now())?;
         }
         note_health(&self.store, self.store_for(app)?, app)?;
         self.flush()?;

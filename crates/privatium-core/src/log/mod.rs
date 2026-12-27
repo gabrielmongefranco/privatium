@@ -2,7 +2,7 @@
 // crates/privatium-core/src/log/mod.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-01
-// Last Modified: 2026-12-23
+// Last Modified: 2026-12-27
 // Summary: The append-only event log (spec/protocol.md §4). This module is the timestamp printer, the
 //          `op` and envelope types, and AppLog — one app's log, which owns the §4.3 Lamport
 //          counter and the single writer §3.1 allows this node.
@@ -231,6 +231,15 @@ impl AppLog {
         let reason = self.writer.replaced()?.to_owned();
         self.replaced_reported = true;
         Some(reason)
+    }
+
+    /// Look at this node's own file now and say whether another program replaced it —
+    /// see [`Writer::replaced`]. Bytes added after what the writer last wrote there are
+    /// not a replacement: a line appended by hand is the owner's. Found once, it stays
+    /// found, and [`newly_replaced`](Self::newly_replaced) still has it to report.
+    pub(crate) fn own_file_replaced(&mut self) -> Result<bool> {
+        self.writer.note_if_replaced()?;
+        Ok(self.writer.replaced().is_some())
     }
 
     /// A fresh view of every segment on disk.

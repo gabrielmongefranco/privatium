@@ -2,7 +2,7 @@
 // crates/privatium-core/src/sync/mod.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-07
-// Last Modified: 2026-09-07
+// Last Modified: 2026-12-27
 // Summary: Node synchronization and durable foreign-log reception, as defined in spec/protocol.md
 //          §10.2. Derived caches follow the source logs.
 // Notes: See README file for documentation and full license information.
@@ -908,7 +908,7 @@ impl Node {
                 self.audit_standing(jiff::Timestamp::now())?;
             }
         }
-        self.store.refresh(&store::cutoff_now()).map_err(boxed)?;
+        self.refresh_sys(&store::cutoff_now())?;
         self.flush()?;
         self.publish_peers()
     }
