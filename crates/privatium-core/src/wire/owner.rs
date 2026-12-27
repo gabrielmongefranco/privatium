@@ -27,6 +27,8 @@
 // with this program. If not, see <https://www.gnu.org/licenses/>.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::Duration;
 
 use axum::body::to_bytes;
@@ -272,13 +274,39 @@ impl Handler {
 
     /// Join the cluster of the node at `url` (`§2.3.1`) with this handler's node, taking
     /// its lock for the two steps that read or write it and for nothing on the socket.
-    /// Each of the two steps runs on a blocking thread and finishes once started. A
-    /// caller dropped after the second step has still joined; the other node, which then
-    /// hears nothing more, treats the exchange as it treats a connection lost there.
+    /// Each of the two steps runs on a blocking thread and finishes once started.
+    ///
+    /// The exchange runs on a task of its own. A caller dropped before the second step
+    /// is asked for stops the exchange at its next wait, and the other node treats that
+    /// as a lost connection. A caller dropped from then on changes nothing: the step
+    /// that adopts the cluster or writes the admitted node's row and the `joined`
+    /// message that follows an adoption are both carried out, so the two nodes never
+    /// disagree about whether the join happened.
     pub async fn run_join(&self, url: &str, code: Code) -> crate::Result<Joined> {
         let target = join::join_target(url)?;
-        let mut node = self.clone();
-        join::join_over_socket(&target, url, code, &mut node).await
+        let stage = Arc::new(AtomicU8::new(JOIN_OPEN));
+        let mut node = Joining {
+            handler: self.clone(),
+            url: url.to_owned(),
+            stage: stage.clone(),
+        };
+        let address = url.to_owned();
+        let exchange = tokio::spawn(async move {
+            join::join_over_socket(&target, &address, code, &mut node).await
+        });
+        let _caller = JoinCaller {
+            stage,
+            exchange: exchange.abort_handle(),
+        };
+        match exchange.await {
+            Ok(result) => result,
+            Err(error) => match error.try_into_panic() {
+                Ok(panic) => std::panic::resume_unwind(panic),
+                // Only a runtime that is shutting down ends the task this way while the
+                // caller still waits, and the same shutdown is about to drop the caller.
+                Err(_cancelled) => std::future::pending().await,
+            },
+        }
     }
 
     /// `GET /settings/devices/pairing`: the code page while a window is open, and a card
@@ -667,6 +695,75 @@ impl Handler {
 
 /// The daemon's node-side steps of a join (`spec/protocol.md §2.3.1`): each takes the
 /// lock for its own duration, on a blocking thread, and nothing on the socket holds it.
+/// A join whose second step has not been asked for; its caller may still stop it.
+const JOIN_OPEN: u8 = 0;
+/// A join whose second step has been asked for; it now runs to its end.
+const JOIN_APPLYING: u8 = 1;
+/// A join whose caller stopped waiting before the second step was asked for.
+const JOIN_LEFT: u8 = 2;
+
+/// The handler as the node of one join, with the stage the join's caller reads when it
+/// stops waiting.
+struct Joining {
+    handler: Handler,
+    url: String,
+    stage: Arc<AtomicU8>,
+}
+
+impl JoinNode for Joining {
+    fn join_start(
+        &mut self,
+        url: &str,
+        code: Code,
+        hello: &str,
+    ) -> impl Future<Output = crate::Result<(JoinClient, String)>> + Send {
+        self.handler.join_start(url, code, hello)
+    }
+
+    fn join_apply(
+        &mut self,
+        outcome: JoinOutcome,
+        now: jiff::Timestamp,
+    ) -> impl Future<Output = crate::Result<Joined>> + Send {
+        // The stage changes before the step is asked for, so a caller that leaves sees
+        // either a join it may stop, or one that it must let finish.
+        let held = self
+            .stage
+            .compare_exchange(JOIN_OPEN, JOIN_APPLYING, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok();
+        let apply = held.then(|| self.handler.join_apply(outcome, now));
+        let url = self.url.clone();
+        async move {
+            match apply {
+                Some(apply) => apply.await,
+                None => Err(Error::Join {
+                    url,
+                    problem: "the request for this join ended before it was applied".to_owned(),
+                }),
+            }
+        }
+    }
+}
+
+/// The caller's end of a join. Dropping it stops the exchange unless the second step
+/// has been asked for.
+struct JoinCaller {
+    stage: Arc<AtomicU8>,
+    exchange: tokio::task::AbortHandle,
+}
+
+impl Drop for JoinCaller {
+    fn drop(&mut self) {
+        if self
+            .stage
+            .compare_exchange(JOIN_OPEN, JOIN_LEFT, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+        {
+            self.exchange.abort();
+        }
+    }
+}
+
 impl JoinNode for Handler {
     fn join_start(
         &mut self,

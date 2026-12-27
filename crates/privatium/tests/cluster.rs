@@ -2,7 +2,7 @@
 // crates/privatium/tests/cluster.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-07
-// Last Modified: 2026-12-26
+// Last Modified: 2026-12-27
 // Summary: Nodes of one cluster over real sockets: admission as two child binaries (spec/cli.md §8,
 //          spec/protocol.md §2.3.1) — `pair --node` on one and `pair --join` on the other, in
 //          both directions, a wrong code and the usage error — and synchronization between
@@ -27,6 +27,73 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;
+
+/// A join whose caller stops waiting while this node adopts the other node's cluster
+/// still sends `joined`, so the other node writes this node's row and both agree.
+///
+/// The join is polled by hand and only while this test holds the joining node's lock,
+/// so the step that adopts the cluster cannot end between the check and the poll: the
+/// caller is dropped after the adoption and before anything else has been polled.
+#[tokio::test]
+async fn a_join_left_while_the_cluster_is_adopted_still_tells_the_other_node() {
+    use std::future::Future as _;
+    use std::task::{Context, Waker};
+
+    const BOUND: Duration = Duration::from_secs(10);
+    let a = common::Fixture::new().await;
+    let b = common::Fixture::new().await;
+    let (code, cluster) = {
+        let mut node = a.handler.node().lock().unwrap();
+        let code = node.pair_node(Duration::from_secs(120)).unwrap();
+        (
+            code.words.join(" "),
+            node.identity().cluster_id().to_string(),
+        )
+    };
+    let url = a.origin();
+    let code = privatium_core::pair::Code::parse(&code).unwrap();
+    let mut join = Box::pin(b.handler.run_join(&url, code));
+    let mut context = Context::from_waker(Waker::noop());
+    let started = Instant::now();
+    loop {
+        assert!(started.elapsed() < BOUND, "the join never adopted");
+        {
+            let node = b.handler.node().lock().unwrap();
+            if node.identity().cluster_id().to_string() == cluster {
+                break;
+            }
+            assert!(
+                join.as_mut().poll(&mut context).is_pending(),
+                "the join ended before this node adopted the cluster"
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    drop(join);
+    let joiner = b.id();
+    let started = Instant::now();
+    loop {
+        let rows: i64 = {
+            let node = a.handler.node().lock().unwrap();
+            node.store()
+                .conn()
+                .query_row(
+                    "SELECT count(*) FROM sys_device WHERE id = ?1",
+                    [&joiner],
+                    |row| row.get(0),
+                )
+                .unwrap()
+        };
+        if rows == 1 {
+            break;
+        }
+        assert!(
+            started.elapsed() < BOUND,
+            "the admitting node never wrote the row of the node that joined"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
 
 /// `spec/protocol.md §10.2`, `§10.4`: a node with nobody looking at it still applies
 /// what arrives, and a write on one machine reaches the other without anyone asking.
