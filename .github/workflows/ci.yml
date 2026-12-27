@@ -1,6 +1,6 @@
 # Project:  Privatium™  |  File: .github/workflows/ci.yml
 # Authors:  Gabriel Mongefranco (@gabrielmongefranco)
-# Created:  2026-08-31  |  Modified: 2026-09-27
+# Created:  2026-08-31  |  Modified: 2026-12-26
 # Summary:  The gate: formatting, Clippy, the test suite, the conformance items by name, the
 #           embedded example, the fresh-clone check, the header check, the browser tests,
 #           the generated skill references, the lint corpus, a release build and its
@@ -11,7 +11,9 @@
 #           expensive runners stay off the review loop; `ci-full-matrix` on a pull request
 #           asks for all three early. Starting the workflow by hand runs all three too, for
 #           a commit that never had a push run, such as a release commit merged while the
-#           workflow was disabled. See main README.md for full license information.
+#           workflow was disabled, or one chosen platform while a failure there is being
+#           diagnosed; a release counts only a run that passed on all three
+#           (.github/scripts/release_tools.py). See main README.md for full license information.
 
 name: CI
 
@@ -20,8 +22,15 @@ on:
     branches: [main]
   pull_request:
   # By hand, on any branch: the full matrix, and a run release_tools.py accepts for the
-  # commit at that branch's head.
+  # commit at that branch's head. Choosing one platform checks it alone, which costs less
+  # while a failure there is being diagnosed; release_tools.py refuses such a run.
   workflow_dispatch:
+    inputs:
+      platform:
+        description: Where to run the main checks. A release needs a run on all of them.
+        type: choice
+        default: all
+        options: [all, ubuntu-latest, macos-latest, windows-latest]
 
 permissions:
   contents: read
@@ -49,10 +58,11 @@ jobs:
         # it catches. Every branch still meets the full matrix before it can be released,
         # because a merge to main runs it; a pull request that is expected to break a
         # platform — anything touching a path, a process, a file lock or a C dependency —
-        # asks for the matrix early by carrying the `ci-full-matrix` label.
+        # asks for the matrix early by carrying the `ci-full-matrix` label. A run started
+        # by hand takes the platform it was given, or all three.
         # One line, because a folded scalar would keep the newlines: continuation lines
         # indented past the first are literal in YAML, and the expression would not parse.
-        os: ${{ (github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'ci-full-matrix')) && fromJSON('["ubuntu-latest"]') || fromJSON('["ubuntu-latest", "macos-latest", "windows-latest"]') }}
+        os: ${{ (github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'ci-full-matrix')) && fromJSON('["ubuntu-latest"]') || (github.event_name == 'workflow_dispatch' && inputs.platform != 'all') && fromJSON(format('["{0}"]', inputs.platform)) || fromJSON('["ubuntu-latest", "macos-latest", "windows-latest"]') }}
 
     steps:
       - uses: actions/checkout@v7
@@ -70,8 +80,10 @@ jobs:
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
+      # Every test binary runs even after one fails, so a single run on a slow platform
+      # reports every failure rather than the first.
       - name: Test
-        run: cargo test --workspace --locked
+        run: cargo test --workspace --locked --no-fail-fast
 
       # The lines of spec/protocol.md §13 this build can satisfy, asserted by name, so a
       # conformance claim cannot quietly stop being true. The binaries were built by the

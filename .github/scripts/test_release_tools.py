@@ -1,8 +1,8 @@
 # Project:  Privatium™  |  File: .github/scripts/test_release_tools.py
 # Authors:  Gabriel Mongefranco (@gabrielmongefranco)
-# Created:  2026-09-05  |  Modified: 2026-09-27
+# Created:  2026-09-05  |  Modified: 2026-12-26
 # Summary:  Verify release archive layout and the exact-commit CI prerequisite, including
-#           the wait for a run still in progress.
+#           the wait for a run still in progress and the refusal of a one-platform run.
 #           See main README.md for full license information.
 
 import tempfile
@@ -11,7 +11,14 @@ import zipfile
 import tarfile
 from pathlib import Path
 
-from release_tools import ASSETS, EXAMPLE_APPS, PendingCI, package, package_portable, require_ci, wait_for_ci
+from release_tools import (ASSETS, EXAMPLE_APPS, RELEASE_CI_JOBS, PendingCI, package, package_portable,
+                           require_ci, wait_for_ci)
+
+
+def every_platform_passed(run_id):
+    """The jobs of a run that passed on all three platforms, plus the Linux-only jobs."""
+    names = [*RELEASE_CI_JOBS, "stable", "licences and advisories"]
+    return [dict(name=name, conclusion="success") for name in names]
 
 
 class ReleaseTests(unittest.TestCase):
@@ -102,13 +109,32 @@ class ReleaseTests(unittest.TestCase):
 
     def test_ci_requires_latest_matching_push_to_succeed(self):
         good = dict(id=1, head_sha="a" * 40, event="push", status="completed", conclusion="success")
-        require_ci([good], "a" * 40)
+        require_ci([good], "a" * 40, every_platform_passed)
         # A run started by hand for the commit counts the same as a push run.
-        require_ci([dict(good, event="workflow_dispatch")], "a" * 40)
+        require_ci([dict(good, event="workflow_dispatch")], "a" * 40, every_platform_passed)
         for runs in [[], [dict(good, head_sha="b" * 40)], [dict(good, event="pull_request")],
                      [dict(good, conclusion="failure")], [good, dict(good, id=2, conclusion="cancelled")]]:
             with self.subTest(runs=runs), self.assertRaises(ValueError):
-                require_ci(runs, "a" * 40)
+                require_ci(runs, "a" * 40, every_platform_passed)
+
+    def test_ci_run_started_by_hand_for_one_platform_does_not_count(self):
+        """A run limited to one platform succeeds with the other two never run, so the
+        release is refused, naming the platforms it lacks, even after an older full run."""
+        full = dict(id=1, head_sha="a" * 40, event="push", status="completed", conclusion="success")
+        narrowed = dict(full, id=2, event="workflow_dispatch")
+        jobs = {1: every_platform_passed(1),
+                2: [dict(name="check (windows-latest)", conclusion="success"),
+                    dict(name="stable", conclusion="success")]}
+        with self.assertRaises(ValueError) as refused:
+            require_ci([full, narrowed], "a" * 40, jobs.__getitem__)
+        self.assertIn("check (ubuntu-latest), check (macos-latest)", str(refused.exception))
+        self.assertNotIn("windows", str(refused.exception))
+        # A platform job that was skipped, or that has no conclusion, has not passed.
+        for conclusion in ["skipped", None]:
+            with self.subTest(conclusion=conclusion), self.assertRaises(ValueError):
+                partial = every_platform_passed(1)
+                partial[2] = dict(partial[2], conclusion=conclusion)
+                require_ci([full], "a" * 40, lambda run_id: partial)
 
     def test_ci_still_running_is_pending_not_refused(self):
         """A release published minutes after its merge finds push CI in progress; that is a
@@ -118,7 +144,7 @@ class ReleaseTests(unittest.TestCase):
                      [dict(good, status="queued", conclusion=None)],
                      [good, dict(good, id=2, status="in_progress", conclusion=None)]]:
             with self.subTest(runs=runs), self.assertRaises(PendingCI):
-                require_ci(runs, "a" * 40)
+                require_ci(runs, "a" * 40, every_platform_passed)
 
     def test_wait_for_ci_polls_until_the_run_completes_and_gives_up_at_the_deadline(self):
         pending = dict(id=1, head_sha="a" * 40, event="push", status="in_progress", conclusion=None)
@@ -132,18 +158,21 @@ class ReleaseTests(unittest.TestCase):
             clock[0] += seconds
 
         pages = iter([[pending], [pending], [passed]])
-        wait_for_ci(lambda: next(pages), "a" * 40, sleep=sleep, now=lambda: clock[0], timeout=600)
+        wait_for_ci(lambda: next(pages), "a" * 40, every_platform_passed, sleep=sleep, now=lambda: clock[0],
+                    timeout=600)
         self.assertEqual(len(naps), 2)
         self.assertTrue(all(0 < nap <= 60 for nap in naps))
 
         pages = iter([[pending], [failed]])
         with self.assertRaises(ValueError):
-            wait_for_ci(lambda: next(pages), "a" * 40, sleep=sleep, now=lambda: clock[0], timeout=600)
+            wait_for_ci(lambda: next(pages), "a" * 40, every_platform_passed, sleep=sleep, now=lambda: clock[0],
+                        timeout=600)
 
         clock[0] = 0
         naps.clear()
         with self.assertRaises(ValueError):
-            wait_for_ci(lambda: [pending], "a" * 40, sleep=sleep, now=lambda: clock[0], timeout=120)
+            wait_for_ci(lambda: [pending], "a" * 40, every_platform_passed, sleep=sleep, now=lambda: clock[0],
+                        timeout=120)
         self.assertLessEqual(sum(naps), 120 + 60)
         self.assertGreater(len(naps), 0)
 
