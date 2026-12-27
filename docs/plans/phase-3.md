@@ -1346,15 +1346,18 @@ stays.
 
 **Acceptance checklist** — check only after the named tests pass on all three platforms:
 
-- [ ] Incremental equals replay with three writers:
+- [x] Incremental equals replay with three writers:
   `test_spec_4_5_incremental_apply_of_interleaved_devices_equals_replay`,
   `test_spec_3_1_delete_cache_loses_nothing_with_three_writers`,
   `test_spec_4_5_rank_table_survives_a_rebuild_and_a_schema_change`.
-- [ ] Rank decides, tombstones included:
+- [x] Rank decides, tombstones included:
   `test_spec_4_5_a_lower_ranked_received_event_does_not_overwrite_the_winner`,
   `test_spec_4_6_a_synced_tombstone_and_a_later_put_from_another_device_resolve_by_rank`.
-- [ ] The conditional append reads the same answer from the cache:
+- [x] The conditional append reads the same answer from the cache:
   `test_spec_10_6_conditional_append_ranks_against_synced_events`.
+
+Checked on 2026-12-27: every test named above passed on Linux, macOS and Windows in
+the run of `main` at `34ed9e0`.
 
 R22 is measured here: a 50,000-line log's rebuild before and after `pv_rank`, recorded
 in the PR.
@@ -1415,13 +1418,16 @@ the owner told, nothing appended — the unauthorized writer of this milestone).
 
 **Acceptance checklist** — check only after the named tests pass on all three platforms:
 
-- [ ] Convergence by files alone: `test_spec_10_5_copied_logs_converge_with_sync_disabled`,
+- [x] Convergence by files alone: `test_spec_10_5_copied_logs_converge_with_sync_disabled`,
   `test_spec_10_5_a_foreign_segment_that_grows_on_disk_is_applied_on_the_next_request`,
   `test_spec_app_contract_6_query_sees_a_segment_that_appeared_on_disk`.
-- [ ] What is ignored, what is completed, what is refused:
+- [x] What is ignored, what is completed, what is refused:
   `test_spec_10_5_a_temp_file_beside_a_log_is_ignored`,
   `test_spec_10_5_a_foreign_segment_that_arrives_torn_is_read_to_its_last_whole_line_and_completed_later`,
   `test_spec_10_5_a_segment_named_for_this_node_that_was_not_written_by_it_is_refused`.
+
+Checked on 2026-12-27: every test named above passed on Linux, macOS and Windows in
+the run of `main` at `34ed9e0`. The manual pass below is still owed.
 
 **Manual pass, recorded in the PR:** Syncthing on two machines with `data/` shared and
 sync off on both, an event written on each, both pages converging (R24).
@@ -1492,16 +1498,19 @@ page shows.
 
 **Acceptance checklist** — check only after the named tests pass on all three platforms:
 
-- [ ] The panel updates from a synced event and the apps converge:
+- [x] The panel updates from a synced event and the apps converge:
   `test_animals_history_updates_from_a_synced_event`,
   `test_reference_apps_converge_across_two_nodes`.
-- [ ] The corpus stays clean and accessible: `test_reference_apps_lint_clean`,
+- [x] The corpus stays clean and accessible: `test_reference_apps_lint_clean`,
   `test_spec_cli_5_pv4xx_app_frame_and_reference_views`.
-- [ ] The extension over the channel: `client.test.mjs`,
+- [x] The extension over the channel: `client.test.mjs`,
   `test_spec_8_3_the_sse_extension_reads_the_stream_through_the_channel_and_reconnects_quietly`,
   `test_spec_8_3_a_reconnect_for_a_removed_panel_opens_no_stream`,
   `test_spec_8_3_a_stream_address_off_this_origin_is_refused_before_anything_is_sent`,
   `test_spec_8_3_a_background_refresh_that_cannot_be_sent_shows_no_warning`.
+
+Checked on 2026-12-27: every test named above passed on Linux, macOS and Windows in
+the run of `main` at `34ed9e0`.
 
 **Implementation status, 2026-12-26, branch `m24-animals-live-demo`:** implemented. The
 vendored extension is `htmx-ext-sse` 2.2.4, `dist/sse.js` unmodified, licensed 0BSD in
@@ -1537,9 +1546,9 @@ run from the node that joined, as the other socket tests do, because the node th
 admitted it learns no address to dial in a test without discovery; a pass sends as well
 as receives, so the laptop's stroke still reaches the desktop. The owner ran the manual demonstration
 on two devices on 2026-12-26: an animal taught on the desktop appeared in the phone's
-history panel without a reload. The checklist waits for a `main` run that passes on all
-three platforms; the run for the merge of pull request #111 failed on Windows in
-`test_spec_cli_8_pair_join_admits_this_node` (row 48).
+history panel without a reload. The run for the merge of pull request #111 failed on
+Windows in `test_spec_cli_8_pair_join_admits_this_node` (row 48), so the checklist was
+ticked on the next run of `main` that passed on all three platforms.
 
 ---
 

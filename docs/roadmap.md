@@ -3,7 +3,7 @@ This file is part of Privatium
 docs/roadmap.md
 Author(s): Gabriel Mongefranco
 Created: 2026-08-28
-Last Modified: 2026-12-26
+Last Modified: 2026-12-27
 Summary: Build phases with explicit acceptance criteria. Non-normative. Phases 2 and 3 have plans
          under docs/plans/; later phases have stubs there.
 Notes: See README file for documentation and full license information.
@@ -166,8 +166,10 @@ machines is still owed (`docs/plans/phase-3.md`, M20 and M21).
       `test_spec_10_3_power_cut_desktop_catches_up_through_the_laptop`
 - [x] Edit offline on both machines, reconnect, both converge:
       `test_spec_10_3_offline_edits_on_both_nodes_converge`
-- [ ] Syncthing on `data/` alone produces the same convergence with sync disabled. This
-      stays open until the M23 checklist in `docs/plans/phase-3.md` is checked
+- [ ] Syncthing on `data/` alone produces the same convergence with sync disabled:
+      `test_spec_10_5_copied_logs_converge_with_sync_disabled`, which passed on Linux,
+      macOS and Windows in the run of `main` at `34ed9e0`. This stays open until the
+      manual pass with Syncthing on two machines is done (`docs/plans/phase-3.md`, M23)
 - [x] A `seq` gap is detected and repaired rather than appended:
       `test_spec_10_2_a_seq_gap_is_refused_and_the_range_is_pulled`
 - [x] Lamport counters survive restart and remain monotonic:
