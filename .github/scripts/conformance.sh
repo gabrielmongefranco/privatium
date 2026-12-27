@@ -49,6 +49,7 @@ run privatium-core log \
 # pruned (§5.4).
 run privatium-core snapshot \
   test_spec_5_3_tier1_sqlite \
+  test_spec_5_3_tier1_loads_and_finishes_in_two_commits \
   test_spec_5_3_tier2_on_sqlite_corruption \
   test_spec_5_3_tier3_on_csv_corruption \
   test_restore_reports_tier_used \

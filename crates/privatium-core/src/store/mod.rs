@@ -284,22 +284,34 @@ impl Store {
 
     /// The replay over an already-staged log, in one transaction.
     pub(crate) fn replay_events(&mut self, events: &[Event]) -> Result<(), StoreError> {
+        self.in_transaction(|| {
+            materialize::replay(&self.conn, &self.schema.tables, events)
+                .and_then(|()| materialize::rebuild_winners(&self.conn, events))
+                .and_then(|()| self.create_indexes())
+                .and_then(|()| self.create_views())
+        })?;
+        self.note_rebuilt(Tier::Replay, None);
+        Ok(())
+    }
+
+    /// Run `body` on the framework's connection in one immediate transaction: commit what
+    /// it wrote, or roll it all back and return its error. A rebuild writes a row per
+    /// winning event, and each statement committed on its own would write and flush a
+    /// journal file of its own while the node holds its lock.
+    pub(crate) fn in_transaction(
+        &self,
+        body: impl FnOnce() -> Result<(), StoreError>,
+    ) -> Result<(), StoreError> {
         self.conn
             .execute_batch("BEGIN IMMEDIATE")
             .map_err(StoreError::Sql)?;
-        let built = materialize::replay(&self.conn, &self.schema.tables, events)
-            .and_then(|()| materialize::rebuild_winners(&self.conn, events))
-            .and_then(|()| self.create_indexes())
-            .and_then(|()| self.create_views());
-        match built {
-            Ok(()) => self.conn.execute_batch("COMMIT").map_err(StoreError::Sql)?,
+        match body() {
+            Ok(()) => self.conn.execute_batch("COMMIT").map_err(StoreError::Sql),
             Err(error) => {
                 let _ = self.conn.execute_batch("ROLLBACK");
-                return Err(error);
+                Err(error)
             }
         }
-        self.note_rebuilt(Tier::Replay, None);
-        Ok(())
     }
 
     /// Rematerialize if anything the tables were built from has changed.
