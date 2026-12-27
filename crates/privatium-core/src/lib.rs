@@ -78,8 +78,7 @@ pub use store::{Restored, Schema, Snapshot, SnapshotId, SnapshotJob, Store, Stor
 pub use wire::{Body, Handler, Request, Response, url};
 
 use store::{
-    Moved, Pruned, Refreshed, RestoreRecord, Retention, SnapshotError, SnapshotPolicy,
-    Verification, snapshot,
+    Moved, Pruned, RestoreRecord, Retention, SnapshotError, SnapshotPolicy, Verification, snapshot,
 };
 
 /// The protocol this build speaks (`spec/protocol.md §12`).
@@ -775,8 +774,10 @@ impl Node {
     /// Bring the `_sys` tables up to date if the `_sys` log has moved behind them — the
     /// check the read path makes per request. What this node appended to its own `_sys`
     /// file is applied to the tables as it stands; anything else that moved — another
-    /// device's file, a file replaced, a changed schema — rebuilds them. Returns whether
-    /// the tables changed, either way.
+    /// device's file, a file replaced, a changed schema — rebuilds them, after the `_sys`
+    /// log has been scanned again so that the next event this node writes ranks after
+    /// every line now on disk (`spec/protocol.md §4.3`). Returns whether the tables
+    /// changed, either way.
     pub fn refresh(&mut self) -> Result<bool> {
         let drained = self.drain()?;
         let refreshed = self.refresh_sys(&store::cutoff_now())?;
@@ -788,24 +789,48 @@ impl Node {
     /// changed. A stat of each segment when nothing moved.
     ///
     /// The lines this node appended to its own file since the tables were last current
-    /// are applied to them in place ([`Store::refresh_own`]); anything else that moved
-    /// rebuilds them. A longer file that another program put in place of this node's own
-    /// is not this node's tail (`spec/protocol.md §3.1`): the store sees only that the
-    /// file grew, so the writer, which knows what it last wrote there, is asked before
-    /// the lines are applied, and a file it no longer recognizes is rebuilt from.
+    /// are applied to them in place ([`Store::refresh_own`]). A longer file that another
+    /// program put in place of this node's own is not this node's tail
+    /// (`spec/protocol.md §3.1`): the store sees only that the file grew, so the writer,
+    /// which knows what it last wrote there, is asked before the lines are applied.
+    ///
+    /// Anything else that moved — another device's segment that a file copy created,
+    /// grew or replaced (`§10.5`), a replaced file of this node's own, an event that came
+    /// inside the `§4.4` horizon — rebuilds the tables, and the log's counters follow the
+    /// log first (`§4.1`, `§4.3`): the scan folds every line it had not seen into the
+    /// Lamport counter, so the next event this node writes ranks after all of them, and
+    /// what the scan found is audited before the rebuild, which then has those rows.
+    /// When the scan fails, a replaced file is still reported before the error is
+    /// returned.
     fn refresh_sys(&mut self, cutoff: &str) -> Result<bool> {
         let own = self.sys.dev().as_str().to_owned();
         match self.store.moved(&own).map_err(boxed)? {
-            Moved::Nothing => Ok(false),
-            Moved::OwnTail { .. } if !self.sys.own_file_replaced()? => {
-                let outcome = self.store.refresh_own(&own, cutoff).map_err(boxed)?;
-                Ok(outcome != Refreshed::Current)
+            Moved::Nothing => return Ok(false),
+            Moved::OwnTail { from, to } if !self.sys.own_file_replaced()? => {
+                self.store
+                    .apply_own_range(&own, from, to, cutoff)
+                    .map_err(boxed)?;
+                return Ok(true);
             }
-            Moved::OwnTail { .. } | Moved::Other => {
-                self.store.restore(cutoff).map_err(boxed)?;
-                Ok(true)
-            }
+            Moved::OwnTail { .. } | Moved::Other => {}
         }
+        let recovered = match self.sys.rescan() {
+            Ok(recovered) => recovered,
+            Err(error) => {
+                // A replaced file that cannot be read to its end is still reported.
+                if let Some(reason) = self.sys.newly_replaced() {
+                    audit_replaced(&mut self.sys, sys::SLUG, &reason)?;
+                    self.flush()?;
+                }
+                return Err(error);
+            }
+        };
+        audit_recovery(&mut self.sys, sys::SLUG, &recovered)?;
+        self.store.restore(cutoff).map_err(boxed)?;
+        // The heads the scan reached are what keeps a rejected line from being audited
+        // again by the next process (`local/state.jsonl`).
+        self.flush()?;
+        Ok(true)
     }
 
     // -----------------------------------------------------------------------------------

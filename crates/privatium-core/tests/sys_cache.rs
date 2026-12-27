@@ -5,7 +5,8 @@
 // Last Modified: 2026-12-27
 // Summary: How the node keeps the `_sys` tables level with the `_sys` log: its own writes
 //          applied to the tables one by one with the same result as the replay of
-//          spec/protocol.md §4.5, and a rebuild whenever anything else moved (§10.5).
+//          spec/protocol.md §4.5, and a rebuild whenever anything else moved (§10.5), after
+//          which the node's next `_sys` event ranks past every line that arrived (§4.3).
 // Notes: See README file for documentation and full license information.
 //
 // Copyright © 2026 Gabriel Mongefranco
@@ -92,6 +93,11 @@ fn mark(node: &Node) {
 /// Whether the row [`mark`] put is still in the tables.
 fn has_marker(node: &Node) -> bool {
     setting_value(node, "marker").as_deref() == Some("not in any log")
+}
+
+/// The `lam` of the last line this node wrote to its own `_sys` log.
+fn last_own_lam(node: &Node) -> u64 {
+    sys_lines(node).last().unwrap()["lam"].as_u64().unwrap()
 }
 
 /// `spec/protocol.md §4.5` — "An implementation that applies events one at a time instead
@@ -351,4 +357,78 @@ fn test_spec_10_5_an_own_sys_file_replaced_by_a_longer_one_is_rebuilt_from() {
         sys_digests(node.store().conn()),
         replayed_sys_digests(&node)
     );
+}
+
+/// `spec/protocol.md §4.3`: `lam = max(lam_local, lam_max_seen) + 1` on write. A `_sys`
+/// segment another device wrote arrives by file copy (`§10.5`) carrying a `lam` far past
+/// this node's own. The next event this node writes to the same row takes a `lam` past
+/// it, so the node's write is the row's winner (`§4.5`) and not lost behind the copy.
+#[test]
+fn test_spec_4_3_an_own_sys_event_ranks_after_a_foreign_sys_segment_that_arrived_by_file() {
+    let root = tempfile::tempdir().unwrap();
+    let mut node = Node::open(root.path()).unwrap();
+    let other = foreign_dev();
+    let ts = ts_offset_secs(-60);
+    deliver_sys(
+        &node,
+        &other,
+        &[sys_put(
+            1,
+            1000,
+            &ts,
+            &other,
+            sys::SETTING,
+            "api.max_body",
+            &setting("1111"),
+        )],
+    );
+    assert!(node.refresh().unwrap(), "the copied segment is noticed");
+    assert_eq!(
+        setting_value(&node, "api.max_body").as_deref(),
+        Some("1111"),
+        "the other device's row is in the tables"
+    );
+
+    node.sys_log_mut()
+        .put(sys::SETTING, "api.max_body", &setting("2222"))
+        .unwrap();
+    node.refresh().unwrap();
+    assert_eq!(
+        setting_value(&node, "api.max_body").as_deref(),
+        Some("2222"),
+        "the node's own later write is the row; it took lam {} and the copied event has lam 1000",
+        last_own_lam(&node)
+    );
+    assert!(last_own_lam(&node) > 1000);
+}
+
+/// A file put in place of the node's own `_sys` file that ends in the middle of a line
+/// cannot be read to its end (`spec/protocol.md §3.1`, `§4.1`). The check fails each time
+/// it is made, and the node appends nothing to a file it did not write.
+#[test]
+fn a_replaced_own_sys_file_that_ends_mid_line_fails_the_refresh_and_is_left_alone() {
+    let root = tempfile::tempdir().unwrap();
+    let mut node = Node::open(root.path()).unwrap();
+    let own = node.paths().app_log(sys::SLUG, node.id());
+    node.sys_log_mut()
+        .put(sys::SETTING, "api.max_body", &setting("1111"))
+        .unwrap();
+    assert!(node.refresh().unwrap());
+
+    let ours = fs::read(&own).unwrap();
+    let torn = &ours[..ours.len() - 10];
+    deliver_file(
+        &node.paths().app_log_dir(sys::SLUG),
+        &format!("{}.jsonl", node.id()),
+        torn,
+    );
+
+    for _ in 0..2 {
+        let error = node.refresh().unwrap_err();
+        assert!(
+            matches!(error, privatium_core::Error::PartialLine { .. }),
+            "{error}"
+        );
+    }
+    assert_eq!(fs::read(&own).unwrap(), torn, "nothing appended");
 }

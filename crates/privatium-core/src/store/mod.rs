@@ -395,11 +395,28 @@ impl Store {
     /// and [`Materialized::deferred`] stay as they were. When the transaction fails the
     /// tables are rebuilt, and an error names both failures if the rebuild fails too.
     pub fn refresh_own(&mut self, dev: &str, cutoff: &str) -> Result<Refreshed, StoreError> {
-        let (from, to) = match self.moved(dev)? {
-            Moved::Nothing => return Ok(Refreshed::Current),
-            Moved::OwnTail { from, to } => (from, to),
-            Moved::Other => return self.restore(cutoff).map(|_| Refreshed::Rebuilt),
-        };
+        match self.moved(dev)? {
+            Moved::Nothing => Ok(Refreshed::Current),
+            Moved::OwnTail { from, to } => self.apply_own_range(dev, from, to, cutoff),
+            Moved::Other => self.restore(cutoff).map(|_| Refreshed::Rebuilt),
+        }
+    }
+
+    /// The part of [`refresh_own`](Self::refresh_own) that follows a
+    /// [`Moved::OwnTail`] answer: apply bytes `from..to` of `dev`'s own file, or rebuild
+    /// when they cannot be applied in place.
+    ///
+    /// Takes the lengths [`moved`](Self::moved) read and does not read them again, so a
+    /// caller that decided something on that answer acts on the same lengths. When the
+    /// lines are applied in place, a segment of another device that changed after those
+    /// lengths were read is left ahead of the watermark, for the next check to find.
+    pub(crate) fn apply_own_range(
+        &mut self,
+        dev: &str,
+        from: u64,
+        to: u64,
+        cutoff: &str,
+    ) -> Result<Refreshed, StoreError> {
         let name = format!("{dev}.jsonl");
         let segment = self.log_dir.join(&name);
         let Some(tail) = events::read_tail(&segment, from, to, &self.slug, cutoff)? else {

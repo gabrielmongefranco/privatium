@@ -52,8 +52,9 @@ run privatium-core store \
   test_spec_app_contract_4_5_an_own_tail_under_a_changed_schema_is_rebuilt
 # The node's own `_sys` writes reach the `_sys` tables without a rebuild and leave what
 # the replay would (§4.5); a `_sys` file that another program created, grew or replaced
-# is rebuilt from (§10.5).
+# is rebuilt from (§10.5), and the node's next `_sys` event ranks after its lines (§4.3).
 run privatium-core sys_cache \
+  test_spec_4_3_an_own_sys_event_ranks_after_a_foreign_sys_segment_that_arrived_by_file \
   test_spec_4_5_own_sys_writes_are_applied_without_a_rebuild \
   test_spec_4_5_an_own_sys_event_ranking_below_the_winner_does_not_overwrite_it \
   test_spec_10_5_a_foreign_sys_segment_that_appears_or_grows_is_rebuilt_from \
