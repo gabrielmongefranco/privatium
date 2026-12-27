@@ -31,7 +31,8 @@ use axum::body::Bytes;
 use axum::extract::ws::{CloseFrame, Message, WebSocket};
 use axum::extract::{FromRequestParts as _, WebSocketUpgrade};
 use axum::http::{HeaderName, HeaderValue, Method, StatusCode, Uri};
-use futures_util::StreamExt as _;
+use futures_core::Stream;
+use futures_util::{Sink, SinkExt as _, StreamExt as _};
 use rusqlite::OptionalExtension as _;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, mpsc};
@@ -59,8 +60,9 @@ const IDS: usize = 65_536;
 pub struct ChannelTimeouts {
     /// The two text frames and the confirm of `/ws`.
     pub handshake: Duration,
-    /// The six messages of `/ws/pair`, from the node's hello to the device's sealed
-    /// message.
+    /// The messages of `/ws/pair`, from the node's hello to the last one: every wait on
+    /// the socket ends this long after the exchange began. The node's own steps between
+    /// the messages are not cut short by it.
     pub pairing: Duration,
 }
 
@@ -282,8 +284,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let (handler, peer, mut client, start) = pairing(&root);
         let device = client.device().to_owned();
-        let runtime = current_thread();
-        runtime.block_on(async {
+        current_thread().block_on(async {
             let attempt = Attempt::new(handler.clone(), peer);
             let (exchange, reply) = begin(&attempt, start).await;
             let confirm = client.reply(&reply).unwrap();
@@ -303,10 +304,12 @@ mod tests {
                 .unwrap();
             // The step cannot start while this thread holds the node lock.
             let held = handler.lock();
+            let (written_tx, written_rx) = std::sync::mpsc::channel();
             let finish = attempt.step(move |node, device| {
                 node.pairing_finish(sealed, &client_sealed, jiff::Timestamp::now())
                     .unwrap();
                 *device = None;
+                written_tx.send(()).unwrap();
             });
             let mut finish = Box::pin(finish);
             assert!(pending_after_one_poll(finish.as_mut()));
@@ -314,9 +317,12 @@ mod tests {
             assert!(attempt.release().is_none(), "the step holds the device");
             drop(attempt);
             drop(held);
+            // The step is waited for here, while the runtime is still running: a runtime
+            // that is shut down discards a step no blocking thread has taken yet.
+            written_rx.recv_timeout(BOUND).unwrap();
         });
-        // Dropping the runtime waits for the step.
-        drop(runtime);
+        // The step holds the node lock until it has settled the device, so the read
+        // below sees the whole step.
         assert_eq!(audited(&handler, &device), (0, true));
     }
 
@@ -369,20 +375,218 @@ mod tests {
     fn an_attempt_left_during_a_step_is_audited_once_by_that_step() {
         let root = tempfile::tempdir().unwrap();
         let (handler, peer, client, start) = pairing(&root);
-        let runtime = current_thread();
-        runtime.block_on(async {
+        current_thread().block_on(async {
             let attempt = Attempt::new(handler.clone(), peer);
             let held = handler.lock();
-            let begun = begin(&attempt, start);
+            let (counted_tx, counted_rx) = std::sync::mpsc::channel();
+            let source = peer.0.ip();
+            let begun = attempt.step(move |node, device| {
+                let begun = node
+                    .pairing_begin(source, jiff::Timestamp::now(), &start)
+                    .unwrap();
+                *device = Some(begun.0.device().to_owned());
+                counted_tx.send(()).unwrap();
+            });
             let mut begun = Box::pin(begun);
             assert!(pending_after_one_poll(begun.as_mut()));
             drop(begun);
             assert!(attempt.release().is_none(), "the step holds the device");
             drop(attempt);
             drop(held);
+            // Waited for while the runtime is still running, as in the test above.
+            counted_rx.recv_timeout(BOUND).unwrap();
         });
-        drop(runtime);
+        // The step writes the row before it releases the node lock this read takes.
         assert_eq!(audited(&handler, client.device()), (1, false));
+    }
+
+    /// The node's end of a socket made of two queues.
+    struct Pipe {
+        incoming: mpsc::UnboundedReceiver<Message>,
+        outgoing: mpsc::UnboundedSender<Message>,
+    }
+
+    /// The other end of a [`Pipe`], which the test holds.
+    struct Far {
+        to_node: mpsc::UnboundedSender<Message>,
+        from_node: mpsc::UnboundedReceiver<Message>,
+    }
+
+    fn pipe() -> (Pipe, Far) {
+        let (to_node, incoming) = mpsc::unbounded_channel();
+        let (outgoing, from_node) = mpsc::unbounded_channel();
+        (Pipe { incoming, outgoing }, Far { to_node, from_node })
+    }
+
+    impl Stream for Pipe {
+        type Item = Result<Message, axum::Error>;
+
+        fn poll_next(
+            mut self: std::pin::Pin<&mut Self>,
+            context: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Option<Self::Item>> {
+            self.incoming
+                .poll_recv(context)
+                .map(|message| message.map(Ok))
+        }
+    }
+
+    impl Sink<Message> for Pipe {
+        type Error = axum::Error;
+
+        fn poll_ready(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn start_send(self: std::pin::Pin<&mut Self>, message: Message) -> Result<(), Self::Error> {
+            self.outgoing
+                .send(message)
+                .map_err(|_| axum::Error::new(std::io::Error::other("the test left the socket")))
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn poll_close(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    impl Far {
+        fn send(&self, message: Message) {
+            self.to_node.send(message).unwrap();
+        }
+
+        async fn next(&mut self) -> Message {
+            tokio::time::timeout(BOUND, self.from_node.recv())
+                .await
+                .unwrap()
+                .unwrap()
+        }
+
+        /// The close frame the node ends the socket with: its code and its reason.
+        async fn closed(&mut self) -> (u16, String) {
+            let Message::Close(Some(frame)) = self.next().await else {
+                panic!("the node closes the socket");
+            };
+            (frame.code, frame.reason.to_string())
+        }
+
+        /// The device's side of `/ws/pair` up to its sealed message, which is returned
+        /// unsent together with what the device keeps once it is paired.
+        async fn pair_up_to_the_sealed_message(
+            &mut self,
+            mut client: Client,
+            start: String,
+        ) -> (crate::pair::handshake::ClientPaired, Vec<u8>) {
+            assert!(matches!(self.next().await, Message::Text(_)));
+            self.send(Message::Text(start.into()));
+            let Message::Text(reply) = self.next().await else {
+                panic!("the node answers the start with text");
+            };
+            let confirm = client.reply(&reply).unwrap();
+            self.send(Message::Text(confirm.into()));
+            let Message::Binary(node_sealed) = self.next().await else {
+                panic!("the node answers the confirm with its sealed message");
+            };
+            client
+                .finish(
+                    &node_sealed,
+                    Some("Synthetic phone"),
+                    Some("synthetic"),
+                    jiff::Timestamp::now(),
+                )
+                .unwrap()
+        }
+    }
+
+    /// The time limit of `/ws/pair` bounds each wait on the socket and no step of the
+    /// node. A registration that ends after the limit, because another thread held the
+    /// node lock, is answered as the success it is.
+    #[tokio::test(start_paused = true)]
+    async fn a_registration_that_ends_after_the_time_limit_is_answered_as_paired() {
+        let root = tempfile::tempdir().unwrap();
+        let (handler, peer, client, start) = pairing(&root);
+        let (socket, mut far) = pipe();
+        let serving = tokio::spawn(pair(handler.clone(), peer, socket));
+        let (paired, client_sealed) = far.pair_up_to_the_sealed_message(client, start).await;
+
+        let (held_tx, held_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let node = Arc::clone(handler.node());
+        let holder = std::thread::spawn(move || {
+            let guard = node.lock().unwrap();
+            held_tx.send(()).unwrap();
+            let _ = release_rx.recv_timeout(BOUND);
+            drop(guard);
+        });
+        held_rx.recv_timeout(BOUND).unwrap();
+        // The clock is this test's to move: the limit passes while the node lock is
+        // held, with the device's last message already on the socket.
+        far.send(Message::Binary(client_sealed.into()));
+        tokio::time::advance(handler.timeouts.pairing + Duration::from_secs(1)).await;
+        release_tx.send(()).unwrap();
+
+        assert_eq!(far.closed().await, (1000, "paired".to_owned()));
+        holder.join().unwrap();
+        serving.await.unwrap();
+        assert_eq!(audited(&handler, &paired.device), (0, true));
+    }
+
+    /// A channel listens for revocations from before the last check its handshake makes
+    /// of the device, so a revocation written after that check still closes it. The
+    /// notice here is sent bare, with no revocation behind it, while the node waits for
+    /// the confirm: only a channel that was already listening can act on it.
+    #[test]
+    fn a_revocation_notice_sent_during_the_handshake_closes_the_channel() {
+        use crate::session::handshake::{ClientHandshake, NodePins};
+        let root = tempfile::tempdir().unwrap();
+        let (handler, peer, client, start) = pairing(&root);
+        current_thread().block_on(async {
+            let (socket, mut far) = pipe();
+            let pairing = tokio::spawn(pair(handler.clone(), peer, socket));
+            let (paired, client_sealed) = far.pair_up_to_the_sealed_message(client, start).await;
+            far.send(Message::Binary(client_sealed.into()));
+            assert_eq!(far.closed().await, (1000, "paired".to_owned()));
+            pairing.await.unwrap();
+
+            let (socket, mut far) = pipe();
+            let host = HeaderValue::from_static("192.0.2.2:8420");
+            let serving = tokio::spawn(channel(handler.clone(), peer, host, socket));
+            let (pending, hello) = ClientHandshake::start(
+                &paired.device,
+                x25519_dalek::StaticSecret::from(paired.x25519.to_bytes()),
+                NodePins {
+                    id: paired.node_id.clone(),
+                    cluster: paired.cluster_pub,
+                    x25519: paired.node_x25519,
+                },
+            )
+            .unwrap();
+            far.send(Message::Text(hello.into()));
+            let Message::Text(reply) = far.next().await else {
+                panic!("the node answers the hello with text");
+            };
+            // A send with no channel listening fails, which is the defect this guards.
+            let _ = handler.revoked.send(paired.device.clone());
+            let (_, confirm) = pending.finish(&reply, jiff::Timestamp::now()).unwrap();
+            far.send(Message::Binary(confirm.into()));
+            assert_eq!(
+                far.closed().await,
+                (4403, "this device was revoked; pair it again".to_owned())
+            );
+            serving.await.unwrap();
+        });
     }
 }
 
@@ -769,9 +973,16 @@ pub(super) async fn upgrade(handler: Handler, request: Request, pairing: bool) -
         })
 }
 
-async fn receive(socket: &mut WebSocket) -> Result<Message, ()> {
+/// What the drivers of `/ws` and `/ws/pair` need from a socket: whole messages in and
+/// whole messages out. An axum WebSocket is one, and so is the pair of queues a test
+/// stands in for it.
+trait Wire: Stream<Item = Result<Message, axum::Error>> + Sink<Message> + Unpin {}
+
+impl<S> Wire for S where S: Stream<Item = Result<Message, axum::Error>> + Sink<Message> + Unpin {}
+
+async fn receive(socket: &mut impl Wire) -> Result<Message, ()> {
     loop {
-        match socket.recv().await {
+        match socket.next().await {
             Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
             Some(Ok(Message::Close(_))) | Some(Err(_)) | None => return Err(()),
             Some(Ok(message)) => return Ok(message),
@@ -779,7 +990,7 @@ async fn receive(socket: &mut WebSocket) -> Result<Message, ()> {
     }
 }
 
-async fn close(socket: &mut WebSocket, code: u16, reason: &str) {
+async fn close(socket: &mut impl Wire, code: u16, reason: &str) {
     let end = reason
         .char_indices()
         .map(|(i, _)| i)
@@ -803,7 +1014,12 @@ async fn close(socket: &mut WebSocket, code: u16, reason: &str) {
 
 /// Drive a node's session handshake, then dispatch concurrently through `handle`.
 /// Every error closes the socket and drops all pending responses and encryption keys.
-pub async fn serve_ws(handler: Handler, peer: Peer, host: HeaderValue, mut socket: WebSocket) {
+pub async fn serve_ws(handler: Handler, peer: Peer, host: HeaderValue, socket: WebSocket) {
+    channel(handler, peer, host, socket).await;
+}
+
+/// [`serve_ws`] over any socket.
+async fn channel(handler: Handler, peer: Peer, host: HeaderValue, mut socket: impl Wire) {
     // An expired or revoked node presents no certificate and answers nobody on `/ws`
     // (spec/protocol.md §2.3.1, §2.3.4): refused before the hello is read.
     let member = handler
@@ -821,6 +1037,10 @@ pub async fn serve_ws(handler: Handler, peer: Peer, host: HeaderValue, mut socke
         .await;
         return;
     }
+    // Listening starts before the handshake checks the device for the last time. A
+    // revocation written after that check sends its notice to a receiver that already
+    // exists, however long the steps between the check and the loop below take.
+    let mut revoked = handler.revoked.subscribe();
     let handshake = async {
         let Message::Text(hello) = receive(&mut socket).await? else {
             return Err(());
@@ -877,7 +1097,6 @@ pub async fn serve_ws(handler: Handler, peer: Peer, host: HeaderValue, mut socke
     // `last_seen_at` at the handshake, and again on a request once an hour has passed
     // (`spec/data-dictionary.md §3.2`); the node decides whether a write is due.
     device_seen(&handler, &session).await;
-    let mut revoked = handler.revoked.subscribe();
     let (tx, mut rx) = mpsc::channel::<Frame>(8);
     let mut jobs = JoinSet::new();
     let mut running: HashMap<u64, AbortHandle> = HashMap::new();
@@ -1163,6 +1382,10 @@ impl Attempt {
     /// dropped while it runs loses the returned value and nothing else: the device is
     /// as `work` left it, and when the attempt itself is dropped meanwhile the step
     /// audits a device still set before it releases the node lock.
+    ///
+    /// A step that is still waiting for a blocking thread when the runtime shuts down
+    /// is discarded without running. The device it held then goes back to the attempt,
+    /// or is audited as abandoned when the attempt has already been left.
     pub(crate) async fn step<T: Send + 'static>(
         &self,
         work: impl FnOnce(&mut Node, &mut Option<String>) -> T + Send + 'static,
@@ -1223,6 +1446,52 @@ impl Drop for Attempt {
     }
 }
 
+/// Why a pairing exchange ended without an outcome.
+enum Stopped {
+    /// The node refused a step, or the peer sent something other than the next message.
+    Refused(crate::Error),
+    /// The peer did not send or take a message before the time limit.
+    Late,
+}
+
+impl From<crate::Error> for Stopped {
+    fn from(error: crate::Error) -> Self {
+        Self::Refused(error)
+    }
+}
+
+impl From<crate::pair::PairError> for Stopped {
+    fn from(error: crate::pair::PairError) -> Self {
+        Self::Refused(error.into())
+    }
+}
+
+/// Send one pairing message, giving up at `deadline`. A send that can finish at once
+/// still does so after the deadline, so the reply of a step that ended late goes out.
+async fn send_by(
+    socket: &mut impl Wire,
+    message: Message,
+    deadline: tokio::time::Instant,
+) -> Result<(), Stopped> {
+    match tokio::time::timeout_at(deadline, socket.send(message)).await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(_)) => Err(crate::pair::PairError::Format.into()),
+        Err(_) => Err(Stopped::Late),
+    }
+}
+
+/// The peer's next pairing message, giving up at `deadline`.
+async fn receive_by(
+    socket: &mut impl Wire,
+    deadline: tokio::time::Instant,
+) -> Result<Message, Stopped> {
+    match tokio::time::timeout_at(deadline, receive(socket)).await {
+        Ok(Ok(message)) => Ok(message),
+        Ok(Err(())) => Err(crate::pair::PairError::Format.into()),
+        Err(_) => Err(Stopped::Late),
+    }
+}
+
 /// What the node made of the peer's sealed message, with a node's `admit` already
 /// sealed when this node is the one admitting.
 enum Finished {
@@ -1231,28 +1500,34 @@ enum Finished {
     Join(Admission),
 }
 
-/// Drive the pairing messages with one bounded lifetime — six for a device, eight for a
-/// node, in whichever direction §2.3.1 decided. A counted attempt whose peer disconnects
+/// Drive the pairing messages — six for a device, eight for a node, in whichever
+/// direction §2.3.1 decided — with one time limit for every wait on the socket. A step
+/// of the node that has started is never cut short by that limit, so its outcome is the
+/// one the peer is told. A counted attempt whose peer disconnects
 /// or falls silent is audited through the node as abandoned, including on task
 /// cancellation; an outcome the node itself audited — a wrong code, a replaced code, a
 /// closed window, a refused registration, a success — is not audited twice.
-pub async fn serve_ws_pair(handler: Handler, peer: Peer, mut socket: WebSocket) {
+pub async fn serve_ws_pair(handler: Handler, peer: Peer, socket: WebSocket) {
+    pair(handler, peer, socket).await;
+}
+
+/// [`serve_ws_pair`] over any socket.
+async fn pair(handler: Handler, peer: Peer, mut socket: impl Wire) {
     let attempt = Attempt::new(handler.clone(), peer);
     let source = peer.0.ip();
+    // The time limit covers each wait on the socket and no step of the node. A step
+    // that has started always finishes, so giving up while one runs would answer a
+    // device the node has just registered with a failure, and would drop the reply of
+    // an adoption the node has just made.
+    let deadline = tokio::time::Instant::now() + handler.timeouts.pairing;
     let run = async {
         let now = jiff::Timestamp::now();
         let hello = handler.peek(move |node| node.pairing_hello(now)).await;
-        socket
-            .send(Message::Text(hello.into()))
-            .await
-            .map_err(|_| crate::pair::PairError::Format)?;
+        send_by(&mut socket, Message::Text(hello.into()), deadline).await?;
         if !handler.peek(move |node| node.pairing_open(now)).await {
             return Err(crate::pair::PairError::Closed.into());
         }
-        let Message::Text(start) = receive(&mut socket)
-            .await
-            .map_err(|_| crate::pair::PairError::Format)?
-        else {
+        let Message::Text(start) = receive_by(&mut socket, deadline).await? else {
             return Err(crate::pair::PairError::Format.into());
         };
         let (exchange, reply) = attempt
@@ -1262,14 +1537,8 @@ pub async fn serve_ws_pair(handler: Handler, peer: Peer, mut socket: WebSocket) 
                 Ok::<_, crate::Error>(begun)
             })
             .await?;
-        socket
-            .send(Message::Text(reply.into()))
-            .await
-            .map_err(|_| crate::pair::PairError::Format)?;
-        let Message::Text(confirm) = receive(&mut socket)
-            .await
-            .map_err(|_| crate::pair::PairError::Format)?
-        else {
+        send_by(&mut socket, Message::Text(reply.into()), deadline).await?;
+        let Message::Text(confirm) = receive_by(&mut socket, deadline).await? else {
             return Err(crate::pair::PairError::Format.into());
         };
         let (sealed, bytes) = attempt
@@ -1282,14 +1551,8 @@ pub async fn serve_ws_pair(handler: Handler, peer: Peer, mut socket: WebSocket) 
                 confirmed
             })
             .await?;
-        socket
-            .send(Message::Binary(bytes.into()))
-            .await
-            .map_err(|_| crate::pair::PairError::Format)?;
-        let Message::Binary(bytes) = receive(&mut socket)
-            .await
-            .map_err(|_| crate::pair::PairError::Format)?
-        else {
+        send_by(&mut socket, Message::Binary(bytes.into()), deadline).await?;
+        let Message::Binary(bytes) = receive_by(&mut socket, deadline).await? else {
             return Err(crate::pair::PairError::Format.into());
         };
         // Every outcome of a registration is audited by the node itself. A node's
@@ -1318,30 +1581,22 @@ pub async fn serve_ws_pair(handler: Handler, peer: Peer, mut socket: WebSocket) 
         match finished {
             Finished::Device => Ok("paired"),
             Finished::Admit(pending, bytes) => {
-                socket
-                    .send(Message::Binary(bytes.into()))
-                    .await
-                    .map_err(|_| crate::pair::PairError::Format)?;
-                let Message::Binary(joined) = receive(&mut socket)
-                    .await
-                    .map_err(|_| crate::pair::PairError::Format)?
-                else {
+                send_by(&mut socket, Message::Binary(bytes.into()), deadline).await?;
+                let Message::Binary(joined) = receive_by(&mut socket, deadline).await? else {
                     return Err(crate::pair::PairError::Format.into());
                 };
-                attempt
+                let admitted = attempt
                     .step(move |node, device| {
                         let written =
                             node.pairing_admitted(pending, &joined, jiff::Timestamp::now());
                         *device = None;
                         written.map(|_| "admitted")
                     })
-                    .await
+                    .await?;
+                Ok(admitted)
             }
             Finished::Join(admission) => {
-                let Message::Binary(admit) = receive(&mut socket)
-                    .await
-                    .map_err(|_| crate::pair::PairError::Format)?
-                else {
+                let Message::Binary(admit) = receive_by(&mut socket, deadline).await? else {
                     return Err(crate::pair::PairError::Format.into());
                 };
                 let (_, bytes) = attempt
@@ -1351,28 +1606,23 @@ pub async fn serve_ws_pair(handler: Handler, peer: Peer, mut socket: WebSocket) 
                         adopted
                     })
                     .await?;
-                socket
-                    .send(Message::Binary(bytes.into()))
-                    .await
-                    .map_err(|_| crate::pair::PairError::Format)?;
+                send_by(&mut socket, Message::Binary(bytes.into()), deadline).await?;
                 Ok("joined")
             }
         }
     };
-    let result: Result<crate::Result<&str>, _> =
-        tokio::time::timeout(handler.timeouts.pairing, run).await;
+    let result: Result<&str, Stopped> = run.await;
     // An attempt that ended without an outcome is audited before the socket is closed.
-    // A step still running when the time ran out audits it as that step ends.
     if let Some(audited) = attempt.release() {
         let _ = audited.await;
     }
     let (code, reason) = match result {
-        Ok(Ok(outcome)) => (1000, outcome.to_owned()),
-        Ok(Err(crate::Error::Pair(e))) => (e.close_code(), e.to_string()),
-        Ok(Err(error @ (crate::Error::CertificateExpired | crate::Error::NodeRevoked))) => {
-            (4403, error.to_string())
-        }
-        _ => (
+        Ok(outcome) => (1000, outcome.to_owned()),
+        Err(Stopped::Refused(crate::Error::Pair(e))) => (e.close_code(), e.to_string()),
+        Err(Stopped::Refused(
+            error @ (crate::Error::CertificateExpired | crate::Error::NodeRevoked),
+        )) => (4403, error.to_string()),
+        Err(Stopped::Refused(_) | Stopped::Late) => (
             4400,
             "pairing could not finish; open pairing on the node and try again".to_owned(),
         ),
