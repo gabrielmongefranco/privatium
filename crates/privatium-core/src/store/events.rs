@@ -2,7 +2,7 @@
 // crates/privatium-core/src/store/events.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-03
-// Last Modified: 2026-12-26
+// Last Modified: 2026-12-27
 // Summary: The staged log: every sane event of one app, read from data/<slug>/log/*.jsonl once, and
 //          spec/protocol.md §4.5's ranking over it. The materializer, the three restore tiers
 //          and the snapshot writer all work from this one reading, which is what keeps the
@@ -45,7 +45,7 @@ pub(crate) enum Op {
 }
 
 /// One sane event, as `§4.5` needs it.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Event {
     pub seq: u64,
     pub lam: u64,
@@ -192,50 +192,171 @@ fn read_upto(
     let horizon: Option<jiff::Timestamp> = cutoff.parse().ok();
     let mut events = Vec::new();
     for (segment, len) in segments {
-        let bytes = read_prefix(segment, *len).map_err(|error| StoreError::Schema {
-            problem: format!("{}: {error}", segment.display()),
-        })?;
-        // A syntactically complete JSON object without its newline is still a torn
-        // append; the origin must finish it before replay (spec/protocol.md §4.1).
-        let end = bytes.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
-        let text = String::from_utf8_lossy(&bytes[..end]);
-        let parsed: Vec<Line<'_>> = text
-            .lines()
-            .map(|raw| raw.trim_end_matches('\r'))
-            .filter(|raw| !raw.trim().is_empty())
-            .filter_map(|raw| serde_json::from_str::<Line<'_>>(raw).ok())
-            .collect();
-        let heads: Vec<batch::Head<'_>> = parsed
-            .iter()
-            .map(|line| batch::Head {
-                seq: line.seq.unwrap_or(0),
-                ts: line.ts.as_deref(),
-                batch: line.batch,
-            })
-            .collect();
-        let short = batch::incomplete(&heads);
-        for (index, line) in parsed.into_iter().enumerate() {
-            if batch::covered(&short, index) {
-                continue;
-            }
-            if let Some(event) = sane(line, app, horizon, deferred) {
-                events.push(event);
-            }
-        }
+        let bytes = read_range(segment, 0, *len).map_err(unreadable(segment))?;
+        let text = whole_lines(&bytes);
+        let lines = envelopes(&text);
+        let short = batch::incomplete(&heads(&lines));
+        keep(lines, &short, app, horizon, deferred, &mut events);
     }
     Ok(events)
 }
 
-/// The first `len` bytes of a file — all of it when `len` is `u64::MAX`. A file that
-/// vanished reads as empty: a segment listed a moment ago and gone now is a restore's
-/// doing, and a restore does not run while a node does.
-fn read_prefix(path: &Path, len: u64) -> std::io::Result<Vec<u8>> {
-    use std::io::Read as _;
-    let file = match fs::File::open(path) {
+/// How far ahead of a tail [`read_tail`] first looks for the header of a batch the
+/// tail's first line could belong to. It reads four times as far each time that is not
+/// far enough.
+const TAIL_LOOKBACK: u64 = 4 * 1024;
+
+/// The events in bytes `from..to` of one segment, read on their own, or `None` when
+/// reading them on their own could differ from what [`read_log`] makes of the same bytes
+/// as part of the whole segment.
+///
+/// This is how a cache that has applied the first `from` bytes of a segment catches up
+/// with an append without reading the file from its start. The lines are read by the
+/// rules [`read_log`] states, through the same functions. The answer is `None` when:
+///
+/// - the file no longer holds `to` bytes;
+/// - `from` or `to` is not on a line boundary, so a line would be read in part;
+/// - a batch among the lines reached the disk short (`§4.1`);
+/// - a batch that began before `from` runs on past it, so its lines are every one or
+///   none only when read together;
+/// - a line's `ts` is past `cutoff` (`§4.4`), which the caller has to record.
+///
+/// A line the replay skips without a trace, such as another app's line or one that is
+/// not an envelope, is skipped here the same way.
+pub(crate) fn read_tail(
+    segment: &Path,
+    from: u64,
+    to: u64,
+    app: &str,
+    cutoff: &str,
+) -> Result<Option<Vec<Event>>, StoreError> {
+    read_tail_within(segment, from, to, app, cutoff, TAIL_LOOKBACK)
+}
+
+/// [`read_tail`], looking `lookback` bytes ahead of `from` at first.
+fn read_tail_within(
+    segment: &Path,
+    from: u64,
+    to: u64,
+    app: &str,
+    cutoff: &str,
+    lookback: u64,
+) -> Result<Option<Vec<Event>>, StoreError> {
+    let ends_a_line = |bytes: &[u8]| bytes.last() == Some(&b'\n');
+    let tail = read_range(segment, from, to).map_err(unreadable(segment))?;
+    if to <= from || tail.len() as u64 != to - from || !ends_a_line(&tail) {
+        return Ok(None);
+    }
+    let text = whole_lines(&tail);
+    let lines = envelopes(&text);
+    let tail_heads = heads(&lines);
+    if !batch::incomplete(&tail_heads).is_empty() {
+        return Ok(None);
+    }
+
+    let mut reach = lookback.max(1);
+    loop {
+        let start = from.saturating_sub(reach);
+        let before = read_range(segment, start, from).map_err(unreadable(segment))?;
+        if before.len() as u64 != from - start || (from > 0 && !ends_a_line(&before)) {
+            return Ok(None);
+        }
+        // A read that does not begin at the start of the file begins inside a line,
+        // or just after one; either way what precedes the first newline is not a line.
+        let cut = start > 0;
+        let whole = match before.iter().position(|b| *b == b'\n') {
+            Some(newline) if cut => &before[newline + 1..],
+            None if cut => &[],
+            _ => &before[..],
+        };
+        let earlier_text = whole_lines(whole);
+        let earlier = envelopes(&earlier_text);
+        match batch::separable(&heads(&earlier), cut, &tail_heads) {
+            Some(true) => break,
+            Some(false) => return Ok(None),
+            None => reach = reach.saturating_mul(4),
+        }
+    }
+
+    let horizon: Option<jiff::Timestamp> = cutoff.parse().ok();
+    let mut deferred = None;
+    let mut events = Vec::new();
+    keep(lines, &[], app, horizon, &mut deferred, &mut events);
+    Ok(deferred.is_none().then_some(events))
+}
+
+/// The error for a segment that could not be read.
+fn unreadable(segment: &Path) -> impl Fn(std::io::Error) -> StoreError + '_ {
+    move |error| StoreError::Schema {
+        problem: format!("{}: {error}", segment.display()),
+    }
+}
+
+/// A segment's bytes up to its last newline, as text. A syntactically complete JSON
+/// object without its newline is still a torn append; the origin must finish it before
+/// replay (`spec/protocol.md §4.1`).
+fn whole_lines(bytes: &[u8]) -> std::borrow::Cow<'_, str> {
+    let end = bytes.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
+    String::from_utf8_lossy(&bytes[..end])
+}
+
+/// Every line of `text` that parses as an envelope, in file order. A blank line and a
+/// line that is not JSON are not lines of the log.
+fn envelopes(text: &str) -> Vec<Line<'_>> {
+    text.lines()
+        .map(|raw| raw.trim_end_matches('\r'))
+        .filter(|raw| !raw.trim().is_empty())
+        .filter_map(|raw| serde_json::from_str::<Line<'_>>(raw).ok())
+        .collect()
+}
+
+/// What `§4.1`'s batch rule reads of each line.
+fn heads<'a>(lines: &'a [Line<'_>]) -> Vec<batch::Head<'a>> {
+    lines
+        .iter()
+        .map(|line| batch::Head {
+            seq: line.seq.unwrap_or(0),
+            ts: line.ts.as_deref(),
+            batch: line.batch,
+        })
+        .collect()
+}
+
+/// Push every sane event among `lines` onto `events`, leaving out the lines of the
+/// incomplete batches `short` and lowering `deferred` as [`sane`] does.
+fn keep(
+    lines: Vec<Line<'_>>,
+    short: &[std::ops::Range<usize>],
+    app: &str,
+    horizon: Option<jiff::Timestamp>,
+    deferred: &mut Option<jiff::Timestamp>,
+    events: &mut Vec<Event>,
+) {
+    for (index, line) in lines.into_iter().enumerate() {
+        if batch::covered(short, index) {
+            continue;
+        }
+        if let Some(event) = sane(line, app, horizon, deferred) {
+            events.push(event);
+        }
+    }
+}
+
+/// Bytes `from..to` of a file, or as many of them as it holds; all of it from `from`
+/// when `to` is `u64::MAX`. A file that vanished reads as empty: a segment listed a
+/// moment ago and gone now is a restore's doing, and a restore does not run while a node
+/// does.
+fn read_range(path: &Path, from: u64, to: u64) -> std::io::Result<Vec<u8>> {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    let mut file = match fs::File::open(path) {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(error) => return Err(error),
     };
+    if from > 0 {
+        file.seek(SeekFrom::Start(from))?;
+    }
+    let len = to.saturating_sub(from);
     let mut bytes = Vec::with_capacity(usize::try_from(len.min(1 << 24)).unwrap_or(0));
     file.take(len).read_to_end(&mut bytes)?;
     Ok(bytes)
@@ -390,5 +511,124 @@ mod tests {
             .unwrap()
             .is_empty()
         );
+    }
+
+    /// One line of app `hello`, table `t`, written by device `aaaaaaaa`.
+    fn line(seq: u64, ts: &str, batch: Option<u64>, id: &str) -> String {
+        let batch = batch.map_or(String::new(), |n| format!(r#""batch":{n},"#));
+        format!(
+            r#"{{"seq":{seq},"lam":{seq},"ts":"{ts}","dev":"aaaaaaaa","app":"hello",{batch}"op":"put","tbl":"t","id":"{id}","d":{{}}}}"#
+        ) + "\n"
+    }
+
+    /// Check [`read_tail`] against [`read_log_upto`] at every line boundary of a segment
+    /// made of `lines`: where it answers, the events of the first part followed by the
+    /// tail's are the events of the whole; and it answers exactly where `answers` says.
+    /// The look behind the tail starts at one byte, so every case that needs more of the
+    /// segment is met.
+    fn check_every_split(lines: &[String], answers: &[bool]) {
+        const CUTOFF: &str = "2026-06-01T00:00:00.000Z";
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("aaaaaaaa.jsonl");
+        fs::write(&path, lines.concat()).unwrap();
+        let total = lines.concat().len() as u64;
+        let whole = read_log_upto(&[(path.clone(), total)], "hello", CUTOFF).unwrap();
+
+        let mut from = 0u64;
+        for (index, line) in lines.iter().enumerate() {
+            let first = read_log_upto(&[(path.clone(), from)], "hello", CUTOFF).unwrap();
+            for lookback in [1, TAIL_LOOKBACK] {
+                let tail = read_tail_within(&path, from, total, "hello", CUTOFF, lookback).unwrap();
+                assert_eq!(
+                    tail.is_some(),
+                    answers[index],
+                    "a tail that starts at line {index}, looking {lookback} bytes behind"
+                );
+                if let Some(tail) = tail {
+                    let together: Vec<Event> = first.iter().cloned().chain(tail).collect();
+                    assert_eq!(together, whole, "a tail that starts at line {index}");
+                }
+            }
+            from += line.len() as u64;
+        }
+    }
+
+    /// A tail read on its own gives what the replay makes of the same lines, at every
+    /// split that is not inside a batch; inside a batch it gives no answer.
+    #[test]
+    fn a_tail_read_alone_agrees_with_the_whole_segment() {
+        let (one, two, three) = (
+            "2026-01-01T00:00:00.000Z",
+            "2026-01-02T00:00:00.000Z",
+            "2026-01-03T00:00:00.000Z",
+        );
+        let lines = [
+            line(1, one, None, "a"),
+            line(2, one, None, "b"),
+            line(3, two, Some(3), "c"),
+            line(4, two, None, "d"),
+            line(5, two, None, "e"),
+            "not json\n".to_owned(),
+            line(6, two, None, "f").replace(r#""app":"hello""#, r#""app":"other""#),
+            "\r\n".to_owned(),
+            line(7, three, Some(2), "g"),
+            line(8, three, None, "h"),
+            line(9, three, None, "i"),
+            line(10, three, None, "j").replace(r#""seq":10,"#, ""),
+        ];
+        let inside_a_batch = [3, 4, 9];
+        let answers: Vec<bool> = (0..lines.len())
+            .map(|index| !inside_a_batch.contains(&index))
+            .collect();
+        check_every_split(&lines, &answers);
+    }
+
+    /// A batch that reached the disk short is left out by the replay. A tail that holds
+    /// it, or begins inside it, gives no answer; so does one that begins inside a line.
+    #[test]
+    fn a_tail_with_a_short_batch_or_a_cut_line_gives_no_answer() {
+        let (one, two) = ("2026-01-01T00:00:00.000Z", "2026-01-02T00:00:00.000Z");
+        let lines = [
+            line(1, one, None, "a"),
+            line(2, two, Some(4), "b"),
+            line(3, two, None, "c"),
+            line(4, two, None, "d"),
+        ];
+        check_every_split(&lines, &[false, false, false, false]);
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("aaaaaaaa.jsonl");
+        let text = [line(1, one, None, "a"), line(2, one, None, "b")].concat();
+        fs::write(&path, &text).unwrap();
+        let (cutoff, total) = ("2026-06-01T00:00:00.000Z", text.len() as u64);
+        let boundary = line(1, one, None, "a").len() as u64;
+        let read = |from, to| read_tail(&path, from, to, "hello", cutoff).unwrap();
+        assert_eq!(read(boundary, total).map(|events| events.len()), Some(1));
+        assert!(read(boundary - 1, total).is_none(), "begins on a newline");
+        assert!(read(boundary + 1, total).is_none(), "begins inside a line");
+        assert!(read(boundary, total - 1).is_none(), "ends inside a line");
+        assert!(read(boundary, total + 1).is_none(), "the file is shorter");
+        assert!(read(total, total).is_none(), "nothing to read");
+    }
+
+    /// A line past the horizon is one the caller has to record (`§4.4`), so a tail that
+    /// holds one gives no answer; another app's line with such a `ts` is no event of
+    /// this app and changes nothing.
+    #[test]
+    fn a_tail_with_a_line_past_the_horizon_gives_no_answer() {
+        let (now, far) = ("2026-01-01T00:00:00.000Z", "2999-01-01T00:00:00.000Z");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("aaaaaaaa.jsonl");
+        let foreign = line(2, far, None, "b").replace(r#""app":"hello""#, r#""app":"other""#);
+        let text = [line(1, now, None, "a"), foreign, line(3, now, None, "c")].concat();
+        fs::write(&path, &text).unwrap();
+        let cutoff = "2026-06-01T00:00:00.000Z";
+        let tail = read_tail(&path, 0, text.len() as u64, "hello", cutoff).unwrap();
+        assert_eq!(tail.map(|events| events.len()), Some(2));
+
+        let text = [line(1, now, None, "a"), line(2, far, None, "b")].concat();
+        fs::write(&path, &text).unwrap();
+        let tail = read_tail(&path, 0, text.len() as u64, "hello", cutoff).unwrap();
+        assert!(tail.is_none());
     }
 }

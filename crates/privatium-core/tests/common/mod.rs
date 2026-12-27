@@ -2,7 +2,7 @@
 // crates/privatium-core/tests/common/mod.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-02
-// Last Modified: 2026-12-22
+// Last Modified: 2026-12-27
 // Summary: What tests/store.rs, tests/snapshot.rs and tests/apps.rs share: a node plus one app store,
 //          the event line of spec/protocol.md §4.1 spelled by hand, `echo >>`, the digests the
 //          §2.5 comparisons are made with, app folders written into a data root, and the sys
@@ -214,6 +214,29 @@ pub fn hand_append(path: &Path, line: &str, terminator: &str) {
     file.write_all(terminator.as_bytes()).unwrap();
 }
 
+/// Deliver `bytes` as `file` in the log folder `dir` the way Syncthing does: written whole
+/// to a temporary name beside it, then renamed over the old copy.
+pub fn deliver_file(dir: &Path, file: &str, bytes: &[u8]) {
+    let temp = dir.join(format!(".syncthing.{file}.tmp"));
+    fs::write(&temp, bytes).unwrap();
+    let target = dir.join(file);
+    if let Err(error) = fs::rename(&temp, &target) {
+        // Windows refuses to rename over a file another handle holds open on some
+        // versions; a syncer there writes the file in place instead, which is what this
+        // does.
+        assert!(cfg!(windows), "rename failed: {error}");
+        fs::write(&target, bytes).unwrap();
+        fs::remove_file(&temp).unwrap();
+    }
+}
+
+/// SQLite's file change counter: bytes 24 to 27 of the database header, big-endian,
+/// raised by one on every write transaction that commits in rollback-journal mode.
+pub fn commits_so_far(cache: &Path) -> u32 {
+    let header = fs::read(cache).unwrap();
+    u32::from_be_bytes(header[24..28].try_into().unwrap())
+}
+
 /// One event line, spelled the way `spec/protocol.md §4.1` spells one.
 pub fn event(
     seq: u64,
@@ -332,6 +355,41 @@ pub fn sys_row(node: &Node, table: &str, id: &str) -> Option<Value> {
         }
     }
     Some(json)
+}
+
+/// A fingerprint of every table `_sys` declares, of `pv_rank` and of `pv_tombstone`, each
+/// under its name: the whole of what a `_sys` cache holds that the log decides.
+pub fn sys_digests(conn: &rusqlite::Connection) -> Vec<(String, String)> {
+    let schema = store::Schema::parse(store::SYS_DDL).unwrap();
+    let mut digests: Vec<(String, String)> = schema
+        .tables
+        .iter()
+        .map(|table| (table.name.clone(), digest_via(conn, &table.name)))
+        .collect();
+    digests.push(("pv_rank".to_owned(), rank_digest(conn)));
+    digests.push((
+        "pv_tombstone".to_owned(),
+        digest_rows(conn, "SELECT tbl, id FROM pv_tombstone ORDER BY tbl, id"),
+    ));
+    digests
+}
+
+/// What the full replay of `spec/protocol.md §4.5` builds from `node`'s `_sys` log folder
+/// as it stands: the folder copied into a data root of its own, where no cache exists,
+/// and replayed there.
+pub fn replayed_sys_digests(node: &Node) -> Vec<(String, String)> {
+    let root = tempfile::tempdir().unwrap();
+    let paths = privatium_core::Paths::rooted(root.path());
+    paths.create_tree().unwrap();
+    let target = paths.app_log_dir("_sys");
+    fs::create_dir_all(&target).unwrap();
+    for entry in fs::read_dir(node.paths().app_log_dir("_sys")).unwrap() {
+        let entry = entry.unwrap();
+        fs::copy(entry.path(), target.join(entry.file_name())).unwrap();
+    }
+    let mut store = Store::open(&paths, "_sys", store::SYS_DDL).unwrap();
+    store.materialize(&store::cutoff_now()).unwrap();
+    sys_digests(store.conn())
 }
 
 /// One row as a JSON object, typed by its storage class: integers and floats as numbers,

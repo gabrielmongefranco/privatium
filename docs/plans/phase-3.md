@@ -3,7 +3,7 @@ This file is part of Privatium
 docs/plans/phase-3.md
 Author(s): Gabriel Mongefranco
 Created: 2026-09-05
-Last Modified: 2026-12-26
+Last Modified: 2026-12-27
 Summary: Implementation plan for Phase 3 — more than one node: node admission over the pairing
          handshake, certificate renewal on sync, the sync protocol over the Phase 2 channel,
          the foreign-log receiver, multi-writer materialization, logs that arrive by file
@@ -755,7 +755,10 @@ rows 1, 2 and 7 below.
 | 45 | Not a spec gap, a defect against `§10.5`. An append, or a received range, recorded every segment's current size as applied, so another device's file that a file syncer grew in the meantime counted as read and its new lines stayed out of the tables until something else forced a rebuild. A rebuild likewise recorded sizes taken after it had read the files | An append first rebuilds the tables when the log moved; an incremental apply records only the files it wrote; a rebuild records the sizes it took before reading, so a file that grows during the read leaves the tables stale | none | **Fixed**; M23; `test_spec_10_5_a_foreign_segment_that_grows_on_disk_is_applied_on_the_next_request`, which fails only with both of the first two changes undone, since either one alone keeps it passing. The rebuild's order has no test, because the race cannot be reproduced on demand |
 | 46 | Not a spec gap, a defect against `cli.md §3` and `lua-api.md §3.3` (issue #108). Saving a template made the request that found the edit check it in a VM taken from the app's pool while that request held the node lock. A handler holding a pool VM waits for the node lock to write, so with every VM held by such handlers (one, with `lua.pool_size = 1`), neither side could go on and the app stopped answering until the node restarted | The templates are checked in a Lua state made for that alone, outside the pool: no `app.lua`, no `pv` functions, nothing run but each template's loader, under the same `[lua]` limits, since a template can close its render function early and run code while it loads. A template that does not parse is still reported and not published | none | **Fixed**; `test_spec_cli_3_template_saved_during_a_write_with_one_vm_finishes_both`, which stops at its time limit with the check taken from the pool; `test_spec_lua_5_a_template_that_loops_while_checked_is_stopped_by_the_limits`, which hangs without the limits |
 | 47 | Not a spec gap, a defect against `§10.5`, on Windows. Since M23 an append records its file's length read from the file, while the staleness check read lengths from the folder listing. On Windows the listing gives an older length for a file that a handle still has open and that has not been flushed, so after such an append the node could treat its tables as behind its log and rebuild them on the next request | The staleness check and the replay read each segment's length from the file, as the append does, so the replay never stops short of what the watermark counts as read | none | **Fixed**; `test_spec_10_5_an_own_append_leaves_the_cache_current`, which can only fail on Windows. Found while looking into the Windows failures of `test_spec_cli_8_pair_join_admits_this_node` on `main` after M23. It was not their cause, which is row 48: measured on the Windows CI runner on 2026-12-26, the listing lagged only behind a write that was not flushed, and the node flushes every append, so its listing matched its files at every check. The test's harness now prints the node's standard error with the time of each line and names the pairing message that did not arrive |
-| 48 | Not a spec gap, a defect in the cache's rebuild from a snapshot (`§5.3`), present since M22. After the snapshot's tables were loaded, the rest of the rebuild (the deletion and rank tables, the indexes and the views) ran outside any transaction, so each statement was committed and flushed by itself: more than twenty commits for a new node's `_sys`, and one more with every row `_sys` gains. `_sys` is rebuilt in full after every write to its log, and the last step of a browser pairing does that twice while it holds the node lock. On the Windows CI runner one flushed commit takes 16 ms when nothing else runs and about 245 ms while other tests flush, so with the whole cluster test binary running that step took 7.2 to 10.5 s against the test's 10 s wait. `test_spec_cli_8_pair_join_admits_this_node` therefore failed on `main` after M23 and after M24. M23 did not cause it: the M22 merge, run four times on the same runner, took 7.2 to 9.3 s three times and failed the same way once | The rest of the rebuild runs in one transaction, as the full replay already did, so a rebuild from a snapshot makes two commits whatever the size of the log | none | **Fixed**; `test_spec_5_3_tier1_loads_and_finishes_in_two_commits`, which counts commits and fails with 12 on the earlier code. Measured on the Windows CI runner on 2026-12-26 with a build that timed each step: the pairing step took 8.7 to 10.5 s in eighteen runs without the transaction and 1.4 to 1.9 s in ten runs with it; the wait for the node lock was under 1 ms in every run; real-time virus scanning was already off; SQLite reported no retried file operation; and reading lengths from the listing or keeping the log's handle open changed nothing. Still open, and not needed for the test to pass: `_sys` is rebuilt in full after each of the node's own writes instead of being updated in place, each refresh writes the peer list whether or not it changed, and this work runs on a thread of the async runtime |
+| 48 | Not a spec gap, a defect in the cache's rebuild from a snapshot (`§5.3`), present since M22. After the snapshot's tables were loaded, the rest of the rebuild (the deletion and rank tables, the indexes and the views) ran outside any transaction, so each statement was committed and flushed by itself: more than twenty commits for a new node's `_sys`, and one more with every row `_sys` gains. `_sys` is rebuilt in full after every write to its log, and the last step of a browser pairing does that twice while it holds the node lock. On the Windows CI runner one flushed commit takes 16 ms when nothing else runs and about 245 ms while other tests flush, so with the whole cluster test binary running that step took 7.2 to 10.5 s against the test's 10 s wait. `test_spec_cli_8_pair_join_admits_this_node` therefore failed on `main` after M23 and after M24. M23 did not cause it: the M22 merge, run four times on the same runner, took 7.2 to 9.3 s three times and failed the same way once | The rest of the rebuild runs in one transaction, as the full replay already did, so a rebuild from a snapshot makes two commits whatever the size of the log | none | **Fixed**; `test_spec_5_3_tier1_loads_and_finishes_in_two_commits`, which counts commits and fails with 12 on the earlier code. Measured on the Windows CI runner on 2026-12-26 with a build that timed each step: the pairing step took 8.7 to 10.5 s in eighteen runs without the transaction and 1.4 to 1.9 s in ten runs with it; the wait for the node lock was under 1 ms in every run; real-time virus scanning was already off; SQLite reported no retried file operation; and reading lengths from the listing or keeping the log's handle open changed nothing. Two costs found beside it are rows 49 and 51. Still open, and not needed for the test to pass: this work runs on a thread of the async runtime |
+| 49 | Not a spec gap, a cost that row 48 names. The `_sys` tables were rebuilt in full after every write the node made to its own `_sys` log: the whole log read again, every `sys_*` table dropped and created, and one or two flushed commits, while the node holds its lock. `§4.5` allows applying events one at a time when the result equals the replay | `Node::refresh` and every other place that brings the `_sys` tables up to date apply the lines the node appended to its own `_sys` file in place, in one transaction, comparing each event's rank with the row's (`Store::refresh_own`, `Node::refresh_sys`). The tables are rebuilt as before when anything else moved: another device's file, a file of the node's own that another program replaced, a changed schema, an event that came inside the `§4.4` horizon. They are also rebuilt when the appended bytes cannot be read alone with the same result as the replay: a line without its newline, a batch that is short or that began before those bytes, a line past the horizon, and an event whose rank equals the row's in all four parts | none | **Fixed**; `test_spec_4_5_own_sys_writes_are_applied_without_a_rebuild`, `test_spec_4_5_own_tail_applied_in_place_equals_the_replay`, `test_spec_4_5_sys_tables_after_pairing_labeling_revoking_and_admitting_equal_the_replay`, and the tests in `tests/store.rs` and `tests/sys_cache.rs` for each case that still rebuilds |
+| 50 | Not a spec gap, a defect against `§4.3` and `§4.1`, found while making row 49's change. `Node::refresh` rebuilt the `_sys` tables from another device's `_sys` file that a file copy had created or grown, but did not scan the `_sys` log, so the node's Lamport counter stayed behind the copied events until the next start. The node's next write to a row one of them held took a lower `lam` and lost to the older event. A line appended by hand to the node's own `_sys` file had the same effect, and the node's next `_sys` event also repeated that line's `seq` | The `_sys` log is scanned, and what the scan found is audited, before the tables are brought up to date from any line the node did not write. The writer records when one of its appends lands after bytes another program added, so such a line is scanned even when the file ends with the node's own write. A replaced `_sys` file of the node's own whose scan found something to audit is rebuilt from, without the audit rows the node can no longer write. An own `_sys` file that ends in the middle of a line is rebuilt from up to its last whole line, and the `_sys` log takes no append until the line is whole | none | **Fixed**; `test_spec_4_3_an_own_sys_event_ranks_after_a_foreign_sys_segment_that_arrived_by_file`, which fails on the earlier code with `lam` 5 against 1000, `test_spec_4_3_an_own_sys_event_ranks_after_a_line_appended_by_hand_to_the_own_sys_file`, `test_spec_4_1_an_own_sys_event_takes_the_seq_after_a_line_appended_by_hand`, `test_spec_10_5_a_replaced_own_sys_file_the_node_cannot_audit_is_rebuilt_from`, `test_spec_10_5_a_foreign_sys_segment_is_rebuilt_from_while_the_own_sys_file_ends_mid_line`. Left as it was: a line appended by hand and followed by a `_sys` write with no refresh between them still gives two lines one `seq`; `Node::restore` rebuilds without scanning the log; and a received `_sys` range is refused while the node's own `_sys` file ends in the middle of a line |
+| 51 | Not a spec gap, a cost that row 48 names, and a defect found beside it. Every refresh of a node with sync on wrote this node's own row in `pv_peer` again, one flushed commit to `cache/_sys.sqlite` for a list that had not changed. Every health note dropped and created `v_health` and replaced the app's row, three commits. A commit that failed because another connection was reading the file left its transaction open, and the `_sys` cache stayed locked until the process ended | `Store::note_peers` reads `pv_peer` first and writes, in one transaction, only when the list differs. `Store::note_health` compares the stored row with the new facts and writes, in one transaction, only when they differ; the view is created after a rebuild and once at open. `Store::in_transaction` rolls back when the commit itself fails | none | **Fixed**; `test_refresh_with_an_unchanged_peer_list_commits_nothing_to_the_sys_cache`, `note_health_commits_nothing_for_an_unchanged_row_and_once_for_a_changed_one`, `reopening_a_node_with_a_current_sys_cache_commits_once`, `a_sys_cache_write_that_cannot_commit_past_a_reader_fails_alone`. Counted through the cache file's change counter: three refreshes with an unchanged peer list made 3 commits before and make 0, an unchanged health note 3 before and 0, and reopening a node whose cache is current 5 before and 1 |
 
 Four are additions rather than corrections and deserve to be called out: **`sig`,
 `disposable`, `admit` and `joined`** widen `§7.4.2` (rows 1 and 30); **`pair --node`,
@@ -1343,15 +1346,18 @@ stays.
 
 **Acceptance checklist** — check only after the named tests pass on all three platforms:
 
-- [ ] Incremental equals replay with three writers:
+- [x] Incremental equals replay with three writers:
   `test_spec_4_5_incremental_apply_of_interleaved_devices_equals_replay`,
   `test_spec_3_1_delete_cache_loses_nothing_with_three_writers`,
   `test_spec_4_5_rank_table_survives_a_rebuild_and_a_schema_change`.
-- [ ] Rank decides, tombstones included:
+- [x] Rank decides, tombstones included:
   `test_spec_4_5_a_lower_ranked_received_event_does_not_overwrite_the_winner`,
   `test_spec_4_6_a_synced_tombstone_and_a_later_put_from_another_device_resolve_by_rank`.
-- [ ] The conditional append reads the same answer from the cache:
+- [x] The conditional append reads the same answer from the cache:
   `test_spec_10_6_conditional_append_ranks_against_synced_events`.
+
+Checked on 2026-12-27: every test named above passed on Linux, macOS and Windows in
+the run of `main` at `34ed9e0`.
 
 R22 is measured here: a 50,000-line log's rebuild before and after `pv_rank`, recorded
 in the PR.
@@ -1371,9 +1377,8 @@ The cache also records the earliest `ts` it left out for being past `§4.4`'s ho
 clock reaches it, so such an event is applied by the next rebuild even though no
 segment changed
 (`test_spec_4_4_a_received_event_inside_the_horizon_later_is_applied_by_the_next_receive`). The
-`_sys` receive path still rebuilds, as `_sys` does after its own writes, which reach its
-cache through `Store::refresh` rather than an incremental apply; its cache carries
-`pv_rank` like every other, and making `_sys` incremental is a separate change. The conditional append reads the row's rank
+`_sys` receive path still rebuilds. The node's own `_sys` writes are applied to its
+cache in place since §3 row 49; its cache carries `pv_rank` like every other. The conditional append reads the row's rank
 from the cache while the cache matches the log, and reads the log only for a row whose
 winner is past `base` or `since`, to tell a copy from a change. Its test is in
 `tests/data.rs`, beside the other `§10.6` tests, rather than in `tests/sync.rs`. All six
@@ -1413,13 +1418,16 @@ the owner told, nothing appended — the unauthorized writer of this milestone).
 
 **Acceptance checklist** — check only after the named tests pass on all three platforms:
 
-- [ ] Convergence by files alone: `test_spec_10_5_copied_logs_converge_with_sync_disabled`,
+- [x] Convergence by files alone: `test_spec_10_5_copied_logs_converge_with_sync_disabled`,
   `test_spec_10_5_a_foreign_segment_that_grows_on_disk_is_applied_on_the_next_request`,
   `test_spec_app_contract_6_query_sees_a_segment_that_appeared_on_disk`.
-- [ ] What is ignored, what is completed, what is refused:
+- [x] What is ignored, what is completed, what is refused:
   `test_spec_10_5_a_temp_file_beside_a_log_is_ignored`,
   `test_spec_10_5_a_foreign_segment_that_arrives_torn_is_read_to_its_last_whole_line_and_completed_later`,
   `test_spec_10_5_a_segment_named_for_this_node_that_was_not_written_by_it_is_refused`.
+
+Checked on 2026-12-27: every test named above passed on Linux, macOS and Windows in
+the run of `main` at `34ed9e0`. The manual pass below is still owed.
 
 **Manual pass, recorded in the PR:** Syncthing on two machines with `data/` shared and
 sync off on both, an event written on each, both pages converging (R24).
@@ -1490,16 +1498,19 @@ page shows.
 
 **Acceptance checklist** — check only after the named tests pass on all three platforms:
 
-- [ ] The panel updates from a synced event and the apps converge:
+- [x] The panel updates from a synced event and the apps converge:
   `test_animals_history_updates_from_a_synced_event`,
   `test_reference_apps_converge_across_two_nodes`.
-- [ ] The corpus stays clean and accessible: `test_reference_apps_lint_clean`,
+- [x] The corpus stays clean and accessible: `test_reference_apps_lint_clean`,
   `test_spec_cli_5_pv4xx_app_frame_and_reference_views`.
-- [ ] The extension over the channel: `client.test.mjs`,
+- [x] The extension over the channel: `client.test.mjs`,
   `test_spec_8_3_the_sse_extension_reads_the_stream_through_the_channel_and_reconnects_quietly`,
   `test_spec_8_3_a_reconnect_for_a_removed_panel_opens_no_stream`,
   `test_spec_8_3_a_stream_address_off_this_origin_is_refused_before_anything_is_sent`,
   `test_spec_8_3_a_background_refresh_that_cannot_be_sent_shows_no_warning`.
+
+Checked on 2026-12-27: every test named above passed on Linux, macOS and Windows in
+the run of `main` at `34ed9e0`.
 
 **Implementation status, 2026-12-26, branch `m24-animals-live-demo`:** implemented. The
 vendored extension is `htmx-ext-sse` 2.2.4, `dist/sse.js` unmodified, licensed 0BSD in
@@ -1535,9 +1546,9 @@ run from the node that joined, as the other socket tests do, because the node th
 admitted it learns no address to dial in a test without discovery; a pass sends as well
 as receives, so the laptop's stroke still reaches the desktop. The owner ran the manual demonstration
 on two devices on 2026-12-26: an animal taught on the desktop appeared in the phone's
-history panel without a reload. The checklist waits for a `main` run that passes on all
-three platforms; the run for the merge of pull request #111 failed on Windows in
-`test_spec_cli_8_pair_join_admits_this_node` (row 48).
+history panel without a reload. The run for the merge of pull request #111 failed on
+Windows in `test_spec_cli_8_pair_join_admits_this_node` (row 48), so the checklist was
+ticked on the next run of `main` that passed on all three platforms.
 
 ---
 

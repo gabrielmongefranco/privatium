@@ -2,7 +2,7 @@
 // crates/privatium-core/src/log/writer.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-01
-// Last Modified: 2026-12-23
+// Last Modified: 2026-12-27
 // Summary: The single writer of one data/<slug>/log/<dev>.jsonl (AGENTS.md 2). Appends puts,
 //          tombstones, and all-or-nothing batches, with `seq` gapless per spec/protocol.md
 //          §4.1 and the clock read here rather than taken from a caller.
@@ -82,13 +82,19 @@ pub struct Writer {
     dev: String,
     seq: u64,
     durability: Durability,
-    /// Why the last append failed, while it stands.
+    /// Why no append is taken until the file has been re-read: the last append failed,
+    /// or the file was found to end in the middle of a line. `None` once a scan has
+    /// reached the end of the file.
     poisoned: Option<String>,
     /// What the file held when this writer last looked; `None` for a test's sink, which
     /// has no file to look at.
     known: Option<Known>,
     /// Why the file is no longer this writer's, once found. Never cleared.
     replaced: Option<String>,
+    /// Whether the file holds a line that this writer did not write and that no scan has
+    /// read since: an append of this writer's landed after bytes another program had
+    /// added. The log's counters do not account for that line until the next scan.
+    unread: bool,
     /// The most one append may write, so sync can carry it whole (`spec/protocol.md §10.2`).
     append_bound: usize,
 }
@@ -323,6 +329,7 @@ impl Writer {
             poisoned: None,
             known: None,
             replaced: None,
+            unread: false,
             append_bound: crate::wire::ApiSettings::default().max_body,
         }
     }
@@ -491,7 +498,11 @@ impl Writer {
         // counted too: the bytes just written are the last in the file. If the length
         // cannot be read, what was known still describes the start of the file.
         if let (Some(known), Ok(meta)) = (&mut self.known, fs::metadata(&self.path)) {
-            known.appended(meta.len().saturating_sub(bytes.len() as u64), bytes);
+            let start = meta.len().saturating_sub(bytes.len() as u64);
+            // Bytes between the last write and this one are a line appended by hand that
+            // no scan has read.
+            self.unread |= start != known.len;
+            known.appended(start, bytes);
         }
         Ok(())
     }
@@ -539,14 +550,28 @@ impl Writer {
         self.replaced.as_deref()
     }
 
+    /// Whether every byte of the file up to `len` is one this writer wrote or one the
+    /// last scan read, as far as this writer has looked: the file was not found replaced,
+    /// `len` is where the writer's last write or the last scan ended, and no line that
+    /// another program appended sits unread before that write. When this is false the
+    /// log's `seq` and Lamport counters may be behind the file, and a scan brings them
+    /// up to it ([`reconcile`](Self::reconcile)).
+    #[must_use]
+    pub(crate) fn has_read_to(&self, len: u64) -> bool {
+        self.replaced.is_none()
+            && !self.unread
+            && self.known.as_ref().is_some_and(|known| known.len == len)
+    }
+
     /// The `seq` of the last event written.
     #[must_use]
     pub fn seq(&self) -> u64 {
         self.seq
     }
 
-    /// Why the writer refuses to append, if it does: the last commit failed and the
-    /// file has not been re-read since.
+    /// Why the writer refuses to append, if it does: the last commit failed, or the file
+    /// was found to end in the middle of a line, and the file has not been re-read to
+    /// its end since.
     #[must_use]
     pub fn poisoned(&self) -> Option<&str> {
         self.poisoned.as_deref()
@@ -575,16 +600,24 @@ impl Writer {
                 return Ok(());
             }
             self.known = Some(Known::read(&self.path)?.unwrap_or_default());
+            self.unread = false;
         }
         self.resume(seq);
         self.poisoned = None;
         Ok(())
     }
 
+    /// Refuse every append until the file has been re-read to its end, as after a failed
+    /// append: the file was found to end in the middle of a line, and an append would
+    /// land after the tear and be lost with it (`§4.1`).
+    pub(crate) fn close_until_reread(&mut self, reason: &str) {
+        self.poisoned = Some(reason.to_owned());
+    }
+
     /// Poison the writer as a failed commit would, for a test of the recovery path.
     #[cfg(test)]
     pub(crate) fn poison_for_test(&mut self, reason: &str) {
-        self.poisoned = Some(reason.to_owned());
+        self.close_until_reread(reason);
     }
 
     /// A writer over any sink, for the unit tests of the failure path.

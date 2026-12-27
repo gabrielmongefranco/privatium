@@ -2,7 +2,7 @@
 // crates/privatium-core/src/log/batch.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-05
-// Last Modified: 2026-09-05
+// Last Modified: 2026-12-27
 // Summary: The batch rule of spec/protocol.md §4.1: the first line of a batch of n ≥ 2 events carries
 //          `"batch": n`, and a reader that finds fewer than n consecutive lines with that `ts`
 //          and contiguous `seq` after it — the segment ended, a line with another `ts` came
@@ -83,6 +83,54 @@ pub(crate) fn covered(ranges: &[Range<usize>], i: usize) -> bool {
     ranges.iter().any(|range| range.contains(&i))
 }
 
+/// Whether [`incomplete`] reads the lines `tail` the same on their own as it reads them
+/// after `before`, the lines directly ahead of them in the same segment: whether no batch
+/// reaches across the boundary between the two. A header in `before` whose lines run on
+/// into `tail` makes the answer `false`, whether `tail` completes that batch or leaves it
+/// short.
+///
+/// `cut` says `before` is not everything ahead of `tail`: more lines of the segment lie
+/// before it, unread. A header among those could still own `tail`'s first line, but only
+/// when every line of `before` and that first line continue one run of `ts` and `seq`.
+/// The answer is then `None`, and the caller reads further back and asks again. With
+/// `cut` false the answer is always `Some`.
+pub(crate) fn separable(before: &[Head<'_>], cut: bool, tail: &[Head<'_>]) -> Option<bool> {
+    let Some(first) = tail.first() else {
+        return Some(true);
+    };
+    let joined: Vec<Head<'_>> = before.iter().chain(tail).cloned().collect();
+    let apart: Vec<Range<usize>> = incomplete(before)
+        .into_iter()
+        .chain(
+            incomplete(tail)
+                .into_iter()
+                .map(|range| range.start + before.len()..range.end + before.len()),
+        )
+        .collect();
+    if incomplete(&joined) != apart {
+        return Some(false);
+    }
+    if !cut {
+        return Some(true);
+    }
+    // The rule itself says how far an unseen header's lines could run: a header of
+    // unbounded size, stood directly ahead of `before`, takes every line that any header
+    // further back could take. If its lines stop short of `tail`, so do theirs.
+    let nearest = before.first().unwrap_or(first);
+    let mut run = Vec::with_capacity(before.len() + 2);
+    run.push(Head {
+        seq: nearest.seq.wrapping_sub(1),
+        ts: nearest.ts,
+        batch: Some(u64::MAX),
+    });
+    run.extend(before.iter().cloned());
+    run.push(first.clone());
+    let reaches = incomplete(&run)
+        .first()
+        .is_some_and(|range| range.start == 0 && range.end == run.len());
+    if reaches { None } else { Some(true) }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -154,5 +202,64 @@ mod tests {
     fn a_count_below_two_is_not_a_marker() {
         let heads = [head(1, "a", Some(1)), head(2, "a", Some(0))];
         assert!(incomplete(&heads).is_empty());
+    }
+
+    /// A boundary between two single events, and one after a complete batch, cuts nothing.
+    #[test]
+    fn lines_after_single_events_and_whole_batches_stand_alone() {
+        let before = [
+            head(1, "a", None),
+            head(2, "b", Some(2)),
+            head(3, "b", None),
+        ];
+        let tail = [
+            head(4, "b", None),
+            head(5, "c", Some(2)),
+            head(6, "c", None),
+        ];
+        assert_eq!(separable(&before, false, &tail), Some(true));
+        assert_eq!(separable(&[], false, &tail), Some(true));
+        assert_eq!(separable(&before, false, &[]), Some(true));
+    }
+
+    /// A header ahead of the boundary whose lines run on past it: the batch is completed
+    /// by the tail, or stays short and takes the tail's first line with it.
+    #[test]
+    fn a_batch_across_the_boundary_is_not_separable() {
+        let before = [
+            head(1, "a", None),
+            head(2, "b", Some(3)),
+            head(3, "b", None),
+        ];
+        let completes = [head(4, "b", None), head(5, "c", None)];
+        assert_eq!(separable(&before, false, &completes), Some(false));
+        let longer = [head(2, "b", Some(4)), head(3, "b", None)];
+        let still_short = [head(4, "b", None), head(5, "c", None)];
+        assert_eq!(separable(&longer, false, &still_short), Some(false));
+        // The same header, and a tail that does not continue it: the batch is short either
+        // way, and the tail reads the same alone.
+        let unrelated = [head(4, "c", None)];
+        assert_eq!(separable(&before, false, &unrelated), Some(true));
+        let own_header = [head(4, "b", Some(2)), head(5, "b", None)];
+        assert_eq!(separable(&before, false, &own_header), Some(true));
+    }
+
+    /// With lines unread ahead of `before`, an unbroken run of `ts` and `seq` into the
+    /// tail leaves the question open; any break in the run settles it.
+    #[test]
+    fn an_unbroken_run_from_unread_lines_needs_more_of_the_segment() {
+        let run = [head(7, "b", None), head(8, "b", None)];
+        let next = [head(9, "b", None)];
+        assert_eq!(separable(&run, true, &next), None);
+        assert_eq!(separable(&[], true, &next), None);
+        assert_eq!(separable(&run, false, &next), Some(true));
+        let other_ts = [head(9, "c", None)];
+        assert_eq!(separable(&run, true, &other_ts), Some(true));
+        let gap = [head(10, "b", None)];
+        assert_eq!(separable(&run, true, &gap), Some(true));
+        let header = [head(9, "b", Some(2)), head(10, "b", None)];
+        assert_eq!(separable(&run, true, &header), Some(true));
+        let broken = [head(3, "a", None), head(8, "b", None)];
+        assert_eq!(separable(&broken, true, &next), Some(true));
     }
 }

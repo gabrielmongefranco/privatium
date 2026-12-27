@@ -2,7 +2,7 @@
 // crates/privatium-core/src/sync/mod.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-07
-// Last Modified: 2026-09-07
+// Last Modified: 2026-12-27
 // Summary: Node synchronization and durable foreign-log reception, as defined in spec/protocol.md
 //          §10.2. Derived caches follow the source logs.
 // Notes: See README file for documentation and full license information.
@@ -350,6 +350,307 @@ mod tests {
             )
             .unwrap();
         assert_eq!(unsynced, None);
+    }
+
+    /// SQLite's file change counter for the `_sys` cache: bytes 24 to 27 of the database
+    /// header, big-endian, raised by one on every write transaction that commits in
+    /// rollback-journal mode.
+    fn sys_commits(node: &Node) -> u32 {
+        let header = std::fs::read(node.store.path()).unwrap();
+        u32::from_be_bytes(header[24..28].try_into().unwrap())
+    }
+
+    /// Remember a node peer the engine has no address for: `peer_table` lists it, and
+    /// nothing can be dialed, so no pass ever completes by itself.
+    fn remember(node: &mut Node, id: &str) {
+        node.state.remember_peer(crate::local::PeerHint {
+            id: id.into(),
+            x25519_pub: STANDARD.encode([1u8; 32]),
+            url: None,
+        });
+    }
+
+    /// Write the `sys_node_revocation` row that revokes `id` and bring the `_sys`
+    /// tables level with it, without publishing the peer list.
+    fn revoke(node: &mut Node, id: &str) {
+        node.sys
+            .put(
+                sys::REVOCATION,
+                id,
+                &serde_json::json!({ "revoked_at": log::now() }),
+            )
+            .unwrap();
+        assert!(node.refresh_sys(&store::cutoff_now()).unwrap());
+    }
+
+    /// Every `pv_peer` row as `(id, synced)`, in ID order.
+    fn peer_rows(node: &Node) -> Vec<(String, i64)> {
+        node.store
+            .conn()
+            .prepare("SELECT id, synced FROM pv_peer ORDER BY id")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<std::result::Result<_, _>>()
+            .unwrap()
+    }
+
+    /// `v_health.unsynced_peers` on the `_sys` row (`spec/data-dictionary.md §4`).
+    fn unsynced_peers(node: &Node) -> Option<i64> {
+        node.store
+            .conn()
+            .query_row(
+                "SELECT unsynced_peers FROM v_health WHERE app_id = '_sys'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap()
+    }
+
+    /// `Node::refresh` runs once per request, and with automatic sync it publishes the
+    /// peer list each time. A list that did not change is not written again: the `_sys`
+    /// cache file takes no commit, however many refreshes follow.
+    #[test]
+    fn test_refresh_with_an_unchanged_peer_list_commits_nothing_to_the_sys_cache() {
+        let root = tempfile::tempdir().unwrap();
+        let mut node = Node::open(root.path()).unwrap();
+        remember(&mut node, "cccccccc");
+        node.start_sync().unwrap();
+        assert!(node.sync.as_ref().unwrap().automatic);
+        let own = node.id().as_str().to_owned();
+        let mut wanted = vec![("cccccccc".to_owned(), 0), (own, 1)];
+        wanted.sort();
+        assert_eq!(peer_rows(&node), wanted);
+
+        let commits = sys_commits(&node);
+        for _ in 0..3 {
+            assert!(!node.refresh().unwrap());
+        }
+        assert_eq!(
+            sys_commits(&node),
+            commits,
+            "a refresh with the same peer list wrote to the _sys cache"
+        );
+        assert_eq!(peer_rows(&node), wanted);
+        assert_eq!(unsynced_peers(&node), Some(1));
+    }
+
+    /// A peer that completed a pass stays counted as synced for the life of the process
+    /// (`spec/data-dictionary.md §4`): later refreshes, a repeated completion and another
+    /// peer joining the list leave its mark alone. The new peer starts unsynced, and
+    /// adding it is one commit.
+    #[test]
+    fn test_a_peers_synced_mark_survives_refreshes_and_another_peer_being_added() {
+        let root = tempfile::tempdir().unwrap();
+        let mut node = Node::open(root.path()).unwrap();
+        let own = node.id().as_str().to_owned();
+        remember(&mut node, "cccccccc");
+        node.start_sync().unwrap();
+        assert_eq!(unsynced_peers(&node), Some(1));
+
+        node.store.note_peer_synced("cccccccc").unwrap();
+        assert_eq!(unsynced_peers(&node), Some(0));
+        let commits = sys_commits(&node);
+        node.refresh().unwrap();
+        node.store.note_peer_synced("cccccccc").unwrap();
+        node.refresh().unwrap();
+        assert_eq!(unsynced_peers(&node), Some(0));
+        assert_eq!(
+            sys_commits(&node),
+            commits,
+            "nothing changed, so nothing was written"
+        );
+
+        remember(&mut node, "dddddddd");
+        node.refresh().unwrap();
+        let mut wanted = vec![
+            ("cccccccc".to_owned(), 1),
+            ("dddddddd".to_owned(), 0),
+            (own, 1),
+        ];
+        wanted.sort();
+        assert_eq!(peer_rows(&node), wanted);
+        assert_eq!(unsynced_peers(&node), Some(1));
+        assert_eq!(
+            sys_commits(&node),
+            commits + 1,
+            "one more peer is one commit"
+        );
+
+        node.refresh().unwrap();
+        assert_eq!(peer_rows(&node), wanted);
+        assert_eq!(sys_commits(&node), commits + 1);
+    }
+
+    /// "Invalid and revoked peers are removed" (`spec/data-dictionary.md §4`): the rows
+    /// of two peers revoked together go away in one commit, a peer the list no longer
+    /// names goes the same way, and the rows that stay keep their marks.
+    #[test]
+    fn test_a_revoked_or_removed_peers_row_goes_away_in_one_commit() {
+        let root = tempfile::tempdir().unwrap();
+        let mut node = Node::open(root.path()).unwrap();
+        let own = node.id().as_str().to_owned();
+        for id in ["cccccccc", "dddddddd", "eeeeeeee", "ffffffff"] {
+            remember(&mut node, id);
+        }
+        node.start_sync().unwrap();
+        node.store.note_peer_synced("eeeeeeee").unwrap();
+        assert_eq!(unsynced_peers(&node), Some(3));
+
+        revoke(&mut node, "cccccccc");
+        revoke(&mut node, "dddddddd");
+        let commits = sys_commits(&node);
+        node.publish_peers().unwrap();
+        let mut wanted = vec![
+            ("eeeeeeee".to_owned(), 1),
+            ("ffffffff".to_owned(), 0),
+            (own.clone(), 1),
+        ];
+        wanted.sort();
+        assert_eq!(peer_rows(&node), wanted);
+        assert_eq!(unsynced_peers(&node), Some(1));
+        assert_eq!(
+            sys_commits(&node),
+            commits + 1,
+            "two revoked peers leave in one commit"
+        );
+
+        // A list that stops naming a peer, as it does when the peer's keys no longer
+        // make a valid pin.
+        node.store
+            .note_peers(&own, &["eeeeeeee".to_owned()])
+            .unwrap();
+        let mut wanted = vec![("eeeeeeee".to_owned(), 1), (own, 1)];
+        wanted.sort();
+        assert_eq!(peer_rows(&node), wanted);
+        assert_eq!(unsynced_peers(&node), Some(0));
+        assert_eq!(sys_commits(&node), commits + 2);
+    }
+
+    /// The own-node row always reads as synced after the list is published, also when
+    /// something had cleared its mark, and putting the mark back is one commit.
+    #[test]
+    fn test_publishing_the_peer_list_restores_the_own_rows_synced_mark() {
+        let root = tempfile::tempdir().unwrap();
+        let mut node = Node::open(root.path()).unwrap();
+        let own = node.id().as_str().to_owned();
+        remember(&mut node, "cccccccc");
+        node.start_sync().unwrap();
+        node.store
+            .conn()
+            .execute("UPDATE pv_peer SET synced = 0 WHERE id = ?", [&own])
+            .unwrap();
+        assert_eq!(unsynced_peers(&node), Some(2));
+
+        let commits = sys_commits(&node);
+        node.refresh().unwrap();
+        let mut wanted = vec![("cccccccc".to_owned(), 0), (own, 1)];
+        wanted.sort();
+        assert_eq!(peer_rows(&node), wanted);
+        assert_eq!(unsynced_peers(&node), Some(1));
+        assert_eq!(sys_commits(&node), commits + 1);
+    }
+
+    /// A change to the peer list that cannot commit, because another connection is
+    /// reading the `_sys` cache file for longer than the node waits, fails and leaves the
+    /// node's connection outside any transaction. The same list published again once the
+    /// reader is gone is written, where another connection can read it.
+    #[test]
+    fn test_a_peer_list_that_cannot_commit_past_a_reader_is_written_by_the_next_call() {
+        let root = tempfile::tempdir().unwrap();
+        let node = Node::open(root.path()).unwrap();
+        let own = node.id().as_str().to_owned();
+        let wait = std::time::Duration::from_millis(50);
+        node.store.note_peers(&own, &[]).unwrap();
+        // The node waits seconds for a reader; the test does not need to.
+        node.store.conn().busy_timeout(wait).unwrap();
+
+        let reader = rusqlite::Connection::open(node.store.path()).unwrap();
+        reader.execute_batch("BEGIN").unwrap();
+        let _: i64 = reader
+            .query_row("SELECT count(*) FROM pv_peer", [], |row| row.get(0))
+            .unwrap();
+        let peers = ["cccccccc".to_owned()];
+        assert!(
+            node.store.note_peers(&own, &peers).is_err(),
+            "the write cannot commit while the reader holds the file"
+        );
+        assert!(
+            node.store.conn().is_autocommit(),
+            "the failed commit left a transaction open on the _sys connection"
+        );
+        reader.execute_batch("COMMIT").unwrap();
+        drop(reader);
+        assert_eq!(peer_rows(&node), vec![(own.clone(), 1)]);
+
+        node.store.note_peers(&own, &peers).unwrap();
+        let outsider = rusqlite::Connection::open(node.store.path()).unwrap();
+        outsider.busy_timeout(wait).unwrap();
+        let rows: i64 = outsider
+            .query_row(
+                "SELECT count(*) FROM pv_peer WHERE id = 'cccccccc'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(rows, 1);
+    }
+
+    /// `v_health.unsynced_peers` (`spec/data-dictionary.md §4`) through a process's life:
+    /// NULL before `start_sync`, the count of peers with no completed pass after it, the
+    /// same count after the `_sys` tables are rebuilt, lower once a peer completes, and
+    /// NULL again in the next process.
+    #[test]
+    fn test_v_health_counts_unsynced_peers_after_open_a_rebuild_and_each_write() {
+        let root = tempfile::tempdir().unwrap();
+        let mut node = Node::open(root.path()).unwrap();
+        assert_eq!(unsynced_peers(&node), None, "before start_sync");
+        remember(&mut node, "cccccccc");
+        remember(&mut node, "dddddddd");
+        node.flush().unwrap();
+        node.start_sync().unwrap();
+        assert_eq!(unsynced_peers(&node), Some(2));
+
+        node.store.note_peer_synced("cccccccc").unwrap();
+        assert_eq!(unsynced_peers(&node), Some(1));
+
+        // A rebuild drops and builds every `_sys` table and view, and keeps the marks.
+        node.restore(sys::SLUG).unwrap();
+        assert_eq!(unsynced_peers(&node), Some(1));
+        node.refresh().unwrap();
+        assert_eq!(unsynced_peers(&node), Some(1));
+
+        node.store
+            .note_health(
+                "hello",
+                store::Tier::Replay,
+                None,
+                "2026-09-06T10:00:00.000Z",
+                42,
+            )
+            .unwrap();
+        let apps: i64 = node
+            .store
+            .conn()
+            .query_row(
+                "SELECT count(*) FROM v_health WHERE unsynced_peers = 1",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(apps, 2, "every app's row carries the same count");
+
+        node.store.note_peer_synced("dddddddd").unwrap();
+        assert_eq!(unsynced_peers(&node), Some(0));
+
+        drop(node);
+        let node = Node::open(root.path()).unwrap();
+        assert_eq!(
+            unsynced_peers(&node),
+            None,
+            "a new process has seen no pass"
+        );
+        assert!(peer_rows(&node).is_empty());
     }
 }
 
@@ -703,6 +1004,11 @@ impl Node {
 
     /// Publish current pairing and revocation facts to the engine. A revoked own node
     /// cancels its engine; public keys from discovery never become authentication pins.
+    ///
+    /// With automatic sync the active peers are also recorded in `pv_peer`, behind
+    /// `v_health.unsynced_peers` (`spec/data-dictionary.md §4`). This runs on every
+    /// [`refresh`](Self::refresh), and [`Store::note_peers`](store::Store::note_peers)
+    /// writes to the `_sys` cache only when the list changed.
     pub(crate) fn publish_peers(&mut self) -> Result<()> {
         if self.sync.is_none() {
             return Ok(());
@@ -908,7 +1214,7 @@ impl Node {
                 self.audit_standing(jiff::Timestamp::now())?;
             }
         }
-        self.store.refresh(&store::cutoff_now()).map_err(boxed)?;
+        self.refresh_sys(&store::cutoff_now())?;
         self.flush()?;
         self.publish_peers()
     }

@@ -2,12 +2,13 @@
 // crates/privatium-core/src/store/mod.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-01
-// Last Modified: 2026-12-26
+// Last Modified: 2026-12-27
 // Summary: One app's cache/<slug>.sqlite: the framework's connection that materializes it from the log
 //          or from a snapshot (spec/protocol.md §5.3), the read-only sandboxed connection app
 //          SQL gets (spec/app-contract.md §7), the incremental apply of this node's events
-//          and, by rank, of other devices' (§4.5), the watermark that notices a log someone
-//          appended to by hand, and the record of which restore tier built the tables.
+//          and, by rank, of other devices' (§4.5) and of the lines this node appended to its
+//          own file since the tables were last current, the watermark that notices a log
+//          someone appended to by hand, and the record of which restore tier built the tables.
 // Notes: See README file for documentation and full license information.
 //
 // Copyright © 2026 Gabriel Mongefranco
@@ -24,7 +25,7 @@
 // You should have received a copy of the GNU General Public License along
 // with this program. If not, see <https://www.gnu.org/licenses/>.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -179,6 +180,29 @@ impl Materialized {
     }
 }
 
+/// What [`Store::refresh_own`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refreshed {
+    /// The tables were current. Nothing was read past the stat and nothing was written.
+    Current,
+    /// The events this node appended to its own file since the tables were last current
+    /// were applied to them. The restore record is as it was.
+    Applied,
+    /// The tables were rebuilt, as [`Store::refresh`] rebuilds them.
+    Rebuilt,
+}
+
+/// What moved since the tables were last current, as [`Store::refresh_own`] sorts it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Moved {
+    /// Nothing: the schema, every segment's length and the horizon are as they were.
+    Nothing,
+    /// One thing only: this device's own file is longer, `from` bytes then and `to` now.
+    OwnTail { from: u64, to: u64 },
+    /// Anything else. Only a rebuild answers for it.
+    Other,
+}
+
 /// One app's materialized cache.
 ///
 /// **Two connections, two jobs, one file.** The framework's connection ([`conn`](Self::conn))
@@ -295,9 +319,10 @@ impl Store {
     }
 
     /// Run `body` on the framework's connection in one immediate transaction: commit what
-    /// it wrote, or roll it all back and return its error. A rebuild writes a row per
-    /// winning event, and each statement committed on its own would write and flush a
-    /// journal file of its own while the node holds its lock.
+    /// it wrote, or roll it all back and return the error, whether `body` failed or the
+    /// commit did. A rebuild writes a row per winning event, and each statement committed
+    /// on its own would write and flush a journal file of its own while the node holds
+    /// its lock.
     pub(crate) fn in_transaction(
         &self,
         body: impl FnOnce() -> Result<(), StoreError>,
@@ -305,13 +330,14 @@ impl Store {
         self.conn
             .execute_batch("BEGIN IMMEDIATE")
             .map_err(StoreError::Sql)?;
-        match body() {
-            Ok(()) => self.conn.execute_batch("COMMIT").map_err(StoreError::Sql),
-            Err(error) => {
-                let _ = self.conn.execute_batch("ROLLBACK");
-                Err(error)
-            }
+        let done = body().and_then(|()| self.conn.execute_batch("COMMIT").map_err(StoreError::Sql));
+        if done.is_err() {
+            // SQLite keeps the transaction, and its lock on the file, open after a commit
+            // that another connection's read made fail. Left open, it would refuse every
+            // later transaction on this connection and every other connection's read.
+            let _ = self.conn.execute_batch("ROLLBACK");
         }
+        done
     }
 
     /// Rematerialize if anything the tables were built from has changed.
@@ -324,6 +350,10 @@ impl Store {
     /// A rebuild goes through [`restore`](Self::restore), so a snapshot is used when one
     /// applies; [`restored`](Self::restored) says which tier did the work.
     ///
+    /// Whatever moved, this rebuilds. [`refresh_own`](Self::refresh_own) is the same
+    /// question with one cheaper answer, for a caller that knows which device's file its
+    /// own writer appends to.
+    ///
     /// Returns whether it rebuilt.
     pub fn refresh(&mut self, cutoff: &str) -> Result<bool, StoreError> {
         if !self.is_stale()? {
@@ -331,6 +361,164 @@ impl Store {
         }
         self.restore(cutoff)?;
         Ok(true)
+    }
+
+    /// [`refresh`](Self::refresh) for the store of a log that device `dev` appends to
+    /// without applying each event as it writes it: the node's own `_sys` log. Says what
+    /// it did.
+    ///
+    /// When the one thing that moved is `dev`'s own file, and it only grew, the lines
+    /// added to it are applied to the tables in one transaction and nothing is rebuilt.
+    /// That path is taken only when all of this holds ([`moved`](Self::moved)):
+    ///
+    /// - the tables were built from this `schema.sql` (`spec/app-contract.md §4.5`);
+    /// - no event left out for being past `spec/protocol.md §4.4`'s horizon has come
+    ///   inside it, since only a rebuild brings such an event in;
+    /// - every other segment is present with the length it had, and `<dev>.jsonl` was
+    ///   there before and is longer now;
+    /// - the added bytes end on a line boundary and, read by the rules the replay reads a
+    ///   whole segment by ([`events::read_tail`]), hold no batch that reached the disk
+    ///   short (`§4.1`) and no line past the horizon.
+    ///
+    /// Anything else rebuilds through [`restore`](Self::restore), exactly as
+    /// [`refresh`](Self::refresh) does.
+    ///
+    /// **Each line is compared by rank before it is applied** (`§4.5`,
+    /// [`materialize::apply`] with `compare` set). The node's `_sys` log is not scanned
+    /// again before each append the way an app's log is, so its Lamport counter can be
+    /// behind a line of another device that the tables already hold, and an own `_sys`
+    /// event is not guaranteed to outrank the row's recorded winner. Compared, the result
+    /// is the replay's for every case but one: a line whose rank equals the recorded
+    /// winner's in all four parts, where the replay keeps whichever of the two it reads
+    /// first and that depends on which files they are in. Such a line rebuilds.
+    ///
+    /// On success the watermark's entry for the file is the length that was read, not a
+    /// later stat, so a line appended meanwhile is still ahead of it. The restore record
+    /// and [`Materialized::deferred`] stay as they were. When the transaction fails the
+    /// tables are rebuilt, and an error names both failures if the rebuild fails too.
+    pub fn refresh_own(&mut self, dev: &str, cutoff: &str) -> Result<Refreshed, StoreError> {
+        match self.moved(dev)? {
+            Moved::Nothing => Ok(Refreshed::Current),
+            Moved::OwnTail { from, to } => self.apply_own_range(dev, from, to, cutoff),
+            Moved::Other => self.restore(cutoff).map(|_| Refreshed::Rebuilt),
+        }
+    }
+
+    /// The part of [`refresh_own`](Self::refresh_own) that follows a
+    /// [`Moved::OwnTail`] answer: apply bytes `from..to` of `dev`'s own file, or rebuild
+    /// when they cannot be applied in place.
+    ///
+    /// Takes the lengths [`moved`](Self::moved) read and does not read them again, so a
+    /// caller that decided something on that answer acts on the same lengths. When the
+    /// lines are applied in place, a segment of another device that changed after those
+    /// lengths were read is left ahead of the watermark, for the next check to find.
+    pub(crate) fn apply_own_range(
+        &mut self,
+        dev: &str,
+        from: u64,
+        to: u64,
+        cutoff: &str,
+    ) -> Result<Refreshed, StoreError> {
+        let name = format!("{dev}.jsonl");
+        let segment = self.log_dir.join(&name);
+        let Some(tail) = events::read_tail(&segment, from, to, &self.slug, cutoff)? else {
+            return self.restore(cutoff).map(|_| Refreshed::Rebuilt);
+        };
+        match self.apply_own_tail(&tail) {
+            Ok(true) => {
+                self.watermark.segments.insert(name, to);
+                Ok(Refreshed::Applied)
+            }
+            Ok(false) => self.restore(cutoff).map(|_| Refreshed::Rebuilt),
+            Err(apply) => {
+                self.watermark = Materialized::default();
+                self.restore(cutoff)
+                    .map(|_| Refreshed::Rebuilt)
+                    .map_err(|rebuild| StoreError::Schema {
+                        problem: format!(
+                            "the lines this device appended could not be applied ({apply}) \
+                             and the rebuild that followed failed too: {rebuild}"
+                        ),
+                    })
+            }
+        }
+    }
+
+    /// Apply `tail`, in file order, each event only when it ranks after its row's
+    /// recorded winner, in one immediate transaction. `Ok(false)` when an event's rank
+    /// equals the recorded winner's: nothing is written, and the caller rebuilds.
+    fn apply_own_tail(&self, tail: &[Event]) -> Result<bool, StoreError> {
+        if tail.is_empty() {
+            // Lines the replay skips too. Nothing to write, and no transaction to open.
+            return Ok(true);
+        }
+        self.conn
+            .execute_batch("BEGIN IMMEDIATE")
+            .map_err(StoreError::Sql)?;
+        let applied = (|| {
+            for event in tail {
+                let recorded = materialize::stored_rank(&self.conn, &event.tbl, &event.id)?;
+                if recorded.is_some_and(|recorded| recorded.key() == event.rank()) {
+                    return Ok(false);
+                }
+                materialize::apply(
+                    &self.conn,
+                    self.schema.table(&event.tbl),
+                    &event.change(),
+                    true,
+                )?;
+            }
+            Ok(true)
+        })()
+        .and_then(|whole| {
+            if whole {
+                self.conn.execute_batch("COMMIT").map_err(StoreError::Sql)?;
+            }
+            Ok(whole)
+        });
+        if !matches!(applied, Ok(true)) {
+            // Nothing of a tail that was not applied whole may stay. The caller rebuilds
+            // next, and a rollback that failed shows there: the rebuild cannot begin its
+            // own transaction while this one is open, and its error is returned.
+            let _ = self.conn.execute_batch("ROLLBACK");
+        }
+        applied
+    }
+
+    /// What moved since the tables were last current, with `own` as the device whose file
+    /// may have grown by this node's own writes. A stat of every segment and a clock
+    /// read, no SQL.
+    ///
+    /// [`Moved::OwnTail`] is a statement about lengths only. Whether the added bytes can
+    /// be applied in place is decided when they are read
+    /// ([`refresh_own`](Self::refresh_own)).
+    pub(crate) fn moved(&self, own: &str) -> Result<Moved, StoreError> {
+        let current = self.take_inputs()?;
+        if self.watermark.schema_hash.is_empty()
+            || self.watermark.schema_hash != current.schema_hash
+            || self.watermark.deferred_due(&cutoff_now())
+        {
+            return Ok(Moved::Other);
+        }
+        if current.segments == self.watermark.segments {
+            return Ok(Moved::Nothing);
+        }
+        let name = format!("{own}.jsonl");
+        let (Some(&from), Some(&to)) = (
+            self.watermark.segments.get(&name),
+            current.segments.get(&name),
+        ) else {
+            return Ok(Moved::Other);
+        };
+        let others_as_they_were = current.segments.len() == self.watermark.segments.len()
+            && current.segments.iter().all(|(segment, len)| {
+                *segment == name || self.watermark.segments.get(segment) == Some(len)
+            });
+        if to > from && others_as_they_were {
+            Ok(Moved::OwnTail { from, to })
+        } else {
+            Ok(Moved::Other)
+        }
     }
 
     /// Whether [`refresh`](Self::refresh) would rebuild: the log or `schema.sql` has moved
@@ -676,28 +864,26 @@ impl Store {
         Ok(())
     }
 
-    /// `v_health` (`spec/data-dictionary.md §4`) and the table behind it.
+    /// `v_health` (`spec/data-dictionary.md §4`) and the tables behind it.
     ///
     /// Created here rather than in `sys.sql`, because `Schema::parse` runs that file in an
-    /// in-memory database that has no `pv_health` for a view to bind against. The table
-    /// survives rebuilds (`IF NOT EXISTS`); the view is recreated with the rest.
+    /// in-memory database that has no `pv_health` for a view to bind against. The tables
+    /// survive rebuilds (`IF NOT EXISTS`); the view is dropped and created again, so a
+    /// cache file an earlier build wrote ends up with the view this build defines.
     ///
     /// Four columns the dictionary asks for: the restore tier in use, the last snapshot's
     /// age, the log size, and `unsynced_peers`, which stays NULL until there are peers to
     /// count.
+    ///
+    /// Dropping and creating the view writes to the file every time, so this runs only
+    /// inside a transaction its caller opened: after a rebuild
+    /// ([`create_views`](Self::create_views)) and once at node open
+    /// ([`reset_peers`](Self::reset_peers)).
     fn ensure_health(&self) -> Result<(), StoreError> {
+        self.ensure_health_tables()?;
         self.conn
             .execute_batch(&format!(
-                "CREATE TABLE IF NOT EXISTS {HEALTH_TABLE} (
-                     app_id       TEXT PRIMARY KEY,
-                     restore_tier INTEGER,
-                     snapshot_id  TEXT,
-                     restored_at  TEXT,
-                     log_bytes    INTEGER
-                 );
-                 -- One row per peer remembered during this process, including an own-node marker.
-                 CREATE TABLE IF NOT EXISTS pv_peer (id TEXT PRIMARY KEY, synced INTEGER NOT NULL);
-                 DROP VIEW IF EXISTS v_health;
+                "DROP VIEW IF EXISTS v_health;
                  -- One row per app whose cache has restore facts.
                  CREATE VIEW v_health AS
                  SELECT h.app_id,
@@ -719,53 +905,107 @@ impl Store {
             .map_err(StoreError::Sql)
     }
 
-    /// Clear process-local peer observations at node open. Source logs are untouched.
-    pub(crate) fn reset_peers(&self) -> Result<(), StoreError> {
-        self.ensure_health()?;
+    /// The two tables `v_health` reads, created when the file does not have them yet.
+    /// When it has them, SQLite changes nothing and commits nothing.
+    fn ensure_health_tables(&self) -> Result<(), StoreError> {
         self.conn
-            .execute("DELETE FROM pv_peer", [])
-            .map_err(StoreError::Sql)?;
-        Ok(())
+            .execute_batch(&format!(
+                "CREATE TABLE IF NOT EXISTS {HEALTH_TABLE} (
+                     app_id       TEXT PRIMARY KEY,
+                     restore_tier INTEGER,
+                     snapshot_id  TEXT,
+                     restored_at  TEXT,
+                     log_bytes    INTEGER
+                 );
+                 -- One row per peer remembered during this process, including an own-node marker.
+                 CREATE TABLE IF NOT EXISTS pv_peer (id TEXT PRIMARY KEY, synced INTEGER NOT NULL);"
+            ))
+            .map_err(StoreError::Sql)
     }
 
-    /// Reconcile active peers while preserving completed marks through cache rebuilds.
+    /// Forget every peer observed by the process that last had this cache open, and put
+    /// the current `v_health` and its tables in place, in one transaction. A node calls
+    /// this once when it opens, which is what gives a cache file written by an earlier
+    /// build the view this build defines when nothing else needs rebuilding. Source logs
+    /// are untouched.
+    pub(crate) fn reset_peers(&self) -> Result<(), StoreError> {
+        self.in_transaction(|| {
+            self.ensure_health()?;
+            self.conn
+                .execute("DELETE FROM pv_peer", [])
+                .map_err(StoreError::Sql)?;
+            Ok(())
+        })
+    }
+
+    /// Make `pv_peer` hold one row for this node and one for each of `peers`, the active
+    /// node peers (`spec/data-dictionary.md §4`).
+    ///
+    /// A row that is already there keeps its `synced` mark, so a peer that completed a
+    /// pass stays counted as synced for the life of the process, through every later
+    /// call and through a rebuild of the `_sys` tables, which leaves `pv_peer` alone. A
+    /// peer seen for the first time starts unsynced, a row for an ID no longer wanted is
+    /// deleted, and this node's own row always ends up marked synced.
+    ///
+    /// The table is read first. A node calls this on every refresh, so when the rows are
+    /// already the wanted ones nothing is written and no transaction is opened.
+    /// Otherwise every change is made in one transaction.
     pub(crate) fn note_peers(&self, own: &str, peers: &[String]) -> Result<(), StoreError> {
-        let existing = self
+        let stored = self
             .conn
-            .prepare("SELECT id FROM pv_peer")
+            .prepare("SELECT id, synced FROM pv_peer")
             .map_err(StoreError::Sql)?
-            .query_map([], |row| row.get::<_, String>(0))
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            })
             .map_err(StoreError::Sql)?
-            .collect::<Result<Vec<_>, _>>()
+            .collect::<Result<BTreeMap<_, _>, _>>()
             .map_err(StoreError::Sql)?;
-        for id in existing {
-            if id != own && !peers.contains(&id) {
+        let wanted: BTreeSet<&str> = peers
+            .iter()
+            .map(String::as_str)
+            .chain(std::iter::once(own))
+            .collect();
+        let own_is_marked = stored.get(own) == Some(&1);
+        if own_is_marked && stored.keys().map(String::as_str).eq(wanted.iter().copied()) {
+            return Ok(());
+        }
+        self.in_transaction(|| {
+            for id in stored.keys().filter(|id| !wanted.contains(id.as_str())) {
                 self.conn
-                    .execute("DELETE FROM pv_peer WHERE id = ?", [&id])
+                    .execute("DELETE FROM pv_peer WHERE id = ?", [id])
                     .map_err(StoreError::Sql)?;
             }
-        }
-        self.conn
-            .execute(
-                "INSERT OR REPLACE INTO pv_peer (id,synced) VALUES (?,1)",
-                [own],
-            )
-            .map_err(StoreError::Sql)?;
-        for id in peers {
-            self.conn
-                .execute(
-                    "INSERT OR IGNORE INTO pv_peer (id,synced) VALUES (?,0)",
-                    [id],
-                )
-                .map_err(StoreError::Sql)?;
-        }
-        Ok(())
+            if !own_is_marked {
+                self.conn
+                    .execute(
+                        "INSERT OR REPLACE INTO pv_peer (id,synced) VALUES (?,1)",
+                        [own],
+                    )
+                    .map_err(StoreError::Sql)?;
+            }
+            // `OR IGNORE` covers an ID that `peers` names twice, and this node's own.
+            for id in peers.iter().filter(|id| !stored.contains_key(*id)) {
+                self.conn
+                    .execute(
+                        "INSERT OR IGNORE INTO pv_peer (id,synced) VALUES (?,0)",
+                        [id],
+                    )
+                    .map_err(StoreError::Sql)?;
+            }
+            Ok(())
+        })
     }
 
-    /// Mark an existing peer only after a complete durable pass.
+    /// Mark a peer as having completed a pass in this process. The caller reports a peer
+    /// only after the whole pass is durable. A peer with no row is left without one, and
+    /// a row already marked is not written again.
     pub(crate) fn note_peer_synced(&self, id: &str) -> Result<(), StoreError> {
         self.conn
-            .execute("UPDATE pv_peer SET synced = 1 WHERE id = ?", [id])
+            .execute(
+                "UPDATE pv_peer SET synced = 1 WHERE id = ? AND synced <> 1",
+                [id],
+            )
             .map_err(StoreError::Sql)?;
         Ok(())
     }
@@ -775,6 +1015,11 @@ impl Store {
     ///
     /// A replace, which is `docs/plans/phase-1.md §2.3`: this is a table in `cache/`, not a
     /// log, and `AGENTS.md` invariant 3 does not reach it.
+    ///
+    /// A node calls this after every range an app receives and after every catch-up, so
+    /// the stored row is compared first: facts equal to the ones already there are not
+    /// written, and changed ones are written in one transaction. The view itself is left
+    /// alone; a rebuild and [`reset_peers`](Self::reset_peers) are what create it.
     pub fn note_health(
         &self,
         app: &str,
@@ -786,20 +1031,39 @@ impl Store {
         if !self.is_sys {
             return Ok(());
         }
-        self.ensure_health()?;
-        self.conn
-            .execute(
-                &format!("INSERT OR REPLACE INTO {HEALTH_TABLE} VALUES (?, ?, ?, ?, ?)"),
-                rusqlite::params![
-                    app,
-                    i32::from(tier.as_u8()),
-                    snapshot,
-                    restored_at,
-                    i64::try_from(log_bytes).unwrap_or(i64::MAX)
-                ],
+        self.ensure_health_tables()?;
+        let facts = rusqlite::params![
+            app,
+            i32::from(tier.as_u8()),
+            snapshot,
+            restored_at,
+            i64::try_from(log_bytes).unwrap_or(i64::MAX)
+        ];
+        // `IS` rather than `=`, so that a NULL snapshot equals a NULL snapshot.
+        let unchanged: bool = self
+            .conn
+            .query_row(
+                &format!(
+                    "SELECT EXISTS (SELECT 1 FROM {HEALTH_TABLE}
+                      WHERE app_id = ?1 AND restore_tier IS ?2 AND snapshot_id IS ?3
+                        AND restored_at IS ?4 AND log_bytes IS ?5)"
+                ),
+                facts,
+                |row| row.get(0),
             )
             .map_err(StoreError::Sql)?;
-        Ok(())
+        if unchanged {
+            return Ok(());
+        }
+        self.in_transaction(|| {
+            self.conn
+                .execute(
+                    &format!("INSERT OR REPLACE INTO {HEALTH_TABLE} VALUES (?1, ?2, ?3, ?4, ?5)"),
+                    facts,
+                )
+                .map_err(StoreError::Sql)?;
+            Ok(())
+        })
     }
 
     /// Stat every segment, so a later run can tell whether the log moved underneath it.

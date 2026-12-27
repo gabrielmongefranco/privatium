@@ -2,7 +2,7 @@
 // crates/privatium-core/tests/filesync.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-12-23
-// Last Modified: 2026-12-26
+// Last Modified: 2026-12-27
 // Summary: Logs that another program copies into data/ — Syncthing, rsync, a USB stick — with
 //          network sync never started: spec/protocol.md §10.5 and spec/app-contract.md §6.
 // Notes: See README file for documentation and full license information.
@@ -50,21 +50,10 @@ fn put(node: &mut Node, id: &str, name: &str) {
     .unwrap();
 }
 
-/// Deliver `bytes` as `file` in `node`'s log folder the way Syncthing does: written whole
-/// to a temporary name beside it, then renamed over the old copy.
+/// Deliver `bytes` as `file` in `node`'s log folder for the test app, the way a file
+/// syncer does (`common::deliver_file`).
 fn deliver(node: &Node, file: &str, bytes: &[u8]) {
-    let dir = node.paths().app_log_dir(APP);
-    let temp = dir.join(format!(".syncthing.{file}.tmp"));
-    fs::write(&temp, bytes).unwrap();
-    let target = dir.join(file);
-    if let Err(error) = fs::rename(&temp, &target) {
-        // Windows refuses to rename over a file another handle holds open on some
-        // versions; a syncer there writes the file in place instead, which is what this
-        // does.
-        assert!(cfg!(windows), "rename failed: {error}");
-        fs::write(&target, bytes).unwrap();
-        fs::remove_file(&temp).unwrap();
-    }
+    common::deliver_file(&node.paths().app_log_dir(APP), file, bytes);
 }
 
 /// Copy `from`'s own log into `to`'s log folder, as a file syncer would.

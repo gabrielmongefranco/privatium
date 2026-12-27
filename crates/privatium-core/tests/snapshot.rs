@@ -2,7 +2,7 @@
 // crates/privatium-core/tests/snapshot.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-02
-// Last Modified: 2026-12-26
+// Last Modified: 2026-12-27
 // Summary: spec/protocol.md §5 — the snapshot id and manifest, the three-tier read with real bytes
 //          flipped on disk, when a snapshot does not apply, retention that never prunes the
 //          oldest, verification, the weekly policy, and where the tier used is recorded.
@@ -32,7 +32,8 @@ use std::collections::BTreeSet;
 use std::fs;
 
 use common::{
-    APP, Fixture, HELLO_DDL, TYPED_DDL, at, event, flip_byte, hand_append, ts_offset_secs,
+    APP, Fixture, HELLO_DDL, TYPED_DDL, at, commits_so_far, event, flip_byte, hand_append,
+    ts_offset_secs,
 };
 use privatium_core::local::State;
 use privatium_core::log::{AppLog, Durability};
@@ -356,13 +357,6 @@ fn test_spec_5_3_tier1_sqlite() {
         restored_digests,
         "tier 1 and the replay disagree"
     );
-}
-
-/// SQLite's file change counter: bytes 24 to 27 of the database header, big-endian,
-/// raised by one on every write transaction that commits in rollback-journal mode.
-fn commits_so_far(cache: &std::path::Path) -> u32 {
-    let header = fs::read(cache).unwrap();
-    u32::from_be_bytes(header[24..28].try_into().unwrap())
 }
 
 /// `§5.3` tier 1 — after the snapshot's tables are loaded, the tombstones, the ranks, the

@@ -2,7 +2,7 @@
 // crates/privatium-core/src/log/mod.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-01
-// Last Modified: 2026-12-23
+// Last Modified: 2026-12-27
 // Summary: The append-only event log (spec/protocol.md §4). This module is the timestamp printer, the
 //          `op` and envelope types, and AppLog — one app's log, which owns the §4.3 Lamport
 //          counter and the single writer §3.1 allows this node.
@@ -195,11 +195,14 @@ impl AppLog {
         Ok(lines)
     }
 
-    /// After a failed append (`§4.1`, [`Writer`]): re-read the file before writing
-    /// again. A file that ends on a line boundary tells the writer where to continue —
-    /// whether the failed line landed whole or not at all — and the append goes ahead; a
-    /// file that ends mid-line is [`Error::PartialLine`](crate::Error::PartialLine), the
-    /// writer stays closed, and nothing is appended after the tear.
+    /// After a failed append (`§4.1`, [`Writer`]), or after the file was found to end in
+    /// the middle of a line
+    /// ([`close_over_unfinished_line`](Self::close_over_unfinished_line)): re-read the
+    /// file before writing again. A file that ends on a line boundary tells the writer
+    /// where to continue — whether the failed line landed whole or not at all — and the
+    /// append goes ahead; a file that ends mid-line is
+    /// [`Error::PartialLine`](crate::Error::PartialLine), the writer stays closed, and
+    /// nothing is appended after the tear.
     fn reconcile_if_poisoned(&mut self) -> Result<()> {
         if self.writer.poisoned().is_some() {
             // The report of a replaced file is left for the caller, who sees the
@@ -231,6 +234,29 @@ impl AppLog {
         let reason = self.writer.replaced()?.to_owned();
         self.replaced_reported = true;
         Some(reason)
+    }
+
+    /// Look at this node's own file now and say whether this log's counters account for
+    /// every byte of it up to `len`: each line there is one this log wrote or one a scan
+    /// has read — see [`Writer::has_read_to`]. It is `false` when another program
+    /// replaced the file ([`Writer::replaced`]; found once, it stays found, and
+    /// [`newly_replaced`](Self::newly_replaced) still has it to report), and `false` when
+    /// the file holds a line appended by hand that no scan has read, which is the
+    /// owner's line and not a replacement. [`rescan`](Self::rescan) reads such a line.
+    pub(crate) fn own_file_read_to(&mut self, len: u64) -> Result<bool> {
+        self.writer.note_if_replaced()?;
+        Ok(self.writer.has_read_to(len))
+    }
+
+    /// Take no append until a scan has read this node's own file to its end on a line
+    /// boundary, because the file was found to end in the middle of a line that no
+    /// append of this log's left there. The next append scans first, as it does after a
+    /// failed append ([`reconcile_if_poisoned`](Self::reconcile_if_poisoned)), and is
+    /// refused with [`Error::PartialLine`](crate::Error::PartialLine) while the line
+    /// stays unfinished (`§4.1`).
+    pub(crate) fn close_over_unfinished_line(&mut self) {
+        self.writer
+            .close_until_reread("the file ends in the middle of a line");
     }
 
     /// A fresh view of every segment on disk.

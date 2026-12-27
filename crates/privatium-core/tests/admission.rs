@@ -2,7 +2,7 @@
 // crates/privatium-core/tests/admission.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-07
-// Last Modified: 2026-12-19
+// Last Modified: 2026-12-27
 // Summary: Node admission against spec/protocol.md §2.3–§2.3.4, §6.1 and §7.4.2: two nodes in one
 //          process, each in its own data root, the eight messages driven as data through
 //          Node::pairing_* on the window's side and Node::join_* on the dialer's, in both
@@ -1064,6 +1064,78 @@ fn test_spec_2_3_4_revoking_a_node_writes_the_revocation_row_and_closes_its_chan
         ),
     );
     assert!(refused.is_err());
+}
+
+/// `spec/protocol.md §4.5` — "An implementation that applies events one at a time instead
+/// of replaying ... MUST give the same result as the replay."
+///
+/// Two nodes pair browsers, label them, revoke them and admit one another, and one then
+/// revokes the other. On each, every `_sys` table, `pv_rank` and `pv_tombstone` are what
+/// the full replay of the node's `_sys` log builds, what a rebuild of the same cache
+/// builds, and what the next process to open the data folder finds. The admitting node
+/// reads no segment but its own, so its tables are never rebuilt on the way.
+#[test]
+fn test_spec_4_5_sys_tables_after_pairing_labeling_revoking_and_admitting_equal_the_replay() {
+    let (root_a, root_b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let mut a = open(&root_a);
+    let mut b = open(&root_b);
+    let built_a = a.store().restore_record().cloned();
+
+    pair_a_browser(&mut a, "b3nn8t2q");
+    a.label_device("b3nn8t2q", "Kitchen tablet").unwrap();
+    a.set_display_name("Desk").unwrap();
+    admit(&mut a, &mut b, now()).unwrap();
+    let id_b = b.id().as_str().to_owned();
+    a.label_device(&id_b, "Laptop").unwrap();
+    a.revoke_device("b3nn8t2q", Some("tablet lost"), now())
+        .unwrap();
+    pair_a_browser(&mut a, "c4pp9v3r");
+    a.label_device("c4pp9v3r", "").unwrap();
+
+    pair_a_browser(&mut b, "d5qq2w4s");
+    b.label_device("d5qq2w4s", "Phone").unwrap();
+    b.set_display_name("Laptop").unwrap();
+    b.revoke_device("d5qq2w4s", None, now()).unwrap();
+
+    a.revoke_node(&id_b, Some("laptop sold"), now()).unwrap();
+    assert_eq!(
+        a.store().restore_record().cloned(),
+        built_a,
+        "the admitting node's tables were brought up to date without a rebuild"
+    );
+
+    let mut held = Vec::new();
+    for node in [&mut a, &mut b] {
+        node.refresh().unwrap();
+        let tables = common::sys_digests(node.store().conn());
+        assert_eq!(
+            tables,
+            common::replayed_sys_digests(node),
+            "the tables are the replay of the log"
+        );
+        node.store_mut()
+            .materialize(&privatium_core::store::cutoff_now())
+            .unwrap();
+        assert_eq!(
+            common::sys_digests(node.store().conn()),
+            tables,
+            "a rebuild of the same cache changes nothing"
+        );
+        held.push((tables, common::sys_lines(node).len()));
+    }
+
+    // The next process to open each data folder.
+    a.close().unwrap();
+    b.close().unwrap();
+    for (root, (tables, lines)) in [&root_a, &root_b].into_iter().zip(held) {
+        let node = open(root);
+        assert_eq!(
+            common::sys_lines(&node).len(),
+            lines,
+            "opening wrote nothing, so the tables compare like for like"
+        );
+        assert_eq!(common::sys_digests(node.store().conn()), tables);
+    }
 }
 
 /// `§2.3.4` — a node refuses a peer named in its revocation table: on the client side
