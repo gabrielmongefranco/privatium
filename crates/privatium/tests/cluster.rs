@@ -847,7 +847,8 @@ struct Running {
     child: Child,
     port: u16,
     dir: String,
-    /// What the node wrote to its standard error, shown when the test fails.
+    /// What the node wrote to its standard error, each line with the milliseconds since
+    /// the node started, shown when the test fails.
     stderr: std::sync::Arc<std::sync::Mutex<String>>,
 }
 
@@ -910,9 +911,9 @@ impl Running {
             let stderr = std::sync::Arc::clone(&stderr);
             std::thread::spawn(move || {
                 for line in BufReader::new(pipe).lines().map_while(Result::ok) {
+                    let at = started.elapsed().as_millis();
                     if let Ok(mut text) = stderr.lock() {
-                        text.push_str(&line);
-                        text.push('\n');
+                        text.push_str(&format!("[{at:>6} ms] {line}\n"));
                     }
                 }
             });
