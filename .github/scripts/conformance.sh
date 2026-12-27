@@ -51,14 +51,24 @@ run privatium-core store \
   test_spec_10_5_a_foreign_segment_beside_an_own_tail_is_rebuilt \
   test_spec_app_contract_4_5_an_own_tail_under_a_changed_schema_is_rebuilt
 # The node's own `_sys` writes reach the `_sys` tables without a rebuild and leave what
-# the replay would (§4.5); a `_sys` file that another program created, grew or replaced
-# is rebuilt from (§10.5), and the node's next `_sys` event ranks after its lines (§4.3).
+# the replay would (§4.5); another device's `_sys` file that a file copy created or grew,
+# and the node's own `_sys` file that another program replaced, are rebuilt from (§10.5),
+# also when the replaced file cannot take an audit row or the node's own file ends
+# mid-line. After a line that another program put on disk, in another device's file or
+# appended by hand to the node's own, the node's next `_sys` event takes the `seq` after
+# every line in its own file (§4.1) and ranks after all of them (§4.3).
 run privatium-core sys_cache \
+  test_spec_4_1_an_own_sys_event_takes_the_seq_after_a_line_appended_by_hand \
+  test_spec_4_1_an_own_sys_event_takes_the_seq_after_a_hand_appended_line_that_is_rebuilt_from \
   test_spec_4_3_an_own_sys_event_ranks_after_a_foreign_sys_segment_that_arrived_by_file \
+  test_spec_4_3_an_own_sys_event_ranks_after_a_line_appended_by_hand_to_the_own_sys_file \
+  test_spec_4_3_an_own_sys_event_ranks_after_a_hand_appended_line_an_own_write_followed \
   test_spec_4_5_own_sys_writes_are_applied_without_a_rebuild \
   test_spec_4_5_an_own_sys_event_ranking_below_the_winner_does_not_overwrite_it \
   test_spec_10_5_a_foreign_sys_segment_that_appears_or_grows_is_rebuilt_from \
-  test_spec_10_5_an_own_sys_file_replaced_by_a_longer_one_is_rebuilt_from
+  test_spec_10_5_a_foreign_sys_segment_is_rebuilt_from_while_the_own_sys_file_ends_mid_line \
+  test_spec_10_5_an_own_sys_file_replaced_by_a_longer_one_is_rebuilt_from \
+  test_spec_10_5_a_replaced_own_sys_file_the_node_cannot_audit_is_rebuilt_from
 # Unknown fields byte for byte (§4.2); Lamport monotonic across restart (§4.3, the restart
 # half); events more than 24 h in the future rejected (§4.4, the log-scan half).
 run privatium-core log \

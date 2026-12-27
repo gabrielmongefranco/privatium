@@ -5,8 +5,10 @@
 // Last Modified: 2026-12-27
 // Summary: How the node keeps the `_sys` tables level with the `_sys` log: its own writes
 //          applied to the tables one by one with the same result as the replay of
-//          spec/protocol.md §4.5, and a rebuild whenever anything else moved (§10.5), after
-//          which the node's next `_sys` event ranks past every line that arrived (§4.3).
+//          spec/protocol.md §4.5, and a rebuild whenever anything else moved (§10.5). After
+//          a line that another program put on disk, in another device's file or the node's
+//          own, the node's next `_sys` event takes the next `seq` (§4.1) and ranks past
+//          every line that arrived (§4.3).
 // Notes: See README file for documentation and full license information.
 //
 // Copyright © 2026 Gabriel Mongefranco
@@ -431,4 +433,384 @@ fn a_replaced_own_sys_file_that_ends_mid_line_fails_the_refresh_and_is_left_alon
         );
     }
     assert_eq!(fs::read(&own).unwrap(), torn, "nothing appended");
+}
+
+/// Append one `sys_setting` put to the node's own `_sys` file the way
+/// `apps/hello/README.md` appends a line with `echo >>`: the next `seq` in the file and
+/// the `lam` and `ts` given. Returns the `seq` the line took.
+fn hand_append_own_setting(node: &Node, lam: u64, ts: &str, key: &str, value: &str) -> u64 {
+    let own = node.id().as_str().to_owned();
+    let seq = sys_lines(node).last().unwrap()["seq"].as_u64().unwrap() + 1;
+    hand_append(
+        &node.paths().app_log(sys::SLUG, node.id()),
+        &sys_put(seq, lam, ts, &own, sys::SETTING, key, &setting(value)),
+        "\n",
+    );
+    seq
+}
+
+/// Every `seq` in the node's own `_sys` file, in file order.
+fn own_sys_seqs(node: &Node) -> Vec<u64> {
+    sys_lines(node)
+        .iter()
+        .map(|line| line["seq"].as_u64().unwrap())
+        .collect()
+}
+
+/// `spec/protocol.md §4.1` — "A **writer** MUST emit it gapless", and a `seq` the file
+/// already holds is never written a second time.
+///
+/// A line appended by hand to the node's own `_sys` file while the node runs holds the
+/// next `seq`. After the refresh that applies it, the node's next `_sys` event takes the
+/// `seq` after it, so the file holds every `seq` once.
+#[test]
+fn test_spec_4_1_an_own_sys_event_takes_the_seq_after_a_line_appended_by_hand() {
+    let root = tempfile::tempdir().unwrap();
+    let mut node = Node::open(root.path()).unwrap();
+    node.sys_log_mut()
+        .put(sys::SETTING, "api.max_body", &setting("1111"))
+        .unwrap();
+    assert!(node.refresh().unwrap());
+
+    mark(&node);
+    let by_hand =
+        hand_append_own_setting(&node, 1000, &ts_offset_secs(-60), "api.max_body", "5555");
+    assert!(node.refresh().unwrap());
+    assert!(has_marker(&node), "the line was applied in place");
+    assert_eq!(
+        setting_value(&node, "api.max_body").as_deref(),
+        Some("5555")
+    );
+
+    node.sys_log_mut()
+        .put(sys::SETTING, "api.max_body", &setting("2222"))
+        .unwrap();
+    assert_eq!(
+        own_sys_seqs(&node),
+        (1..=by_hand + 1).collect::<Vec<u64>>(),
+        "every seq once, the node's own after the one written by hand"
+    );
+}
+
+/// `spec/protocol.md §4.1`, as the test above, for a line that cannot be applied in
+/// place. The line appended by hand is stamped past the `§4.4` horizon, so the tables are
+/// rebuilt and the line is audited as rejected. The audit row and the node's next `_sys`
+/// event take the two `seq` values after it.
+#[test]
+fn test_spec_4_1_an_own_sys_event_takes_the_seq_after_a_hand_appended_line_that_is_rebuilt_from() {
+    let root = tempfile::tempdir().unwrap();
+    let mut node = Node::open(root.path()).unwrap();
+    assert!(!node.refresh().unwrap());
+
+    mark(&node);
+    let by_hand = hand_append_own_setting(
+        &node,
+        1000,
+        &ts_offset_secs(3 * 24 * 60 * 60),
+        "api.max_body",
+        "5555",
+    );
+    assert!(node.refresh().unwrap());
+    assert!(!has_marker(&node), "the tables were rebuilt");
+    assert_eq!(setting_value(&node, "api.max_body"), None);
+    assert_eq!(
+        common::audit_rows(&node, sys::KIND_EVENT_REJECTED).len(),
+        1,
+        "the line past the horizon is reported"
+    );
+
+    node.sys_log_mut()
+        .put(sys::SETTING, "api.max_body", &setting("2222"))
+        .unwrap();
+    assert_eq!(
+        own_sys_seqs(&node),
+        (1..=by_hand + 2).collect::<Vec<u64>>(),
+        "every seq once: the line by hand, its audit row, the node's own put"
+    );
+    node.refresh().unwrap();
+    assert_eq!(
+        setting_value(&node, "api.max_body").as_deref(),
+        Some("2222")
+    );
+}
+
+/// `spec/protocol.md §4.3`: `lam = max(lam_local, lam_max_seen) + 1` on write. A line
+/// appended by hand to the node's own `_sys` file carries a `lam` far past the node's
+/// counter. The next event the node writes to the same row takes a `lam` past it, so the
+/// node's later write is the row's winner (`§4.5`).
+#[test]
+fn test_spec_4_3_an_own_sys_event_ranks_after_a_line_appended_by_hand_to_the_own_sys_file() {
+    let root = tempfile::tempdir().unwrap();
+    let mut node = Node::open(root.path()).unwrap();
+    node.sys_log_mut()
+        .put(sys::SETTING, "api.max_body", &setting("1111"))
+        .unwrap();
+    assert!(node.refresh().unwrap());
+
+    hand_append_own_setting(&node, 1000, &ts_offset_secs(-60), "api.max_body", "5555");
+    assert!(node.refresh().unwrap());
+    assert_eq!(
+        setting_value(&node, "api.max_body").as_deref(),
+        Some("5555")
+    );
+
+    node.sys_log_mut()
+        .put(sys::SETTING, "api.max_body", &setting("2222"))
+        .unwrap();
+    node.refresh().unwrap();
+    assert!(
+        last_own_lam(&node) > 1000,
+        "the node's event took lam {} and the line by hand has lam 1000",
+        last_own_lam(&node)
+    );
+    assert_eq!(
+        setting_value(&node, "api.max_body").as_deref(),
+        Some("2222"),
+        "the node's own later write is the row"
+    );
+    assert_eq!(
+        sys_digests(node.store().conn()),
+        replayed_sys_digests(&node)
+    );
+}
+
+/// `spec/protocol.md §4.3`, as the test above, when the node wrote an event of its own
+/// between the line appended by hand and the refresh. The file then ends with the node's
+/// own write, and the line by hand sits before it. The node's next event still takes a
+/// `lam` past the line by hand.
+#[test]
+fn test_spec_4_3_an_own_sys_event_ranks_after_a_hand_appended_line_an_own_write_followed() {
+    let root = tempfile::tempdir().unwrap();
+    let mut node = Node::open(root.path()).unwrap();
+    assert!(!node.refresh().unwrap());
+
+    hand_append_own_setting(&node, 1000, &ts_offset_secs(-60), "api.max_body", "5555");
+    node.sys_log_mut()
+        .put(sys::SETTING, "unrelated", &setting("1"))
+        .unwrap();
+    assert!(node.refresh().unwrap());
+    assert_eq!(
+        setting_value(&node, "api.max_body").as_deref(),
+        Some("5555")
+    );
+
+    node.sys_log_mut()
+        .put(sys::SETTING, "api.max_body", &setting("2222"))
+        .unwrap();
+    node.refresh().unwrap();
+    assert!(
+        last_own_lam(&node) > 1000,
+        "the node's event took lam {} and the line by hand has lam 1000",
+        last_own_lam(&node)
+    );
+    assert_eq!(
+        setting_value(&node, "api.max_body").as_deref(),
+        Some("2222"),
+        "the node's own later write is the row"
+    );
+}
+
+/// `spec/protocol.md §10.5` — "A node MUST notice a segment that another program created,
+/// grew or replaced under `data/`, and re-materialize."
+///
+/// Another program puts a longer file in place of the node's own `_sys` file, and the
+/// scan of that file finds something the node would write an audit row for: a last line
+/// stamped ahead of the node's clock, a line past the `§4.4` horizon, a batch that
+/// reached the disk short (`§4.1`). The node appends nothing to a file it did not write
+/// (`§3.1`), so the row cannot be written. The tables are rebuilt from the file all the
+/// same, on the first check, and the next check finds them current.
+#[test]
+fn test_spec_10_5_a_replaced_own_sys_file_the_node_cannot_audit_is_rebuilt_from() {
+    // What the added line is, its `ts` as seconds from now, whether it announces a batch
+    // of three, and whether the replay materializes it.
+    let cases = [
+        ("a last line ahead of the clock", 600, false, true),
+        ("a line past the horizon", 3 * 24 * 60 * 60, false, false),
+        ("a short batch", -60, true, false),
+    ];
+    for (case, offset_secs, short_batch, materialized) in cases {
+        let root = tempfile::tempdir().unwrap();
+        let mut node = Node::open(root.path()).unwrap();
+        let own = node.id().as_str().to_owned();
+        let own_file = node.paths().app_log(sys::SLUG, node.id());
+        node.sys_log_mut()
+            .put(sys::SETTING, "api.max_body", &setting("1111"))
+            .unwrap();
+        assert!(node.refresh().unwrap(), "{case}");
+        mark(&node);
+
+        let held = fs::read_to_string(&own_file).unwrap();
+        let last = sys_lines(&node).pop().unwrap();
+        assert_eq!(held.matches("\"1111\"").count(), 1, "{case}");
+        let mut added = sys_put(
+            last["seq"].as_u64().unwrap() + 1,
+            last["lam"].as_u64().unwrap() + 1,
+            &ts_offset_secs(offset_secs),
+            &own,
+            sys::SETTING,
+            "added",
+            &setting("1"),
+        );
+        if short_batch {
+            added = added.replacen('{', r#"{"batch":3,"#, 1);
+        }
+        let replacement = format!("{}{added}\n", held.replace("\"1111\"", "\"9999\""));
+        deliver_file(
+            &node.paths().app_log_dir(sys::SLUG),
+            &format!("{own}.jsonl"),
+            replacement.as_bytes(),
+        );
+
+        let first = node.refresh().map_err(|error| error.to_string());
+        assert_eq!(first, Ok(true), "{case}: the replaced file is noticed");
+        assert!(!has_marker(&node), "{case}: the tables were rebuilt");
+        assert_eq!(
+            setting_value(&node, "api.max_body").as_deref(),
+            Some("9999"),
+            "{case}: the line that changed below the old length is read"
+        );
+        assert_eq!(
+            setting_value(&node, "added").is_some(),
+            materialized,
+            "{case}"
+        );
+        assert_eq!(
+            sys_digests(node.store().conn()),
+            replayed_sys_digests(&node),
+            "{case}"
+        );
+        let second = node.refresh().map_err(|error| error.to_string());
+        assert_eq!(second, Ok(false), "{case}: the tables are current");
+        assert_eq!(
+            fs::read_to_string(&own_file).unwrap(),
+            replacement,
+            "{case}: nothing appended to the replaced file"
+        );
+    }
+}
+
+/// `spec/protocol.md §10.5` — "A node MUST notice a segment that another program created,
+/// grew or replaced under `data/`, and re-materialize", and a torn tail is read to its
+/// last whole line.
+///
+/// The node's own `_sys` file ends in a line that was never finished; the file was not
+/// replaced. The tables are rebuilt from every whole line, and when another device's
+/// `_sys` segment then arrives by file copy they are rebuilt again with its rows. Each
+/// check succeeds, and the node appends nothing after the unfinished line.
+#[test]
+fn test_spec_10_5_a_foreign_sys_segment_is_rebuilt_from_while_the_own_sys_file_ends_mid_line() {
+    let root = tempfile::tempdir().unwrap();
+    let mut node = Node::open(root.path()).unwrap();
+    let own_file = node.paths().app_log(sys::SLUG, node.id());
+    node.sys_log_mut()
+        .put(sys::SETTING, "api.max_body", &setting("1111"))
+        .unwrap();
+    assert!(node.refresh().unwrap());
+
+    hand_append(&own_file, r#"{"seq":999,"lam":9"#, "");
+    let torn = fs::read(&own_file).unwrap();
+    let first = node.refresh().map_err(|error| error.to_string());
+    assert_eq!(first, Ok(true), "the longer file is noticed");
+    let again = node.refresh().map_err(|error| error.to_string());
+    assert_eq!(again, Ok(false), "and the tables are then current");
+
+    let other = foreign_dev();
+    deliver_sys(
+        &node,
+        &other,
+        &[sys_put(
+            1,
+            1000,
+            &ts_offset_secs(-60),
+            &other,
+            sys::SETTING,
+            "theirs",
+            &setting("1"),
+        )],
+    );
+    let arrived = node.refresh().map_err(|error| error.to_string());
+    assert_eq!(arrived, Ok(true), "the copied segment is noticed");
+    assert_eq!(setting_value(&node, "theirs").as_deref(), Some("1"));
+    assert_eq!(
+        setting_value(&node, "api.max_body").as_deref(),
+        Some("1111")
+    );
+    assert_eq!(
+        sys_digests(node.store().conn()),
+        replayed_sys_digests(&node)
+    );
+    let after = node.refresh().map_err(|error| error.to_string());
+    assert_eq!(after, Ok(false), "and the tables are then current");
+    assert_eq!(
+        fs::read(&own_file).unwrap(),
+        torn,
+        "nothing appended after the unfinished line"
+    );
+}
+
+/// The node's own `_sys` file ends in the first half of a line, as a copy made while a
+/// line was being appended by hand leaves it, and the file was not replaced. An append
+/// now would land after the unfinished line and be lost with it, so the node refuses to
+/// write to `_sys` and leaves the file as it is (`spec/protocol.md §3.1`, `§4.1`). When
+/// the rest of the line arrives, the node's next event takes the `seq` after it.
+#[test]
+fn an_own_sys_file_that_ends_mid_line_takes_no_append_until_the_line_is_whole() {
+    let root = tempfile::tempdir().unwrap();
+    let mut node = Node::open(root.path()).unwrap();
+    let own = node.id().as_str().to_owned();
+    let own_file = node.paths().app_log(sys::SLUG, node.id());
+    node.sys_log_mut()
+        .put(sys::SETTING, "api.max_body", &setting("1111"))
+        .unwrap();
+    assert!(node.refresh().unwrap());
+
+    let last = sys_lines(&node).pop().unwrap();
+    let by_hand = last["seq"].as_u64().unwrap() + 1;
+    let line = sys_put(
+        by_hand,
+        last["lam"].as_u64().unwrap() + 1,
+        &ts_offset_secs(-60),
+        &own,
+        sys::SETTING,
+        "by_hand",
+        &setting("7"),
+    );
+    let (first_half, second_half) = line.split_at(line.len() / 2);
+    hand_append(&own_file, first_half, "");
+    let torn = fs::read(&own_file).unwrap();
+    assert!(node.refresh().unwrap());
+
+    let refused = node
+        .sys_log_mut()
+        .put(sys::SETTING, "api.max_body", &setting("2222"))
+        .unwrap_err();
+    assert!(
+        matches!(refused, privatium_core::Error::PartialLine { .. }),
+        "{refused}"
+    );
+    assert_eq!(
+        fs::read(&own_file).unwrap(),
+        torn,
+        "nothing appended after the unfinished line"
+    );
+
+    hand_append(&own_file, second_half, "\n");
+    node.sys_log_mut()
+        .put(sys::SETTING, "api.max_body", &setting("2222"))
+        .unwrap();
+    assert_eq!(
+        own_sys_seqs(&node),
+        (1..=by_hand + 1).collect::<Vec<u64>>(),
+        "every seq once, the node's own after the line finished by hand"
+    );
+    assert!(node.refresh().unwrap());
+    assert_eq!(setting_value(&node, "by_hand").as_deref(), Some("7"));
+    assert_eq!(
+        setting_value(&node, "api.max_body").as_deref(),
+        Some("2222")
+    );
+    assert_eq!(
+        sys_digests(node.store().conn()),
+        replayed_sys_digests(&node)
+    );
 }
