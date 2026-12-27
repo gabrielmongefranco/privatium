@@ -2,7 +2,7 @@
 // crates/privatium-core/tests/wire.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-03
-// Last Modified: 2026-12-20
+// Last Modified: 2026-12-26
 // Summary: core::handle against spec/protocol.md §9 and ADR 0003 — every route reachable with no
 //          listener, the headers of §9.3 on every response, nothing leaked unauthenticated
 //          (§9.2), solo mode at `/` with the framework prefixes winning (§9.1), Tier 2 served
@@ -1109,6 +1109,49 @@ async fn test_settings_clear_data_accepts_the_shown_name_of_a_title_with_outer_s
         .filter(|b| **b == b'\n')
         .count();
     assert_eq!(lines, 4, "two records and two delete events");
+}
+
+/// Both **Backup data** buttons, on the apps page and on the Clear data page, are described
+/// by a note that says the file is plain text, so the warning is read with the button and
+/// does not depend on its color or icon.
+#[tokio::test]
+async fn test_settings_backup_data_is_described_by_a_plain_text_warning() {
+    let root = tempfile::tempdir().unwrap();
+    let (handler, _log) = write_cleared(&root);
+    for path in ["/settings/apps", CLEAR] {
+        let page = body_of(handler.handle(get(path)).await).await;
+        let findings = a11y::check(&page, Unit::Document);
+        assert!(findings.is_empty(), "{path}: {findings:#?}");
+        assert!(
+            page.contains(
+                "href=\"/settings/apps/cleared/backup.zip\" class=\"pv-btn\" \
+                 aria-describedby=\"backup-note-cleared\""
+            ),
+            "{path}: {page}"
+        );
+        let note = page
+            .split("id=\"backup-note-cleared\"")
+            .nth(1)
+            .and_then(|rest| rest.split("</p>").next())
+            .unwrap_or_else(|| panic!("{path}: no note: {page}"));
+        assert!(
+            note.contains("plain text, with no password"),
+            "{path}: {note}"
+        );
+        assert!(
+            note.contains("Anyone who opens the file can read"),
+            "{path}: {note}"
+        );
+        assert!(
+            note.contains("docs/backup-and-restore.md#the-backup-data-button"),
+            "{path}: {note}"
+        );
+        assert_eq!(
+            page.matches("id=\"backup-note-cleared\"").count(),
+            1,
+            "{path}"
+        );
+    }
 }
 
 /// A name that does not match deletes nothing. The page comes back with 422 and the

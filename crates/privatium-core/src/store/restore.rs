@@ -2,7 +2,7 @@
 // crates/privatium-core/src/store/restore.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-02
-// Last Modified: 2026-12-23
+// Last Modified: 2026-12-26
 // Summary: spec/protocol.md §5.3 — the three-tier read. The snapshot's SQLite files plus the log tail,
 //          then CSV plus schema.sql plus the tail, then the full replay; which tier succeeded,
 //          and why the ones before it did not.
@@ -526,11 +526,15 @@ impl Store {
     }
 
     /// After a tier loaded the tables: the tombstone set and the rank table from the whole
-    /// log, the declared indexes, and the views — the same tail `materialize` has.
+    /// log, the declared indexes, and the views — the same tail `materialize` has, in one
+    /// transaction as the replay writes it. It runs after the tier's snapshot files are
+    /// detached, which [`create_indexes`](Self::create_indexes) needs.
     fn finish(&self, events: &[Event]) -> Result<(), StoreError> {
-        materialize::rebuild_winners(self.conn(), events)?;
-        self.create_indexes()?;
-        self.create_views()
+        self.in_transaction(|| {
+            materialize::rebuild_winners(self.conn(), events)?;
+            self.create_indexes()?;
+            self.create_views()
+        })
     }
 
     /// Restore-time bookkeeping shared by the tiers: the watermark, and what happened.

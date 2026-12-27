@@ -2,7 +2,7 @@
 // crates/privatium-core/tests/snapshot.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-02
-// Last Modified: 2026-09-06
+// Last Modified: 2026-12-26
 // Summary: spec/protocol.md §5 — the snapshot id and manifest, the three-tier read with real bytes
 //          flipped on disk, when a snapshot does not apply, retention that never prunes the
 //          oldest, verification, the weekly policy, and where the tier used is recorded.
@@ -356,6 +356,38 @@ fn test_spec_5_3_tier1_sqlite() {
         restored_digests,
         "tier 1 and the replay disagree"
     );
+}
+
+/// SQLite's file change counter: bytes 24 to 27 of the database header, big-endian,
+/// raised by one on every write transaction that commits in rollback-journal mode.
+fn commits_so_far(cache: &std::path::Path) -> u32 {
+    let header = fs::read(cache).unwrap();
+    u32::from_be_bytes(header[24..28].try_into().unwrap())
+}
+
+/// `§5.3` tier 1 — after the snapshot's tables are loaded, the tombstones, the ranks, the
+/// indexes and the views are written in one more transaction, as the replay writes them.
+/// Each statement committed on its own writes and flushes a journal file, one per row,
+/// and the node holds its lock for all of them.
+#[test]
+fn test_spec_5_3_tier1_loads_and_finishes_in_two_commits() {
+    let fixture = Fixture::open(HELLO_DDL);
+    seed_hello(&fixture);
+    fixture.snapshot(jiff::Timestamp::now());
+    tail_hello(&fixture);
+    let (mut fixture, _) = fixture.reopen_restoring(HELLO_DDL);
+
+    let before = commits_so_far(fixture.store.path());
+    let restored = fixture.restore();
+    let after = commits_so_far(fixture.store.path());
+    assert_eq!(restored.tier, Tier::Sqlite, "{restored:?}");
+    assert_eq!(
+        after - before,
+        2,
+        "the load and the finish, one commit each"
+    );
+    assert!(fixture.store.is_tombstoned("ghost", "g1").unwrap());
+    assert_eq!(fixture.cell("profile", "a", "display_name"), "Amended");
 }
 
 /// `§5.3` tier 2 — the SQLite file with a real byte flipped fails its SHA-256 and CSV

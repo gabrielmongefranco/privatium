@@ -2,7 +2,7 @@
 // crates/privatium-core/tests/filesync.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-12-23
-// Last Modified: 2026-12-23
+// Last Modified: 2026-12-26
 // Summary: Logs that another program copies into data/ — Syncthing, rsync, a USB stick — with
 //          network sync never started: spec/protocol.md §10.5 and spec/app-contract.md §6.
 // Notes: See README file for documentation and full license information.
@@ -265,6 +265,21 @@ fn test_spec_app_contract_6_query_sees_a_segment_that_appeared_on_disk() {
         .unwrap();
     assert_eq!(rows.len(), 1, "{rows:?}");
     assert_eq!(rows[0]["display_name"], json!("delivered"));
+}
+
+/// `spec/protocol.md §10.5`: this node's own appends leave the cache current, so the next
+/// request reads the tables as they are instead of rebuilding them from the log. The
+/// length the store records after an append is measured the way the next check measures
+/// it; on Windows a folder listing can show an older length for a file still open.
+#[test]
+fn test_spec_10_5_an_own_append_leaves_the_cache_current() {
+    let (_root, mut node) = node();
+    put(&mut node, "synthetic-1", "first");
+    put(&mut node, "synthetic-2", "second");
+    assert!(
+        !node.app(APP).unwrap().store().is_stale().unwrap(),
+        "an own append left the tables marked as behind the log"
+    );
 }
 
 /// `spec/protocol.md §3.1`, `§10.5`: a file another machine delivered under this node's

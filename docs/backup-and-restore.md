@@ -3,7 +3,7 @@ This file is part of Privatium
 docs/backup-and-restore.md
 Author(s): Gabriel Mongefranco
 Created: 2026-08-28
-Last Modified: 2026-12-23
+Last Modified: 2026-12-26
 Summary: The backup and restore procedure, written to be usable by a non-technical owner.
 Notes: See README file for documentation and full license information.
 
@@ -111,6 +111,25 @@ ignores the conflicted copy.
 **Do not** point a sync tool at a live database file from any other application; that is
 where the folklore about sync corrupting data comes from, and it does not apply here
 because Privatium keeps nothing important in a database file.
+
+### The Backup data button
+
+The **Apps** tab of **Space settings** has a **Backup data** button for each app. It
+downloads a file named `<app>-backup.zip`. The file holds that app's folder from `data/`:
+its history files and its snapshots.
+
+Keep this file as carefully as the records in it:
+
+- The file has no password and no encryption. Anyone who opens it can read every record,
+  such as names, dates and amounts.
+- Your browser saves it in your Downloads folder. That folder may be copied to a cloud
+  drive, so move the file somewhere private, such as an encrypted drive or folder.
+- Do not attach it to an email or a message unless the other person may see every record.
+- Delete copies you no longer need, and then empty the trash.
+
+The button is a quick way to save one app before you use **Clear data**. Restoring from
+this file is not a tested step yet. To restore, use a copy of the whole `data/` folder, as
+section 3 describes.
 
 ## 3. Restore
 
