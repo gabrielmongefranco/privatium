@@ -8,7 +8,9 @@
 //          spec/protocol.md §4.5, and a rebuild whenever anything else moved (§10.5). After
 //          a line that another program put on disk, in another device's file or the node's
 //          own, the node's next `_sys` event takes the next `seq` (§4.1) and ranks past
-//          every line that arrived (§4.3).
+//          every line that arrived (§4.3). Also the restore facts behind `v_health`
+//          (spec/data-dictionary.md §4), which are written to the `_sys` cache only when
+//          they changed, and the view itself, which every open puts in place.
 // Notes: See README file for documentation and full license information.
 //
 // Copyright © 2026 Gabriel Mongefranco
@@ -35,6 +37,7 @@ use common::{
     commits_so_far, deliver_file, hand_append, replayed_sys_digests, sys_digests, sys_lines,
     sys_row, ts_offset_secs,
 };
+use privatium_core::store::Tier;
 use privatium_core::{Node, sys};
 use serde_json::{Value, json};
 
@@ -813,4 +816,151 @@ fn an_own_sys_file_that_ends_mid_line_takes_no_append_until_the_line_is_whole() 
         sys_digests(node.store().conn()),
         replayed_sys_digests(&node)
     );
+}
+
+/// One app's row in `v_health` (`spec/data-dictionary.md §4`): the restore tier, the
+/// snapshot, when the tables were built and the log size.
+fn health_row(node: &Node, app: &str) -> Option<(i64, Option<String>, String, i64)> {
+    node.store()
+        .conn()
+        .query_row(
+            "SELECT restore_tier, snapshot_id, restored_at, log_bytes FROM v_health WHERE app_id = ?",
+            [app],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .ok()
+}
+
+/// An app's restore facts are written again after every range it receives and after
+/// every catch-up. Facts that did not change are not written: the `_sys` cache file takes
+/// no commit. Facts that changed, and an app's first row, take exactly one, and
+/// `v_health` shows them.
+#[test]
+fn note_health_commits_nothing_for_an_unchanged_row_and_once_for_a_changed_one() {
+    let root = tempfile::tempdir().unwrap();
+    let node = Node::open(root.path()).unwrap();
+    let at = "2026-09-06T10:00:00.000Z";
+    let note = |tier: Tier, snapshot: Option<&str>, at: &str, bytes: u64| {
+        node.store()
+            .note_health("hello", tier, snapshot, at, bytes)
+            .unwrap();
+    };
+    assert_eq!(health_row(&node, "hello"), None);
+
+    let commits = commits_so_far(node.store().path());
+    note(Tier::Replay, None, at, 100);
+    assert_eq!(
+        commits_so_far(node.store().path()),
+        commits + 1,
+        "an app's first row is one commit"
+    );
+    assert_eq!(
+        health_row(&node, "hello"),
+        Some((3, None, at.to_owned(), 100))
+    );
+
+    for _ in 0..3 {
+        note(Tier::Replay, None, at, 100);
+    }
+    assert_eq!(
+        commits_so_far(node.store().path()),
+        commits + 1,
+        "the same facts again wrote to the _sys cache"
+    );
+
+    // Each field by itself is a change, the NULL snapshot included.
+    let later = "2026-09-07T10:00:00.000Z";
+    let snapshot = Some("01JSYNTHETICSNAPSHOT000000");
+    for (step, (tier, snapshot, at, bytes)) in [
+        (Tier::Replay, None, at, 250),
+        (Tier::Replay, None, later, 250),
+        (Tier::Csv, None, later, 250),
+        (Tier::Csv, snapshot, later, 250),
+        (Tier::Csv, None, later, 250),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        note(tier, snapshot, at, bytes);
+        note(tier, snapshot, at, bytes);
+        assert_eq!(
+            commits_so_far(node.store().path()),
+            commits + 2 + u32::try_from(step).unwrap(),
+            "one commit for the changed row, none for its repeat"
+        );
+        assert_eq!(
+            health_row(&node, "hello"),
+            Some((
+                i64::from(tier.as_u8()),
+                snapshot.map(str::to_owned),
+                at.to_owned(),
+                i64::try_from(bytes).unwrap()
+            ))
+        );
+    }
+
+    // Another app's row is its own.
+    assert_eq!(health_row(&node, "_sys").map(|row| row.0), Some(3));
+}
+
+/// A `_sys` cache file written by an earlier build can hold a `v_health` with other
+/// columns, or none, and no table of peers. Opening the node puts the current view and
+/// its tables in place without rebuilding anything else, and the restore facts written
+/// afterwards leave the view as it is.
+#[test]
+fn opening_a_node_replaces_an_older_v_health_in_the_sys_cache() {
+    let root = tempfile::tempdir().unwrap();
+    let node = Node::open(root.path()).unwrap();
+    let cache = node.store().path().to_owned();
+    mark(&node);
+    drop(node);
+
+    for older in [
+        "DROP VIEW v_health; DROP TABLE pv_peer;
+         CREATE VIEW v_health AS SELECT app_id, restore_tier FROM pv_health;",
+        "DROP VIEW v_health; DROP TABLE pv_peer; DROP TABLE pv_health;",
+    ] {
+        let conn = rusqlite::Connection::open(&cache).unwrap();
+        conn.execute_batch(older).unwrap();
+        drop(conn);
+
+        let node = Node::open(root.path()).unwrap();
+        assert!(has_marker(&node), "the tables were not rebuilt");
+        let read = || {
+            node.store()
+                .conn()
+                .query_row(
+                    "SELECT restore_tier, unsynced_peers FROM v_health WHERE app_id = '_sys'",
+                    [],
+                    |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Option<i64>>(1)?)),
+                )
+                .unwrap()
+        };
+        assert_eq!(read(), (3, None));
+        node.store()
+            .note_health("hello", Tier::Replay, None, "2026-09-06T10:00:00.000Z", 1)
+            .unwrap();
+        assert_eq!(read(), (3, None));
+        assert_eq!(health_row(&node, "hello").map(|row| row.3), Some(1));
+    }
+}
+
+/// Opening a node whose `_sys` cache is level with the log writes to the cache file
+/// once: the peers the last process observed are cleared and `v_health` is put in place
+/// together, and the restore facts of `_sys`, which did not change, are not written.
+#[test]
+fn reopening_a_node_with_a_current_sys_cache_commits_once() {
+    let root = tempfile::tempdir().unwrap();
+    let node = Node::open(root.path()).unwrap();
+    let cache = node.store().path().to_owned();
+    let facts = health_row(&node, "_sys");
+    assert!(facts.is_some());
+    mark(&node);
+    drop(node);
+
+    let commits = commits_so_far(&cache);
+    let node = Node::open(root.path()).unwrap();
+    assert!(has_marker(&node), "the tables were not rebuilt");
+    assert_eq!(health_row(&node, "_sys"), facts);
+    assert_eq!(commits_so_far(&cache), commits + 1);
 }

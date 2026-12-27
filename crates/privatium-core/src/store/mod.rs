@@ -25,7 +25,7 @@
 // You should have received a copy of the GNU General Public License along
 // with this program. If not, see <https://www.gnu.org/licenses/>.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -862,28 +862,26 @@ impl Store {
         Ok(())
     }
 
-    /// `v_health` (`spec/data-dictionary.md §4`) and the table behind it.
+    /// `v_health` (`spec/data-dictionary.md §4`) and the tables behind it.
     ///
     /// Created here rather than in `sys.sql`, because `Schema::parse` runs that file in an
-    /// in-memory database that has no `pv_health` for a view to bind against. The table
-    /// survives rebuilds (`IF NOT EXISTS`); the view is recreated with the rest.
+    /// in-memory database that has no `pv_health` for a view to bind against. The tables
+    /// survive rebuilds (`IF NOT EXISTS`); the view is dropped and created again, so a
+    /// cache file an earlier build wrote ends up with the view this build defines.
     ///
     /// Four columns the dictionary asks for: the restore tier in use, the last snapshot's
     /// age, the log size, and `unsynced_peers`, which stays NULL until there are peers to
     /// count.
+    ///
+    /// Dropping and creating the view writes to the file every time, so this runs only
+    /// inside a transaction its caller opened: after a rebuild
+    /// ([`create_views`](Self::create_views)) and once at node open
+    /// ([`reset_peers`](Self::reset_peers)).
     fn ensure_health(&self) -> Result<(), StoreError> {
+        self.ensure_health_tables()?;
         self.conn
             .execute_batch(&format!(
-                "CREATE TABLE IF NOT EXISTS {HEALTH_TABLE} (
-                     app_id       TEXT PRIMARY KEY,
-                     restore_tier INTEGER,
-                     snapshot_id  TEXT,
-                     restored_at  TEXT,
-                     log_bytes    INTEGER
-                 );
-                 -- One row per peer remembered during this process, including an own-node marker.
-                 CREATE TABLE IF NOT EXISTS pv_peer (id TEXT PRIMARY KEY, synced INTEGER NOT NULL);
-                 DROP VIEW IF EXISTS v_health;
+                "DROP VIEW IF EXISTS v_health;
                  -- One row per app whose cache has restore facts.
                  CREATE VIEW v_health AS
                  SELECT h.app_id,
@@ -905,53 +903,107 @@ impl Store {
             .map_err(StoreError::Sql)
     }
 
-    /// Clear process-local peer observations at node open. Source logs are untouched.
-    pub(crate) fn reset_peers(&self) -> Result<(), StoreError> {
-        self.ensure_health()?;
+    /// The two tables `v_health` reads, created when the file does not have them yet.
+    /// When it has them, SQLite changes nothing and commits nothing.
+    fn ensure_health_tables(&self) -> Result<(), StoreError> {
         self.conn
-            .execute("DELETE FROM pv_peer", [])
-            .map_err(StoreError::Sql)?;
-        Ok(())
+            .execute_batch(&format!(
+                "CREATE TABLE IF NOT EXISTS {HEALTH_TABLE} (
+                     app_id       TEXT PRIMARY KEY,
+                     restore_tier INTEGER,
+                     snapshot_id  TEXT,
+                     restored_at  TEXT,
+                     log_bytes    INTEGER
+                 );
+                 -- One row per peer remembered during this process, including an own-node marker.
+                 CREATE TABLE IF NOT EXISTS pv_peer (id TEXT PRIMARY KEY, synced INTEGER NOT NULL);"
+            ))
+            .map_err(StoreError::Sql)
     }
 
-    /// Reconcile active peers while preserving completed marks through cache rebuilds.
+    /// Forget every peer observed by the process that last had this cache open, and put
+    /// the current `v_health` and its tables in place, in one transaction. A node calls
+    /// this once when it opens, which is what gives a cache file written by an earlier
+    /// build the view this build defines when nothing else needs rebuilding. Source logs
+    /// are untouched.
+    pub(crate) fn reset_peers(&self) -> Result<(), StoreError> {
+        self.in_transaction(|| {
+            self.ensure_health()?;
+            self.conn
+                .execute("DELETE FROM pv_peer", [])
+                .map_err(StoreError::Sql)?;
+            Ok(())
+        })
+    }
+
+    /// Make `pv_peer` hold one row for this node and one for each of `peers`, the active
+    /// node peers (`spec/data-dictionary.md §4`).
+    ///
+    /// A row that is already there keeps its `synced` mark, so a peer that completed a
+    /// pass stays counted as synced for the life of the process, through every later
+    /// call and through a rebuild of the `_sys` tables, which leaves `pv_peer` alone. A
+    /// peer seen for the first time starts unsynced, a row for an ID no longer wanted is
+    /// deleted, and this node's own row always ends up marked synced.
+    ///
+    /// The table is read first. A node calls this on every refresh, so when the rows are
+    /// already the wanted ones nothing is written and no transaction is opened.
+    /// Otherwise every change is made in one transaction.
     pub(crate) fn note_peers(&self, own: &str, peers: &[String]) -> Result<(), StoreError> {
-        let existing = self
+        let stored = self
             .conn
-            .prepare("SELECT id FROM pv_peer")
+            .prepare("SELECT id, synced FROM pv_peer")
             .map_err(StoreError::Sql)?
-            .query_map([], |row| row.get::<_, String>(0))
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            })
             .map_err(StoreError::Sql)?
-            .collect::<Result<Vec<_>, _>>()
+            .collect::<Result<BTreeMap<_, _>, _>>()
             .map_err(StoreError::Sql)?;
-        for id in existing {
-            if id != own && !peers.contains(&id) {
+        let wanted: BTreeSet<&str> = peers
+            .iter()
+            .map(String::as_str)
+            .chain(std::iter::once(own))
+            .collect();
+        let own_is_marked = stored.get(own) == Some(&1);
+        if own_is_marked && stored.keys().map(String::as_str).eq(wanted.iter().copied()) {
+            return Ok(());
+        }
+        self.in_transaction(|| {
+            for id in stored.keys().filter(|id| !wanted.contains(id.as_str())) {
                 self.conn
-                    .execute("DELETE FROM pv_peer WHERE id = ?", [&id])
+                    .execute("DELETE FROM pv_peer WHERE id = ?", [id])
                     .map_err(StoreError::Sql)?;
             }
-        }
-        self.conn
-            .execute(
-                "INSERT OR REPLACE INTO pv_peer (id,synced) VALUES (?,1)",
-                [own],
-            )
-            .map_err(StoreError::Sql)?;
-        for id in peers {
-            self.conn
-                .execute(
-                    "INSERT OR IGNORE INTO pv_peer (id,synced) VALUES (?,0)",
-                    [id],
-                )
-                .map_err(StoreError::Sql)?;
-        }
-        Ok(())
+            if !own_is_marked {
+                self.conn
+                    .execute(
+                        "INSERT OR REPLACE INTO pv_peer (id,synced) VALUES (?,1)",
+                        [own],
+                    )
+                    .map_err(StoreError::Sql)?;
+            }
+            // `OR IGNORE` covers an ID that `peers` names twice, and this node's own.
+            for id in peers.iter().filter(|id| !stored.contains_key(*id)) {
+                self.conn
+                    .execute(
+                        "INSERT OR IGNORE INTO pv_peer (id,synced) VALUES (?,0)",
+                        [id],
+                    )
+                    .map_err(StoreError::Sql)?;
+            }
+            Ok(())
+        })
     }
 
-    /// Mark an existing peer only after a complete durable pass.
+    /// Mark a peer as having completed a pass in this process. The caller reports a peer
+    /// only after the whole pass is durable. A peer with no row is left without one, and
+    /// a row already marked is not written again.
     pub(crate) fn note_peer_synced(&self, id: &str) -> Result<(), StoreError> {
         self.conn
-            .execute("UPDATE pv_peer SET synced = 1 WHERE id = ?", [id])
+            .execute(
+                "UPDATE pv_peer SET synced = 1 WHERE id = ? AND synced <> 1",
+                [id],
+            )
             .map_err(StoreError::Sql)?;
         Ok(())
     }
@@ -961,6 +1013,11 @@ impl Store {
     ///
     /// A replace, which is `docs/plans/phase-1.md §2.3`: this is a table in `cache/`, not a
     /// log, and `AGENTS.md` invariant 3 does not reach it.
+    ///
+    /// A node calls this after every range an app receives and after every catch-up, so
+    /// the stored row is compared first: facts equal to the ones already there are not
+    /// written, and changed ones are written in one transaction. The view itself is left
+    /// alone; a rebuild and [`reset_peers`](Self::reset_peers) are what create it.
     pub fn note_health(
         &self,
         app: &str,
@@ -972,20 +1029,39 @@ impl Store {
         if !self.is_sys {
             return Ok(());
         }
-        self.ensure_health()?;
-        self.conn
-            .execute(
-                &format!("INSERT OR REPLACE INTO {HEALTH_TABLE} VALUES (?, ?, ?, ?, ?)"),
-                rusqlite::params![
-                    app,
-                    i32::from(tier.as_u8()),
-                    snapshot,
-                    restored_at,
-                    i64::try_from(log_bytes).unwrap_or(i64::MAX)
-                ],
+        self.ensure_health_tables()?;
+        let facts = rusqlite::params![
+            app,
+            i32::from(tier.as_u8()),
+            snapshot,
+            restored_at,
+            i64::try_from(log_bytes).unwrap_or(i64::MAX)
+        ];
+        // `IS` rather than `=`, so that a NULL snapshot equals a NULL snapshot.
+        let unchanged: bool = self
+            .conn
+            .query_row(
+                &format!(
+                    "SELECT EXISTS (SELECT 1 FROM {HEALTH_TABLE}
+                      WHERE app_id = ?1 AND restore_tier IS ?2 AND snapshot_id IS ?3
+                        AND restored_at IS ?4 AND log_bytes IS ?5)"
+                ),
+                facts,
+                |row| row.get(0),
             )
             .map_err(StoreError::Sql)?;
-        Ok(())
+        if unchanged {
+            return Ok(());
+        }
+        self.in_transaction(|| {
+            self.conn
+                .execute(
+                    &format!("INSERT OR REPLACE INTO {HEALTH_TABLE} VALUES (?1, ?2, ?3, ?4, ?5)"),
+                    facts,
+                )
+                .map_err(StoreError::Sql)?;
+            Ok(())
+        })
     }
 
     /// Stat every segment, so a later run can tell whether the log moved underneath it.

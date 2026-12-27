@@ -1498,7 +1498,8 @@ fn snap_err(source: SnapshotError) -> Error {
     boxed(StoreError::Snapshot(source))
 }
 
-/// Write `app`'s restore facts into `sys.v_health` through the `_sys` store.
+/// Record `app`'s restore facts in `sys.v_health` through the `_sys` store, which writes
+/// them only when they differ from the ones it holds.
 fn note_health(sys_store: &Store, app_store: &Store, app: &str) -> Result<()> {
     if let Some(record) = app_store.restore_record() {
         let log_bytes = app_store.log_bytes().map_err(boxed)?;
