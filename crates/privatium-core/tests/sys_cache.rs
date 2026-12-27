@@ -10,7 +10,8 @@
 //          own, the node's next `_sys` event takes the next `seq` (§4.1) and ranks past
 //          every line that arrived (§4.3). Also the restore facts behind `v_health`
 //          (spec/data-dictionary.md §4), which are written to the `_sys` cache only when
-//          they changed, and the view itself, which every open puts in place.
+//          they changed, and the view itself, which every open puts in place. A write to
+//          the cache that cannot commit past a reader fails without holding the file.
 // Notes: See README file for documentation and full license information.
 //
 // Copyright © 2026 Gabriel Mongefranco
@@ -963,4 +964,65 @@ fn reopening_a_node_with_a_current_sys_cache_commits_once() {
     assert!(has_marker(&node), "the tables were not rebuilt");
     assert_eq!(health_row(&node, "_sys"), facts);
     assert_eq!(commits_so_far(&cache), commits + 1);
+}
+
+/// A write to the `_sys` cache that cannot commit, because another connection is reading
+/// the file for longer than the node waits, fails by itself. The node's connection is
+/// left outside any transaction, so once the reader is gone the same write goes through,
+/// the node's own `_sys` writes and a rebuild of the `_sys` tables still work, and
+/// another connection can read the file again.
+#[test]
+fn a_sys_cache_write_that_cannot_commit_past_a_reader_fails_alone() {
+    let root = tempfile::tempdir().unwrap();
+    let mut node = Node::open(root.path()).unwrap();
+    let cache = node.store().path().to_owned();
+    let at = "2026-09-06T10:00:00.000Z";
+    // The node waits seconds for a reader; the test does not need to.
+    node.store()
+        .conn()
+        .busy_timeout(std::time::Duration::from_millis(50))
+        .unwrap();
+
+    let reader = rusqlite::Connection::open(&cache).unwrap();
+    reader.execute_batch("BEGIN").unwrap();
+    let _: i64 = reader
+        .query_row("SELECT count(*) FROM sys_node", [], |row| row.get(0))
+        .unwrap();
+    assert!(
+        node.store()
+            .note_health("hello", Tier::Replay, None, at, 1)
+            .is_err(),
+        "the write cannot commit while the reader holds the file"
+    );
+    assert!(
+        node.store().conn().is_autocommit(),
+        "the failed commit left a transaction open on the _sys connection"
+    );
+    reader.execute_batch("COMMIT").unwrap();
+    drop(reader);
+
+    assert_eq!(health_row(&node, "hello"), None, "nothing of it stayed");
+    node.store()
+        .note_health("hello", Tier::Replay, None, at, 1)
+        .unwrap();
+    assert_eq!(health_row(&node, "hello").map(|row| row.3), Some(1));
+
+    node.sys_log_mut()
+        .put(sys::SETTING, "one", &setting("1"))
+        .unwrap();
+    node.refresh().unwrap();
+    node.restore(sys::SLUG).unwrap();
+
+    let outsider = rusqlite::Connection::open(&cache).unwrap();
+    outsider
+        .busy_timeout(std::time::Duration::from_millis(50))
+        .unwrap();
+    let rows: i64 = outsider
+        .query_row(
+            "SELECT count(*) FROM pv_health WHERE app_id = 'hello'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(rows, 1);
 }

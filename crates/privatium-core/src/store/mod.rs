@@ -319,9 +319,10 @@ impl Store {
     }
 
     /// Run `body` on the framework's connection in one immediate transaction: commit what
-    /// it wrote, or roll it all back and return its error. A rebuild writes a row per
-    /// winning event, and each statement committed on its own would write and flush a
-    /// journal file of its own while the node holds its lock.
+    /// it wrote, or roll it all back and return the error, whether `body` failed or the
+    /// commit did. A rebuild writes a row per winning event, and each statement committed
+    /// on its own would write and flush a journal file of its own while the node holds
+    /// its lock.
     pub(crate) fn in_transaction(
         &self,
         body: impl FnOnce() -> Result<(), StoreError>,
@@ -329,13 +330,14 @@ impl Store {
         self.conn
             .execute_batch("BEGIN IMMEDIATE")
             .map_err(StoreError::Sql)?;
-        match body() {
-            Ok(()) => self.conn.execute_batch("COMMIT").map_err(StoreError::Sql),
-            Err(error) => {
-                let _ = self.conn.execute_batch("ROLLBACK");
-                Err(error)
-            }
+        let done = body().and_then(|()| self.conn.execute_batch("COMMIT").map_err(StoreError::Sql));
+        if done.is_err() {
+            // SQLite keeps the transaction, and its lock on the file, open after a commit
+            // that another connection's read made fail. Left open, it would refuse every
+            // later transaction on this connection and every other connection's read.
+            let _ = self.conn.execute_batch("ROLLBACK");
         }
+        done
     }
 
     /// Rematerialize if anything the tables were built from has changed.

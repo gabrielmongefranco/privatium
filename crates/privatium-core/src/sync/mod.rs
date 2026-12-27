@@ -551,6 +551,51 @@ mod tests {
         assert_eq!(sys_commits(&node), commits + 1);
     }
 
+    /// A change to the peer list that cannot commit, because another connection is
+    /// reading the `_sys` cache file for longer than the node waits, fails and leaves the
+    /// node's connection outside any transaction. The same list published again once the
+    /// reader is gone is written, where another connection can read it.
+    #[test]
+    fn test_a_peer_list_that_cannot_commit_past_a_reader_is_written_by_the_next_call() {
+        let root = tempfile::tempdir().unwrap();
+        let node = Node::open(root.path()).unwrap();
+        let own = node.id().as_str().to_owned();
+        let wait = std::time::Duration::from_millis(50);
+        node.store.note_peers(&own, &[]).unwrap();
+        // The node waits seconds for a reader; the test does not need to.
+        node.store.conn().busy_timeout(wait).unwrap();
+
+        let reader = rusqlite::Connection::open(node.store.path()).unwrap();
+        reader.execute_batch("BEGIN").unwrap();
+        let _: i64 = reader
+            .query_row("SELECT count(*) FROM pv_peer", [], |row| row.get(0))
+            .unwrap();
+        let peers = ["cccccccc".to_owned()];
+        assert!(
+            node.store.note_peers(&own, &peers).is_err(),
+            "the write cannot commit while the reader holds the file"
+        );
+        assert!(
+            node.store.conn().is_autocommit(),
+            "the failed commit left a transaction open on the _sys connection"
+        );
+        reader.execute_batch("COMMIT").unwrap();
+        drop(reader);
+        assert_eq!(peer_rows(&node), vec![(own.clone(), 1)]);
+
+        node.store.note_peers(&own, &peers).unwrap();
+        let outsider = rusqlite::Connection::open(node.store.path()).unwrap();
+        outsider.busy_timeout(wait).unwrap();
+        let rows: i64 = outsider
+            .query_row(
+                "SELECT count(*) FROM pv_peer WHERE id = 'cccccccc'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(rows, 1);
+    }
+
     /// `v_health.unsynced_peers` (`spec/data-dictionary.md §4`) through a process's life:
     /// NULL before `start_sync`, the count of peers with no completed pass after it, the
     /// same count after the `_sys` tables are rebuilt, lower once a peer completes, and
