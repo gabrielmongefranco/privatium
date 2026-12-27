@@ -679,7 +679,11 @@ impl Handler {
                 if !get {
                     return method_not_allowed("GET, HEAD");
                 }
-                self.api_node(slug, &request)
+                let device = request
+                    .extensions()
+                    .get::<Device>()
+                    .map(|device| device.0.as_str().to_owned());
+                self.api_node(slug, device).await
             }
             _ => not_found(&format!("no data API route at {rest} (spec/data-api.md)")),
         };
@@ -977,12 +981,15 @@ impl Handler {
     /// `GET /api/events` (`spec/data-api.md §1`): raw lines as NDJSON, byte-identical to
     /// the log, in `(lam, ts, dev)` order, filtered by `tbl`, `id` and `after`.
     async fn api_events(&self, slug: &str, query: BTreeMap<String, String>) -> Response {
-        let (log_dir, settings) = {
-            let node = self.lock();
-            let Some(app) = node.app(slug) else {
-                return not_found(&format!("no app is mounted as {slug}"));
-            };
-            (app.log().log_dir().to_path_buf(), ApiSettings::read(&node))
+        let mounted = slug.to_owned();
+        let found = self
+            .peek(move |node| {
+                let app = node.app(&mounted)?;
+                Some((app.log().log_dir().to_path_buf(), ApiSettings::read(node)))
+            })
+            .await;
+        let Some((log_dir, settings)) = found else {
+            return not_found(&format!("no app is mounted as {slug}"));
         };
         let (limit, offset) = match paging(&query, settings.max_rows) {
             Ok(paging) => paging,
@@ -1039,18 +1046,16 @@ impl Handler {
                 "415 Unsupported Media Type: send application/json (spec/data-api.md §2)",
             );
         }
-        let (settings, device) = {
-            let node = self.lock();
-            if node.app(slug).is_none() {
-                return not_found(&format!("no app is mounted as {slug}"));
-            }
-            (
-                ApiSettings::read(&node),
-                request
-                    .extensions()
-                    .get::<Device>()
-                    .map(|device| device.0.as_str().to_owned()),
-            )
+        let device = request
+            .extensions()
+            .get::<Device>()
+            .map(|device| device.0.as_str().to_owned());
+        let mounted = slug.to_owned();
+        let settings = self
+            .peek(move |node| node.app(&mounted).map(|_| ApiSettings::read(node)))
+            .await;
+        let Some(settings) = settings else {
+            return not_found(&format!("no app is mounted as {slug}"));
         };
         let body = match json_body(request, settings.max_body).await {
             Ok(body) => body,
@@ -1437,13 +1442,22 @@ impl Handler {
     /// `GET /api/node` (`spec/data-api.md §4`): no application data. `app` is the slug
     /// this API is scoped to — what a page at a solo mount cannot read from its path,
     /// and what `pv.js` keys its outbox by (`§6`).
-    fn api_node(&self, slug: &str, request: &Request) -> Response {
-        let node = self.lock();
-        if node.app(slug).is_none() {
+    ///
+    /// `device` is the device the request came from; a request that names none is
+    /// answered with the node's own ID.
+    async fn api_node(&self, slug: &str, device: Option<String>) -> Response {
+        let mounted = slug.to_owned();
+        let facts = self
+            .peek(move |node| {
+                node.app(&mounted)
+                    .is_some()
+                    .then(|| node_facts(node, &mounted))
+            })
+            .await;
+        let Some(facts) = facts else {
             return not_found(&format!("no app is mounted as {slug}"));
-        }
-        let facts = node_facts(&node, slug);
-        let device = device_of(request, &facts.id);
+        };
+        let device = device.unwrap_or_else(|| facts.id.clone());
         headers::json(
             StatusCode::OK,
             &json!({

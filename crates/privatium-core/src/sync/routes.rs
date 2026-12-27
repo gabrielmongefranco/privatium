@@ -177,12 +177,14 @@ impl Handler {
         if crate::log::foreign::validate_destination(app, dev).is_err() {
             return invalid();
         }
-        let limit = {
-            let node = self.lock();
-            if dev == node.id().as_str() {
-                return refuse();
-            }
-            ApiSettings::read(&node).max_body
+        let sender = dev.clone();
+        let limit = self
+            .peek(move |node| {
+                (sender != node.id().as_str()).then(|| ApiSettings::read(node).max_body)
+            })
+            .await;
+        let Some(limit) = limit else {
+            return refuse();
         };
         if request
             .headers()

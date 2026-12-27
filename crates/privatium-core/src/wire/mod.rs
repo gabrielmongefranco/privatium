@@ -287,8 +287,9 @@ impl Handler {
     }
 
     /// Read the node without waiting for its lock on a runtime thread. `read` looks at
-    /// the node's memory, or makes the one short query of the `_sys` cache that a channel
-    /// repeats for every frame; it never writes, refreshes or reads a file. When the lock
+    /// the node's memory, or makes a few short queries of the `_sys` cache: a device's
+    /// standing, which a channel checks for every frame, or the settings a route needs
+    /// before it reads a body. It never writes, refreshes or reads a log file. When the lock
     /// is free it runs here, at once; when another thread holds the lock it runs on a
     /// blocking thread, as [`Handler::with_node`] does, so a long write elsewhere never
     /// stops this thread from serving other requests.
@@ -1633,6 +1634,102 @@ mod tests {
             "the unrelated task did not finish while the node lock was held"
         );
         assert_eq!(status, StatusCode::OK);
+    }
+
+    /// The data API's reads of the node and a sync push's first look at it query the
+    /// `_sys` cache for the API settings. Each hands that read to a blocking thread when
+    /// another thread holds the node lock, so a runtime with a single thread keeps
+    /// running other tasks meanwhile, and the answer is the one given with the lock free.
+    #[test]
+    fn a_data_api_read_waiting_for_the_node_lock_does_not_stop_other_tasks() {
+        use crate::NodeId;
+        use crate::http::auth::{Session, SessionKind};
+        use std::sync::mpsc;
+        type Answer = std::pin::Pin<Box<dyn Future<Output = Response> + Send>>;
+        let root = tempfile::tempdir().unwrap();
+        let handler = handler(&root);
+        let id = handler.lock().id().clone();
+        type Route = fn(Handler, NodeId) -> Answer;
+        let routes: [(&str, Route); 4] = [
+            ("GET /api/events", |handler, _| {
+                Box::pin(async move {
+                    let request = axum::http::Request::builder()
+                        .uri("/api/events")
+                        .body(Body::empty())
+                        .unwrap();
+                    handler.data_api("notes", "/api/events", request).await
+                })
+            }),
+            ("POST /api/events", |handler, _| {
+                Box::pin(async move {
+                    let request = axum::http::Request::builder()
+                        .method(Method::POST)
+                        .uri("/api/events")
+                        .header("content-type", "application/json")
+                        .body(Body::from(r#"{"events":[]}"#))
+                        .unwrap();
+                    handler.data_api("notes", "/api/events", request).await
+                })
+            }),
+            ("GET /api/node", |handler, _| {
+                Box::pin(async move {
+                    let request = axum::http::Request::builder()
+                        .uri("/api/node")
+                        .body(Body::empty())
+                        .unwrap();
+                    handler.data_api("notes", "/api/node", request).await
+                })
+            }),
+            ("POST /sync/push", |handler, id| {
+                Box::pin(async move {
+                    let mut request = axum::http::Request::builder()
+                        .method(Method::POST)
+                        .uri(format!("/sync/push?app=notes&dev={id}"))
+                        .body(Body::empty())
+                        .unwrap();
+                    request.extensions_mut().insert(Session {
+                        device: id.clone(),
+                        node: id,
+                        x25519: String::new(),
+                        kind: SessionKind::Node,
+                    });
+                    handler.sync_push(request).await
+                })
+            }),
+        ];
+        let runtime = current_thread();
+        for (name, route) in routes {
+            let free = runtime
+                .block_on(route(handler.clone(), id.clone()))
+                .status();
+            let (held_tx, held_rx) = mpsc::channel::<()>();
+            let (other_done_tx, other_done_rx) = mpsc::channel::<()>();
+            let node = Arc::clone(handler.node());
+            // Holds the lock until the unrelated task says it finished, or the bound passes.
+            let holder = std::thread::spawn(move || {
+                let guard = node.lock().unwrap();
+                held_tx.send(()).unwrap();
+                let finished_while_held = other_done_rx.recv_timeout(BOUND).is_ok();
+                drop(guard);
+                finished_while_held
+            });
+            held_rx.recv_timeout(BOUND).unwrap();
+            let status = runtime.block_on(async {
+                let request = tokio::spawn(route(handler.clone(), id.clone()));
+                // Scheduled after the request, so it runs only if the request yields.
+                let other = tokio::spawn(async move {
+                    tokio::task::yield_now().await;
+                    let _ = other_done_tx.send(());
+                });
+                other.await.unwrap();
+                request.await.unwrap().status()
+            });
+            assert!(
+                holder.join().unwrap(),
+                "{name}: the unrelated task did not finish while the node lock was held"
+            );
+            assert_eq!(status, free, "{name}");
+        }
     }
 
     /// A panic inside the node work reaches the caller, and the node answers afterward:
