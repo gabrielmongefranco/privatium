@@ -143,7 +143,7 @@ pub enum PairError {
     /// comes to write: it paired or admitted someone, changed clusters, or its registry
     /// now says something else about the other node (`§2.3`, `§2.3.1`).
     #[error(
-        "cannot finish the admission: this node paired a device, joined or admitted a node, or revoked the other node while it ran; open a new window and try again"
+        "cannot finish: a space paired, joined, admitted or revoked something meanwhile; open a new window and try again"
     )]
     Changed,
 }
@@ -600,6 +600,34 @@ mod tests {
 
     fn at(secs: i64) -> jiff::Timestamp {
         jiff::Timestamp::from_second(1_800_000_000 + secs).unwrap_or(jiff::Timestamp::MIN)
+    }
+
+    /// The node sends a refusal's text as the reason of the WebSocket close frame, which
+    /// holds 123 bytes and which the node cuts at 120, so each text has to fit whole for
+    /// the other side to read the next step at its end.
+    #[test]
+    fn every_refusal_fits_a_close_reason_whole() {
+        let refusals = [
+            PairError::Closed,
+            PairError::RateLimited,
+            PairError::Exhausted,
+            PairError::WrongCode,
+            PairError::Format,
+            PairError::WindowKind { node: true },
+            PairError::WindowKind { node: false },
+            PairError::Signature,
+            PairError::TwoClusters,
+            PairError::NoAdmitter(handshake::EXPIRED_ELSEWHERE),
+            PairError::Admit,
+            PairError::Revoked,
+            PairError::DeviceKnown,
+            PairError::Ttl,
+            PairError::Changed,
+        ];
+        for refusal in refusals {
+            let text = refusal.to_string();
+            assert!(text.len() <= 120, "{} bytes: {text}", text.len());
+        }
     }
 
     #[test]

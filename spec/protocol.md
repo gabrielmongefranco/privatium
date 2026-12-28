@@ -161,9 +161,9 @@ disposable, is joined again against a new window. The joiner writes no `sys_clus
 for the cluster it joined; that row is the founder's and arrives by sync.
 
 Each side reads its own flags, its cluster and its registry's word on the other when the
-exchange begins, and checks them again just before it writes. A joiner that has paired a
-device, admitted a node or changed clusters since then adopts nothing and sends no
-`joined`. An admitter that has changed clusters, or whose registry now says something
+exchange begins, and checks them again just before it writes. A joiner that has changed
+clusters since then, or that is not being re-admitted and has paired a device or
+admitted a node since then, adopts nothing and sends no `joined`. An admitter that has changed clusters, or whose registry now says something
 else about the joiner, such as a revocation, writes no row. The side that owns the window
 audits either refusal as one failure and closes with 4403 (§7.4.2).
 
