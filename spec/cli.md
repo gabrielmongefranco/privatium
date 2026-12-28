@@ -234,17 +234,22 @@ The archive may be flat (`app.toml` at the root) or wrapped in a single top-leve
 
 Before unpacking anything:
 - Refuses the archive when the name of any entry is not a plain relative path. Each part
-  between `/` characters must be non-empty, must not be `.` or `..`, must not contain `:`,
-  `\` or a NUL, and must not end with a dot or a space. A name with a drive letter or a
+  between `/` characters must be non-empty, must not be `.` or `..`, must not contain `:`
+  or `\`, and must not end with a dot or a space. A name with a drive letter or a
   network share, which Windows would write outside the app's folder, is refused by this
   rule on every platform.
+- Refuses the archive when the name of any entry holds a control character (U+0000 to
+  U+001F, or U+007F to U+009F). A terminal obeys some of these, so such a name could hide
+  a line of the list below.
 - Refuses the archive when two entries name the same file, compared without regard to
   letter case. The warnings below describe the first `app.toml`, so no later entry may
   take its place.
 - Refuses if `<data-dir>/apps/<slug>/` or any target file already exists (`install` never
   overwrites). Each file is created new, so a write that would replace a file fails.
 - Displays the app's title, slug, and destination folder, alongside the list of files to
-  be written.
+  be written. A control character in the title, and a character in the title or in a
+  file name that changes the direction of text, is displayed as an escape such as
+  `\u{1b}` and never sent to the terminal as it is.
 - Displays the security warning (`spec/app-contract.md §9`) and any privacy warnings for
   widened permissions (`spec/app-contract.md §5.4`).
 - Prompts the owner for confirmation before extracting files (`--yes` skips confirmation).

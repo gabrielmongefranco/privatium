@@ -808,6 +808,102 @@ tier = "web"
     }
 }
 
+/// `§4.1` — an archive with a control character in an entry name is refused whole, and
+/// the message shows the character as an escape. Sent raw, a sequence such as cursor-up
+/// and erase-line would remove a line of the list the owner reads before answering.
+#[test]
+fn test_spec_cli_4_1_install_refuses_a_name_with_a_control_character() {
+    let manifest = r#"[app]
+slug = "cool-app"
+title = "Cool App"
+version = "0.1.0"
+api = 1
+tier = "web"
+"#;
+    for bad in [
+        "web/\u{1b}[1A\u{1b}[2Knote.txt",
+        "web/\u{9b}1A\u{9b}2Knote.txt",
+        "web/a\rnote.txt",
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let dir = data_dir(&root);
+        let zip_bytes = privatium_core::zip::stored(&[
+            ("app.toml".to_owned(), manifest.as_bytes()),
+            ("web/index.html".to_owned(), b"<h1>Cool</h1>".as_slice()),
+            (bad.to_owned(), b"synthetic".as_slice()),
+        ]);
+        let zip_path = root.path().join("cool-app.zip");
+        fs::write(&zip_path, zip_bytes).unwrap();
+        let before = walk(root.path());
+
+        let (code, out, err) = privatium(
+            root.path(),
+            &[
+                "--data-dir",
+                &dir,
+                "install",
+                zip_path.to_str().unwrap(),
+                "--yes",
+            ],
+        );
+        assert_ne!(code, 0, "{bad:?}: {out}{err}");
+        assert!(out.is_empty(), "{bad:?}: {out}");
+        assert!(err.contains("control character"), "{bad:?}: {err}");
+        assert!(err.contains("note.txt"), "{bad:?}: {err}");
+        assert!(err.contains("Nothing was written"), "{bad:?}: {err}");
+        assert!(
+            !err.chars().any(|c| c.is_control() && c != '\n'),
+            "{bad:?}: {err:?}"
+        );
+        assert_eq!(walk(root.path()), before, "{bad:?}: a file was written");
+    }
+}
+
+/// `§4.1` — the title the command displays comes from the archive. Control characters
+/// and characters that reorder a line reach the terminal as escapes, so the title cannot
+/// erase or rearrange the file list and the warnings printed around it.
+#[test]
+fn test_spec_cli_4_1_install_displays_the_title_with_control_characters_escaped() {
+    let manifest = r#"[app]
+slug = "cool-app"
+title = "Cool\u001b[1A\u001b[2K\u202eApp"
+version = "0.1.0"
+api = 1
+tier = "web"
+"#;
+    let root = tempfile::tempdir().unwrap();
+    let dir = data_dir(&root);
+    let zip_bytes = privatium_core::zip::stored(&[
+        ("app.toml".to_owned(), manifest.as_bytes()),
+        ("web/index.html".to_owned(), b"<h1>Cool</h1>".as_slice()),
+    ]);
+    let zip_path = root.path().join("cool-app.zip");
+    fs::write(&zip_path, zip_bytes).unwrap();
+
+    let (code, out, err) = privatium(
+        root.path(),
+        &[
+            "--data-dir",
+            &dir,
+            "install",
+            zip_path.to_str().unwrap(),
+            "--yes",
+        ],
+    );
+    assert_eq!(code, 0, "{out}{err}");
+    assert!(
+        err.contains("Cool\\u{1b}[1A\\u{1b}[2K\\u{202e}App (cool-app)"),
+        "{err:?}"
+    );
+    for text in [&out, &err] {
+        assert!(
+            !text.chars().any(|c| c == '\u{1b}' || c == '\u{202e}'),
+            "{text:?}"
+        );
+    }
+    assert!(Path::new(&dir).join("apps/cool-app/app.toml").is_file());
+}
+
 /// `§4.1`, `spec/app-contract.md §5.4` — the privacy warnings describe the `app.toml` that
 /// is installed. An archive with a second entry for `app.toml`, which would replace the
 /// one the warnings were read from, is refused and nothing is written.

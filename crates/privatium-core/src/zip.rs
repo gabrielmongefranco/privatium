@@ -7,7 +7,7 @@
 //          the same format. Writer: local file headers, a central directory, and the
 //          end-of-central-directory record — method 0, no data descriptors, no zip64.
 //          Reader: walks local file headers, validates CRC-32, and accepts only names
-//          that are plain relative paths.
+//          that are plain relative paths and hold no control character.
 // Notes: See README file for documentation and full license information.
 //
 // Copyright © 2026 Gabriel Mongefranco
@@ -136,6 +136,10 @@ pub enum ZipError {
     /// target folder it could be written outside that folder or over another entry's
     /// file. Refused before any file is written.
     PathTraversal { name: String },
+    /// An entry name holds a control character (U+0000 to U+001F, or U+007F to U+009F).
+    /// A terminal obeys some of these, so a name printed for the owner could move the
+    /// cursor or erase a line of what the owner is asked to approve.
+    ControlCharacter { name: String },
 }
 
 impl std::fmt::Display for ZipError {
@@ -157,6 +161,12 @@ impl std::fmt::Display for ZipError {
                  could be written outside the app's folder or over another file. Nothing \
                  was written. Ask the app's author for a corrected zip file."
             ),
+            ZipError::ControlCharacter { name } => write!(
+                f,
+                "zip: the file name {name:?} in this zip file is not allowed, because it \
+                 holds a control character, which can hide text on the screen. Nothing was \
+                 written. Ask the app's author for a corrected zip file."
+            ),
         }
     }
 }
@@ -167,7 +177,8 @@ impl std::error::Error for ZipError {}
 ///
 /// Only method 0 (stored) is accepted. CRC-32 is verified for every entry. An entry name
 /// that is not a plain relative path (`is_plain_path`) is refused, so a returned name
-/// joined onto a target folder names a file inside that folder on every platform.
+/// joined onto a target folder names a file inside that folder on every platform. A
+/// name that holds a control character is refused, so a returned name can be printed.
 ///
 /// Directory entries (names ending with `/`) are silently skipped; callers need files.
 pub fn entries(data: &[u8]) -> Result<Vec<(String, Vec<u8>)>, ZipError> {
@@ -222,6 +233,10 @@ pub fn entries(data: &[u8]) -> Result<Vec<(String, Vec<u8>)>, ZipError> {
             .map_err(|_| ZipError::BadName)?
             .to_owned();
 
+        if name.chars().any(char::is_control) {
+            return Err(ZipError::ControlCharacter { name });
+        }
+
         // Skip directory entries — they have no payload we need.
         if name.ends_with('/') {
             pos = data_end;
@@ -259,12 +274,10 @@ pub fn entries(data: &[u8]) -> Result<Vec<(String, Vec<u8>)>, ZipError> {
 /// also refused when it holds `:` or `\`, which Windows reads as a drive letter, a file
 /// stream or a separator, so that joining the name onto a folder can leave that folder.
 /// A part that ends with a dot or a space is refused because Windows drops those
-/// characters, which makes two names reach one file. NUL is refused because no file
-/// system stores it.
+/// characters, which makes two names reach one file.
 fn is_plain_path(name: &str) -> bool {
-    name.split('/').all(|part| {
-        !part.is_empty() && !part.contains([':', '\\', '\0']) && !part.ends_with(['.', ' '])
-    })
+    name.split('/')
+        .all(|part| !part.is_empty() && !part.contains([':', '\\']) && !part.ends_with(['.', ' ']))
 }
 
 // AGENTS.md, Style: unwrap() is permitted in tests. The crate-level deny reaches unit
@@ -350,7 +363,7 @@ mod tests {
     }
 
     /// A second spelling of a path another entry may hold is refused: an empty part, a
-    /// `.` part, a part that ends with a dot or a space, and a NUL.
+    /// `.` part, and a part that ends with a dot or a space.
     #[test]
     fn names_that_spell_another_path_are_refused() {
         for name in [
@@ -361,13 +374,39 @@ mod tests {
             "app.toml ",
             "web /index.html",
             "web./index.html",
-            "app.toml\0.txt",
         ] {
             let zip = stored(&[(name.to_owned(), b"bad".as_slice())]);
             assert!(
                 matches!(entries(&zip), Err(ZipError::PathTraversal { .. })),
                 "{name:?} was accepted"
             );
+        }
+    }
+
+    /// A name with a control character is refused, whether it names a file or a folder:
+    /// the escape sequences a terminal obeys, a tab, a line break, NUL, DEL and the
+    /// second control block. The message shows the character as an escape, never raw.
+    #[test]
+    fn names_with_control_characters_are_refused() {
+        for name in [
+            "web/\u{1b}[1A\u{1b}[2Knote.txt",
+            "web/\u{1b}[1A\u{1b}[2K/",
+            "web/a\tb.txt",
+            "web/a\nb.txt",
+            "web/a\rb.txt",
+            "app.toml\0.txt",
+            "web/a\u{7f}b.txt",
+            "web/a\u{85}b.txt",
+            "web/\u{9b}2Knote.txt",
+        ] {
+            let zip = stored(&[(name.to_owned(), b"bad".as_slice())]);
+            let error = match entries(&zip) {
+                Err(error @ ZipError::ControlCharacter { .. }) => error.to_string(),
+                other => panic!("{name:?} gave {other:?}"),
+            };
+            assert!(!error.chars().any(char::is_control), "{error:?}");
+            assert!(error.contains('\\'), "{error}");
+            assert!(error.contains("Nothing was written"), "{error}");
         }
     }
 

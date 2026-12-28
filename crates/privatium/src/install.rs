@@ -104,20 +104,22 @@ pub fn install(global: &Global, zip_path: &Path, yes: bool) -> Result<u8> {
     }
 
     // Check that the required file for the tier exists
-    if let Some(required) = manifest.app.tier.required_file() {
-        if !files.iter().any(|(rel, _, _)| *rel == required) {
-            bail!(
-                "install: app declares tier {:?} but zip is missing required file {:?}",
-                manifest.app.tier.as_str(),
-                required
-            );
-        }
+    if let Some(required) = manifest.app.tier.required_file()
+        && !files.iter().any(|(rel, _, _)| *rel == required)
+    {
+        bail!(
+            "install: app declares tier {:?} but zip is missing required file {:?}",
+            manifest.app.tier.as_str(),
+            required
+        );
     }
 
     // ### Show what will be installed and display warnings ###
+    // The title and the file names come from the archive, so they are printed through
+    // `shown`, which keeps them from changing what the terminal displays around them.
     eprintln!(
         "privatium install: {} ({}), from {}",
-        manifest.app.title,
+        shown(&manifest.app.title),
         slug,
         zip_path.display()
     );
@@ -127,7 +129,7 @@ pub fn install(global: &Global, zip_path: &Path, yes: bool) -> Result<u8> {
         target.display()
     );
     for (rel, _, _) in &files {
-        eprintln!("    {rel}");
+        eprintln!("    {}", shown(rel));
     }
 
     // Security warning (`spec/app-contract.md §9`)
@@ -161,7 +163,7 @@ pub fn install(global: &Global, zip_path: &Path, yes: bool) -> Result<u8> {
             if widenings.len() == 1 { "" } else { "s" }
         );
         for w in &widenings {
-            eprintln!("  - {w}");
+            eprintln!("  - {}", shown(&w.to_string()));
         }
     }
 
@@ -199,7 +201,7 @@ pub fn install(global: &Global, zip_path: &Path, yes: bool) -> Result<u8> {
                     .with_context(|| format!("creating {}", parent.display()))?;
             }
             write_new(on_disk, data)?;
-            println!("{}", relative(on_disk, &apps_dir));
+            println!("{}", shown(&relative(on_disk, &apps_dir)));
         }
         Ok(())
     };
@@ -334,6 +336,35 @@ fn write_new(on_disk: &Path, data: &[u8]) -> Result<()> {
     };
     file.write_all(data)
         .with_context(|| format!("writing {}", on_disk.display()))
+}
+
+/// `text` as it is safe to print on a terminal.
+///
+/// A control character, or a character that changes the direction or the line of the
+/// text around it, is written as `\u{..}`. Sent as it is, such a character could move
+/// the cursor, erase a line or reorder a name, and so hide a file or a warning that the
+/// owner must read before answering the prompt. Every other character is kept.
+fn shown(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        // Besides the control characters: the marks and overrides that set the direction
+        // of text, and the line and paragraph separators.
+        let obeyed = c.is_control()
+            || matches!(
+                c,
+                '\u{061C}'
+                    | '\u{200E}'
+                    | '\u{200F}'
+                    | '\u{2028}'..='\u{202E}'
+                    | '\u{2066}'..='\u{2069}'
+            );
+        if obeyed {
+            out.extend(c.escape_unicode());
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
 fn relative(path: &Path, base: &Path) -> String {
@@ -539,6 +570,29 @@ tier = "{tier}"
         let err = write_new(&on_disk, b"second").unwrap_err().to_string();
         assert!(err.contains("never overwrites"), "{err}");
         assert_eq!(fs::read(&on_disk).unwrap(), b"first");
+    }
+
+    /// Text from the archive reaches the terminal with nothing in it that the terminal
+    /// would obey: a control character or a character that reorders the line is written
+    /// as an escape. Letters, accents, combining marks and quotes stay as they are.
+    #[test]
+    fn shown_escapes_what_a_terminal_would_obey_and_nothing_else() {
+        assert_eq!(shown("Fine\u{1b}[1A\u{1b}[2K"), "Fine\\u{1b}[1A\\u{1b}[2K");
+        assert_eq!(shown("a\rb\nc\td\u{7f}"), "a\\u{d}b\\u{a}c\\u{9}d\\u{7f}");
+        assert_eq!(shown("\u{9b}2K"), "\\u{9b}2K");
+        assert_eq!(shown("txt.\u{202e}exe"), "txt.\\u{202e}exe");
+        assert_eq!(
+            shown("a\u{2028}b\u{2066}c\u{200f}"),
+            "a\\u{2028}b\\u{2066}c\\u{200f}"
+        );
+        for plain in [
+            "Kid's \"Chores\"",
+            "Caf\u{e9} cafe\u{301}",
+            "\u{939}\u{93f}\u{902}",
+            "a b/c.d",
+        ] {
+            assert_eq!(shown(plain), plain);
+        }
     }
 
     #[test]
