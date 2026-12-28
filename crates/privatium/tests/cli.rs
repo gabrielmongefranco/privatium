@@ -2631,6 +2631,63 @@ fn test_spec_cli_8_pair_prints_the_code_and_exits_on_success() {
     assert_eq!(labels, 4, "one glyph with its label per line:\n{out}");
 }
 
+/// `§8` — `pair` asks the node on the configured port which space it is and refuses when
+/// that is not the space of the data folder named. A second folder whose node runs on
+/// another port would otherwise open its pairing window on the first node, and a device
+/// paired from it would join the wrong space. No window opens on the other node.
+#[test]
+fn test_cli_pair_refuses_the_node_of_another_data_folder() {
+    let root_a = tempfile::tempdir().unwrap();
+    let port = free_port();
+    let a = data_dir_on(&root_a, port);
+    let _node = Captured::start(
+        &["--data-dir", &a, "--no-discovery"],
+        &[],
+        Duration::from_millis(200),
+    );
+    let root_b = tempfile::tempdir().unwrap();
+    let b = data_dir_on(&root_b, port);
+    let address = format!("127.0.0.1:{port}");
+
+    // A folder no space was ever set up in.
+    let (code, out, err) = privatium(root_b.path(), &["--data-dir", &b, "pair", "--timeout", "3"]);
+    assert_eq!(code, 1, "{out}\n{err}");
+    assert!(err.contains(&address), "{err}");
+    assert!(err.contains("has no space set up yet"), "{err}");
+    assert!(
+        !Path::new(&b).join("identity").exists(),
+        "pair opened no node"
+    );
+
+    // A folder with a space of its own, not running.
+    let (code, _, err) = privatium(
+        root_b.path(),
+        &["--data-dir", &b, "snapshot", "--app", "_sys"],
+    );
+    assert_eq!(code, 0, "{err}");
+    let (code, out, err) = privatium(root_b.path(), &["--data-dir", &b, "pair", "--timeout", "3"]);
+    assert_eq!(code, 1, "{out}\n{err}");
+    assert!(err.contains(&address), "{err}");
+    assert!(err.contains("port under [node]"), "{err}");
+    assert!(!out.contains("four emoji"), "{out}");
+    let (status, body) = http(port, "GET", "/api/v1/pair", "");
+    assert_eq!(status, 200);
+    assert_eq!(
+        body.trim(),
+        "null",
+        "a window opened on the other node: {body}"
+    );
+
+    // `--join` checks the same way, before it asks for a code.
+    let (code, _, err) = privatium(
+        root_b.path(),
+        &["--data-dir", &b, "pair", "--join", "http://127.0.0.1:9"],
+    );
+    assert_eq!(code, 1, "{err}");
+    assert!(err.contains("port under [node]"), "{err}");
+    assert!(!err.contains("Type the code"), "{err}");
+}
+
 /// `§8` — with no node running, `pair` is a runtime error that says to start one, and
 /// opens no node of its own: the data directory stays untouched.
 #[test]

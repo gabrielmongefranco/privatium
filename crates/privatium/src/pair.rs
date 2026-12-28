@@ -9,7 +9,7 @@
 //          other machine's half, which reads the code from the terminal and asks the running
 //          node to join.
 //          Both talk to the node over loopback (spec/protocol.md §9.2) and open no node of
-//          their own.
+//          their own, and both first check that the node answering is the data folder's own.
 // Notes: See README file for documentation and full license information.
 //
 // Copyright © 2026 Gabriel Mongefranco
@@ -32,7 +32,7 @@ use std::time::Duration;
 
 use anyhow::{Context as _, Result, anyhow, bail};
 use privatium_core::pair::qr;
-use privatium_core::{Config, pair};
+use privatium_core::{Config, NodeId, Paths, pair};
 use serde_json::Value;
 
 use crate::cli::Global;
@@ -195,11 +195,64 @@ pub fn join(global: &Global, url: &str) -> Result<u8> {
     Ok(0)
 }
 
-/// The running node's loopback address, from `config.toml`; the node is not opened.
+/// The running node's loopback address, from `config.toml`, once the node answering there
+/// is known to be the one whose data folder the global flags name. The node is not opened.
+///
+/// Another node can hold the configured port: a second data folder's node started with
+/// `--port`, which is never saved, leaves this folder's port to whichever node took it.
+/// Its Node ID in `/api/v1/manifest` is compared with this folder's `identity/node.pub`.
 fn loopback(global: &Global) -> Result<SocketAddr> {
     let paths = node::paths(global)?;
     let config = Config::load(paths.config_file())?;
-    Ok(SocketAddr::from((Ipv4Addr::LOCALHOST, config.node.port)))
+    let node = SocketAddr::from((Ipv4Addr::LOCALHOST, config.node.port));
+    let manifest = request(node, "GET", "/api/v1/manifest", "", ANSWER_TIMEOUT)?;
+    let answering = manifest["id"].as_str().unwrap_or_default();
+    let fix = format!(
+        "If this folder's space runs on another port, set port under [node] in {} to that \
+         port, then run `privatium pair` again",
+        paths.config_file().display()
+    );
+    let Some(own) = own_node_id(&paths)? else {
+        bail!(
+            "the space on {node} is not the one in {}, which has no space set up yet. Start \
+             Privatium with this data folder first. {fix}",
+            paths.root().display()
+        );
+    };
+    if answering != own.as_str() {
+        bail!(
+            "the space on {node} is {answering}, but the data folder {} belongs to space {own}. \
+             {fix}",
+            paths.root().display()
+        );
+    }
+    Ok(node)
+}
+
+/// This data folder's Node ID, from `identity/node.pub`, or `None` when no space was ever
+/// set up in it.
+fn own_node_id(paths: &Paths) -> Result<Option<NodeId>> {
+    let path = paths.node_pub();
+    let mut bytes = Vec::new();
+    match std::fs::File::open(&path) {
+        // A public key is 32 bytes; anything longer is not one, and need not be read whole.
+        Ok(file) => file
+            .take(64)
+            .read_to_end(&mut bytes)
+            .with_context(|| format!("reading {}", path.display()))?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(error).with_context(|| format!("reading {}", path.display()));
+        }
+    };
+    match NodeId::of_public_key_bytes(&bytes) {
+        Some(id) => Ok(Some(id)),
+        None => bail!(
+            "{} does not hold a public key, so `privatium pair` cannot tell which space this \
+             folder belongs to. Restore the identity folder from your backup, then try again",
+            path.display()
+        ),
+    }
 }
 
 /// The code in both renderings and the QR code with the URL beside it, to standard

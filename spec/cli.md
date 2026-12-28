@@ -529,7 +529,12 @@ the expiry and exits 1; with no node running it is a runtime error saying to sta
 The command reports a success only from the window's `outcome`, never from
 `consumed_by` alone: while the outcome is `pending` it keeps following the window, and
 when it is `failed` it says what did not finish, why, and that running the command
-again opens a new window, and exits 1. `--open` opens the devices page in a browser.
+again opens a new window, and exits 1.
+Before it asks anything, it compares the Node ID in the answer of `GET /api/v1/manifest`
+with the one derived from the data directory's `identity/node.pub`, and when they differ
+it exits 1 without asking: the node on that port belongs to another data directory, and
+the message says to set `port` under `[node]` to the port this directory's node uses.
+`--join` makes the same check. `--open` opens the devices page in a browser.
 
 `--node` opens the window **for a node** instead of for devices (`spec/protocol.md
 §7.1`): the code is printed the same way, beside the command to run on the other

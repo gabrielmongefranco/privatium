@@ -753,6 +753,22 @@ fn test_spec_2_1_node_id_derivation() {
     assert_eq!(node.id().as_str(), "as3nn9tm");
 }
 
+/// The Node ID read from `identity/node.pub` alone is the one the node derives from its
+/// key, so a program that talks to a running node can check which data folder it belongs
+/// to. Bytes that are not a 32-byte public key give no ID.
+#[test]
+fn node_id_from_the_public_key_file_matches_the_node() {
+    let root = tempfile::tempdir().unwrap();
+    let node = Node::open(root.path()).unwrap();
+    let public = std::fs::read(node.paths().node_pub()).unwrap();
+    assert_eq!(
+        NodeId::of_public_key_bytes(&public).as_ref(),
+        Some(node.id())
+    );
+    assert_eq!(NodeId::of_public_key_bytes(&public[..31]), None);
+    assert_eq!(NodeId::of_public_key_bytes(b""), None);
+}
+
 /// The alphabet is Crockford's, which excludes `i`, `l`, `o`, and `u`, and the ID is
 /// exactly 8 characters — 40 bits at 5 bits each, with no padding.
 #[test]

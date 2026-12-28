@@ -111,6 +111,19 @@ impl NodeId {
         Self(id)
     }
 
+    /// The Node ID of a public key given as its 32 raw bytes, which is what
+    /// `identity/node.pub` holds, or `None` when the bytes are not an Ed25519 public key.
+    ///
+    /// For a program that talks to a running node and must check that the node answering
+    /// is the one whose data folder it was given, without opening that folder's node.
+    #[must_use]
+    pub fn of_public_key_bytes(bytes: &[u8]) -> Option<Self> {
+        let raw: [u8; KEY_LEN] = bytes.try_into().ok()?;
+        VerifyingKey::from_bytes(&raw)
+            .ok()
+            .map(|key| Self::derive(&key))
+    }
+
     /// The ID as it appears in `dev`, in a log filename, and in `sys_node.id`.
     #[must_use]
     pub fn as_str(&self) -> &str {
