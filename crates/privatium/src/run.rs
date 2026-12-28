@@ -575,7 +575,9 @@ fn maintain_once(handler: &Arc<Handler>, slugs: &[String], verbose: bool) {
 mod tests {
     use std::io::ErrorKind;
 
-    use super::{bind_failure, open_folder_warning, shell_quoted};
+    #[cfg(unix)]
+    use super::open_folder_warning;
+    use super::{bind_failure, shell_quoted};
 
     /// A port the system would not give this program is not blamed on another program,
     /// and a port another program holds is. Both say what the owner can do.
