@@ -368,6 +368,89 @@ async fn test_spec_7_7_plain_http_pairing_page_discloses_the_gap() {
     assert!(!bootstrap.contains(&window.glyphs().map(|g| g.glyph).concat()));
 }
 
+/// The element with `id` in `root`, which the page must have.
+fn by_id<'a>(root: &'a a11y::Element, id: &str) -> &'a a11y::Element {
+    root.descendants()
+        .into_iter()
+        .find(|e| e.attr("id") == Some(id))
+        .unwrap_or_else(|| panic!("no element with id {id}"))
+}
+
+/// The open pairing card polls every five seconds without replacing anything a person
+/// operates or listens to. The polled region holds the code and the time left and no
+/// control. The one status region and the button sit outside it, with stable ids: the
+/// poll updates the status region's text in place, and replaces the button only when
+/// the window closes, when the button that replaces it takes the same id and focus.
+#[tokio::test]
+async fn test_the_pairing_poll_replaces_neither_the_button_nor_the_status_region() {
+    let root = tempfile::tempdir().unwrap();
+    let h = handler(&root);
+    h.handle(form(&h, "/settings/devices/pair", "")).await;
+    let page = body_of(
+        h.handle(owner(Method::GET, "/settings/devices/pairing"))
+            .await,
+    )
+    .await;
+    let parsed = a11y::parse(&page);
+    let card = by_id(&parsed, "pv-pairing");
+    assert!(
+        card.attr("hx-get").is_none(),
+        "the card itself is not replaced"
+    );
+    let polled: Vec<_> = card
+        .descendants()
+        .into_iter()
+        .filter(|e| e.attr("hx-trigger").is_some())
+        .collect();
+    assert_eq!(polled.len(), 1, "{page}");
+    let polled = polled[0];
+    assert_eq!(polled.attr("id"), Some("pv-pairing-code"));
+    assert_eq!(polled.attr("hx-trigger"), Some("every 5s"));
+    assert_eq!(polled.attr("hx-select"), Some("#pv-pairing-code"));
+    assert_eq!(polled.attr("hx-swap"), Some("outerHTML"));
+    assert_eq!(
+        polled.attr("hx-select-oob"),
+        Some("#pv-pairing-status:innerHTML,#pv-pairing-actions")
+    );
+    for inside in polled.descendants() {
+        assert!(
+            !["a", "button", "form", "input"].contains(&inside.name.as_str()),
+            "a control inside the polled region: {page}"
+        );
+        assert_ne!(inside.attr("role"), Some("status"), "{page}");
+    }
+    let statuses: Vec<_> = card
+        .descendants()
+        .into_iter()
+        .filter(|e| e.attr("role") == Some("status"))
+        .collect();
+    assert_eq!(statuses.len(), 1, "{page}");
+    assert_eq!(statuses[0].attr("id"), Some("pv-pairing-status"));
+    let action = by_id(by_id(card, "pv-pairing-actions"), "pv-pairing-action");
+    assert!(action.visible_text().contains("Close pairing"), "{page}");
+
+    // The card a poll finds once the window has closed carries the same two targets, so
+    // the status words change in place and focus moves to the button that takes over.
+    h.handle(form(&h, "/settings/devices/pairing/close", ""))
+        .await;
+    let closed = body_of(
+        h.handle(owner(Method::GET, "/settings/devices/pairing"))
+            .await,
+    )
+    .await;
+    let parsed = a11y::parse(&closed);
+    let status = by_id(&parsed, "pv-pairing-status");
+    assert_eq!(status.attr("role"), Some("status"));
+    let action = by_id(by_id(&parsed, "pv-pairing-actions"), "pv-pairing-action");
+    assert!(action.visible_text().contains("Open pairing"), "{closed}");
+    assert!(
+        !closed.contains("hx-trigger"),
+        "a closed card does not poll"
+    );
+    assert_clean("/settings/devices/pairing open", &page);
+    assert_clean("/settings/devices/pairing closed", &closed);
+}
+
 fn lan_html(path: &str) -> Request {
     let mut request = lan(Method::GET, path);
     request

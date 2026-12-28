@@ -229,13 +229,15 @@ pub fn page(cx: &Context<'_>, body: &mut String) -> Result<()> {
 
 /// The pairing card with no code on it: a heading, `message` as a status, and the
 /// button that opens a new window of the kind that just closed. `message` is fixed
-/// interface text and is written as markup.
+/// interface text and is written as markup. The status and the button carry the ids
+/// the open card's poll updates, so a poll that finds the window closed changes the
+/// words in place and moves focus from the old button to this one.
 fn closed_card(cx: &Context<'_>, out: &mut String, message: &str, node: bool) {
     out.push_str("<div id=\"pv-pairing\" class=\"pv-card\"><h3>");
     out.push_str(&icon("qr-code"));
     let _ = writeln!(
         out,
-        " Pairing is closed</h3>\n<p role=\"status\">{message}</p>"
+        " Pairing is closed</h3>\n<p id=\"pv-pairing-status\" role=\"status\">{message}</p>"
     );
     let (action, name, label) = if node {
         ("/settings/devices/admit", "hdd-network", "Admit a space")
@@ -244,21 +246,26 @@ fn closed_card(cx: &Context<'_>, out: &mut String, message: &str, node: bool) {
     };
     let _ = writeln!(
         out,
-        "<form class=\"pv-inline\" method=\"post\" action=\"{action}\">{}\
-         <button type=\"submit\" class=\"pv-btn pv-btn-primary\">{} {label}</button></form>",
+        "<div id=\"pv-pairing-actions\"><form class=\"pv-inline\" method=\"post\" action=\"{action}\">{}\
+         <button type=\"submit\" id=\"pv-pairing-action\" class=\"pv-btn pv-btn-primary\">{} {label}</button></form></div>",
         cx.csrf.field(action),
         icon(name)
     );
     out.push_str("</div>\n");
 }
 
-/// The card of `/settings/devices/pairing`, always with the id `pv-pairing` so a poll
-/// can replace it in place: the four glyphs with their labels beneath, the two words,
-/// the QR code as an image with the URL as text beside it, the seconds remaining, the
-/// close button, and the sentence `spec/protocol.md §7.7` asks for on a plain-HTTP page.
-/// While the window is open the card asks htmx to fetch the page again every five
-/// seconds and swap the card, so the seconds and a replaced code appear without a
-/// reload; once the window is closed, or consumed with its outcome known, the poll
+/// The card of `/settings/devices/pairing`, with the id `pv-pairing`: the four glyphs
+/// with their labels beneath, the two words, the QR code as an image with the URL as
+/// text beside it, the seconds remaining, a status sentence, the close button, and the
+/// sentence `spec/protocol.md §7.7` asks for on a plain-HTTP page.
+///
+/// While the window is open, the region with the code and the seconds asks htmx to fetch
+/// the page every five seconds and replace that region alone, so a replaced code and the
+/// time left appear without a reload. The region holds no control, so the poll never
+/// takes keyboard focus. The same response updates the status sentence's words in place
+/// and the actions by id, and chrome.js skips either while it is unchanged, so the
+/// status region announces each change once and the button stays put until the window
+/// closes. Once the window is closed, or consumed with its outcome known, the poll
 /// stops. A consumed window is reported by its outcome (`spec/protocol.md §9.2`): a
 /// node's admission is a success only once it has ended as one.
 pub fn pairing_card(
@@ -298,13 +305,7 @@ pub fn pairing_card(
     let polling = pending || (consumed.is_none() && remaining > 0);
     let _ = writeln!(
         out,
-        "<div id=\"pv-pairing\" class=\"pv-card\"{}><h3>{} {}</h3>",
-        if polling {
-            " hx-get=\"/settings/devices/pairing\" hx-trigger=\"every 5s\" \
-             hx-select=\"#pv-pairing\" hx-swap=\"outerHTML\""
-        } else {
-            ""
-        },
+        "<div id=\"pv-pairing\" class=\"pv-card\"><h3>{} {}</h3>",
         icon(if window.node {
             "hdd-network"
         } else {
@@ -333,6 +334,17 @@ pub fn pairing_card(
             url = escape(&window.url)
         );
     }
+    let _ = writeln!(
+        out,
+        "<div id=\"pv-pairing-code\"{}>",
+        if polling {
+            " hx-get=\"/settings/devices/pairing\" hx-trigger=\"every 5s\" \
+             hx-select=\"#pv-pairing-code\" hx-swap=\"outerHTML\" \
+             hx-select-oob=\"#pv-pairing-status:innerHTML,#pv-pairing-actions\""
+        } else {
+            ""
+        }
+    );
     out.push_str("<div class=\"pv-pair-code\">\n");
     match qr::svg(&window.url, &format!("QR code that opens {}", window.url)) {
         Some(svg) => {
@@ -367,6 +379,15 @@ pub fn pairing_card(
         );
     }
     out.push_str("</ol></div>\n</div>\n");
+    if polling {
+        let _ = writeln!(
+            out,
+            "<p class=\"pv-muted\">About {remaining} second{} remain. A code allows five \
+             attempts; after that a new code is shown here.</p>",
+            if remaining == 1 { "" } else { "s" }
+        );
+    }
+    out.push_str("</div>\n");
     match consumed {
         Some(device) => {
             let name = device_label(cx, device)?;
@@ -379,14 +400,14 @@ pub fn pairing_card(
                 Some("pending") => {
                     let _ = writeln!(
                         out,
-                        "<p role=\"status\">The code matched. Finishing with {who}; this takes \
+                        "<p id=\"pv-pairing-status\" role=\"status\">The code matched. Finishing with {who}; this takes \
                          a few seconds.</p>"
                     );
                 }
                 Some("failed") => {
                     let _ = writeln!(
                         out,
-                        "<p role=\"status\">{} {} with {who} did not finish: {}. {}</p>",
+                        "<p id=\"pv-pairing-status\" role=\"status\">{} {} with {who} did not finish: {}. {}</p>",
                         icon("exclamation-triangle"),
                         if window.node {
                             "The admission"
@@ -405,7 +426,7 @@ pub fn pairing_card(
                 Some("joined") => {
                     let _ = writeln!(
                         out,
-                        "<p role=\"status\">{} This space joined the cluster of {who}. This \
+                        "<p id=\"pv-pairing-status\" role=\"status\">{} This space joined the cluster of {who}. This \
                          window is closed.</p>",
                         icon("check-lg")
                     );
@@ -413,7 +434,7 @@ pub fn pairing_card(
                 _ => {
                     let _ = writeln!(
                         out,
-                        "<p role=\"status\">{} {}: {who}. It is on the \
+                        "<p id=\"pv-pairing-status\" role=\"status\">{} {}: {who}. It is on the \
                          <a href=\"/settings/devices\">devices page</a>; this window is closed.</p>",
                         icon("check-lg"),
                         if window.node { "Admitted" } else { "Paired" },
@@ -423,26 +444,38 @@ pub fn pairing_card(
         }
         None if remaining == 0 => {
             out.push_str(
-                "<p role=\"status\">This pairing window has closed. Open pairing again for a new \
-                 code.</p>\n",
+                "<p id=\"pv-pairing-status\" role=\"status\">This pairing window has closed. \
+                 Open pairing again for a new code.</p>\n",
             );
         }
+        // The same words on every poll until something changes, so the status region
+        // announces a change once and never counts down aloud.
         None => {
             let _ = writeln!(
                 out,
-                "<p role=\"status\">Waiting for a device. About {remaining} second{} remain; a \
-                 code allows five attempts before a new one is shown here.</p>",
-                if remaining == 1 { "" } else { "s" }
+                "<p id=\"pv-pairing-status\" role=\"status\">Waiting for {}.{}</p>",
+                if window.node {
+                    "the other space"
+                } else {
+                    "a device"
+                },
+                if window.generation > 0 {
+                    " After five wrong attempts the code changed, so use the code shown now."
+                } else {
+                    ""
+                }
             );
         }
     }
     let _ = writeln!(out, "<p class=\"pv-muted pv-disclosure\">{DISCLOSURE}</p>");
-    if consumed.is_none() && remaining > 0 {
+    // One id for the button in every state, so htmx puts focus back on whichever button
+    // replaces a focused one when the window closes.
+    if polling {
         let action = "/settings/devices/pairing/close";
         let _ = writeln!(
             out,
-            "<form class=\"pv-inline\" method=\"post\" action=\"{action}\">{}\
-             <button type=\"submit\" class=\"pv-btn\">{} Close pairing</button></form>",
+            "<div id=\"pv-pairing-actions\"><form class=\"pv-inline\" method=\"post\" action=\"{action}\">{}\
+             <button type=\"submit\" id=\"pv-pairing-action\" class=\"pv-btn\">{} Close pairing</button></form></div>",
             cx.csrf.field(action),
             icon("x-lg")
         );
@@ -455,8 +488,8 @@ pub fn pairing_card(
         };
         let _ = writeln!(
             out,
-            "<form class=\"pv-inline\" method=\"post\" action=\"{action}\">{}\
-             <button type=\"submit\" class=\"pv-btn pv-btn-primary\">{} {label}</button></form>",
+            "<div id=\"pv-pairing-actions\"><form class=\"pv-inline\" method=\"post\" action=\"{action}\">{}\
+             <button type=\"submit\" id=\"pv-pairing-action\" class=\"pv-btn pv-btn-primary\">{} {label}</button></form></div>",
             cx.csrf.field(action),
             icon(name)
         );

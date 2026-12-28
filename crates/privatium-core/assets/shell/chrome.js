@@ -1,6 +1,6 @@
 /* Project:  Privatium™  |  File: crates/privatium-core/assets/shell/chrome.js
  * Authors:  Gabriel Mongefranco (@gabrielmongefranco)
- * Created:  2026-10-04  |  Modified: 2026-10-04
+ * Created:  2026-10-04  |  Modified: 2026-12-28
  * Summary:  What the standard chrome does in the browser (spec/lua-api.md §4.1,
  *           spec/app-contract.md §5.2, spec/protocol.md §8.3.1). It writes the footer's
  *           status slot when the connection changes and when the outbox grows or drains,
@@ -10,9 +10,10 @@
  *           it never imports pv.js itself: an app's import and this one would be two
  *           instances otherwise. For an app with swap navigation it holds the scope rule,
  *           swaps the next page's main region into the frame, and moves focus to the new
- *           heading. Loaded as a module from every framed page; a document an app owns
- *           loads it with the inserted chrome. See main README.md for full license
- *           information.
+ *           heading. It skips an out-of-band swap that would change nothing, so a poll
+ *           leaves focus and status regions alone. Loaded as a module from every framed
+ *           page; a document an app owns loads it with the inserted chrome. See main
+ *           README.md for full license information.
  */
 
 /** The slot's text when the node cannot be reached. Technical detail never goes here. */
@@ -254,7 +255,35 @@ export function installNavigation(doc = globalThis.document, win = globalThis) {
   return state;
 }
 
+/**
+ * Whether an out-of-band swap would put back what `target` already shows. `fragment` is
+ * what htmx is about to swap in: the replacement element itself when it carries the
+ * target's id, or else the target's new content. The node renders the same state as the
+ * same markup, so equal markup means nothing changed. `doc` makes the comparison box.
+ */
+export function unchanged(target, fragment, doc = globalThis.document) {
+  const box = doc.createElement('div');
+  box.append(fragment.cloneNode(true));
+  const only = box.childElementCount === 1 ? box.firstElementChild : null;
+  if (only && target.id && only.id === target.id) return only.innerHTML === target.innerHTML;
+  return box.innerHTML === target.innerHTML;
+}
+
+/**
+ * Skip every out-of-band swap that would change nothing. A poll that also updates other
+ * parts of the page, such as the pairing card's status and buttons, then leaves a
+ * focused button in place, and writes a status region only when its words change, so a
+ * screen reader announces each change once. `doc` is the document; a test passes its own.
+ */
+export function installQuietSwaps(doc = globalThis.document) {
+  doc.addEventListener('htmx:oobBeforeSwap', event => {
+    const detail = event.detail;
+    if (detail?.target && detail.fragment && unchanged(detail.target, detail.fragment, doc)) detail.shouldSwap = false;
+  });
+}
+
 if (globalThis.document?.getElementById && !globalThis.document.body?.hasAttribute('data-pv-bootstrap')) {
   install();
   installNavigation();
+  installQuietSwaps();
 }

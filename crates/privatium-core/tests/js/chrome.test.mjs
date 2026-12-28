@@ -1,11 +1,12 @@
 // Project:  Privatium™  |  File: crates/privatium-core/tests/js/chrome.test.mjs
 // Authors:  Gabriel Mongefranco (@gabrielmongefranco)
-// Created:  2026-10-04  |  Modified: 2026-10-04
+// Created:  2026-10-04  |  Modified: 2026-12-28
 // Summary:  chrome.js against spec/app-contract.md §5.2 and spec/lua-api.md §4.1, under
 //           `node --test`: the footer's status slot is written once per connection change
 //           and never on load, the outbox count is reported as it changes, pv.status()
-//           and the pv:status event write task wording, and a page without the slot is
-//           left alone. See main README.md for full license information.
+//           and the pv:status event write task wording, a page without the slot is left
+//           alone, and an out-of-band swap that changes nothing is skipped.
+//           See main README.md for full license information.
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -82,4 +83,47 @@ test('spec/lua-api.md §4.1: a page that loads while the browser is offline show
   assert.deepEqual(writes, [OFFLINE]);
   win.dispatchEvent(new Event('offline'));
   assert.deepEqual(writes, [OFFLINE], 'the same state is not said twice');
+});
+
+/**
+ * A document that takes a fragment as htmx hands it to `htmx:oobBeforeSwap`: `html` is
+ * the fragment's markup, and `element` the one element it holds when it is a whole
+ * replacement for the target, with that element's own id and content.
+ */
+function swapDocument() {
+  const doc = new EventTarget();
+  doc.createElement = () => ({
+    append(fragment) { this.fragment = fragment; },
+    get childElementCount() { return this.fragment.element ? 1 : 0; },
+    get firstElementChild() { return this.fragment.element ?? null; },
+    get innerHTML() { return this.fragment.html; },
+  });
+  return doc;
+}
+
+/** Fire `htmx:oobBeforeSwap` for `target` and `fragment`; returns whether htmx would swap. */
+function oobSwap(doc, target, fragment) {
+  const detail = { shouldSwap: true, target, fragment: { ...fragment, cloneNode() { return this; } } };
+  doc.dispatchEvent(new CustomEvent('htmx:oobBeforeSwap', { detail }));
+  return detail.shouldSwap;
+}
+
+test('test_a_poll_leaves_unchanged_controls_and_status_words_in_place', async () => {
+  const { installQuietSwaps } = await import('../../assets/shell/chrome.js?quiet');
+  const doc = swapDocument();
+  installQuietSwaps(doc);
+  // The status region's words, swapped into it: the same words are not written again.
+  const status = { id: 'pv-pairing-status', innerHTML: 'Waiting for a device.' };
+  assert.equal(oobSwap(doc, status, { html: 'Waiting for a device.' }), false);
+  assert.equal(oobSwap(doc, status, { html: 'Paired: <strong>Phone</strong>.' }), true);
+  // The actions, swapped whole: the same button stays, so focus on it stays too.
+  const close = '<form><button id="pv-pairing-action">Close pairing</button></form>';
+  const actions = { id: 'pv-pairing-actions', innerHTML: close };
+  const same = { html: `<div id="pv-pairing-actions">${close}</div>`,
+    element: { id: 'pv-pairing-actions', innerHTML: close } };
+  assert.equal(oobSwap(doc, actions, same), false);
+  const reopen = '<form><button id="pv-pairing-action">Open pairing again</button></form>';
+  const changed = { html: `<div id="pv-pairing-actions">${reopen}</div>`,
+    element: { id: 'pv-pairing-actions', innerHTML: reopen } };
+  assert.equal(oobSwap(doc, actions, changed), true);
 });
