@@ -194,6 +194,12 @@ registered key whose certificate has not expired, whose row is revoked, or whose
 in `sys_node_revocation`, is refused with 4403 as §7.4.2 says; a node that wants
 another cluster re-founds first (§2.3.5).
 
+An expired joiner whose key the admitter's registry does not hold belongs to another
+cluster. The admitter MUST refuse it with 4403 and one audited failure, on whichever
+side it admits, and MUST NOT run an ordinary admission for it. An expired joiner MUST
+make the same check from its own side: it accepts an `admit` only when the cluster key
+in it is the key of the cluster it is already in, and it adopts nothing otherwise.
+
 #### 2.3.2 What devices pin
 
 A device pairing with any node pins the **cluster public key**, not the node key.
@@ -1035,7 +1041,8 @@ joiner   → sealed {"joined":true}
   silent is dropped by the same bound as before and audited as abandoned.
 - `joined` is sent only after the joiner has verified `admit` — the certificate under
   the public half of `cluster_key`, that half against the `cluster_pub` it was sent when
-  the node admits, `cert.node_id` its own — and adopted the cluster. The admitter closes
+  the node admits, and against its own cluster's key when the joiner is expired
+  (§2.3.1), `cert.node_id` its own — and adopted the cluster. The admitter closes
   with code 1000 once it has written the row.
 
 The cluster private key crosses a network here and nowhere else, under `K_pair`, to a

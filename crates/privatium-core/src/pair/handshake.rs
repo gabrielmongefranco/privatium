@@ -2,7 +2,7 @@
 // crates/privatium-core/src/pair/handshake.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-05
-// Last Modified: 2026-12-07
+// Last Modified: 2026-12-28
 // Summary: The messages of /ws/pair (spec/protocol.md §7.4.2) as data, for both roles: the node's side
 //          takes the window and the identity and yields what to send, the client's side takes
 //          a code and yields the same; for a node as the client, the signatures, the direction
@@ -82,6 +82,11 @@ pub fn direction(node: Flags, client: Flags) -> Result<Direction, PairError> {
         (false, false) => Err(PairError::TwoClusters),
     }
 }
+
+/// Why an admitter refuses an expired node whose key its registry does not hold
+/// (`§2.3.1`): that node belongs to another cluster, and admitting it would merge the
+/// two. Short enough to fit a WebSocket close reason whole.
+pub(crate) const EXPIRED_ELSEWHERE: &str = "an expired node is re-admitted only by a node of its own cluster; pair it with one of those instead";
 
 /// A text frame is a few base64 keys; a sealed frame is a certificate plus a label.
 const MAX_MESSAGE_BYTES: usize = 8192;

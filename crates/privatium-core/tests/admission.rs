@@ -2,7 +2,7 @@
 // crates/privatium-core/tests/admission.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-07
-// Last Modified: 2026-12-27
+// Last Modified: 2026-12-28
 // Summary: Node admission against spec/protocol.md §2.3–§2.3.4, §6.1 and §7.4.2: two nodes in one
 //          process, each in its own data root, the eight messages driven as data through
 //          Node::pairing_* on the window's side and Node::join_* on the dialer's, in both
@@ -955,6 +955,142 @@ fn test_spec_2_3_1_an_expired_node_is_readmitted_with_its_own_key_and_no_new_row
         "{refused}"
     );
     assert_eq!(b.standing(now()).unwrap(), Standing::Expired);
+}
+
+/// Two nodes, each established in a cluster of its own with one paired browser; the
+/// second one's certificate has expired. Returns both, reopened.
+fn an_established_node_and_an_expired_one_of_another_cluster(
+    root_a: &tempfile::TempDir,
+    root_b: &tempfile::TempDir,
+) -> (Node, Node) {
+    let mut a = open(root_a);
+    pair_a_browser(&mut a, "b3nn8t2q");
+    let mut b = open(root_b);
+    pair_a_browser(&mut b, "c4mm9t3r");
+    drop(b);
+    expire_certificate(root_b, now(), 1);
+    let b = open(root_b);
+    assert_eq!(b.standing(now()).unwrap(), Standing::Expired);
+    assert_ne!(cluster_of(&a), cluster_of(&b));
+    (a, b)
+}
+
+/// `§2.3.1` — an expired node is re-admitted into its own cluster and no other: an
+/// admitter whose registry does not hold its key refuses it with 4403 and one audited
+/// failure, whichever side dialed, and neither node changes.
+#[test]
+fn test_spec_2_3_1_an_expired_node_of_another_cluster_is_refused_whichever_dialed() {
+    let (root_a, root_b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (mut a, mut b) =
+        an_established_node_and_an_expired_one_of_another_cluster(&root_a, &root_b);
+    let (cluster_a, cluster_b) = (cluster_of(&a), cluster_of(&b));
+    let (key_b, id_b) = (cluster_key(&root_b), b.id().as_str().to_owned());
+    let unchanged = |a: &mut Node, b: &mut Node| {
+        assert_eq!(cluster_of(a), cluster_a);
+        assert_eq!(cluster_of(b), cluster_b);
+        assert_eq!(cluster_key(&root_b), key_b);
+        assert_eq!(b.standing(now()).unwrap(), Standing::Expired);
+        b.refresh().unwrap();
+        assert!(sys_row(b, "sys_device", "c4mm9t3r").is_some());
+        assert!(
+            sys_row(b, "sys_cluster", &cluster_b).is_some(),
+            "the cluster the expired node founded keeps its row"
+        );
+        assert!(sys_row(a, "sys_device", &id_b).is_none());
+        assert!(audit_rows(a, "node.admitted").is_empty());
+    };
+
+    // The expired node dials the other cluster's window: the node refuses to admit it.
+    let refused = admit(&mut a, &mut b, now()).unwrap_err();
+    let Error::Pair(error @ PairError::NoAdmitter(_)) = &refused else {
+        panic!("{refused}");
+    };
+    assert_eq!(error.close_code(), 4403);
+    assert!(refused.to_string().contains("its own cluster"), "{refused}");
+    let failed = audit_rows(&mut a, "pair.failed");
+    assert_eq!(failed.len(), 1);
+    assert!(
+        failed[0]["detail"]
+            .as_str()
+            .unwrap()
+            .contains("expired node of another cluster")
+    );
+    unchanged(&mut a, &mut b);
+
+    // The other way round: the established node dials the expired node's window, and
+    // refuses before it seals `admit`.
+    let refused = admit(&mut b, &mut a, now()).unwrap_err();
+    assert!(matches!(refused, Error::Join { .. }), "{refused}");
+    assert!(refused.to_string().contains("its own cluster"), "{refused}");
+    unchanged(&mut a, &mut b);
+}
+
+/// `§2.3.1` — the expired node makes the same check itself: when an admitter of another
+/// cluster would admit it, because that cluster's registry still holds a row for its
+/// key, it refuses the admission and keeps its key, its cluster and its rows.
+#[test]
+fn test_spec_2_3_1_an_expired_node_refuses_an_admission_into_another_cluster() {
+    let (root_a, root_b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (mut a, mut b) =
+        an_established_node_and_an_expired_one_of_another_cluster(&root_a, &root_b);
+    let (cluster_a, cluster_b) = (cluster_of(&a), cluster_of(&b));
+    let (key_b, id_b) = (cluster_key(&root_b), b.id().as_str().to_owned());
+    let cert_b = b.identity().certificate().clone();
+    // A's registry holds B as a member of A's cluster whose certificate expired, as it
+    // would had B belonged to that cluster before it founded its own.
+    let mut node_row_b = sys_row(&b, "sys_node", &id_b).unwrap();
+    node_row_b["cluster_id"] = Value::String(cluster_a.clone());
+    node_row_b["cert_expires_at"] = Value::String(privatium_core::log::format_ts(now() - days(1)));
+    a.sys_log_mut().put(sys::NODE, &id_b, &node_row_b).unwrap();
+    a.sys_log_mut()
+        .put(
+            sys::DEVICE,
+            &id_b,
+            &json!({
+                "kind": "node",
+                "replica": true,
+                "ed25519_pub": b.identity().public_key_base64(),
+                "x25519_pub": b.identity().x25519_public_base64(),
+                "paired_at": "2026-09-06T10:00:00.000Z",
+                "paired_via": "lan",
+            }),
+        )
+        .unwrap();
+    a.refresh().unwrap();
+    let unchanged = |b: &mut Node| {
+        assert_eq!(cluster_of(b), cluster_b);
+        assert_eq!(cluster_key(&root_b), key_b);
+        assert_eq!(b.identity().certificate(), &cert_b);
+        assert_eq!(b.standing(now()).unwrap(), Standing::Expired);
+        b.refresh().unwrap();
+        assert!(sys_row(b, "sys_device", "c4mm9t3r").is_some());
+        assert!(sys_row(b, "sys_cluster", &cluster_b).is_some());
+    };
+
+    // The expired node dials: message 5 names a cluster that is not its own, so it
+    // refuses before it waits for `admit`.
+    let refused = admit(&mut a, &mut b, now()).unwrap_err();
+    assert!(matches!(refused, Error::Join { .. }), "{refused}");
+    assert!(refused.to_string().contains("another cluster"), "{refused}");
+    unchanged(&mut b);
+
+    // The expired node is dialed: it refuses the `admit` it is sent, audits the
+    // failure, and adopts nothing.
+    let refused = admit(&mut b, &mut a, now()).unwrap_err();
+    assert!(
+        matches!(refused, Error::Pair(PairError::Admit)),
+        "{refused}"
+    );
+    let failed = audit_rows(&mut b, "pair.failed");
+    assert_eq!(failed.len(), 1);
+    assert!(
+        failed[0]["detail"]
+            .as_str()
+            .unwrap()
+            .contains("admission not verified")
+    );
+    unchanged(&mut b);
+    assert!(audit_rows(&mut a, "node.admitted").is_empty());
 }
 
 /// `§2.3.1` — the certificate renews at runtime under ninety days and never at expiry:

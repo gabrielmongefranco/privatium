@@ -2,7 +2,7 @@
 // crates/privatium-core/src/pair/join.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-07
-// Last Modified: 2026-12-27
+// Last Modified: 2026-12-28
 // Summary: A node joining a cluster as the client of /ws/pair (spec/protocol.md §2.3.1, §7.4.2,
 //          spec/app-contract.md §6): the facts gathered under the node's lock before the
 //          socket opens, the exchange driven on the socket with the lock released, and what is
@@ -32,7 +32,9 @@ use futures_util::{SinkExt as _, StreamExt as _};
 use tokio_tungstenite::tungstenite::Message;
 use zeroize::Zeroizing;
 
-use super::handshake::{Client, ClientAdmitted, Direction, KIND_NODE, NodeClient, Paired};
+use super::handshake::{
+    Client, ClientAdmitted, Direction, EXPIRED_ELSEWHERE, KIND_NODE, NodeClient, Paired,
+};
 use super::{Code, Joined, PairError};
 use crate::identity::Certificate;
 use crate::local::PeerHint;
@@ -62,6 +64,9 @@ pub struct JoinClient {
     label: Option<String>,
     own_id: String,
     own_pub: VerifyingKey,
+    /// The public key of the cluster this node is in, which an expired node compares
+    /// with the cluster that offers to admit it (`§2.3.1`).
+    own_cluster: VerifyingKey,
     url: String,
 }
 
@@ -257,6 +262,7 @@ impl Node {
                 label,
                 own_id: self.id().as_str().to_owned(),
                 own_pub: self.identity().verifying_key(),
+                own_cluster: self.identity().cluster_public(),
                 url: url.to_owned(),
             },
             text,
@@ -392,6 +398,7 @@ impl JoinClient {
                 lam: self.lam,
                 own_id: self.own_id,
                 own_pub: self.own_pub,
+                own_cluster: self.own_cluster,
                 url,
             },
             bytes,
@@ -414,6 +421,7 @@ pub struct JoinExchange {
     lam: u64,
     own_id: String,
     own_pub: VerifyingKey,
+    own_cluster: VerifyingKey,
     url: String,
 }
 
@@ -461,8 +469,9 @@ pub struct JoinAdmitting {
 
 impl JoinExchange {
     /// Decide the direction (`§2.3.1`) and, when this side admits, apply the registry's
-    /// word and seal `admit`. Refused by name when nobody can admit or the other node's
-    /// key is refused; nothing is sealed then.
+    /// word and seal `admit`. Refused by name when nobody can admit, the other node's
+    /// key is refused, or an expired node and its admitter are in different clusters;
+    /// nothing is sealed then.
     pub fn next(self, now: jiff::Timestamp) -> Result<JoinStep> {
         let refuse = |problem: String| Error::Join {
             url: self.url.clone(),
@@ -479,21 +488,36 @@ impl JoinExchange {
         let label = self.node.node_label.clone();
         let readmission = self.node.own.expired;
         match direction {
-            Direction::NodeAdmits => Ok(JoinStep::AwaitAdmit(Box::new(JoinAwaiting {
-                joiner: self.node.into_joiner(),
-                own_id: self.own_id,
-                own_pub: self.own_pub,
-                cluster_pub,
-                peer: PeerHint {
-                    id: peer_id,
-                    x25519_pub: peer_x25519,
-                    url: Some(self.url.clone()),
-                },
-                readmission,
-                url: self.url,
-            }))),
+            Direction::NodeAdmits => {
+                // An expired node is re-admitted into its own cluster and no other
+                // (§2.3.1), so it stops here when message 5 named a different one.
+                if readmission && cluster_pub != self.own_cluster {
+                    return Err(refuse(
+                        "this node's certificate has expired, and the other node belongs to another cluster; join a node of this node's own cluster instead (spec/protocol.md §2.3.1)"
+                            .to_owned(),
+                    ));
+                }
+                Ok(JoinStep::AwaitAdmit(Box::new(JoinAwaiting {
+                    joiner: self.node.into_joiner(),
+                    own_id: self.own_id,
+                    own_pub: self.own_pub,
+                    cluster_pub,
+                    peer: PeerHint {
+                        id: peer_id,
+                        x25519_pub: peer_x25519,
+                        url: Some(self.url.clone()),
+                    },
+                    readmission,
+                    url: self.url,
+                })))
+            }
             Direction::ClientAdmits => {
                 let readmission = match self.registered {
+                    // The same check the window's side makes: a registry that does not
+                    // hold an expired node's key is another cluster's.
+                    Registered::Unknown if self.node.node_flags.expired => {
+                        return Err(refuse(PairError::NoAdmitter(EXPIRED_ELSEWHERE).to_string()));
+                    }
                     Registered::Unknown => false,
                     Registered::Readmit => true,
                     Registered::Refused(RefusedWhy::Known) => {

@@ -2,7 +2,7 @@
 // crates/privatium-core/src/pair/node.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-05
-// Last Modified: 2026-12-19
+// Last Modified: 2026-12-28
 // Summary: Pairing on the node (spec/app-contract.md §6, spec/protocol.md §7): opening and closing the
 //          window for devices or for a node, driving the handshake against it under the node's
 //          lock, writing the device row, the admission of a node in either direction (§2.3.1),
@@ -32,7 +32,8 @@ use ed25519_dalek::VerifyingKey;
 use serde_json::value::to_raw_value;
 
 use super::handshake::{
-    self, Admitter, ClientAdmitted, Direction, Exchange, Finished, Flags, NodePeer, Paired, Sealed,
+    self, Admitter, ClientAdmitted, Direction, EXPIRED_ELSEWHERE, Exchange, Finished, Flags,
+    NodePeer, Paired, Sealed,
 };
 use super::{Joined, PairError, Pairing, PairingSnapshot};
 use crate::local::PeerHint;
@@ -424,6 +425,18 @@ impl Node {
                 };
                 let readmission = match direction {
                     Direction::NodeAdmits => match self.registered(&device, now)? {
+                        // An expired node keeps its cluster (§2.3.1). A registry that
+                        // does not hold its key is another cluster's, and admitting it
+                        // would merge the two and bring that cluster's device rows in.
+                        Registered::Unknown if peer.flags.expired => {
+                            self.audit_pair_failed(
+                                &device,
+                                source,
+                                "expired node of another cluster",
+                                false,
+                            )?;
+                            return Err(PairError::NoAdmitter(EXPIRED_ELSEWHERE).into());
+                        }
                         Registered::Unknown => false,
                         Registered::Readmit => true,
                         Registered::Refused(error) => {
@@ -544,8 +557,9 @@ impl Node {
 
     /// The client admits this node (`§2.3.1`): open and verify its `admit`, adopt the
     /// cluster, and seal `joined`. Adoption precedes `joined`, so the admitter never
-    /// writes a row for a node that did not join. A refusal is audited as `pair.failed`
-    /// and nothing on this node changes.
+    /// writes a row for a node that did not join. A node whose certificate expired
+    /// accepts its own cluster's key and no other. A refusal is audited as
+    /// `pair.failed` and nothing on this node changes.
     pub fn pairing_adopt(
         &mut self,
         admission: Admission,
@@ -555,12 +569,15 @@ impl Node {
         let Admission { peer, .. } = admission;
         let paired = peer.paired.clone();
         let readmission = peer.own.expired;
+        // An expired node is re-admitted into its own cluster and no other (§2.3.1),
+        // so the key in `admit` has to be the cluster key this node already holds.
+        let own_cluster = self.identity.cluster_public();
         let mut joiner = peer.into_joiner();
         let admitted = match joiner.verify(
             ciphertext,
             self.identity.id().as_str(),
             &self.identity.verifying_key(),
-            None,
+            readmission.then_some(&own_cluster),
             now,
         ) {
             Ok(admitted) => admitted,
