@@ -2,7 +2,7 @@
 // crates/privatium-core/src/store/validate.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-03
-// Last Modified: 2026-09-03
+// Last Modified: 2026-12-28
 // Summary: NOT NULL and CHECK before an append (spec/data-api.md §2, spec/lua-api.md §3.3). The
 //          author's schema.sql runs in a throwaway in-memory database and every put of the
 //          batch is inserted there, so the engine judges each row by the constraints exactly
@@ -97,8 +97,13 @@ pub fn validate<'a>(
 
 /// The check database: the author's DDL, in memory, under the same authorizer a
 /// `schema.sql` is parsed with.
+///
+/// Foreign keys are off, because the bundled SQLite turns them on by default and this
+/// database holds only the batch: a parent row an earlier batch wrote is never in it.
+/// `spec/app-contract.md §4.5` accepts a `REFERENCES` clause and does not enforce it.
 fn open(schema: &Schema) -> rusqlite::Result<Connection> {
     let mut conn = Connection::open_in_memory()?;
+    conn.execute_batch("PRAGMA foreign_keys = OFF;")?;
     decimal::register(&conn)?;
     params::register(&conn)?;
     conn.authorizer(Some(sandbox::authorize_ddl))?;
@@ -148,6 +153,24 @@ mod tests {
         let refused = validate(&schema(), [("fill", "c", Some(&negative))]).unwrap_err();
         assert_eq!(refused.index, 0);
         assert!(refused.problem.contains("CHECK"), "{}", refused.problem);
+    }
+
+    /// A `REFERENCES` clause is accepted and not enforced (`spec/app-contract.md §4.5`).
+    /// The check database holds only the batch, so a parent row an earlier batch wrote is
+    /// never there to be found, and a foreign key would refuse every child row.
+    #[test]
+    fn a_references_clause_is_not_enforced() {
+        let schema = Schema::parse(
+            "CREATE TABLE drug (id VARCHAR PRIMARY KEY, name VARCHAR NOT NULL);
+             CREATE TABLE fill (
+                 id        VARCHAR PRIMARY KEY,
+                 drug_id   VARCHAR REFERENCES drug(id),
+                 filled_on DATE
+             );",
+        )
+        .unwrap();
+        let fill = json!({ "drug_id": "01J00000000000000000000001", "filled_on": "2026-12-01" });
+        assert_eq!(validate(&schema, [("fill", "f", Some(&fill))]), Ok(()));
     }
 
     /// An amend of a row written earlier in the same batch, a tombstone, and a table the

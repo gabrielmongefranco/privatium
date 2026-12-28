@@ -247,6 +247,10 @@ impl Schema {
     /// nothing in the file can reach the filesystem or the real cache.
     pub fn parse(sql: &str) -> Result<Self, StoreError> {
         let mut conn = Connection::open_in_memory().map_err(StoreError::Sql)?;
+        // `spec/app-contract.md §4.5` accepts a `REFERENCES` clause and does not enforce
+        // it; the bundled SQLite would otherwise enforce it by default.
+        conn.execute_batch("PRAGMA foreign_keys = OFF;")
+            .map_err(StoreError::Sql)?;
         decimal::register(&conn).map_err(StoreError::Sql)?;
         params::register(&conn).map_err(StoreError::Sql)?;
         conn.authorizer(Some(sandbox::authorize_ddl))

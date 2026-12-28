@@ -307,6 +307,10 @@ claim a value, `spec/protocol.md §4.5` keeps both rows, and a cache cannot enfo
 the log does not guarantee. The primary key on `id` is the one uniqueness the log keeps; a
 value that must be unique is part of the `id`, the way `apps/animals` keys its `cursor`.
 
+A `REFERENCES` clause is accepted and not enforced. Rows from different devices arrive in
+any order, and deleting a row does not delete the rows that refer to it, so a child row is
+stored whether or not its parent is there. Use the clause to document a join.
+
 `migrations/` is **reserved and not implemented in `pv/1`** (`spec/data-dictionary.md §3.11`).
 It would be needed only when the *meaning* of stored data changes — a unit conversion, a
 re-encoding — and no such case exists yet. A migration will transform events at replay time;
