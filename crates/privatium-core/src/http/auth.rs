@@ -229,7 +229,7 @@ where
 }
 
 /// What a refused caller reads: how to use the authenticated channel, with no node data.
-const FORBIDDEN: &str = "403 Forbidden — pair this device and use the encrypted channel; \
+pub(crate) const FORBIDDEN: &str = "403 Forbidden — pair this device and use the encrypted channel; \
                          web apps use pv.js (spec/protocol.md §8.4).\n";
 
 /// What a request through a proxy on this machine reads: why it is refused and what works.

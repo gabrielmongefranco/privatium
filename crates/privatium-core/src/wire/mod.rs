@@ -698,6 +698,9 @@ impl Handler {
     async fn app(&self, slug: &str, mount: &str, rest: &str, request: Request) -> Response {
         let origin = self.origin_of(&request);
         let path = request.uri().path().to_owned();
+        // The auth layer gives every request it admits a device, except a stranger's
+        // request for the bootstrap set (`spec/protocol.md §8.4`).
+        let stranger = request.extensions().get::<Device>().is_none();
         let (app_slug, app_mount, app_rest) = (slug.to_owned(), mount.to_owned(), rest.to_owned());
         // One blocking thread reads the app's folder, decides what to serve, and then
         // runs the callbacks for batches received by sync, which need the lock released.
@@ -712,6 +715,12 @@ impl Handler {
             Ok(plan) => plan,
             Err(response) => return *response,
         };
+        // A stranger was let in on the tier the node held in memory, and the plan read
+        // the app's folder again since. Only an app's `web/` and `static/` files are
+        // public, so a stranger is held to the tier that is actually served.
+        if stranger && !matches!(plan, Plan::Web { .. } | Plan::Static { .. }) {
+            return headers::text(StatusCode::FORBIDDEN, http::auth::FORBIDDEN);
+        }
         match plan {
             Plan::Api => self.data_api(slug, rest, request).await,
             Plan::Web {

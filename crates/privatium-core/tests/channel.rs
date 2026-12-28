@@ -2,7 +2,7 @@
 // crates/privatium-core/tests/channel.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-05
-// Last Modified: 2026-10-04
+// Last Modified: 2026-12-28
 // Summary: LAN bootstrap isolation, channel framing and authenticated routing.
 // Notes: See README file for documentation and full license information.
 //
@@ -141,6 +141,71 @@ async fn test_spec_8_4_plain_http_on_the_lan_serves_only_the_bootstrap_set() {
     for path in ["/ws", "/ws/pair"] {
         assert_eq!(h.handle(lan("GET", path, "*/*")).await.status(), 426);
     }
+}
+
+#[tokio::test]
+async fn test_spec_8_4_a_stranger_is_held_to_the_tier_the_app_is_served_as() {
+    let root = tempfile::tempdir().unwrap();
+    let mut node = Node::open(root.path()).unwrap();
+    let app = node.paths().apps_dir().join("synthetic");
+    std::fs::create_dir_all(app.join("web")).unwrap();
+    let manifest = |tier: &str| {
+        format!(
+            "[app]\ntitle = \"Synthetic\"\nslug = \"synthetic\"\nversion = \"1.0.0\"\n\
+             api = 1\ntier = \"{tier}\"\n"
+        )
+    };
+    std::fs::write(app.join("app.toml"), manifest("web")).unwrap();
+    std::fs::write(
+        app.join("web/index.html"),
+        "<!doctype html><title>Synthetic</title><p>code</p>",
+    )
+    .unwrap();
+    let report = node
+        .load_apps(&[AppRoot::local(node.paths().apps_dir())])
+        .unwrap();
+    assert!(node.app("synthetic").is_some(), "{report:?}");
+    let h = Handler::new(node, report);
+    assert_eq!(
+        h.handle(lan("GET", "/a/synthetic/index.html", "*/*"))
+            .await
+            .status(),
+        200
+    );
+
+    // The owner turns the app into a Tier 1 app on disk, and no request has read the
+    // folder since. A stranger's request is let in on the tier the node last read, but
+    // the route it reaches after the folder is read again is not one of §8.4's.
+    std::fs::write(app.join("app.toml"), manifest("lua")).unwrap();
+    std::fs::write(
+        app.join("app.lua"),
+        "local pv = require 'privatium'\n\
+         pv.get('/rows', function() return 'handler ran' end)\n",
+    )
+    .unwrap();
+    let response = h.handle(lan("GET", "/a/synthetic/rows", "*/*")).await;
+    assert_eq!(response.status(), 403);
+    let body = to_bytes(response.into_body(), 65536).await.unwrap();
+    assert!(
+        !String::from_utf8_lossy(&body).contains("handler ran"),
+        "the handler ran for a stranger"
+    );
+    assert_eq!(
+        h.handle(lan("GET", "/a/synthetic/rows", "*/*"))
+            .await
+            .status(),
+        403
+    );
+
+    // The owner's own request still reaches the handler.
+    let owner = axum::http::Request::builder()
+        .uri("/a/synthetic/rows")
+        .body(Body::empty())
+        .unwrap();
+    let response = h.handle(owner).await;
+    assert_eq!(response.status(), 200);
+    let body = to_bytes(response.into_body(), 65536).await.unwrap();
+    assert!(String::from_utf8_lossy(&body).contains("handler ran"));
 }
 
 #[tokio::test]
