@@ -75,6 +75,10 @@ would believe it was syncing.
 `api.max_body` — a batch crosses to another node whole or not at all
 (`spec/protocol.md §4.1`). Split the batch, or store less in one row.
 
+`query` refuses, returning no rows, a result of more than `api.max_rows` rows or one whose
+rows come to more than `api.max_body` bytes as JSON (`spec/data-api.md §7`). It never cuts
+a result short. Add a `LIMIT` to the statement.
+
 `start_sync` and `sync_now` are implemented; both refuse expired or revoked membership.
 `sync_now` uses the running engine, or a temporary thread and runtime if it is stopped.
 It drains all incoming ranges before returning. `refresh`, `refresh_app` and the append
@@ -96,6 +100,7 @@ From every `impl Node` block under `crates/privatium-core/src/`. `pair(ttl)` ope
 pub fn open(data_dir: impl Into<PathBuf>) -> Result<Self>
 pub fn open_with(data_dir: Option<&Path>, config: Option<&Path>) -> Result<Self>
 pub fn open_holding(lock: DataLock) -> Result<Self>
+pub fn renewed_alone(&self) -> bool
 pub fn standing(&self, now: jiff::Timestamp) -> Result<Standing>
 pub fn node_revoked(&self, node: &str) -> Result<bool>
 pub fn flush(&mut self) -> Result<()>
@@ -179,10 +184,11 @@ pub fn pairing_admitted( &mut self, pending: AdmitPending, ciphertext: &[u8], no
 pub fn pairing_adopt( &mut self, admission: Admission, ciphertext: &[u8], now: jiff::Timestamp, ) -> Result<(Joined, Vec<u8>)>
 pub fn is_disposable(&self) -> Result<bool>
 pub fn renew_certificate_if_due(&mut self, now: jiff::Timestamp) -> Result<bool>
+pub fn renews_alone(&self, now: jiff::Timestamp) -> Result<bool>
 pub fn revoke_node( &mut self, node: &str, reason: Option<&str>, now: jiff::Timestamp, ) -> Result<()>
 pub fn peer_hints(&self) -> Vec<PeerHint>
 pub fn device_is_node(&self, device: &str) -> Result<bool>
-pub fn pairing_abandon(&mut self, device: &str, source: IpAddr) -> Result<()>
+pub fn pairing_abandon(&mut self, device: &str, window: &str, source: IpAddr) -> Result<()>
 pub fn listen_url(&self) -> String
 pub fn set_display_name(&mut self, name: &str) -> Result<()>
 pub fn label_device(&mut self, device: &str, label: &str) -> Result<()>

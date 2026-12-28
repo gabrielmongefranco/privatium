@@ -261,6 +261,30 @@ error · `spec/lua-api.md §4.1`
 <p><a href="<?= url('/more') ?>">More</a></p>
 ```
 
+## `PV112` — No DEFAULT on a column in schema.sql: a key an event leaves out is stored as NULL
+
+warn · `spec/app-contract.md §4.5`
+
+**Wrong** (`apps/_lint/fail/PV112/pv112bad/schema.sql`):
+
+```sql
+CREATE TABLE task (
+    id     VARCHAR PRIMARY KEY,
+    title  VARCHAR NOT NULL,
+    status VARCHAR NOT NULL DEFAULT 'open' CHECK (status IN ('open', 'done'))
+);
+```
+
+**Right** (`apps/_lint/pass/PV112/pv112ok/schema.sql`):
+
+```sql
+CREATE TABLE task (
+    id     VARCHAR PRIMARY KEY,
+    title  VARCHAR NOT NULL,
+    status VARCHAR NOT NULL CHECK (status IN ('open', 'done'))
+);
+```
+
 ## `PV205` — Declared [permissions] beyond the defaults carry a justifying comment
 
 warn · `spec/app-contract.md §5.4`
