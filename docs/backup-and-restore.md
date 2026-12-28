@@ -135,12 +135,23 @@ section 3 describes.
 
 ### On a new machine
 
-1. Install Privatium.
-2. Start it once, then stop it. This creates the folder structure.
-3. Copy your backed-up `data/` folder over the empty one.
-4. Copy `identity/` back if you have it. If you do not, that is survivable — you get a new
-   node identity and re-pair your devices. **Your information is not in `identity/`.**
+Put your folders in place before Privatium starts on the new computer for the first
+time. A first start in an empty folder makes new keys and writes its first lines under
+them. If you copy your backup in after that, the **Devices** page lists an extra space
+that is not a real computer.
+
+1. Install Privatium. Do not start it yet.
+2. Create the data folder. Section 1 lists the three places it can be. If you use the
+   portable zip, the `privatium-data` folder is already there.
+3. Copy your backed-up `data/` folder into the data folder. Copy `apps/` in too if you
+   backed it up.
+4. Copy `identity/` in beside `data/` if you have it. If you do not, that is
+   survivable — you get a new node identity and re-pair your devices. **Your
+   information is not in `identity/`.**
 5. Start Privatium.
+
+If Privatium has already started on the new computer and you have entered nothing
+there, stop it. Move the data folder it made somewhere else, then begin at step 2.
 
 With a valid copy of `identity/`, you keep your original node and cluster identity.
 Without it, you get a new node and cluster; the original cluster may still be running
@@ -152,11 +163,19 @@ from joining, and once it has joined, the restored data and the cluster's are on
 It rebuilds everything — database, snapshots, views — from the text files. Depending on
 history size this takes seconds.
 
-`privatium restore --from <the backup>` does step 3 for you and rebuilds the database
-from the copied files. It tells you which of the three tiers below it read from. It
-does not start Privatium, so do step 5 yourself when it finishes. Add `--dry-run` to see
-what it would copy first.
-It never overwrites a log file at all: a file you lack is copied in whole, a file you
+`privatium restore --from <the backup>` copies the backup's `data/` in for you and
+rebuilds the database from the copied files. It tells you which of the three tiers below
+it read from. It does not start Privatium, so do step 5 yourself when it finishes.
+
+`restore` never copies `identity/`, even when the backup holds one. On a new computer,
+do steps 2 and 4 by hand before you run it. Without your keys in place, it makes new
+ones, as a first start does.
+
+On a computer that already holds your records, add `--dry-run` to see what it would
+copy first. A new computer holds nothing to compare the backup with, so run `restore`
+there without `--dry-run`.
+
+`restore` never overwrites a log file at all: a file you lack is copied in whole, a file you
 hold the start of grows by the rest, and one it cannot reconcile with what is already
 there stops the restore before anything is written (`spec/cli.md §7`). Stop the node
 first — a data folder is one process's at a time, and `restore` refuses to run while a
