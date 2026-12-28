@@ -52,9 +52,9 @@ socket2 = "0.6.5"
 if-addrs = "0.15.0"
 # The open-file limit the binary raises as it starts (crates/privatium/src/connections.rs),
 # through a safe call, since this workspace denies unsafe_code. Apache-2.0 WITH
-# LLVM-exception OR Apache-2.0 OR MIT, maintained by the Bytecode Alliance, 1.1.4 with no
-# RustSec advisory. Already in the graph beneath tempfile; Unix only.
-rustix = { version = "1.1.4", default-features = false }
+# LLVM-exception OR Apache-2.0 OR MIT, maintained by the Bytecode Alliance. 1.1.7, past
+# RUSTSEC-2026-0486, which 1.1.6 fixed. Already in the graph beneath tempfile; Unix only.
+rustix = { version = "1.1.7", default-features = false }
 
 # Windows resource compilation for the binary's VS_VERSION_INFO (crates/privatium/build.rs).
 # MIT, 3.0.11 (2026-07-02), no RustSec advisory; a build dependency only, and a no-op on
