@@ -2,7 +2,7 @@
 // crates/privatium-core/src/sync/routes.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-07
-// Last Modified: 2026-12-27
+// Last Modified: 2026-12-28
 // Summary: Node-only heads, pull, and push routes through core::handle, with bounded input and raw
 //          response streams (spec/protocol.md §9.2 and §10.2).
 // Notes: See README file for documentation and full license information.
@@ -81,7 +81,7 @@ impl Handler {
             let paths = node.paths();
             let limit = ApiSettings::read(&node).max_body;
             if let Some(app) = query.get("app") {
-                source::app_heads(paths, app, limit).map(|heads| serde_json::json!(heads))
+                source::app_heads(paths, app, limit).map(|found| serde_json::json!(found.heads))
             } else {
                 source::heads(paths, limit).map(|heads| serde_json::json!(heads))
             }
@@ -235,7 +235,7 @@ impl Handler {
                 return refuse();
             }
             let head = match source::app_heads(node.paths(), app, limit) {
-                Ok(heads) => heads.get(dev).copied().unwrap_or(0),
+                Ok(found) => found.heads.get(dev).copied().unwrap_or(0),
                 Err(_) => return server_error(),
             };
             (node.receive(app, dev, body), head)

@@ -476,6 +476,43 @@ fn test_spec_10_2_push_validates_dev_seq_app_and_envelope() {
     assert!(!root.path().join("escape").exists());
 }
 
+/// `spec/protocol.md §10.2`: the line bound is checked on the lines that arrive. A copy
+/// whose last whole line is longer than a bound set later still says how far it goes and
+/// still takes the lines after it, while an arriving line over the bound is refused. An
+/// unfinished last line that long could never be completed, so that copy is refused.
+#[test]
+fn test_spec_10_2_the_line_bound_applies_to_arriving_lines_and_to_an_unfinished_tail() {
+    let root = tempfile::tempdir().unwrap();
+    let node = Node::open(root.path()).unwrap();
+    fs::create_dir_all(node.paths().app_log_dir(APP)).unwrap();
+    let long = |seq| {
+        String::from_utf8(event(seq))
+            .unwrap()
+            .replace("example", &"x".repeat(LIMIT))
+            .into_bytes()
+    };
+    let held = [event(1), long(2)].concat();
+    fs::write(path(&node), &held).unwrap();
+    let mut receiver = receiver(&node);
+    assert_eq!(receiver.head(), 2);
+    assert!(matches!(
+        receiver.append(&long(3)),
+        Err(Error::ForeignLineTooLong { limit: LIMIT })
+    ));
+    assert_eq!(fs::read(path(&node)).unwrap(), held);
+    assert_eq!(receiver.append(&event(3)).unwrap(), 3);
+    assert_eq!(
+        fs::read(path(&node)).unwrap(),
+        [held.clone(), event(3)].concat()
+    );
+
+    fs::write(path(&node), [held, vec![b'x'; LIMIT]].concat()).unwrap();
+    assert!(matches!(
+        Receiver::open(node.paths(), APP, DEV, node.id(), Durability::Sync, LIMIT),
+        Err(Error::ForeignLineTooLong { limit: LIMIT })
+    ));
+}
+
 /// `spec/protocol.md §10.2`: a hole in a log is never left to be filled in later. The
 /// range is refused until the missing part arrives, and only then does the file grow.
 #[test]

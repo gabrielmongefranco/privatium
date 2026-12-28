@@ -536,6 +536,103 @@ async fn test_spec_10_2_a_log_that_cannot_be_offered_does_not_stop_the_apps_afte
     assert!(!a.root.path().join("data/blocked/log").exists());
 }
 
+/// Write `bytes` as this node's own log of an app named `blocked` that nothing mounts.
+/// The slug sorts before the mounted app's, so a pass meets it first.
+fn write_blocked_log(fixture: &common::Fixture, bytes: &[u8]) {
+    let dir = fixture.root.path().join("data/blocked/log");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join(format!("{}.jsonl", fixture.id())), bytes).unwrap();
+}
+
+/// One synthetic envelope line of the `blocked` app whose value is `width` bytes long.
+fn blocked_line(dev: &str, seq: u64, width: usize) -> String {
+    let ts = privatium_core::log::now();
+    let value = "x".repeat(width);
+    format!(
+        "{{\"seq\":{seq},\"lam\":{seq},\"ts\":\"{ts}\",\"dev\":\"{dev}\",\"app\":\"blocked\",\"op\":\"put\",\"tbl\":\"item\",\"id\":\"wide-{seq}\",\"d\":{{\"value\":\"{value}\"}}}}\n"
+    )
+}
+
+/// `spec/protocol.md §10.2`, `§2.3.1`: a log whose last line is longer than the bound is
+/// refused on its own. Both nodes still say how far every log goes, the apps after it
+/// still sync, and the pass is not completed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_spec_10_2_an_over_long_last_line_is_refused_for_its_log_alone() {
+    let a = common::Fixture::new().await;
+    let b = common::Fixture::new().await;
+    b.join(&a).await;
+    for fixture in [&a, &b] {
+        common::set_body_bound(fixture, 8 * 1024);
+    }
+    b.append("one", "synthetic");
+    let dev = b.id();
+    write_blocked_log(
+        &b,
+        [blocked_line(&dev, 1, 16), blocked_line(&dev, 2, 16 * 1024)]
+            .concat()
+            .as_bytes(),
+    );
+
+    let report = b.pass().await;
+    let peer = &report.peers[0];
+    assert!(!peer.completed, "{report:?}");
+    assert_eq!(
+        peer.refusals,
+        ["local log cannot form a bounded page"],
+        "{report:?}"
+    );
+    assert_eq!(a.rows(), vec![("one".to_owned(), "synthetic".to_owned())]);
+    assert!(!a.root.path().join("data/blocked/log").exists());
+
+    // The node that holds the log still answers a peer that asks how far its logs go,
+    // and refuses only the range it cannot offer.
+    let mut client = b.node_connection(&a).await;
+    let (status, _, body) = client.request("GET", "/api/v1/sync/heads", b"").await;
+    assert_eq!(status, 200);
+    let heads: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(heads["blocked"][&dev], 2);
+    assert_eq!(heads[common::APP][&dev], 1);
+    let pull = format!("/api/v1/sync/pull?app=blocked&dev={dev}&after=0");
+    assert_eq!(client.request("GET", &pull, b"").await.0, 409);
+}
+
+/// `spec/protocol.md §10.2`, `§2.3.1`: a log this node cannot read to its head is left
+/// out of what the node says it holds and is refused on its own. Here the file is one
+/// unfinished line longer than the bound, which no later line can complete.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_spec_10_2_a_log_whose_head_cannot_be_read_does_not_stop_the_other_logs() {
+    let a = common::Fixture::new().await;
+    let b = common::Fixture::new().await;
+    b.join(&a).await;
+    for fixture in [&a, &b] {
+        common::set_body_bound(fixture, 8 * 1024);
+    }
+    b.append("one", "synthetic");
+    let dev = b.id();
+    write_blocked_log(&b, &vec![b'x'; 16 * 1024]);
+
+    let report = b.pass().await;
+    let peer = &report.peers[0];
+    assert!(!peer.completed, "{report:?}");
+    assert_eq!(
+        peer.refusals,
+        ["local log head could not be read"],
+        "{report:?}"
+    );
+    assert_eq!(a.rows(), vec![("one".to_owned(), "synthetic".to_owned())]);
+
+    let mut client = b.node_connection(&a).await;
+    let (status, _, body) = client.request("GET", "/api/v1/sync/heads", b"").await;
+    assert_eq!(status, 200);
+    let heads: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(heads["blocked"], serde_json::json!({}));
+    assert_eq!(heads[common::APP][&dev], 1);
+    let (status, _, body) = client
+        .request("GET", "/api/v1/sync/heads?app=blocked", b"")
+        .await;
+    assert_eq!((status, body.as_slice()), (200, b"{}".as_slice()));
+}
+
 /// `spec/protocol.md §2.3.2`: a phone pairs with the cluster, not with one machine.
 /// The second node has never met it and refuses it until the first pass carries the
 /// device's row across; after that the phone simply works, with no second pairing.

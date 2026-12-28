@@ -2,7 +2,7 @@
 // crates/privatium-core/src/log/foreign.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-07
-// Last Modified: 2026-09-07
+// Last Modified: 2026-12-28
 // Summary: Byte-preserving reception of another device's log, with contiguous sequence validation and
 //          append-only torn-line completion (spec/protocol.md §10.2).
 // Notes: See README file for documentation and full license information.
@@ -47,8 +47,9 @@ pub struct Receiver {
 
 impl Receiver {
     /// Inspect the foreign stream under `paths` without creating anything. Refuses this
-    /// node's `own` ID, unsafe names, an unreadable tail, or a line beyond `line_limit`.
-    /// `durability` governs the flush after each accepted range.
+    /// node's `own` ID, unsafe names, an unreadable tail, or an unfinished last line of
+    /// `line_limit` bytes or more. `durability` governs the flush after each accepted
+    /// range, and `line_limit` bounds every line of a range.
     pub fn open(
         paths: &Paths,
         app: &str,
@@ -287,6 +288,11 @@ pub(crate) struct Tail {
 
 // Backwards block reads keep head discovery proportional to the last envelope, even
 // when the file is larger than memory. Malformed and blank lines retain their bytes.
+//
+// `limit` bounds the unfinished last line alone, because those bytes are kept to be
+// completed and a longer line could never arrive. A whole line is read at any length,
+// as replay reads it: the head is a fact about the file, and a log whose head could
+// not be told would stop every comparison with a peer (`spec/protocol.md §10.2`).
 pub(crate) fn inspect_tail(path: &Path, limit: usize) -> Result<Tail> {
     let mut file = File::open(path).map_err(io_at(path))?;
     let mut pos = file.metadata().map_err(io_at(path))?.len();
@@ -316,7 +322,7 @@ pub(crate) fn inspect_tail(path: &Path, limit: usize) -> Result<Tail> {
                 reversed.clear();
             } else {
                 reversed.push(*byte);
-                if reversed.len() >= limit {
+                if torn.is_none() && reversed.len() >= limit {
                     return Err(Error::ForeignLineTooLong { limit });
                 }
             }

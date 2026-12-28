@@ -1554,7 +1554,10 @@ travel inside the encrypted channel of §8.3, using its existing frames.
 - A log written before that bound, or by hand, may still hold a range no page can offer
   and no request body can hold. It is refused for that log alone: the pass MUST carry on
   with the remaining apps and devices, and MUST NOT complete (§2.3.1), so nothing renews
-  on it. A refusal names the operation, never a line's contents.
+  on it. A complete line beyond the bound still counts in heads. A log whose head cannot
+  be read, such as one that ends in an unfinished line of `api.max_body` bytes or more,
+  is left out of heads and refused in the same way by the node that holds it. A refusal
+  names the operation, never a line's contents.
 - A client MUST refuse a non-progressing page (`pv-next <= after`), an inconsistent
   head, heads JSON beyond 1 MiB, or more than 1024 pages for an app/device in a pass.
   Repeat pulls until `pv-next == pv-head`. Reads freeze the complete-line boundary of

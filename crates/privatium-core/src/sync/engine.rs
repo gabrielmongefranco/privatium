@@ -61,6 +61,13 @@ impl From<&'static str> for Refused {
     }
 }
 
+/// Record why a log was refused, once however many logs share the reason.
+fn note_refusal(report: &mut PeerReport, reason: &str) {
+    if !report.refusals.iter().any(|seen| seen == reason) {
+        report.refusals.push(reason.into());
+    }
+}
+
 /// One origin's log and how far each side has it.
 struct LogRange<'a> {
     app: &'a str,
@@ -424,11 +431,27 @@ impl Engine {
                 .await?
                 .remove(&app)
                 .unwrap_or_default();
-            let local = source::app_heads(&self.facts.paths, &app, self.limit())
-                .map_err(|_| "local app heads could not be read")?;
-            let devices: BTreeSet<_> = local.keys().chain(remote.keys()).cloned().collect();
+            // An app or a log this node cannot read to its head is refused alone, like a
+            // log a peer will not take: the logs after it would never sync while it stood.
+            let Ok(local) = source::app_heads(&self.facts.paths, &app, self.limit()) else {
+                whole = false;
+                note_refusal(report, "local app heads could not be read");
+                continue;
+            };
+            let devices: BTreeSet<_> = local
+                .heads
+                .keys()
+                .chain(&local.unreadable)
+                .chain(remote.keys())
+                .cloned()
+                .collect();
             for dev in devices {
-                let ours = local.get(&dev).copied().unwrap_or(0);
+                if local.unreadable.contains(&dev) {
+                    whole = false;
+                    note_refusal(report, "local log head could not be read");
+                    continue;
+                }
+                let ours = local.heads.get(&dev).copied().unwrap_or(0);
                 let theirs = remote.get(&dev).copied().unwrap_or(0);
                 let range = LogRange {
                     app: &app,
@@ -442,9 +465,7 @@ impl Engine {
                     // apps after it: they would never sync while it stood.
                     Err(Refused::Log(reason)) => {
                         whole = false;
-                        if !report.refusals.iter().any(|seen| seen == reason) {
-                            report.refusals.push(reason.into());
-                        }
+                        note_refusal(report, reason);
                     }
                     Err(Refused::Fault(reason)) => return Err(reason),
                 }

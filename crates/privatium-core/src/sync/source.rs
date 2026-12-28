@@ -2,7 +2,7 @@
 // crates/privatium-core/src/sync/source.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-07
-// Last Modified: 2026-09-07
+// Last Modified: 2026-12-28
 // Summary: Length-frozen log reads, sequence heads, and raw bounded pull pages for spec/protocol.md
 //          §10.1 and §10.2.
 // Notes: See README file for documentation and full license information.
@@ -21,7 +21,7 @@
 // You should have received a copy of the GNU General Public License along
 // with this program. If not, see <https://www.gnu.org/licenses/>.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{BufRead, BufReader, Read};
 use std::path::PathBuf;
@@ -31,6 +31,21 @@ use crate::{Error, NodeId, Paths, Result, io_at, log::Reader};
 
 pub(crate) type Heads = BTreeMap<String, BTreeMap<String, u64>>;
 
+/// How far one app's logs go, by device.
+#[derive(Default)]
+pub(crate) struct AppHeads {
+    /// The highest complete sequence of each device's log that could be read.
+    pub(crate) heads: BTreeMap<String, u64>,
+    /// Devices whose log could not be read to its head. They have no entry in `heads`.
+    pub(crate) unreadable: BTreeSet<String>,
+}
+
+/// Every valid slug under `data/` with the heads of its logs, as a peer is told them.
+///
+/// A log whose head cannot be read is left out, and an app whose log folder cannot be
+/// read is listed with no logs, so one bad file does not hide the others from a peer
+/// (`spec/protocol.md §10.1`, `§10.2`). This node's own pass reports those logs, because
+/// it reads each app again with [`app_heads`].
 pub(crate) fn heads(paths: &Paths, limit: usize) -> Result<Heads> {
     let mut heads = Heads::new();
     for entry in fs::read_dir(paths.data_dir()).map_err(io_at(&paths.data_dir()))? {
@@ -41,24 +56,37 @@ pub(crate) fn heads(paths: &Paths, limit: usize) -> Result<Heads> {
         {
             continue;
         }
-        heads.insert(slug.clone(), app_heads(paths, &slug, limit)?);
+        let app = app_heads(paths, &slug, limit).unwrap_or_default();
+        heads.insert(slug, app.heads);
     }
     Ok(heads)
 }
 
-pub(crate) fn app_heads(paths: &Paths, app: &str, limit: usize) -> Result<BTreeMap<String, u64>> {
+/// The heads of one app's logs. Fails only when the app's name is not valid or its log
+/// folder cannot be listed; one log that cannot be read is named in `unreadable`.
+pub(crate) fn app_heads(paths: &Paths, app: &str, limit: usize) -> Result<AppHeads> {
     validate_destination(app, "00000000")?;
-    let mut heads = BTreeMap::new();
+    let mut found = AppHeads::default();
     for segment in Reader::open(&paths.app_log_dir(app))?.segments() {
         if !NodeId::is_valid(segment.dev()) {
             continue;
         }
-        let head = heads.entry(segment.dev().into()).or_insert(0u64);
-        if let Some(seq) = inspect_tail(segment.path(), limit)?.seq {
-            *head = (*head).max(seq);
+        match inspect_tail(segment.path(), limit) {
+            Ok(tail) => {
+                let head = found.heads.entry(segment.dev().into()).or_insert(0u64);
+                *head = (*head).max(tail.seq.unwrap_or(0));
+            }
+            Err(_) => {
+                found.unreadable.insert(segment.dev().into());
+            }
         }
     }
-    Ok(heads)
+    // A device with one unreadable segment has no head to offer, whatever its other
+    // segments hold: a lower head would ask a peer for lines this node may already have.
+    for dev in &found.unreadable {
+        found.heads.remove(dev);
+    }
+    Ok(found)
 }
 
 /// A source snapshot holds lengths, never an app lock or a writer.
