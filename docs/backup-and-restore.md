@@ -166,20 +166,22 @@ that is not a real computer.
    portable zip, the `privatium-data` folder is already there.
 3. Copy your backed-up `data/` folder into the data folder. Copy `apps/` in too if you
    backed it up.
-4. Copy `identity/` in beside `data/` if you have it. If you do not, that is
-   survivable — you get a new node identity and re-pair your devices. **Your
+4. Copy `identity/` in beside `data/` only if your copy of `data/` is the newest one.
+   *`identity/` and an older backup* below says how to tell. Otherwise leave `identity/`
+   out. You then get a new node identity and pair your devices again. **Your
    information is not in `identity/`.**
 5. Start Privatium.
 
 If Privatium has already started on the new computer and you have entered nothing
 there, stop it. Move the data folder it made somewhere else, then begin at step 2.
 
-With a valid copy of `identity/`, you keep your original node and cluster identity.
-Without it, you get a new node and cluster; the original cluster may still be running
-elsewhere. Restore leaves its records intact and does not make this installation a
-member. To join a surviving node's cluster, admit the rebuilt node as you would a new
-one (`docs/deployment.md §3`): the rows another node wrote do not stop a fresh identity
-from joining, and once it has joined, the restored data and the cluster's are one.
+With `identity/` and the newest copy of `data/`, you keep your original node and
+cluster identity. Without `identity/`, you get a new node and cluster; the original
+cluster may still be running elsewhere. Restore leaves its records intact and does not
+make this installation a member. To join a surviving node's cluster, admit the rebuilt
+node as you would a new one (`docs/deployment.md §3`): the rows another node wrote do
+not stop a fresh identity from joining, and once it has joined, the restored data and
+the cluster's are one.
 
 It rebuilds everything — database, snapshots, views — from the text files. Depending on
 history size this takes seconds.
@@ -201,6 +203,42 @@ hold the start of grows by the rest, and one it cannot reconcile with what is al
 there stops the restore before anything is written (`spec/cli.md §7`). Stop the node
 first — a data folder is one process's at a time, and `restore` refuses to run while a
 node has it open.
+
+### `identity/` and an older backup
+
+Your copy of `data/` is the newest one only if Privatium did not run on the old computer
+after you made the copy. A copy you make from the old computer's disk after Privatium
+stopped there is the newest. If the old computer still works, stop Privatium on it
+first, and then make the copy. A copy made last month is most likely not the newest,
+even if you added nothing since, because Privatium writes lines of its own while it
+runs, such as a record of each weekly snapshot.
+
+Privatium does not check this for you. It numbers the lines this computer writes in each
+app, and on a new computer it continues from the last line in your copy. If you put
+`identity/` back with an older copy, it gives new lines numbers that the old computer
+already gave to other lines. That causes two problems:
+
+- Another computer in your cluster that holds the old computer's later lines does not
+  finish syncing with this one. Sync can finish again later, once this computer has
+  written more lines than the old one did. That computer then holds different lines
+  under the same numbers, and nothing warns you.
+- A newer backup that you find later cannot be restored after this computer has written
+  anything new. `privatium restore` stops and writes nothing, because the two copies of
+  this computer's history differ.
+
+If you are not sure that your copy is the newest, leave `identity/` out:
+
+1. Do steps 1 to 3 and step 5 of *On a new machine*, without `identity/`. Privatium
+   makes new keys on its first start. Your records are all there, because they are in
+   `data/`.
+2. If another computer of yours still runs Privatium, join this one to its cluster as a
+   new computer (`docs/deployment.md §3`). Sync then brings in what that computer
+   holds, including the old computer's lines that your copy lacks, if that computer
+   received them.
+3. Pair again each phone and browser that you use with this computer.
+4. If you find a newer copy of `data/` later, stop Privatium and run
+   `privatium restore --from <the newer copy>`. It adds the lines that your first copy
+   lacked.
 
 ### After a restore, check the Devices page
 
@@ -318,7 +356,8 @@ The CSV files open in Excel by double-clicking.
   may want to read the records later. Section 2 says how to open that file in a folder
   of its own.
 - **Losing `identity/` and needing the same node ID.** Nothing recovers that. Store it
-  with your passwords, not with your data.
+  with your passwords, not with your data. A copy of `identity/` keeps the same node ID
+  safely only together with the newest copy of `data/` (section 3).
 
 ---
 
