@@ -2,7 +2,7 @@
 // crates/privatium-core/src/pair/join.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-07
-// Last Modified: 2026-12-07
+// Last Modified: 2026-12-27
 // Summary: A node joining a cluster as the client of /ws/pair (spec/protocol.md §2.3.1, §7.4.2,
 //          spec/app-contract.md §6): the facts gathered under the node's lock before the
 //          socket opens, the exchange driven on the socket with the lock released, and what is
@@ -130,12 +130,25 @@ impl std::fmt::Debug for JoinOutcome {
 /// The node-side steps of a join, so the socket driver can run with the node's lock
 /// released between them: [`Node`] implements it directly for an embedder, and the
 /// daemon's handler implements it by taking its lock for each call.
+///
+/// Both steps read or write the node's files, so each returns a future: an implementor
+/// that shares a runtime with other work does the step on a blocking thread, and the
+/// future it returns borrows nothing from the arguments.
 pub trait JoinNode {
     /// Read the other node's hello and produce this node's first message, gathering
     /// every fact the exchange needs from the node.
-    fn join_start(&mut self, url: &str, code: Code, hello: &str) -> Result<(JoinClient, String)>;
+    fn join_start(
+        &mut self,
+        url: &str,
+        code: Code,
+        hello: &str,
+    ) -> impl Future<Output = Result<(JoinClient, String)>> + Send;
     /// Apply the outcome: adopt the cluster, or write the admitted node's row.
-    fn join_apply(&mut self, outcome: JoinOutcome, now: jiff::Timestamp) -> Result<Joined>;
+    fn join_apply(
+        &mut self,
+        outcome: JoinOutcome,
+        now: jiff::Timestamp,
+    ) -> impl Future<Output = Result<Joined>> + Send;
 }
 
 /// `http://host[:port]`, and nothing else, as the URL of a node to join; the socket
@@ -327,13 +340,24 @@ pub(crate) enum RegisteredNode {
     Refused,
 }
 
+/// A node driven directly, as `Node::join` does on a runtime of its own: nothing else
+/// runs on that runtime, so each step is done where it is called.
 impl JoinNode for Node {
-    fn join_start(&mut self, url: &str, code: Code, hello: &str) -> Result<(JoinClient, String)> {
-        self.join_start_at(url, code, hello, jiff::Timestamp::now())
+    fn join_start(
+        &mut self,
+        url: &str,
+        code: Code,
+        hello: &str,
+    ) -> impl Future<Output = Result<(JoinClient, String)>> + Send {
+        std::future::ready(self.join_start_at(url, code, hello, jiff::Timestamp::now()))
     }
 
-    fn join_apply(&mut self, outcome: JoinOutcome, now: jiff::Timestamp) -> Result<Joined> {
-        self.join_apply_at(outcome, now)
+    fn join_apply(
+        &mut self,
+        outcome: JoinOutcome,
+        now: jiff::Timestamp,
+    ) -> impl Future<Output = Result<Joined>> + Send {
+        std::future::ready(self.join_apply_at(outcome, now))
     }
 }
 
@@ -586,49 +610,71 @@ pub(crate) async fn join_over_socket(
     })?
     .map_err(|error| refuse(format!("could not open the pairing socket: {error}")))?;
     let (mut socket, _) = connected;
-    let exchange = async {
-        let hello = expect_text(&mut socket, url).await?;
-        let (client, start) = node.join_start(url, code, &hello)?;
-        send(&mut socket, Message::Text(start.into()), url).await?;
-        let reply = expect_text(&mut socket, url).await?;
-        let mut client = client;
-        let confirm = client.reply(&reply)?;
-        send(&mut socket, Message::Text(confirm.into()), url).await?;
-        let sealed = expect_binary(&mut socket, url).await?;
-        let (exchange, bytes) = client.finish(&sealed, jiff::Timestamp::now())?;
-        send(&mut socket, Message::Binary(bytes.into()), url).await?;
-        let joined = match exchange.next(jiff::Timestamp::now())? {
-            JoinStep::AwaitAdmit(mut awaiting) => {
-                let admit = expect_binary(&mut socket, url).await?;
-                let outcome = awaiting.verify(&admit, jiff::Timestamp::now())?;
-                let joined = node.join_apply(outcome, jiff::Timestamp::now())?;
-                let bytes = awaiting.joined()?;
-                send(&mut socket, Message::Binary(bytes.into()), url).await?;
-                joined
-            }
-            JoinStep::SendAdmit { bytes, pending } => {
-                send(&mut socket, Message::Binary(bytes.into()), url).await?;
-                let joined_bytes = expect_binary(&mut socket, url).await?;
-                let outcome = pending.admitted(&joined_bytes)?;
-                node.join_apply(outcome, jiff::Timestamp::now())?
-            }
-        };
-        let _ = socket.close(None).await;
-        Ok(joined)
+    // The time limit covers each wait on the socket and no step of `node`. A step that
+    // has started always finishes, on a blocking thread when the node shares a runtime,
+    // so giving up while one runs would report a failure for a join that was applied.
+    let deadline = tokio::time::Instant::now() + EXCHANGE_TIMEOUT;
+    let hello = expect_text(&mut socket, url, deadline).await?;
+    let (client, start) = node.join_start(url, code, &hello).await?;
+    send(&mut socket, Message::Text(start.into()), url, deadline).await?;
+    let reply = expect_text(&mut socket, url, deadline).await?;
+    let mut client = client;
+    let confirm = client.reply(&reply)?;
+    send(&mut socket, Message::Text(confirm.into()), url, deadline).await?;
+    let sealed = expect_binary(&mut socket, url, deadline).await?;
+    let (exchange, bytes) = client.finish(&sealed, jiff::Timestamp::now())?;
+    send(&mut socket, Message::Binary(bytes.into()), url, deadline).await?;
+    let joined = match exchange.next(jiff::Timestamp::now())? {
+        JoinStep::AwaitAdmit(mut awaiting) => {
+            let admit = expect_binary(&mut socket, url, deadline).await?;
+            let outcome = awaiting.verify(&admit, jiff::Timestamp::now())?;
+            let joined = node.join_apply(outcome, jiff::Timestamp::now()).await?;
+            let bytes = awaiting.joined()?;
+            send(&mut socket, Message::Binary(bytes.into()), url, deadline).await?;
+            joined
+        }
+        JoinStep::SendAdmit { bytes, pending } => {
+            send(&mut socket, Message::Binary(bytes.into()), url, deadline).await?;
+            let joined_bytes = expect_binary(&mut socket, url, deadline).await?;
+            let outcome = pending.admitted(&joined_bytes)?;
+            node.join_apply(outcome, jiff::Timestamp::now()).await?
+        }
     };
-    tokio::time::timeout(EXCHANGE_TIMEOUT, exchange)
+    let _ = tokio::time::timeout_at(deadline, socket.close(None)).await;
+    Ok(joined)
+}
+
+/// `wait`, given up at `deadline` with the refusal a caller reads when the other node
+/// stops answering during the exchange.
+async fn in_time<T>(
+    deadline: tokio::time::Instant,
+    url: &str,
+    wait: impl Future<Output = Result<T>>,
+) -> Result<T> {
+    tokio::time::timeout_at(deadline, wait)
         .await
-        .map_err(|_| refuse("the other node did not finish the exchange in time".to_owned()))?
+        .map_err(|_| Error::Join {
+            url: url.to_owned(),
+            problem: "the other node did not finish the exchange in time".to_owned(),
+        })?
 }
 
 type Socket =
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
-async fn send(socket: &mut Socket, message: Message, url: &str) -> Result<()> {
-    socket.send(message).await.map_err(|error| Error::Join {
-        url: url.to_owned(),
-        problem: format!("the connection was lost: {error}"),
+async fn send(
+    socket: &mut Socket,
+    message: Message,
+    url: &str,
+    deadline: tokio::time::Instant,
+) -> Result<()> {
+    in_time(deadline, url, async {
+        socket.send(message).await.map_err(|error| Error::Join {
+            url: url.to_owned(),
+            problem: format!("the connection was lost: {error}"),
+        })
     })
+    .await
 }
 
 /// The next message, or the other node's refusal by name when it closed instead.
@@ -663,8 +709,12 @@ async fn next(socket: &mut Socket, url: &str) -> Result<Message> {
     }
 }
 
-async fn expect_text(socket: &mut Socket, url: &str) -> Result<String> {
-    match next(socket, url).await? {
+async fn expect_text(
+    socket: &mut Socket,
+    url: &str,
+    deadline: tokio::time::Instant,
+) -> Result<String> {
+    match in_time(deadline, url, next(socket, url)).await? {
         Message::Text(text) => Ok(text.to_string()),
         _ => Err(Error::Join {
             url: url.to_owned(),
@@ -673,8 +723,12 @@ async fn expect_text(socket: &mut Socket, url: &str) -> Result<String> {
     }
 }
 
-async fn expect_binary(socket: &mut Socket, url: &str) -> Result<Vec<u8>> {
-    match next(socket, url).await? {
+async fn expect_binary(
+    socket: &mut Socket,
+    url: &str,
+    deadline: tokio::time::Instant,
+) -> Result<Vec<u8>> {
+    match in_time(deadline, url, next(socket, url)).await? {
         Message::Binary(bytes) => Ok(bytes.to_vec()),
         _ => Err(Error::Join {
             url: url.to_owned(),
@@ -724,5 +778,24 @@ mod tests {
         ] {
             assert!(join_target(bad).is_err(), "{bad}");
         }
+    }
+
+    /// The exchange's time limit ends a wait on the other node and leaves a result that
+    /// arrived before it alone.
+    #[tokio::test(start_paused = true)]
+    async fn a_socket_wait_ends_at_the_deadline_with_the_refusal_by_name() {
+        let deadline = tokio::time::Instant::now() + EXCHANGE_TIMEOUT;
+        let url = "http://192.0.2.5:8420";
+        let answered = in_time(deadline, url, async { Ok(7_u8) }).await;
+        assert_eq!(answered.ok(), Some(7));
+        let silent = in_time(deadline, url, std::future::pending::<Result<u8>>()).await;
+        let Err(Error::Join { problem, .. }) = silent else {
+            panic!("a wait past the deadline is refused as a join that failed");
+        };
+        assert_eq!(
+            problem,
+            "the other node did not finish the exchange in time"
+        );
+        assert!(tokio::time::Instant::now() >= deadline);
     }
 }

@@ -2,13 +2,13 @@
 // crates/privatium-core/src/wire/mod.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-03
-// Last Modified: 2026-12-20
+// Last Modified: 2026-12-27
 // Summary: core::handle(Request) -> Response (ADR 0003): the one entry point for application traffic.
 //          Bodies are streams in both directions. The router is built from Node::mounts(); the
 //          auth layer runs here so every adapter gets it; the §9.3 headers go on every
 //          response on the way out. How the Node is shared is decided here too — one mutex,
-//          taken for the synchronous part of a request and released before anything awaits; a
-//          Lua handler runs on a blocking thread outside it.
+//          taken on a blocking thread for the node work of a request and never held across an
+//          await; a Lua handler runs on a blocking thread outside it.
 // Notes: See README file for documentation and full license information.
 //
 // Copyright © 2026 Gabriel Mongefranco
@@ -28,7 +28,7 @@
 use std::collections::BTreeMap;
 use std::net::Ipv4Addr;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
 
 use axum::body::to_bytes;
 use axum::http::header::{CONTENT_LENGTH, CONTENT_TYPE, HOST};
@@ -41,8 +41,8 @@ use crate::config::Mode;
 use crate::http::shell::{Context, Notice, NoticeKind};
 use crate::http::{self, AuthLayer, Csrf, api, apps, assets, headers, shell, skills};
 use crate::lua::{
-    Host, LuaRequest, LuaResponse, NodeFacts, RequestCtx, Resolved, RunError, UiSettings,
-    context_in,
+    Host, LimitKind, LuaRequest, LuaResponse, NodeFacts, RequestCtx, Resolved, RunError,
+    UiSettings, context_in,
 };
 use crate::{Error, Node};
 
@@ -76,7 +76,19 @@ pub use crate::http::auth::{Device, Peer};
 /// its log writers are single-threaded things — so it lives behind one `Mutex`. A request
 /// takes the lock for its synchronous part: resolving the route, the stat-based
 /// `refresh_app`/`refresh`, the `_sys` reads and the HTML they render, and releases it
-/// before anything is awaited, so file streaming for a Tier 2 app never holds it. Every
+/// before anything is awaited, so file streaming for a Tier 2 app never holds it.
+///
+/// **Node work runs on blocking threads.** The lock is a blocking one, and what is done
+/// under it reads and writes files and SQLite. Asynchronous code therefore reaches the
+/// node through [`Handler::with_node`], or `blocking` when the work goes on after the
+/// lock is released: the thread that waits for the lock and for the disk is one of the
+/// runtime's blocking threads, and the threads that serve requests stay free. Such work
+/// finishes once started, even when the request, socket or timer that asked for it has
+/// gone, so whatever must happen together with a write is done in the same closure. A
+/// read of the node's memory goes through `peek`, which takes the lock where it stands
+/// only when the lock is free.
+///
+/// Every
 /// `app_conn()` is taken and dropped inside one locked section, which is what keeps the
 /// rule — never hold one across a privileged window — true without further machinery. An
 /// actor would give the same serialization with a channel in between; the mutex is the
@@ -96,7 +108,7 @@ pub use crate::http::auth::{Device, Peer};
 #[derive(Clone)]
 pub struct Handler {
     node: Arc<Mutex<Node>>,
-    report: LoadReport,
+    report: Arc<LoadReport>,
     csrf: Arc<Csrf>,
     auth: AuthLayer,
     mode: Mode,
@@ -135,7 +147,7 @@ impl Handler {
         let default_origin = format!("http://{}:{}", Ipv4Addr::LOCALHOST, node.config().node.port);
         Self {
             node: Arc::new(Mutex::new(node)),
-            report,
+            report: Arc::new(report),
             csrf: Arc::new(csrf),
             auth,
             mode,
@@ -153,7 +165,8 @@ impl Handler {
         &mut self.timeouts
     }
 
-    /// The shared node. Lock it briefly; never across an `await`.
+    /// The shared node. Lock it briefly and never across an `await`; on a runtime thread
+    /// use [`Handler::with_node`], which waits for the lock on a blocking thread.
     #[must_use]
     pub fn node(&self) -> &Arc<Mutex<Node>> {
         &self.node
@@ -201,13 +214,13 @@ impl Handler {
         mut request: Request,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Response> + Send + '_>> {
         Box::pin(async move {
-            if !self.classify(&mut request) {
+            if !self.classify(&mut request).await {
                 let mut response = headers::text(
                     StatusCode::FORBIDDEN,
                     "403 Forbidden — this session is no longer authorized; pair again.\n",
                 );
                 headers::secure(&mut response, headers::CSP_DEFAULT);
-                if self.isolated() {
+                if self.isolated().await {
                     headers::isolate(&mut response);
                 }
                 return response;
@@ -220,7 +233,7 @@ impl Handler {
                 Err(never) => match never {},
             };
             headers::secure(&mut response, headers::CSP_DEFAULT);
-            if self.isolated() {
+            if self.isolated().await {
                 headers::isolate(&mut response);
             }
             response
@@ -231,35 +244,102 @@ impl Handler {
         self.node.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn classify(&self, request: &mut Request) -> bool {
+    /// Run `work` with the node locked, on a blocking thread, and wait for its result.
+    ///
+    /// This is how asynchronous code does node work that reads or writes a file or a
+    /// database: the thread that waits for the lock, and then for the disk, is not one of
+    /// the runtime's, so other requests keep being served meanwhile.
+    ///
+    /// `work` runs to its end even when the caller stops waiting: a caller that is
+    /// dropped at this `await` (a timeout, a cancelled request, a closed socket) does not
+    /// undo it and does not see its result. Anything that must happen together with the
+    /// node work therefore belongs inside `work`, not after the `await`.
+    ///
+    /// A panic in `work` is raised again in the caller, and the node stays usable. The
+    /// only other way the blocking task ends without a result is that the runtime is
+    /// shutting down and never started it; the caller is then about to be dropped by the
+    /// same shutdown, so this future stays pending and the node is left untouched.
+    pub async fn with_node<T: Send + 'static>(
+        &self,
+        work: impl FnOnce(&mut Node) -> T + Send + 'static,
+    ) -> T {
+        self.blocking(move |handler| work(&mut handler.lock()))
+            .await
+    }
+
+    /// Run `work` on a blocking thread with a copy of this handler, and wait for its
+    /// result. For work that takes the node lock, releases it, and goes on: writing a
+    /// batch and then running the app's Lua callbacks, which must run without the lock.
+    /// What [`Handler::with_node`] says about a dropped caller, a panic and a runtime that
+    /// is shutting down is true here as well.
+    pub(crate) async fn blocking<T: Send + 'static>(
+        &self,
+        work: impl FnOnce(&Handler) -> T + Send + 'static,
+    ) -> T {
+        let handler = self.clone();
+        match tokio::task::spawn_blocking(move || work(&handler)).await {
+            Ok(value) => value,
+            Err(error) => match error.try_into_panic() {
+                Ok(panic) => std::panic::resume_unwind(panic),
+                Err(_cancelled) => std::future::pending().await,
+            },
+        }
+    }
+
+    /// Read the node without waiting for its lock on a runtime thread. `read` looks at
+    /// the node's memory, or makes a few short queries of the `_sys` cache: a device's
+    /// standing, which a channel checks for every frame, or the settings a route needs
+    /// before it reads a body. It never writes, refreshes or reads a log file. When the lock
+    /// is free it runs here, at once; when another thread holds the lock it runs on a
+    /// blocking thread, as [`Handler::with_node`] does, so a long write elsewhere never
+    /// stops this thread from serving other requests.
+    pub(crate) async fn peek<T: Send + 'static>(
+        &self,
+        read: impl FnOnce(&Node) -> T + Send + 'static,
+    ) -> T {
+        match self.node.try_lock() {
+            Ok(node) => return read(&node),
+            Err(TryLockError::Poisoned(poisoned)) => return read(&poisoned.into_inner()),
+            Err(TryLockError::WouldBlock) => {}
+        }
+        self.with_node(move |node| read(node)).await
+    }
+
+    /// Whether the request may go on, and what a stranger may read of it. A request with
+    /// a session has the `_sys` files read first, on a blocking thread; any other is
+    /// decided from the node's memory.
+    async fn classify(&self, request: &mut Request) -> bool {
         use http::auth::{Public, Session};
         request.extensions_mut().remove::<Public>();
         request.extensions_mut().remove::<http::auth::Bootstrap>();
-        let mut node = self.lock();
-        if let Some(session) = request.extensions().get::<Session>() {
-            if node.refresh().is_err()
-                || session.node != *node.id()
-                || !channel::active(&node, session)
-            {
-                return false;
-            }
-            // A node session belongs to a peer copying logs, not to a person browsing:
-            // it reaches the sync routes and the two public facts, and answers 403
-            // everywhere else (`spec/protocol.md §8.4`).
-            let route = Router::new(
-                self.mode,
-                node.mounts().map(|(mount, app)| (mount, app.slug())),
-            )
-            .resolve(request.uri().path());
-            return !session.is_node()
-                || matches!(
-                    route,
-                    Route::SyncHeads
-                        | Route::SyncPull
-                        | Route::SyncPush
-                        | Route::Health
-                        | Route::Manifest
-                );
+        let mode = self.mode;
+        let path = request.uri().path().to_owned();
+        if let Some(session) = request.extensions().get::<Session>().cloned() {
+            return self
+                .with_node(move |node| {
+                    if node.refresh().is_err()
+                        || session.node != *node.id()
+                        || !channel::active(node, &session)
+                    {
+                        return false;
+                    }
+                    // A node session belongs to a peer copying logs, not to a person
+                    // browsing: it reaches the sync routes and the two public facts, and
+                    // answers 403 everywhere else (`spec/protocol.md §8.4`).
+                    let route =
+                        Router::new(mode, node.mounts().map(|(mount, app)| (mount, app.slug())))
+                            .resolve(&path);
+                    !session.is_node()
+                        || matches!(
+                            route,
+                            Route::SyncHeads
+                                | Route::SyncPull
+                                | Route::SyncPush
+                                | Route::Health
+                                | Route::Manifest
+                        )
+                })
+                .await;
         }
         let peer = request.extensions().get::<Peer>().map(|p| p.0).or_else(|| {
             request
@@ -276,11 +356,6 @@ impl Handler {
         if request.method() != Method::GET && request.method() != Method::HEAD {
             return true;
         }
-        let route = Router::new(
-            self.mode,
-            node.mounts().map(|(mount, app)| (mount, app.slug())),
-        )
-        .resolve(request.uri().path());
         let html = request
             .headers()
             .get("accept")
@@ -292,21 +367,33 @@ impl Handler {
                         .is_some_and(|t| t.trim().eq_ignore_ascii_case("text/html"))
                 })
             });
-        let public = match &route {
-            Route::SyncHeads | Route::SyncPull | Route::SyncPush => None,
-            Route::Ws | Route::WsPair | Route::Health | Route::Manifest | Route::Static { .. } => {
-                Some(Public::Asset)
-            }
-            _ if html => Some(Public::Page),
-            Route::App { slug, rest, .. } if rest != "/api" && !rest.starts_with("/api/") => node
-                .app(slug)
-                .and_then(|app| match app.manifest().app.tier {
-                    Tier::Web => Some(Public::Asset),
-                    Tier::Lua if rest.starts_with("/static/") => Some(Public::Asset),
+        let public = self
+            .peek(move |node| {
+                let route =
+                    Router::new(mode, node.mounts().map(|(mount, app)| (mount, app.slug())))
+                        .resolve(&path);
+                match &route {
+                    Route::SyncHeads | Route::SyncPull | Route::SyncPush => None,
+                    Route::Ws
+                    | Route::WsPair
+                    | Route::Health
+                    | Route::Manifest
+                    | Route::Static { .. } => Some(Public::Asset),
+                    _ if html => Some(Public::Page),
+                    Route::App { slug, rest, .. }
+                        if rest != "/api" && !rest.starts_with("/api/") =>
+                    {
+                        node.app(slug)
+                            .and_then(|app| match app.manifest().app.tier {
+                                Tier::Web => Some(Public::Asset),
+                                Tier::Lua if rest.starts_with("/static/") => Some(Public::Asset),
+                                _ => None,
+                            })
+                    }
                     _ => None,
-                }),
-            _ => None,
-        };
+                }
+            })
+            .await;
         if let Some(public) = public {
             request.extensions_mut().insert(public);
         }
@@ -319,13 +406,17 @@ impl Handler {
 
     /// Whether the solo app has `permissions.cross_origin_isolated`
     /// (`spec/app-contract.md §5.4`): then every response of the origin carries the two
-    /// headers, the framework's own included, since the app owns the origin. Read under
-    /// the lock each time, because an `app.toml` edit is reloaded on the next request.
-    fn isolated(&self) -> bool {
+    /// headers, the framework's own included, since the app owns the origin. Read from
+    /// the node each time, because an `app.toml` edit is reloaded on the next request.
+    async fn isolated(&self) -> bool {
         self.solo()
-            && self.lock().mounts().any(|(mount, app)| {
-                mount == "/" && app.manifest().permissions.cross_origin_isolated
-            })
+            && self
+                .peek(|node| {
+                    node.mounts().any(|(mount, app)| {
+                        mount == "/" && app.manifest().permissions.cross_origin_isolated
+                    })
+                })
+                .await
     }
 
     async fn dispatch(&self, request: Request) -> Response {
@@ -335,28 +426,37 @@ impl Handler {
             .is_some()
         {
             let origin = self.origin_of(&request);
-            let mut node = self.lock();
-            let route = Router::new(
-                self.mode,
-                node.mounts().map(|(mount, app)| (mount, app.slug())),
-            )
-            .resolve(request.uri().path());
-            let name = api::display_name(&node)
-                .ok()
-                .flatten()
-                .unwrap_or_else(|| node.id().as_str().to_owned());
-            let mut response = http::pairing::bootstrap(request.uri(), node.id().as_str(), &name);
-            if let Route::App { slug, .. } = route {
-                if node.refresh_app(&slug).is_err() {
-                    return headers::text(
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        "Cannot load this app. Ask the owner to check its configuration.",
-                    );
-                }
-                if let Some(app) = node.app(&slug) {
-                    headers::secure(&mut response, &app.csp().header_for(&origin));
-                }
-            }
+            let uri = request.uri().clone();
+            let mode = self.mode;
+            // The app's folder is read again before its content policy is taken from it.
+            let answered = self
+                .with_node(move |node| {
+                    let route =
+                        Router::new(mode, node.mounts().map(|(mount, app)| (mount, app.slug())))
+                            .resolve(uri.path());
+                    let name = api::display_name(node)
+                        .ok()
+                        .flatten()
+                        .unwrap_or_else(|| node.id().as_str().to_owned());
+                    let mut response = http::pairing::bootstrap(&uri, node.id().as_str(), &name);
+                    if let Route::App { slug, .. } = route {
+                        if node.refresh_app(&slug).is_err() {
+                            return Err(headers::text(
+                                StatusCode::SERVICE_UNAVAILABLE,
+                                "Cannot load this app. Ask the owner to check its configuration.",
+                            ));
+                        }
+                        if let Some(app) = node.app(&slug) {
+                            headers::secure(&mut response, &app.csp().header_for(&origin));
+                        }
+                    }
+                    Ok(response)
+                })
+                .await;
+            let response = match answered {
+                Ok(response) => response,
+                Err(refusal) => return refusal,
+            };
             return if request.method() == Method::HEAD {
                 headers::strip_body(response)
             } else {
@@ -370,12 +470,12 @@ impl Handler {
         let owner = Self::is_owner(&request);
 
         let route = {
-            let node = self.lock();
-            Router::new(
-                self.mode,
-                node.mounts().map(|(mount, app)| (mount, app.slug())),
-            )
-            .resolve(&path)
+            let (mode, path) = (self.mode, path.clone());
+            self.peek(move |node| {
+                Router::new(mode, node.mounts().map(|(mount, app)| (mount, app.slug())))
+                    .resolve(&path)
+            })
+            .await
         };
 
         let response = match route {
@@ -389,16 +489,20 @@ impl Handler {
                 if !get {
                     return headers::method_not_allowed("GET, HEAD");
                 }
-                self.render(owner, |cx| shell::launcher(cx, None))
+                self.blocking(move |handler| handler.render(owner, |cx| shell::launcher(cx, None)))
+                    .await
             }
             Route::Settings(page) => {
                 if !get {
                     return headers::method_not_allowed("GET, HEAD");
                 }
-                if page == SettingsPage::Apps {
-                    self.refresh_all_apps();
-                }
-                self.render(owner, |cx| shell::settings(cx, page, None))
+                self.blocking(move |handler| {
+                    if page == SettingsPage::Apps {
+                        handler.refresh_all_apps();
+                    }
+                    handler.render(owner, |cx| shell::settings(cx, page, None))
+                })
+                .await
             }
             Route::Seed { slug } => {
                 if method != Method::POST {
@@ -453,7 +557,7 @@ impl Handler {
                     .owner_action(owner::OwnerAction::Join, &path, request)
                     .await;
             }
-            Route::PairPage => return self.pairing_page(&request),
+            Route::PairPage => return self.pairing_page(request).await,
             Route::PairApi => return self.pair_api(request).await,
             Route::JoinApi => return self.join_api(request).await,
             Route::Health => {
@@ -467,8 +571,10 @@ impl Handler {
                 if !get {
                     return headers::method_not_allowed("GET, HEAD");
                 }
-                let mut node = self.lock();
-                match node.refresh().and_then(|_| api::manifest(&node)) {
+                let manifest = self
+                    .with_node(|node| node.refresh().and_then(|_| api::manifest(node)))
+                    .await;
+                match manifest {
                     Ok(value) => headers::json(StatusCode::OK, &value),
                     Err(error) => self.failure(&error),
                 }
@@ -588,104 +694,21 @@ impl Handler {
     /// a Tier 1 route table or a Tier 2 `web/` is consulted (`data`).
     async fn app(&self, slug: &str, mount: &str, rest: &str, request: Request) -> Response {
         let origin = self.origin_of(&request);
-        let is_api = rest == "/api" || rest.starts_with("/api/");
-        let plan = {
-            let mut node = self.lock();
-            if let Err(error) = node.refresh_app(slug) {
-                if let Error::AppReloadFailed { reason, .. } = &error
-                    && let Some(app) = node.app(slug)
-                {
-                    let at = app.dir().and_then(|dir| context_in(dir, reason));
-                    eprintln!("privatium: {slug}: not reloaded — {reason}");
-                    if let Some(at) = &at {
-                        eprint!("{}", at.render_text());
-                    }
-                    return apps::lua_failure(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        &format!("{slug}: not reloaded — {reason}"),
-                        at.as_ref(),
-                        &app.csp().header_for(&origin),
-                        self.solo(),
-                    );
-                }
-                return self.failure(&error);
-            }
-            let Some(app) = node.app(slug) else {
-                return self.not_found(request.uri().path());
-            };
-            // A mounted app has a folder; an embedder's (`Node::open_app`) has neither a
-            // folder nor a mount, so this is never reached for one — said in the type.
-            let Some(dir) = app.dir() else {
-                return self.not_found(request.uri().path());
-            };
-            let csp = app.csp().header_for(&origin);
-            if is_api {
-                Plan::Api
-            } else {
-                match app.manifest().app.tier {
-                    Tier::Web => {
-                        let chrome = match app.manifest().ui.chrome {
-                            Chrome::None => None,
-                            Chrome::Standard => {
-                                let frame = shell::Frame::for_app(app.manifest(), mount, None);
-                                let label = match api::display_name(&node) {
-                                    Ok(name) => {
-                                        name.unwrap_or_else(|| node.id().as_str().to_owned())
-                                    }
-                                    Err(error) => return self.failure(&error),
-                                };
-                                Some(shell::chrome_pieces(&frame, self.solo(), &label))
-                            }
-                        };
-                        Plan::Web {
-                            web_dir: dir.join("web"),
-                            csp,
-                            chrome,
-                        }
-                    }
-                    // `static/` beneath a Tier 1 mount is the app's directory of that name
-                    // (`spec/lua-api.md §2`), served as a Tier 2 app's `web/` is.
-                    Tier::Lua if rest == "/static" || rest.starts_with("/static/") => {
-                        Plan::Static {
-                            dir: dir.join("static"),
-                            csp,
-                        }
-                    }
-                    Tier::Lua => match app.lua_host() {
-                        Some(host) => {
-                            let conn = match app.store().app_conn() {
-                                Ok(conn) => conn,
-                                Err(error) => return self.failure(&Error::Store(Box::new(error))),
-                            };
-                            Plan::Lua(Box::new(LuaPlan {
-                                host: Arc::clone(host),
-                                frame: shell::Frame::for_app(
-                                    app.manifest(),
-                                    mount,
-                                    app.dir().map(|dir| dir.join("static")).as_deref(),
-                                ),
-                                node_label: match api::display_name(&node) {
-                                    Ok(name) => {
-                                        name.unwrap_or_else(|| node.id().as_str().to_owned())
-                                    }
-                                    Err(error) => return self.failure(&error),
-                                },
-                                csp,
-                                conn,
-                                facts: node_facts(&node, slug),
-                                ui: ui_settings(&node),
-                                csrf_token: self.csrf.token(mount),
-                            }))
-                        }
-                        None => Plan::Done(apps::no_handler(slug, &csp, self.solo())),
-                    },
-                    // A tier 3 entry is never mounted (`App::mount`), so the router never gets
-                    // here; if it ever did, nothing is served.
-                    Tier::Rust => return self.not_found(request.uri().path()),
-                }
-            }
+        let path = request.uri().path().to_owned();
+        let (app_slug, app_mount, app_rest) = (slug.to_owned(), mount.to_owned(), rest.to_owned());
+        // One blocking thread reads the app's folder, decides what to serve, and then
+        // runs the callbacks for batches received by sync, which need the lock released.
+        let planned: Result<Plan, Box<Response>> = self
+            .blocking(move |handler| {
+                let plan = handler.plan(&app_slug, &app_mount, &app_rest, &origin, &path)?;
+                handler.fire_pending_now(&app_slug);
+                Ok(plan)
+            })
+            .await;
+        let plan = match planned {
+            Ok(plan) => plan,
+            Err(response) => return *response,
         };
-        self.fire_pending(slug).await;
         match plan {
             Plan::Api => self.data_api(slug, rest, request).await,
             Plan::Web {
@@ -713,6 +736,110 @@ impl Handler {
             Plan::Done(response) => response,
             Plan::Lua(plan) => self.lua(slug, mount, rest, request, *plan).await,
         }
+    }
+
+    /// What `app` will serve, or the response that ends the request here. Takes the node
+    /// lock and reads the app's folder, so it runs on a blocking thread; `path` is the
+    /// request's whole path, for the page that says nothing is there.
+    fn plan(
+        &self,
+        slug: &str,
+        mount: &str,
+        rest: &str,
+        origin: &str,
+        path: &str,
+    ) -> Result<Plan, Box<Response>> {
+        let is_api = rest == "/api" || rest.starts_with("/api/");
+        let mut node = self.lock();
+        if let Err(error) = node.refresh_app(slug) {
+            if let Error::AppReloadFailed { reason, .. } = &error
+                && let Some(app) = node.app(slug)
+            {
+                let at = app.dir().and_then(|dir| context_in(dir, reason));
+                eprintln!("privatium: {slug}: not reloaded — {reason}");
+                if let Some(at) = &at {
+                    eprint!("{}", at.render_text());
+                }
+                return Err(Box::new(apps::lua_failure(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    &format!("{slug}: not reloaded — {reason}"),
+                    at.as_ref(),
+                    &app.csp().header_for(origin),
+                    self.solo(),
+                )));
+            }
+            return Err(Box::new(self.failure(&error)));
+        }
+        let Some(app) = node.app(slug) else {
+            return Err(Box::new(self.not_found(path)));
+        };
+        // A mounted app has a folder; an embedder's (`Node::open_app`) has neither a
+        // folder nor a mount, so this is never reached for one — said in the type.
+        let Some(dir) = app.dir() else {
+            return Err(Box::new(self.not_found(path)));
+        };
+        let csp = app.csp().header_for(origin);
+        if is_api {
+            return Ok(Plan::Api);
+        }
+        let plan = match app.manifest().app.tier {
+            Tier::Web => {
+                let chrome = match app.manifest().ui.chrome {
+                    Chrome::None => None,
+                    Chrome::Standard => {
+                        let frame = shell::Frame::for_app(app.manifest(), mount, None);
+                        let label = match api::display_name(&node) {
+                            Ok(name) => name.unwrap_or_else(|| node.id().as_str().to_owned()),
+                            Err(error) => return Err(Box::new(self.failure(&error))),
+                        };
+                        Some(shell::chrome_pieces(&frame, self.solo(), &label))
+                    }
+                };
+                Plan::Web {
+                    web_dir: dir.join("web"),
+                    csp,
+                    chrome,
+                }
+            }
+            // `static/` beneath a Tier 1 mount is the app's directory of that name
+            // (`spec/lua-api.md §2`), served as a Tier 2 app's `web/` is.
+            Tier::Lua if rest == "/static" || rest.starts_with("/static/") => Plan::Static {
+                dir: dir.join("static"),
+                csp,
+            },
+            Tier::Lua => match app.lua_host() {
+                Some(host) => {
+                    let conn = match app.store().app_conn() {
+                        Ok(conn) => conn,
+                        Err(error) => {
+                            return Err(Box::new(self.failure(&Error::Store(Box::new(error)))));
+                        }
+                    };
+                    Plan::Lua(Box::new(LuaPlan {
+                        host: Arc::clone(host),
+                        frame: shell::Frame::for_app(
+                            app.manifest(),
+                            mount,
+                            app.dir().map(|dir| dir.join("static")).as_deref(),
+                        ),
+                        node_label: match api::display_name(&node) {
+                            Ok(name) => name.unwrap_or_else(|| node.id().as_str().to_owned()),
+                            Err(error) => return Err(Box::new(self.failure(&error))),
+                        },
+                        csp,
+                        conn,
+                        facts: node_facts(&node, slug),
+                        ui: ui_settings(&node),
+                        csrf_token: self.csrf.token(mount),
+                    }))
+                }
+                None => Plan::Done(apps::no_handler(slug, &csp, self.solo())),
+            },
+            // A tier 3 entry is never mounted (`App::mount`), so the router never gets
+            // here; if it ever did, nothing is served.
+            Tier::Rust => return Err(Box::new(self.not_found(path))),
+        };
+        Ok(plan)
     }
 
     /// A Tier 1 route: resolve it against the app's route table, read the body — bounded,
@@ -857,8 +984,14 @@ impl Handler {
         let mut frame = plan.frame;
         // The frame's asset hashes are read from disk on the same blocking thread as the
         // handler, and only when the answer is a view the frame will wrap.
+        // A run stopped by a limit is audited on the same thread, so the row is written
+        // whether or not the request is still waiting for its answer.
+        let (auditor, audited_app, audited_route) = (self.clone(), slug.to_owned(), route.clone());
         let outcome = tokio::task::spawn_blocking(move || {
             let answer = host.run(index, lua_request, ctx);
+            if let Err(RunError::Limit { kind, detail }) = &answer {
+                auditor.audit_limit(&audited_app, &audited_route, *kind, detail);
+            }
             if matches!(
                 answer,
                 Ok(LuaResponse::View {
@@ -881,30 +1014,17 @@ impl Handler {
                 &plan.csp,
                 solo,
             ),
-            Ok((Err(RunError::Limit { kind, detail }), _)) => {
-                let audit = serde_json::json!({
-                    "app": slug,
-                    "route": route,
-                    "limit": kind.as_str(),
-                    "detail": detail,
-                })
-                .to_string();
-                if let Err(error) = self.lock().audit_lua_limit(slug, &audit) {
-                    eprintln!("privatium: {slug}: could not write lua.limit_exceeded: {error}");
-                }
-                eprintln!("privatium: {slug}: {route}: {kind} limit exceeded: {detail}");
-                apps::lua_failure(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    &format!(
-                        "{slug}: {route}: the {kind} limit was exceeded (spec/lua-api.md §5). \
+            Ok((Err(RunError::Limit { kind, .. }), _)) => apps::lua_failure(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &format!(
+                    "{slug}: {route}: the {kind} limit was exceeded (spec/lua-api.md §5). \
                          The request was abandoned; the node and the next request are \
                          unaffected."
-                    ),
-                    None,
-                    &plan.csp,
-                    solo,
-                )
-            }
+                ),
+                None,
+                &plan.csp,
+                solo,
+            ),
             // The browser and the terminal see the same thing: the traceback, and the
             // offending line with its neighbours (`spec/cli.md §3`).
             Ok((Err(RunError::Lua { message, at }), _)) => {
@@ -948,10 +1068,32 @@ impl Handler {
         }
     }
 
+    /// Write the `lua.limit_exceeded` audit row for a run of `route` that a `[lua]` limit
+    /// stopped, and say so on standard error. Takes the node lock for the write, so it
+    /// runs on a blocking thread.
+    fn audit_limit(&self, slug: &str, route: &str, kind: LimitKind, detail: &str) {
+        let audit = serde_json::json!({
+            "app": slug,
+            "route": route,
+            "limit": kind.as_str(),
+            "detail": detail,
+        })
+        .to_string();
+        if let Err(error) = self.lock().audit_lua_limit(slug, &audit) {
+            eprintln!("privatium: {slug}: could not write lua.limit_exceeded: {error}");
+        }
+        eprintln!("privatium: {slug}: {route}: {kind} limit exceeded: {detail}");
+    }
+
     /// Fire a Tier 1 app's `pv.on('append')` handlers for a batch written outside a
     /// handler — the seed. A failing handler is the app's bug and is logged, not the
     /// owner's act undone: the batch is already durable.
-    async fn fire_append(&self, slug: &str, appended: Appended, device: Option<String>) {
+    ///
+    /// Runs on a blocking thread, and on the thread that wrote the batch where there is
+    /// one, so the handlers run even when the request that wrote it is no longer waiting.
+    /// The node lock is taken to prepare the run and released before any Lua runs, since
+    /// a handler may append in turn.
+    pub(crate) fn fire_append_now(&self, slug: &str, appended: &Appended, device: Option<String>) {
         let (host, ctx) = {
             let node = self.lock();
             let Some(app) = node.app(slug) else {
@@ -981,40 +1123,54 @@ impl Handler {
             };
             (Arc::clone(host), ctx)
         };
-        let outcome = tokio::task::spawn_blocking(move || host.fire(&appended, ctx)).await;
+        // A panic in a handler ends that handler alone: the caller has more batches to
+        // deliver and an answer to give for a write that is already durable.
+        let outcome =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| host.fire(appended, ctx)));
         match outcome {
             Ok(Ok(())) => {}
             Ok(Err(RunError::Limit { kind, detail })) => {
-                let audit = serde_json::json!({
-                    "app": slug,
-                    "route": "pv.on('append')",
-                    "limit": kind.as_str(),
-                    "detail": detail,
-                })
-                .to_string();
-                if let Err(error) = self.lock().audit_lua_limit(slug, &audit) {
-                    eprintln!("privatium: {slug}: could not write lua.limit_exceeded: {error}");
-                }
-                eprintln!("privatium: {slug}: pv.on('append'): {kind} limit exceeded: {detail}");
+                self.audit_limit(slug, "pv.on('append')", kind, &detail);
             }
             Ok(Err(error)) => eprintln!("privatium: {slug}: pv.on('append'): {error}"),
-            Err(join) => eprintln!("privatium: {slug}: pv.on('append'): thread panicked: {join}"),
+            Err(panic) => {
+                let message = panic
+                    .downcast_ref::<&str>()
+                    .map(|text| (*text).to_owned())
+                    .or_else(|| panic.downcast_ref::<String>().cloned())
+                    .unwrap_or_default();
+                eprintln!("privatium: {slug}: pv.on('append'): thread panicked: {message}");
+            }
         }
     }
 
-    /// Deliver received `pv.on('append')` callbacks for `slug`, with the origin device.
-    /// Takes pending batches under the node lock and releases it before running Lua;
-    /// callbacks may append. Callback failures follow the normal Lua audit path.
+    /// Deliver received `pv.on('append')` callbacks for `slug`, with the origin device,
+    /// on a blocking thread. Callback failures follow the normal Lua audit path.
     pub async fn fire_pending(&self, slug: &str) {
+        let slug = slug.to_owned();
+        self.blocking(move |handler| handler.fire_pending_now(&slug))
+            .await;
+    }
+
+    /// [`Handler::fire_pending`] for a caller already on a blocking thread. Takes the
+    /// pending batches under the node lock and releases it before running Lua; callbacks
+    /// may append.
+    pub(crate) fn fire_pending_now(&self, slug: &str) {
         let pending = self.lock().take_unfired(slug);
         for (appended, origin) in pending {
-            self.fire_append(slug, appended, Some(origin)).await;
+            self.fire_append_now(slug, &appended, Some(origin));
         }
     }
 
     /// Drain synchronized logs for every loaded app, then run Lua callbacks outside
-    /// the node lock. Returns storage failures without exposing received row contents.
+    /// the node lock, all on one blocking thread. Returns storage failures without
+    /// exposing received row contents.
     pub async fn drain_sync(&self) -> crate::Result<()> {
+        self.blocking(Handler::drain_sync_now).await
+    }
+
+    /// [`Handler::drain_sync`] for a caller already on a blocking thread.
+    pub fn drain_sync_now(&self) -> crate::Result<()> {
         let slugs = {
             let mut node = self.lock();
             node.refresh()?;
@@ -1028,7 +1184,7 @@ impl Handler {
             slugs
         };
         for slug in slugs {
-            self.fire_pending(&slug).await;
+            self.fire_pending_now(&slug);
         }
         Ok(())
     }
@@ -1050,44 +1206,51 @@ impl Handler {
             return refusal;
         }
 
-        let outcome = {
-            let mut node = self.lock();
-            node.load_seed(slug).map(|seeded| {
-                let target = node
-                    .app(slug)
-                    .and_then(crate::App::mount)
-                    .map_or_else(|| "/".to_owned(), |mount| router::url(mount, ""));
-                (seeded, target)
-            })
-        };
-        match outcome {
-            Ok((seeded, target)) => {
-                let mut response = headers::redirect(StatusCode::SEE_OTHER, &target);
-                // htmx follows `HX-Redirect` client-side; a plain form follows `Location`.
-                if let Ok(value) = axum::http::HeaderValue::from_str(&target) {
-                    response.headers_mut().insert("hx-redirect", value);
+        // The seed and the callbacks it sets off run on one blocking thread, so both
+        // happen even when the browser stops waiting for the answer.
+        let slug = slug.to_owned();
+        self.blocking(move |handler| {
+            let outcome = {
+                let mut node = handler.lock();
+                node.load_seed(&slug).map(|seeded| {
+                    let target = node
+                        .app(&slug)
+                        .and_then(crate::App::mount)
+                        .map_or_else(|| "/".to_owned(), |mount| router::url(mount, ""));
+                    (seeded, target)
+                })
+            };
+            match outcome {
+                Ok((seeded, target)) => {
+                    let mut response = headers::redirect(StatusCode::SEE_OTHER, &target);
+                    // htmx follows `HX-Redirect` client-side; a plain form follows
+                    // `Location`.
+                    if let Ok(value) = axum::http::HeaderValue::from_str(&target) {
+                        response.headers_mut().insert("hx-redirect", value);
+                    }
+                    // The seed is this node's own append, so a Tier 1 app's
+                    // `pv.on('append')` sees it (`spec/lua-api.md §3.4`) — after the lock
+                    // is released, since a handler may append in turn.
+                    if let Some(appended) = seeded.appended.filter(|a| !a.events.is_empty()) {
+                        handler.fire_append_now(&slug, &appended, device);
+                    }
+                    response
                 }
-                // The seed is this node's own append, so a Tier 1 app's `pv.on('append')`
-                // sees it (`spec/lua-api.md §3.4`) — after the lock is released, since a
-                // handler may append in turn.
-                if let Some(appended) = seeded.appended.filter(|a| !a.events.is_empty()) {
-                    self.fire_append(slug, appended, device).await;
+                Err(error) => {
+                    let status = match error {
+                        Error::SeedRefused { .. } => StatusCode::CONFLICT,
+                        Error::AppNotLoaded { .. } | Error::NoSeed { .. } => StatusCode::NOT_FOUND,
+                        _ => StatusCode::INTERNAL_SERVER_ERROR,
+                    };
+                    let notice = Notice {
+                        kind: NoticeKind::Warn,
+                        text: error.to_string(),
+                    };
+                    handler.launcher_with(status, &notice)
                 }
-                response
             }
-            Err(error) => {
-                let status = match error {
-                    Error::SeedRefused { .. } => StatusCode::CONFLICT,
-                    Error::AppNotLoaded { .. } | Error::NoSeed { .. } => StatusCode::NOT_FOUND,
-                    _ => StatusCode::INTERNAL_SERVER_ERROR,
-                };
-                let notice = Notice {
-                    kind: NoticeKind::Warn,
-                    text: error.to_string(),
-                };
-                self.launcher_with(status, &notice)
-            }
-        }
+        })
+        .await
     }
 
     /// `POST /settings/welcome`: the owner's answer to the first-start question
@@ -1115,56 +1278,61 @@ impl Handler {
             _ => return headers::text(StatusCode::BAD_REQUEST, WELCOME_SHAPE),
         };
 
-        let (welcomed, failures) = {
-            let mut node = self.lock();
-            let welcomed = match node.answer_welcome(answer) {
-                Ok(welcomed) => welcomed,
-                Err(error) => return self.failure(&error),
+        // The answer, the seeds and the callbacks they set off run on one blocking
+        // thread, so all of them happen even when the browser stops waiting.
+        self.blocking(move |handler| {
+            let (welcomed, failures) = {
+                let mut node = handler.lock();
+                let welcomed = match node.answer_welcome(answer) {
+                    Ok(welcomed) => welcomed,
+                    Err(error) => return handler.failure(&error),
+                };
+                // Named by title, as the launcher names the app.
+                let failures: Vec<String> = welcomed
+                    .failed
+                    .iter()
+                    .map(|failure| {
+                        let title = node
+                            .app(&failure.slug)
+                            .map_or(failure.slug.as_str(), |app| {
+                                app.manifest().app.title.as_str()
+                            });
+                        format!(
+                            "Example records could not be added to {title}: {}. The app works \
+                             without them.",
+                            failure.reason
+                        )
+                    })
+                    .collect();
+                (welcomed, failures)
             };
-            // Named by title, as the launcher names the app.
-            let failures: Vec<String> = welcomed
-                .failed
-                .iter()
-                .map(|failure| {
-                    let title = node
-                        .app(&failure.slug)
-                        .map_or(failure.slug.as_str(), |app| {
-                            app.manifest().app.title.as_str()
-                        });
-                    format!(
-                        "Example records could not be added to {title}: {}. The app works \
-                         without them.",
-                        failure.reason
-                    )
-                })
-                .collect();
-            (welcomed, failures)
-        };
-        // Each seed is this node's own append, as for the launcher's offer.
-        for seeded in welcomed.seeded {
-            if let Some(appended) = seeded.appended.filter(|a| !a.events.is_empty()) {
-                self.fire_append(&seeded.slug, appended, device.clone())
-                    .await;
+            // Each seed is this node's own append, as for the launcher's offer.
+            for seeded in welcomed.seeded {
+                if let Some(appended) = seeded.appended.filter(|a| !a.events.is_empty()) {
+                    handler.fire_append_now(&seeded.slug, &appended, device.clone());
+                }
             }
-        }
-        if !failures.is_empty() {
-            let notice = Notice {
-                kind: NoticeKind::Warn,
-                text: failures.join(" "),
-            };
-            return self.launcher_with(StatusCode::OK, &notice);
-        }
-        match answer {
-            Welcome::FirstComputer => headers::redirect(StatusCode::SEE_OTHER, "/"),
-            Welcome::AddingComputer => headers::redirect(
-                StatusCode::SEE_OTHER,
-                &format!("{}#join", SettingsPage::Node.path()),
-            ),
-        }
+            if !failures.is_empty() {
+                let notice = Notice {
+                    kind: NoticeKind::Warn,
+                    text: failures.join(" "),
+                };
+                return handler.launcher_with(StatusCode::OK, &notice);
+            }
+            match answer {
+                Welcome::FirstComputer => headers::redirect(StatusCode::SEE_OTHER, "/"),
+                Welcome::AddingComputer => headers::redirect(
+                    StatusCode::SEE_OTHER,
+                    &format!("{}#join", SettingsPage::Node.path()),
+                ),
+            }
+        })
+        .await
     }
 
     /// The launcher with `notice` at its top, as the answer to a form posted from it. Only
-    /// the owner may post those forms, so the page is the owner's.
+    /// the owner may post those forms, so the page is the owner's. Takes the node lock and
+    /// reads `_sys`, so it runs on a blocking thread.
     fn launcher_with(&self, status: StatusCode, notice: &Notice) -> Response {
         let page = {
             let node = self.lock();
@@ -1183,7 +1351,7 @@ impl Handler {
     }
 
     /// Render a shell page under the lock, after refreshing `_sys` (per request: the read
-    /// path notices a `_sys` log that grew behind it).
+    /// path notices a `_sys` log that grew behind it). Runs on a blocking thread.
     fn render(
         &self,
         owner: bool,
@@ -1207,6 +1375,7 @@ impl Handler {
 
     /// The apps page shows each app's tables, so each loaded app is refreshed first. A
     /// refresh that fails is not fatal to the page; the app's row will say what it can.
+    /// Runs on a blocking thread.
     fn refresh_all_apps(&self) {
         let mut node = self.lock();
         let slugs: Vec<String> = node.apps().map(|app| app.slug().to_owned()).collect();
@@ -1324,6 +1493,7 @@ fn is_authority(host: &str) -> bool {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
 
@@ -1345,5 +1515,290 @@ mod tests {
         fn assert_sync<T: Sync>() {}
         assert_send::<Node>();
         assert_sync::<Handler>();
+    }
+
+    fn handler(root: &tempfile::TempDir) -> Handler {
+        Handler::new(Node::open(root.path()).unwrap(), LoadReport::default())
+    }
+
+    fn current_thread() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+    }
+
+    /// The longest a test waits for something that should happen at once.
+    const BOUND: std::time::Duration = std::time::Duration::from_secs(10);
+
+    /// The owner's browser can stop waiting for the answer to a revocation at any
+    /// moment. The revocation and the notice that closes the device's open channel are
+    /// one piece of work, so a request dropped as soon as that work starts still
+    /// delivers the notice.
+    #[test]
+    fn a_revocation_whose_request_is_dropped_still_tells_the_open_channels() {
+        const DEVICE: &str = "b3nn8t2q";
+        let root = tempfile::tempdir().unwrap();
+        let handler = handler(&root);
+        {
+            let mut node = handler.lock();
+            node.sys_log_mut()
+                .put(
+                    crate::sys::DEVICE,
+                    DEVICE,
+                    &serde_json::json!({
+                        "label": "Synthetic tablet",
+                        "kind": "browser",
+                        "replica": false,
+                        "ed25519_pub": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+                        "x25519_pub": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+                        "paired_at": "2026-09-06T10:00:00.000Z",
+                        "paired_via": "lan",
+                    }),
+                )
+                .unwrap();
+            node.refresh().unwrap();
+        }
+        let mut notices = handler.revoked.subscribe();
+        let path = format!("/settings/devices/{DEVICE}/revoke");
+        let request = axum::http::Request::builder()
+            .method(Method::POST)
+            .uri(&path)
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(Body::from(format!("_csrf={}", handler.csrf().token(&path))))
+            .unwrap();
+        let notice = current_thread().block_on(async {
+            let mut answer = Box::pin(handler.handle(request));
+            let waiting = std::future::poll_fn(|cx| {
+                std::task::Poll::Ready(answer.as_mut().poll(cx).is_pending())
+            })
+            .await;
+            assert!(waiting, "the revocation runs on a blocking thread");
+            drop(answer);
+            tokio::time::timeout(BOUND, notices.recv()).await
+        });
+        assert_eq!(notice.unwrap().unwrap(), DEVICE);
+        let revoked: bool = handler
+            .lock()
+            .store()
+            .conn()
+            .query_row(
+                "SELECT revoked_at IS NOT NULL FROM sys_device WHERE id = ?",
+                [DEVICE],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(revoked);
+    }
+
+    /// A runtime with a single thread keeps running other tasks while a request waits
+    /// for the node lock, which another thread holds for as long as it likes.
+    #[test]
+    fn a_request_waiting_for_the_node_lock_does_not_stop_other_tasks() {
+        use std::sync::mpsc;
+        let root = tempfile::tempdir().unwrap();
+        let handler = handler(&root);
+        let (held_tx, held_rx) = mpsc::channel::<()>();
+        let (other_done_tx, other_done_rx) = mpsc::channel::<()>();
+        let node = Arc::clone(handler.node());
+        // Holds the lock until the unrelated task says it finished, or the bound passes.
+        let holder = std::thread::spawn(move || {
+            let guard = node.lock().unwrap();
+            held_tx.send(()).unwrap();
+            let finished_while_held = other_done_rx.recv_timeout(BOUND).is_ok();
+            drop(guard);
+            finished_while_held
+        });
+        held_rx.recv_timeout(BOUND).unwrap();
+
+        let runtime = current_thread();
+        let status = runtime.block_on(async {
+            let serving = handler.clone();
+            let request = tokio::spawn(async move {
+                let request = axum::http::Request::builder()
+                    .uri("/")
+                    .body(Body::empty())
+                    .unwrap();
+                serving.handle(request).await.status()
+            });
+            // Scheduled after the request, so it runs only if the request yields.
+            let other = tokio::spawn(async move {
+                tokio::task::yield_now().await;
+                let _ = other_done_tx.send(());
+            });
+            other.await.unwrap();
+            request.await.unwrap()
+        });
+        assert!(
+            holder.join().unwrap(),
+            "the unrelated task did not finish while the node lock was held"
+        );
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    /// The data API's reads of the node and a sync push's first look at it query the
+    /// `_sys` cache for the API settings. Each hands that read to a blocking thread when
+    /// another thread holds the node lock, so a runtime with a single thread keeps
+    /// running other tasks meanwhile, and the answer is the one given with the lock free.
+    #[test]
+    fn a_data_api_read_waiting_for_the_node_lock_does_not_stop_other_tasks() {
+        use crate::NodeId;
+        use crate::http::auth::{Session, SessionKind};
+        use std::sync::mpsc;
+        type Answer = std::pin::Pin<Box<dyn Future<Output = Response> + Send>>;
+        let root = tempfile::tempdir().unwrap();
+        let handler = handler(&root);
+        let id = handler.lock().id().clone();
+        type Route = fn(Handler, NodeId) -> Answer;
+        let routes: [(&str, Route); 4] = [
+            ("GET /api/events", |handler, _| {
+                Box::pin(async move {
+                    let request = axum::http::Request::builder()
+                        .uri("/api/events")
+                        .body(Body::empty())
+                        .unwrap();
+                    handler.data_api("notes", "/api/events", request).await
+                })
+            }),
+            ("POST /api/events", |handler, _| {
+                Box::pin(async move {
+                    let request = axum::http::Request::builder()
+                        .method(Method::POST)
+                        .uri("/api/events")
+                        .header("content-type", "application/json")
+                        .body(Body::from(r#"{"events":[]}"#))
+                        .unwrap();
+                    handler.data_api("notes", "/api/events", request).await
+                })
+            }),
+            ("GET /api/node", |handler, _| {
+                Box::pin(async move {
+                    let request = axum::http::Request::builder()
+                        .uri("/api/node")
+                        .body(Body::empty())
+                        .unwrap();
+                    handler.data_api("notes", "/api/node", request).await
+                })
+            }),
+            ("POST /sync/push", |handler, id| {
+                Box::pin(async move {
+                    let mut request = axum::http::Request::builder()
+                        .method(Method::POST)
+                        .uri(format!("/sync/push?app=notes&dev={id}"))
+                        .body(Body::empty())
+                        .unwrap();
+                    request.extensions_mut().insert(Session {
+                        device: id.clone(),
+                        node: id,
+                        x25519: String::new(),
+                        kind: SessionKind::Node,
+                    });
+                    handler.sync_push(request).await
+                })
+            }),
+        ];
+        let runtime = current_thread();
+        for (name, route) in routes {
+            let free = runtime
+                .block_on(route(handler.clone(), id.clone()))
+                .status();
+            let (held_tx, held_rx) = mpsc::channel::<()>();
+            let (other_done_tx, other_done_rx) = mpsc::channel::<()>();
+            let node = Arc::clone(handler.node());
+            // Holds the lock until the unrelated task says it finished, or the bound passes.
+            let holder = std::thread::spawn(move || {
+                let guard = node.lock().unwrap();
+                held_tx.send(()).unwrap();
+                let finished_while_held = other_done_rx.recv_timeout(BOUND).is_ok();
+                drop(guard);
+                finished_while_held
+            });
+            held_rx.recv_timeout(BOUND).unwrap();
+            let status = runtime.block_on(async {
+                let request = tokio::spawn(route(handler.clone(), id.clone()));
+                // Scheduled after the request, so it runs only if the request yields.
+                let other = tokio::spawn(async move {
+                    tokio::task::yield_now().await;
+                    let _ = other_done_tx.send(());
+                });
+                other.await.unwrap();
+                request.await.unwrap().status()
+            });
+            assert!(
+                holder.join().unwrap(),
+                "{name}: the unrelated task did not finish while the node lock was held"
+            );
+            assert_eq!(status, free, "{name}");
+        }
+    }
+
+    /// A panic inside the node work reaches the caller, and the node answers afterward:
+    /// the poisoned lock is taken over, not left closed.
+    #[test]
+    fn a_panic_in_node_work_reaches_the_caller_and_the_node_stays_usable() {
+        let root = tempfile::tempdir().unwrap();
+        let handler = handler(&root);
+        let id = handler.lock().id().clone();
+        let runtime = current_thread();
+        runtime.block_on(async {
+            let failing = handler.clone();
+            let task = tokio::spawn(async move {
+                failing
+                    .with_node(|_| -> () { panic!("synthetic failure in node work") })
+                    .await;
+            });
+            let error = task.await.unwrap_err();
+            let panic = error.into_panic();
+            assert_eq!(
+                panic.downcast_ref::<&str>().copied(),
+                Some("synthetic failure in node work")
+            );
+            assert!(handler.node().is_poisoned());
+            assert_eq!(handler.with_node(|node| node.id().clone()).await, id);
+            assert_eq!(handler.peek(|node| node.id().clone()).await, id);
+            let request = axum::http::Request::builder()
+                .uri("/api/v1/health")
+                .body(Body::empty())
+                .unwrap();
+            assert_eq!(handler.handle(request).await.status(), StatusCode::OK);
+        });
+    }
+
+    /// Node work started through `with_node` finishes even when the caller is dropped
+    /// while it runs, and a read of memory does not wait on the calling thread when the
+    /// lock is held elsewhere.
+    #[test]
+    fn node_work_finishes_after_its_caller_is_dropped() {
+        use std::sync::mpsc;
+        let root = tempfile::tempdir().unwrap();
+        let handler = handler(&root);
+        let (started_tx, started_rx) = mpsc::channel::<()>();
+        let (go_tx, go_rx) = mpsc::channel::<()>();
+        let (done_tx, done_rx) = mpsc::channel::<()>();
+        let runtime = current_thread();
+        runtime.block_on(async {
+            let working = handler.clone();
+            let task = tokio::spawn(async move {
+                working
+                    .with_node(move |_| {
+                        started_tx.send(()).unwrap();
+                        go_rx.recv_timeout(BOUND).unwrap();
+                        done_tx.send(()).unwrap();
+                    })
+                    .await;
+            });
+            tokio::task::yield_now().await;
+            started_rx.recv_timeout(BOUND).unwrap();
+            // The lock is held by the work: a read of memory is handed to a blocking
+            // thread, so this thread goes on to drop the caller and release the work.
+            let reading = handler.clone();
+            let read = tokio::spawn(async move { reading.peek(|node| node.id().clone()).await });
+            tokio::task::yield_now().await;
+            task.abort();
+            assert!(task.await.unwrap_err().is_cancelled());
+            go_tx.send(()).unwrap();
+            read.await.unwrap();
+        });
+        done_rx.recv_timeout(BOUND).unwrap();
     }
 }
