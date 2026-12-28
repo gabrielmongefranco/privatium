@@ -1527,7 +1527,10 @@ travel inside the encrypted channel of §8.3, using its existing frames.
 - The sync receiver is the ONLY component that appends another device's lines to
   `data/<app>/log/<origin-dev>.jsonl`. It MUST refuse its own device's file. Only the
   origin produces those lines; the receiver produces none of its own. A new slug
-  creates its log directory without mounting an app.
+  creates its log directory without mounting an app. A peer that holds more of this
+  node's own log than this node does, as after an older `data/` was restored, is
+  refused for that log alone: the pass MUST carry on with the remaining apps and
+  devices, and MUST NOT complete.
 - A receiver MUST NOT re-serialize, normalize, or remove anything. It copies the segment
   as the origin holds it, short batches included (§4.1). Each short-batch line has a
   `seq` and counts in heads. Every reader skips the batch by §4.1. The receiver audits

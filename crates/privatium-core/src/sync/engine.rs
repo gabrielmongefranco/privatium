@@ -497,8 +497,10 @@ impl Engine {
             theirs,
         } = range;
         if theirs > ours {
+            // A peer can be ahead on this node's own log after an older `data/` was
+            // restored. The receiver refuses this node's own file, so only that log waits.
             if dev == self.facts.id {
-                return Err(Refused::Fault(
+                return Err(Refused::Log(
                     "peer advertises missing lines for this node's own log",
                 ));
             }

@@ -633,6 +633,38 @@ async fn test_spec_10_2_a_log_whose_head_cannot_be_read_does_not_stop_the_other_
     assert_eq!((status, body.as_slice()), (200, b"{}".as_slice()));
 }
 
+/// `spec/protocol.md §10.2`, `§2.3.1`: a peer that holds more of this node's own log
+/// than this node does, as after an older copy of `data/` was restored, is refused for
+/// that log alone. The other logs still sync, and the pass is not completed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_spec_10_2_a_peer_ahead_on_this_nodes_own_log_does_not_stop_the_other_logs() {
+    let a = common::Fixture::new().await;
+    let b = common::Fixture::new().await;
+    b.join(&a).await;
+    let dev = b.id();
+    let lines: Vec<String> = (1..=3).map(|seq| blocked_line(&dev, seq, 16)).collect();
+    write_blocked_log(&b, lines.concat().as_bytes());
+    let report = b.pass().await;
+    assert!(report.peers[0].completed, "{report:?}");
+    let copy = a.root.path().join(format!("data/blocked/log/{dev}.jsonl"));
+    assert_eq!(std::fs::read(&copy).unwrap(), lines.concat().as_bytes());
+
+    // An older copy of the log takes the place of the newer one, as a restore does.
+    write_blocked_log(&b, lines[0].as_bytes());
+    b.append("one", "synthetic");
+
+    let report = b.pass().await;
+    let peer = &report.peers[0];
+    assert!(!peer.completed, "{report:?}");
+    assert_eq!(
+        peer.refusals,
+        ["peer advertises missing lines for this node's own log"],
+        "{report:?}"
+    );
+    assert_eq!(a.rows(), vec![("one".to_owned(), "synthetic".to_owned())]);
+    assert_eq!(std::fs::read(&copy).unwrap(), lines.concat().as_bytes());
+}
+
 /// `spec/protocol.md §2.3.2`: a phone pairs with the cluster, not with one machine.
 /// The second node has never met it and refuses it until the first pass carries the
 /// device's row across; after that the phone simply works, with no second pairing.
