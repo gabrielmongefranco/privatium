@@ -2,7 +2,7 @@
 // crates/privatium-core/src/sync/engine.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-07
-// Last Modified: 2026-09-07
+// Last Modified: 2026-12-28
 // Summary: Encrypted peer synchronization over the existing application channel, with durable inbox
 //          acknowledgements and bounded failover (spec/protocol.md §10).
 // Notes: See README file for documentation and full license information.
@@ -39,6 +39,10 @@ const EXCHANGE_TIMEOUT: Duration = Duration::from_secs(10);
 const HEAD_LIMIT: usize = 1024 * 1024;
 const FRAME_ALLOWANCE: usize = 64 * 1024 + 20;
 const PAGE_LIMIT: usize = 1024;
+/// How long local appends must pause before the pass that sends them starts.
+const APPEND_SETTLE: Duration = Duration::from_secs(1);
+/// The longest a local append waits for that pause before a pass starts anyway.
+const APPEND_SETTLE_LIMIT: Duration = Duration::from_secs(5);
 type Outcome<T> = std::result::Result<T, &'static str>;
 
 /// Why one log's ranges stopped. A refusal concerns that log alone and leaves the
@@ -112,6 +116,11 @@ impl Engine {
         poll.tick().await;
         periodic.tick().await;
         let mut discovery = self.discovered();
+        // When the first local write since the last pass was seen, and the timer that
+        // starts the pass those writes are waiting for.
+        let mut unsent: Option<tokio::time::Instant> = None;
+        let settled = tokio::time::sleep(Duration::ZERO);
+        tokio::pin!(settled);
         if automatic {
             self.pass().await;
         }
@@ -125,20 +134,21 @@ impl Engine {
                 },
 
                 // A local write. Waiting out a second of quiet keeps a burst of appends
-                // to one pass instead of one pass each.
+                // to one pass instead of one pass each. The wait is a timer of its own
+                // and is bounded, so the other arms stay live during a burst and writes
+                // that never pause still leave the node.
                 changed = self.append.changed(), if automatic => {
                     if changed.is_err() {
                         return;
                     }
-                    while let Ok(changed) =
-                        tokio::time::timeout(Duration::from_secs(1), self.append.changed()).await
-                    {
-                        if changed.is_err() {
-                            return;
-                        }
-                    }
-                    None
+                    let now = tokio::time::Instant::now();
+                    let first = *unsent.get_or_insert(now);
+                    settled
+                        .as_mut()
+                        .reset((now + APPEND_SETTLE).min(first + APPEND_SETTLE_LIMIT));
+                    continue;
                 },
+                () = &mut settled, if unsent.is_some() => None,
 
                 // A peer was admitted, revoked or re-keyed: what to dial has changed.
                 changed = self.peers.changed(), if automatic => {
@@ -173,6 +183,9 @@ impl Engine {
                     None
                 },
             };
+            // Whatever started this pass, it offers every local write made so far.
+            unsent = None;
+            self.append.mark_unchanged();
             let report = self.pass().await;
             if let Some(request) = request {
                 let _ = request.send(report);
@@ -766,5 +779,72 @@ async fn next(socket: &mut Socket) -> Outcome<Message> {
             }
             Some(Ok(message)) => return Ok(message),
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    /// An engine with no peers, the sender that stands for local appends and the queue
+    /// its pages would land on. The senders are returned so the engine keeps running.
+    fn engine(
+        root: &std::path::Path,
+    ) -> (
+        Engine,
+        watch::Sender<PeerTable>,
+        watch::Sender<u64>,
+        mpsc::Receiver<Item>,
+    ) {
+        let facts = SyncFacts {
+            paths: crate::Paths::rooted(root),
+            id: "aaaaaaaa".into(),
+            cluster_id: "synthetic".into(),
+            cluster: ed25519_dalek::SigningKey::from_bytes(&[7; 32]).verifying_key(),
+            secret: x25519_dalek::StaticSecret::from([9; 32]),
+            discovery: None,
+        };
+        let (peers, peer_rx) = watch::channel(PeerTable {
+            max_body: 1024 * 1024,
+            peers: BTreeMap::new(),
+            until: Some(jiff::Timestamp::now() + jiff::SignedDuration::from_hours(24)),
+        });
+        let (append, append_rx) = watch::channel(0);
+        let (inbox, items) = mpsc::channel(8);
+        let (events, _) = watch::channel(0);
+        (
+            Engine::new(facts, peer_rx, append_rx, inbox, events),
+            peers,
+            append,
+            items,
+        )
+    }
+
+    /// `spec/protocol.md §10.4`: local appends that keep arriving do not hold the engine.
+    /// A pass someone asks for while the engine waits for the appends to settle is
+    /// answered at once, so the other reasons to sync stay live through a long burst.
+    #[tokio::test(start_paused = true)]
+    async fn test_a_requested_pass_is_answered_while_local_appends_keep_arriving() {
+        let root = tempfile::tempdir().unwrap();
+        let (engine, _peers, append, _items) = engine(root.path());
+        let (requests, request_rx) = mpsc::channel(8);
+        let run = tokio::spawn(engine.run(request_rx, true));
+        let writer = tokio::spawn(async move {
+            loop {
+                append.send_modify(|mark| *mark += 1);
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+        });
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        let (sender, answer) = oneshot::channel();
+        requests.send(sender).await.unwrap();
+        let report = tokio::time::timeout(Duration::from_secs(2), answer)
+            .await
+            .expect("the engine answers a requested pass while appends keep arriving")
+            .unwrap();
+        assert!(report.peers.is_empty());
+        writer.abort();
+        run.abort();
     }
 }

@@ -1610,7 +1610,8 @@ Requirements:
   quickly rather than hanging. Total attempt budget across all candidates SHOULD be ≤ 10 s.
 - A node re-attempts on discovery, explicit `sync_now`, and a sixty-second timer after
   a peer has answered. Automatic sync also runs at startup and one second after local
-  appends settle; discovery is checked every five seconds. Network-change and foreground
+  appends settle, or five seconds after the first of them when they do not settle;
+  discovery is checked every five seconds. Network-change and foreground
   triggers are a native client's responsibility (Phase 4).
   A client MUST NOT rely on a background timer alone.
 - After exhausting candidates, enter offline mode (§10.6) rather than blocking the UI.

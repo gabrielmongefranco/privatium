@@ -2,7 +2,7 @@
 // crates/privatium/tests/cluster.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-07
-// Last Modified: 2026-12-27
+// Last Modified: 2026-12-28
 // Summary: Nodes of one cluster over real sockets: admission as two child binaries (spec/cli.md §8,
 //          spec/protocol.md §2.3.1) — `pair --node` on one and `pair --join` on the other, in
 //          both directions, a wrong code and the usage error — and synchronization between
@@ -176,6 +176,70 @@ async fn test_sync_wakes_an_idle_drain_and_debounces_local_appends() {
         assert_eq!(unsynced, 0);
     }
     drain.abort();
+}
+
+/// `spec/protocol.md §10.4`: writes that never pause for a second still leave the node.
+/// A pass starts five seconds after the first of them at the latest, so a busy node's
+/// rows reach its peers while the writing goes on, not only once it stops.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_local_appends_that_never_settle_still_start_a_pass() {
+    let a = common::Fixture::new().await;
+    let b = common::Fixture::new().await;
+    b.join(&a).await;
+    a.append("initial", "before the burst");
+    let mut wake = {
+        let mut node = b.handler.node().lock().unwrap();
+        node.start_sync().unwrap();
+        node.sync_events().unwrap()
+    };
+    let handler = b.handler.clone();
+    let drain = tokio::spawn(async move {
+        while wake.changed().await.is_ok() {
+            handler.drain_sync().await.unwrap();
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while b.rows().is_empty() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the pass at startup brings the first row");
+    let writing = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let writer = {
+        let handler = b.handler.clone();
+        let writing = writing.clone();
+        tokio::spawn(async move {
+            let mut n = 0;
+            while writing.load(std::sync::atomic::Ordering::Relaxed) {
+                handler
+                    .node()
+                    .lock()
+                    .unwrap()
+                    .append(
+                        common::APP,
+                        privatium_core::Event::put(
+                            "item",
+                            format!("burst-{n:04}"),
+                            serde_json::json!({"value":"burst"}),
+                        ),
+                    )
+                    .unwrap();
+                n += 1;
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        })
+    };
+    let arrived = tokio::time::timeout(Duration::from_secs(12), async {
+        while a.rows().len() < 2 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    writing.store(false, std::sync::atomic::Ordering::Relaxed);
+    writer.await.unwrap();
+    drain.abort();
+    arrived.expect("rows written during the burst reach the peer while the burst goes on");
 }
 
 /// `spec/protocol.md §10.3`: a machine that was off is not a special case. What was

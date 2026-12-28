@@ -28,7 +28,8 @@ The node advertises itself on the local network over mDNS and answers UDP probes
 `discovery.mdns` and `discovery.udp` settings turn each off durably. A phone pairs by
 scanning the QR code `--open` or `privatium pair` prints, or the one on the devices
 page. A second node is admitted with one pairing (§3.1). Admitted nodes sync over the
-LAN on discovery, on a timer, and one second after writes settle. Remote transports,
+LAN on discovery, on a timer, and one second after writes settle, or five seconds after
+the first write when they keep coming. Remote transports,
 tunnels and certificates below remain planned; each is marked where it appears.
 
 ## 1. Topologies
