@@ -215,6 +215,13 @@ struct Deferred {
 
 /// [`read_log_upto`], lowering `deferred` to the `ts` and the `lam` of every event it
 /// leaves out for being past `cutoff`.
+///
+/// A segment that is gone, or holds fewer than its `len` bytes, is an error rather than
+/// a shorter read. A log only grows, so either means another program, such as a file
+/// syncer that deletes and recreates a file, is replacing it (`spec/protocol.md §10.5`).
+/// The caller's lengths, taken before this read, would count the missing lines as read
+/// and the tables built without them as current. A `len` of `u64::MAX` reads the whole
+/// file.
 fn read_upto(
     segments: &[(PathBuf, u64)],
     app: &str,
@@ -224,7 +231,17 @@ fn read_upto(
     let horizon: Option<jiff::Timestamp> = cutoff.parse().ok();
     let mut events = Vec::new();
     for (segment, len) in segments {
-        let bytes = read_range(segment, 0, *len).map_err(unreadable(segment))?;
+        if *len == 0 {
+            continue;
+        }
+        let bytes = match read_range(segment, 0, *len) {
+            Ok(bytes) if *len == u64::MAX || bytes.len() as u64 >= *len => bytes,
+            Ok(_) => return Err(replaced(segment)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Err(replaced(segment));
+            }
+            Err(error) => return Err(unreadable(segment)(error)),
+        };
         let text = whole_lines(&bytes);
         let lines = envelopes(&text);
         let short = batch::incomplete(&heads(&lines));
@@ -275,7 +292,9 @@ fn read_tail_within(
     lookback: u64,
 ) -> Result<Option<Vec<Event>>, StoreError> {
     let ends_a_line = |bytes: &[u8]| bytes.last() == Some(&b'\n');
-    let tail = read_range(segment, from, to).map_err(unreadable(segment))?;
+    let Some(tail) = read_present(segment, from, to)? else {
+        return Ok(None);
+    };
     if to <= from || tail.len() as u64 != to - from || !ends_a_line(&tail) {
         return Ok(None);
     }
@@ -289,7 +308,9 @@ fn read_tail_within(
     let mut reach = lookback.max(1);
     loop {
         let start = from.saturating_sub(reach);
-        let before = read_range(segment, start, from).map_err(unreadable(segment))?;
+        let Some(before) = read_present(segment, start, from)? else {
+            return Ok(None);
+        };
         if before.len() as u64 != from - start || (from > 0 && !ends_a_line(&before)) {
             return Ok(None);
         }
@@ -321,6 +342,28 @@ fn read_tail_within(
 fn unreadable(segment: &Path) -> impl Fn(std::io::Error) -> StoreError + '_ {
     move |error| StoreError::Schema {
         problem: format!("{}: {error}", segment.display()),
+    }
+}
+
+/// The error for a segment that is gone, or shorter than it was, when it is read.
+fn replaced(segment: &Path) -> StoreError {
+    StoreError::Schema {
+        problem: format!(
+            "{}: this log file was removed or shortened while it was being read, which \
+             happens while another program such as a file syncer replaces it; try again \
+             once that program has finished",
+            segment.display()
+        ),
+    }
+}
+
+/// [`read_range`], or `None` when the file is gone. A tail of a file that is gone gives
+/// no answer, and the caller rebuilds from a fresh listing.
+fn read_present(segment: &Path, from: u64, to: u64) -> Result<Option<Vec<u8>>, StoreError> {
+    match read_range(segment, from, to) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(unreadable(segment)(error)),
     }
 }
 
@@ -375,16 +418,11 @@ fn keep(
 }
 
 /// Bytes `from..to` of a file, or as many of them as it holds; all of it from `from`
-/// when `to` is `u64::MAX`. A file that vanished reads as empty: a segment listed a
-/// moment ago and gone now is a restore's doing, and a restore does not run while a node
-/// does.
+/// when `to` is `u64::MAX`. A file that is gone is a `NotFound` error, for the caller to
+/// decide about: a segment listed a moment ago and gone now is being replaced.
 fn read_range(path: &Path, from: u64, to: u64) -> std::io::Result<Vec<u8>> {
     use std::io::{Read as _, Seek as _, SeekFrom};
-    let mut file = match fs::File::open(path) {
-        Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(error) => return Err(error),
-    };
+    let mut file = fs::File::open(path)?;
     if from > 0 {
         file.seek(SeekFrom::Start(from))?;
     }
@@ -561,6 +599,47 @@ mod tests {
         assert!(error.contains("synthetic/log"), "{error}");
         assert!(error.contains("synthetic read failure"), "{error}");
         assert_eq!(listed(vec![Ok(1), Ok(2)].into_iter(), dir).unwrap(), [1, 2]);
+    }
+
+    /// `spec/protocol.md §10.5`: a node MUST notice a segment another program replaced, and
+    /// re-materialize. A listed segment that is gone, or shorter than it was listed at, by
+    /// the time it is read is one a file syncer is replacing. Read as empty or short, it
+    /// would build tables that the lengths taken before the read then count as current,
+    /// so it is an error and no watermark is saved.
+    #[test]
+    fn test_spec_10_5_a_listed_segment_gone_or_shorter_when_read_is_an_error() {
+        const CUTOFF: &str = "2026-06-01T00:00:00.000Z";
+        let one = "2026-01-01T00:00:00.000Z";
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("aaaaaaaa.jsonl");
+        let text = [line(1, one, None, "a"), line(2, one, None, "b")].concat();
+        fs::write(&path, &text).unwrap();
+        let total = text.len() as u64;
+        let read = |segments: &[(PathBuf, u64)]| read_log_upto(segments, "hello", CUTOFF);
+
+        let gone = dir.path().join("bbbbbbbb.jsonl");
+        let error = read(&[(path.clone(), total), (gone.clone(), 40)])
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("bbbbbbbb.jsonl"), "{error}");
+        let error = read(&[(path.clone(), total + 1)]).unwrap_err().to_string();
+        assert!(error.contains("aaaaaaaa.jsonl"), "{error}");
+
+        assert_eq!(read(&[(path.clone(), total)]).unwrap().len(), 2);
+        assert_eq!(
+            read(&[(path.clone(), u64::MAX)]).unwrap().len(),
+            2,
+            "a segment whose length could not be read is read to its end"
+        );
+        assert!(
+            read(&[(gone.clone(), 0)]).unwrap().is_empty(),
+            "nothing to read of a segment listed as empty"
+        );
+        assert_eq!(
+            read_tail(&gone, 0, 40, "hello", CUTOFF).unwrap(),
+            None,
+            "a tail of a file that is gone gives no answer"
+        );
     }
 
     /// One line of app `hello`, table `t`, written by device `aaaaaaaa`.
