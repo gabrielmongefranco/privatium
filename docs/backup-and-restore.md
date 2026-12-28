@@ -81,6 +81,12 @@ the direct consequence of the single-writer log rule: each computer writes only 
 log files, so two computers never edit the same file. When a copy arrives, Privatium reads
 it on the next page load. It ignores the temporary files a syncer leaves beside the logs.
 
+With Dropbox, OneDrive or Drive, set the folder to be kept on this computer, not
+online-only. Privatium has to read every log file. If a log file from another computer
+cannot be read, for example because it is online-only and the computer is offline,
+Privatium does not start, or does not load that app. The message names the file and says
+what to do. Nothing is lost, and Privatium works again once the file can be read.
+
 Syncthing can also keep two computers in step, each running Privatium, as long as the two
 were never joined into one cluster. That works the same way, and each computer shows the
 other's records on its next page load.

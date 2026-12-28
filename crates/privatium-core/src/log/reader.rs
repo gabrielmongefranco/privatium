@@ -426,13 +426,20 @@ pub(crate) fn recover(
     let mut segments: Vec<(&Segment, Vec<Parsed>)> = Vec::new();
     for segment in reader.segments() {
         let mut parsed: Vec<Parsed> = Vec::new();
-        for line in segment.lines()? {
+        let foreign = segment.dev() != own.as_str();
+        // A file of another device that cannot be read is most often one a file syncer
+        // has not downloaded, so the error says whose file it is and what to do.
+        let named = |error: Error| match error {
+            Error::Io { path, source } if foreign => Error::ForeignUnreadable { path, source },
+            other => other,
+        };
+        for line in segment.lines().map_err(named)? {
             // Another device's torn tail is a line its origin has not finished; the
             // receiver completes it when the rest arrives (`§10.2`), so the scan stops
             // there. This node's own torn tail is its own failed append (`§4.1`).
             let line = match line {
-                Err(Error::PartialLine { .. }) if segment.dev() != own.as_str() => break,
-                other => other?,
+                Err(Error::PartialLine { .. }) if foreign => break,
+                other => other.map_err(named)?,
             };
             let meta: Meta<'_> = match serde_json::from_slice(line.raw()) {
                 Ok(meta) => meta,

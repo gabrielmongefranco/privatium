@@ -166,6 +166,18 @@ pub enum Error {
         /// Byte offset of the incomplete line.
         offset: u64,
     },
+    /// A log file of another device could not be opened or read. The scan stops rather
+    /// than leave the file out: the tables built from `_sys` decide who may connect, and
+    /// a build without a device's lines would forget what that device recorded.
+    #[error(
+        "{path}: this log file from another device cannot be read ({source}). Privatium stops here rather than work without that device's records. If a file sync program keeps this folder, wait until it has downloaded the file. Otherwise check that your user account may read the file. Then try again"
+    )]
+    ForeignUnreadable {
+        /// The log file.
+        path: PathBuf,
+        /// What the OS said.
+        source: std::io::Error,
+    },
     /// A system identity row cannot be safely amended from its log representation.
     #[error("cannot initialize node identity: invalid system row; restore a valid data backup")]
     IdentityRow,

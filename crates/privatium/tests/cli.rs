@@ -2,7 +2,7 @@
 // crates/privatium/tests/cli.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-04
-// Last Modified: 2026-12-26
+// Last Modified: 2026-12-28
 // Summary: spec/cli.md against the real binary, section by section: the qualified --version (§1) and
 //          the exit codes; the flags, which are exactly the spec's synopsis lines (§1–§9, both
 //          directions); a node on loopback with --port, --solo and --no-discovery (§2); dev
@@ -1021,6 +1021,41 @@ fn test_spec_cli_7_snapshot_and_verify() {
     assert!(out.contains("MISMATCH"), "{out}");
     assert!(err.contains("do not match MANIFEST.json"), "{err}");
     assert!(!out.contains("hello:"), "--app narrows: {out}");
+}
+
+/// A log file of another device that cannot be read stops a command with one line that
+/// names the file, gives the operating system's reason once, and says what to do.
+#[cfg(unix)]
+#[test]
+fn test_an_unreadable_log_of_another_device_is_named_once_with_what_to_do() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let root = tempfile::tempdir().unwrap();
+    let dir = data_dir(&root);
+    let (code, _, err) = privatium(root.path(), &["--data-dir", &dir, "snapshot"]);
+    assert_eq!(code, 0, "{err}");
+
+    let peer = Path::new(&dir)
+        .join("data")
+        .join("_sys")
+        .join("log")
+        .join("k7m2q9xf.jsonl");
+    fs::write(&peer, "").unwrap();
+    fs::set_permissions(&peer, fs::Permissions::from_mode(0o000)).unwrap();
+    // An administrator account reads a file whatever its mode says, and then there is
+    // nothing here to check.
+    if fs::File::open(&peer).is_ok() {
+        return;
+    }
+
+    let (code, _, err) = privatium(root.path(), &["--data-dir", &dir, "snapshot"]);
+    fs::set_permissions(&peer, fs::Permissions::from_mode(0o600)).unwrap();
+
+    assert_eq!(code, 1, "{err}");
+    assert!(err.contains("k7m2q9xf.jsonl"), "{err}");
+    assert_eq!(err.matches("Permission denied").count(), 1, "{err}");
+    assert!(err.contains("another device"), "{err}");
+    assert!(err.contains("file sync program"), "{err}");
 }
 
 /// `§7` — `restore --from <backup>` brings a `data/` folder in, rebuilds each app by the

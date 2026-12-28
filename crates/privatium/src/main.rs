@@ -2,7 +2,7 @@
 // crates/privatium/src/main.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-08-31
-// Last Modified: 2026-10-15
+// Last Modified: 2026-12-28
 // Summary: Entry point: spec/cli.md. Bare `privatium` runs a node; `dev`, `new`, `lint`, `skill`,
 //          `snapshot`, `restore` and `pair` are the subcommands this build has; `firewall` is
 //          not built yet, and it parses and says so rather than being absent, so the help text
@@ -165,7 +165,7 @@ fn main() -> ExitCode {
     match outcome {
         Ok(code) => ExitCode::from(code),
         Err(error) => {
-            eprintln!("privatium: {error:#}");
+            eprintln!("privatium: {}", node::one_line(&error));
             ExitCode::from(1)
         }
     }

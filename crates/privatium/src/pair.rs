@@ -2,7 +2,7 @@
 // crates/privatium/src/pair.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-06
-// Last Modified: 2026-12-06
+// Last Modified: 2026-12-28
 // Summary: `privatium pair` (spec/cli.md §8): open a pairing window on the running node — for devices
 //          or, with --node, for another node — print the code both ways and the QR code,
 //          follow the window until it is consumed or closes; and `--join`, the other machine's
@@ -146,7 +146,7 @@ pub fn join(global: &Global, url: &str) -> Result<u8> {
     let joined = match request(node, "POST", "/api/v1/join", &body, JOIN_TIMEOUT) {
         Ok(joined) => joined,
         Err(error) => {
-            eprintln!("privatium pair: {error:#}");
+            eprintln!("privatium pair: {}", crate::node::one_line(&error));
             return Ok(1);
         }
     };

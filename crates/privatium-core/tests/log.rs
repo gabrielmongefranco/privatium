@@ -754,6 +754,77 @@ fn test_spec_4_1_line_naming_another_device_than_its_file_moves_no_head() {
     assert_eq!(saved.get(foreign_dev), Some(&1));
 }
 
+/// A log file of another device that this node cannot read stops the scan with an error
+/// that says whose file it is and what the owner can do, and the scan succeeds again
+/// once the file can be read.
+#[cfg(unix)]
+#[test]
+fn test_an_unreadable_log_of_another_device_says_what_to_do() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let root = tempfile::tempdir().unwrap();
+    let session = Session::open(root.path());
+    let peer = session.log_path().with_file_name("k7m2q9xf.jsonl");
+    session.close();
+
+    hand_append(
+        &peer,
+        &format!(
+            r#"{{"seq":1,"lam":1,"ts":"{}","dev":"k7m2q9xf","app":"{APP}","op":"put","tbl":"note","id":"n1","d":{{}}}}"#,
+            ts_offset_secs(-60)
+        ),
+    );
+    fs::set_permissions(&peer, fs::Permissions::from_mode(0o000)).unwrap();
+    // An administrator account reads a file whatever its mode says, and then there is
+    // nothing here to check.
+    if fs::File::open(&peer).is_ok() {
+        return;
+    }
+
+    let error = Session::try_open(root.path()).unwrap_err();
+    fs::set_permissions(&peer, fs::Permissions::from_mode(0o600)).unwrap();
+
+    assert!(
+        matches!(error, Error::ForeignUnreadable { .. }),
+        "{error:?}"
+    );
+    let message = error.to_string();
+    assert!(message.contains("k7m2q9xf.jsonl"), "{message}");
+    assert!(message.contains("another device"), "{message}");
+    assert!(message.contains("file sync program"), "{message}");
+    assert!(message.contains("Then try again"), "{message}");
+
+    let session = Session::open(root.path());
+    assert_eq!(session.recovered.heads.get("k7m2q9xf"), Some(&1));
+}
+
+/// This node's own log file is not described as another device's when it cannot be read.
+#[cfg(unix)]
+#[test]
+fn test_an_unreadable_own_log_is_not_called_another_devices() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let root = tempfile::tempdir().unwrap();
+    let mut session = Session::open(root.path());
+    session
+        .log
+        .put("note", "n1", &serde_json::json!({}))
+        .unwrap();
+    let own = session.log_path();
+    session.close();
+
+    fs::set_permissions(&own, fs::Permissions::from_mode(0o000)).unwrap();
+    if fs::File::open(&own).is_ok() {
+        return;
+    }
+
+    let error = Session::try_open(root.path()).unwrap_err();
+    fs::set_permissions(&own, fs::Permissions::from_mode(0o600)).unwrap();
+
+    assert!(matches!(error, Error::Io { .. }), "{error:?}");
+    assert!(!error.to_string().contains("another device"), "{error}");
+}
+
 /// A log whose only event names another device than its file's is not an empty log: no
 /// head counts the line, and the tables still show its row.
 #[test]
