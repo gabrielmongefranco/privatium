@@ -488,6 +488,21 @@ async fn test_tier2_link_out_of_the_app_folder_is_not_served() {
         })
         .collect();
     assert_eq!(named, ["web/k.bin", "web/shared"]);
+    // A linked folder is named as a link, not as a file.
+    let folder_warning = report
+        .warnings
+        .iter()
+        .map(ToString::to_string)
+        .find(|text| text.contains("web/shared"))
+        .unwrap();
+    assert!(
+        folder_warning.contains("web/shared is a link that points outside the app folder"),
+        "{folder_warning}"
+    );
+    assert!(
+        !folder_warning.contains("a file outside"),
+        "{folder_warning}"
+    );
     let handler = Handler::new(node, report);
 
     let alias = handler.handle(get("/a/webln/alias.txt")).await;

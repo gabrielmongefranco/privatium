@@ -323,8 +323,9 @@ impl fmt::Display for Warning {
             ),
             Self::LinkOutsideApp { slug, file } => write!(
                 f,
-                "{slug}: {file} is a link to a file outside the app folder, so the node does not \
-                 read or serve it; replace the link with a copy of the file (docs/security.md §7)"
+                "{slug}: {file} is a link that points outside the app folder, so the node does \
+                 not read or serve what it points to; replace the link with a copy of the file \
+                 or folder (docs/security.md §7)"
             ),
         }
     }
