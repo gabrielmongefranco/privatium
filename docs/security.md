@@ -3,7 +3,7 @@ This file is part of Privatium
 docs/security.md
 Author(s): Gabriel Mongefranco
 Created: 2026-08-28
-Last Modified: 2026-12-20
+Last Modified: 2026-12-28
 Summary: Threat model, protections, and honest statements of what is not protected.
 Notes: See README file for documentation and full license information.
 
@@ -57,9 +57,37 @@ keys as keys that scripts cannot read (section 2.3).
 | An active on-path attacker on any plain-HTTP load, including after pairing | **Wins by replacing the client.** Stored device keys are exposed. See §4. |
 | A substituted node reached by a genuine client | **Refused.** Pinned key mismatch, no override. |
 | Someone with your unlocked laptop | **Wins.** Privatium is not disk encryption. Use LUKS/FileVault/BitLocker. |
+| Another account or program on the node's own computer | **Wins while Privatium runs.** The node treats every request from its own computer as the owner's. See §1.1. |
 | Someone who steals your backup folder | **Wins.** Backups are plain text by design. Encrypt the destination. |
 | A malicious app folder you installed | **Contained, not eliminated.** See §6. |
 | A nation-state | Out of scope. This is a refill tracker. |
+
+### 1.1 Other accounts and programs on the node's computer
+
+The node treats a request that comes from its own computer as the owner's. Such a
+request needs no pairing and no password, and it reaches every page
+(`spec/protocol.md §8.4`). The node looks only at the address the request came from. It
+cannot tell which account on the computer sent it.
+
+While Privatium runs, this means:
+
+- Anyone signed in to the computer, under any account, can open the node's local
+  address, such as `http://127.0.0.1:8420/`, and use Privatium as you do. They can read
+  and change the records of every app, pair a device of their own, and revoke yours.
+- Any program on the computer can do the same, whichever account runs it.
+- File permissions on your data folder do not prevent this. An account that cannot open
+  the folder can still ask the running node for what is in it.
+
+What you can do:
+
+- Run Privatium only on a computer where you trust every account and every program.
+- On a computer you share, stop Privatium before someone else uses the computer.
+  Switching to another account without stopping it leaves it running.
+- Look at the **Devices** page from time to time. A device that someone paired this way
+  stays paired after Privatium restarts. Revoke any device you do not know (section 8).
+
+Section 2.3 covers a proxy, tunnel or port forward on the node's computer, which gives
+the same standing to people who are not at the computer at all.
 
 ## 2. Three properties, often confused
 
