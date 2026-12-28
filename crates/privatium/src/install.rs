@@ -6,7 +6,8 @@
 // Summary: `privatium install <zip> [--yes]` (spec/cli.md §4.1): read an app zip, show what
 //          will be written, surface security and privacy warnings, ask for confirmation
 //          (unless --yes), then extract into <data-dir>/apps/<slug>/.
-//          No file is written before the user confirms. The zip reader in
+//          No file is written before the user confirms, and the app's folder appears
+//          whole or not at all. The zip reader in
 //          privatium_core::zip accepts only plain relative names, and every destination
 //          is checked to be inside the app's folder before the owner is asked.
 // Notes: See README file for documentation and full license information.
@@ -210,8 +211,8 @@ pub fn install(global: &Global, zip_path: &Path, yes: bool) -> Result<u8> {
     }
 
     // ### Write the files ###
-    // Refuse before writing anything if any destination file already exists, then write
-    // all at once - consistent with `new` (spec/cli.md §4).
+    // Refuse before writing anything if any destination file already exists, as `new`
+    // does (spec/cli.md §4).
     for (_, on_disk, _) in &files {
         if on_disk.exists() {
             bail!(
@@ -220,26 +221,52 @@ pub fn install(global: &Global, zip_path: &Path, yes: bool) -> Result<u8> {
             );
         }
     }
-    fs::create_dir_all(&target).with_context(|| format!("creating {}", target.display()))?;
+    // The files are written into a folder beside the target, which becomes the app's
+    // folder by one rename once every file is there. Its name starts with `_`, so the
+    // loader never reads it as an app, and a failure removes it, so no partly written app
+    // is left to load or to block the next try.
+    fs::create_dir_all(&apps_dir).with_context(|| format!("creating {}", apps_dir.display()))?;
+    let staging = apps_dir.join(format!("_install-{slug}-{}", std::process::id()));
+    match fs::create_dir(&staging) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => bail!(
+            "install: the folder {} is left from an install that did not finish. Delete it, \
+             and then run the command again.",
+            staging.display()
+        ),
+        Err(error) => {
+            return Err(error).with_context(|| format!("creating {}", staging.display()));
+        }
+    }
     let write_all = || -> Result<()> {
-        for (_, on_disk, data) in &files {
+        for (rel, _, data) in &files {
+            let on_disk = destination(&staging, rel)?;
             if let Some(parent) = on_disk.parent() {
                 fs::create_dir_all(parent)
                     .with_context(|| format!("creating {}", parent.display()))?;
             }
-            write_new(on_disk, data)?;
-            println!("{}", shown(&relative(on_disk, &apps_dir)));
+            write_new(&on_disk, data)?;
         }
-        Ok(())
+        fs::rename(&staging, &target)
+            .with_context(|| format!("moving {} to {}", staging.display(), target.display()))
     };
-    // A failure here leaves the files written so far, and the owner is told how to start
-    // again, because the command refuses a folder that already exists.
-    write_all().with_context(|| {
-        format!(
-            "the app was only partly installed. Delete the folder {} before you try again",
-            target.display()
-        )
-    })?;
+    if let Err(error) = write_all() {
+        return Err(match fs::remove_dir_all(&staging) {
+            Ok(()) => error.context(
+                "install: nothing was installed, because the app's files could not be \
+                 written. After you fix the reason that follows, run the command again",
+            ),
+            Err(cleanup) => error.context(format!(
+                "install: nothing was installed, because the app's files could not be \
+                 written, and the folder {} could not be removed ({cleanup}). Delete that \
+                 folder, fix the reason that follows, and then run the command again",
+                staging.display()
+            )),
+        });
+    }
+    for (_, on_disk, _) in &files {
+        println!("{}", shown(&relative(on_disk, &apps_dir)));
+    }
     let start = if solo_only {
         format!("privatium --solo {slug}")
     } else {

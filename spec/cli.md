@@ -263,6 +263,12 @@ Before unpacking anything:
   widened permissions (`spec/app-contract.md §5.4`).
 - Prompts the owner for confirmation before extracting files (`--yes` skips confirmation).
 
+The files are written into a folder beside the app's folder, named
+`_install-<slug>-<number>`. The loader never reads it as an app, because it skips every
+folder whose name starts with `_`. Once every file is written, one rename makes
+that folder `<data-dir>/apps/<slug>/`. If a write or the rename fails, the command removes
+the folder, so nothing is installed and the command can be run again.
+
 ---
 
 ## 5. `privatium lint` — the enforcement mechanism

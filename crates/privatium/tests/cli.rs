@@ -1004,6 +1004,78 @@ cross_origin_isolated = true
     );
 }
 
+/// `§4.1` — a write that fails partway leaves nothing in `apps/`: no folder for the app,
+/// which would make the next try refuse with "already exists", and no half-written folder
+/// that the node would try to load. Here the archive holds a file named `web` and a file
+/// inside a folder named `web`, so the second write fails after two files were written.
+/// A corrected archive then installs at once.
+#[test]
+fn test_spec_cli_4_1_install_that_fails_partway_leaves_nothing_behind() {
+    let manifest = r#"[app]
+slug = "cool-app"
+title = "Cool App"
+version = "0.1.0"
+api = 1
+tier = "web"
+"#;
+    let root = tempfile::tempdir().unwrap();
+    let dir = data_dir(&root);
+    let apps = Path::new(&dir).join("apps");
+    let broken = privatium_core::zip::stored(&[
+        ("cool-app/app.toml".to_owned(), manifest.as_bytes()),
+        ("cool-app/web".to_owned(), b"synthetic".as_slice()),
+        (
+            "cool-app/web/index.html".to_owned(),
+            b"<h1>Cool</h1>".as_slice(),
+        ),
+    ])
+    .unwrap();
+    let zip_path = root.path().join("cool-app.zip");
+    fs::write(&zip_path, broken).unwrap();
+    let install = || {
+        privatium(
+            root.path(),
+            &[
+                "--data-dir",
+                &dir,
+                "install",
+                zip_path.to_str().unwrap(),
+                "--yes",
+            ],
+        )
+    };
+
+    let (code, out, err) = install();
+    assert_ne!(code, 0, "{out}{err}");
+    assert!(err.contains("nothing was installed"), "{err}");
+    assert!(err.contains("run the command again"), "{err}");
+    assert!(!apps.join("cool-app").exists());
+    let left: Vec<_> = fs::read_dir(&apps)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert!(left.is_empty(), "left in apps/: {left:?}");
+
+    let fixed = privatium_core::zip::stored(&[
+        ("cool-app/app.toml".to_owned(), manifest.as_bytes()),
+        (
+            "cool-app/web/index.html".to_owned(),
+            b"<h1>Cool</h1>".as_slice(),
+        ),
+    ])
+    .unwrap();
+    fs::write(&zip_path, fixed).unwrap();
+    let (code, out, err) = install();
+    assert_eq!(code, 0, "{out}{err}");
+    assert!(out.contains("cool-app/web/index.html"), "{out}");
+    assert!(
+        apps.join("cool-app")
+            .join("web")
+            .join("index.html")
+            .is_file()
+    );
+}
+
 /// `§4.1`, `spec/app-contract.md §5.4` — the privacy warnings describe the `app.toml` that
 /// is installed. An archive with a second entry for `app.toml`, which would replace the
 /// one the warnings were read from, is refused and nothing is written.
