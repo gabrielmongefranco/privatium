@@ -1575,8 +1575,6 @@ fn note_health(sys_store: &Store, app_store: &Store, app: &str) -> Result<()> {
     Ok(())
 }
 
-/// Append changed public identity facts as one batch, preserving owner-set and unknown
-/// row fields. Original lines remain untouched (spec/protocol.md §4.2, §4.5).
 /// Write a `node.cert` that load found missing beside an existing cluster key
 /// (`spec/protocol.md §2.3.1`), putting back the certificate this node's own `sys_node`
 /// row records for its current cluster, expired or not, so deleting the file renews
@@ -1608,6 +1606,8 @@ fn restore_missing_certificate(
     identity.settle_certificate(dir, recorded, jiff::Timestamp::now())
 }
 
+/// Append changed public identity facts as one batch, preserving owner-set and unknown
+/// row fields. Original lines remain untouched (spec/protocol.md §4.2, §4.5).
 fn bootstrap_sys(sys_log: &mut AppLog, identity: &Identity) -> Result<()> {
     use base64::Engine as _;
     use serde_json::value::{RawValue, to_raw_value};
