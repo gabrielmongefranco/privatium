@@ -144,6 +144,9 @@ To read the records again, open the file in a folder of its own:
 3. Start Privatium on the test folder and open the app. Steps 3 and 4 of section 4 give
    the command and the address to open.
 
+If the page asks whether this is your first Privatium computer, the test is not reading
+the file. Do not choose an answer. Stop the test and check step 2.
+
 Never join the test folder to your real computer, and never sync the two. The delete
 events would reach the test folder, and the records would disappear there as well. When
 you no longer need the test folder, stop Privatium there with Ctrl-C and delete the
