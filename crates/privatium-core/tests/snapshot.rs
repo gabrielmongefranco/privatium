@@ -420,6 +420,63 @@ fn test_the_next_snapshot_removes_a_part_folder_left_behind() {
     );
 }
 
+/// A snapshot that a write was replacing when the process stopped is put back by the next
+/// write. The writer moves the old folder to `<id>.old` before it renames the new one into
+/// place, so a crash between the two renames still leaves the old snapshot on disk.
+#[test]
+fn test_a_snapshot_set_aside_for_replacement_is_put_back_by_the_next_write() {
+    let fixture = Fixture::open(HELLO_DDL);
+    seed_hello(&fixture);
+    let first = fixture.snapshot(at("2026-08-30T03:00:00Z"));
+    let snap = fixture.snap_dir();
+    let set_aside = snap.join(format!("{}.old", first.id));
+    fs::rename(&first.dir, &set_aside).unwrap();
+
+    let dev = fixture.dev.clone();
+    fixture.append(&event(
+        4,
+        4,
+        TS,
+        &dev,
+        "profile",
+        "c",
+        Some(r#"{"display_name":"Grace"}"#),
+    ));
+    let second = fixture.snapshot(at("2026-08-30T03:00:00Z"));
+    assert_ne!(second.id, first.id);
+    assert_eq!(
+        files_in(&snap),
+        BTreeSet::from([first.id.to_string(), second.id.to_string()]),
+        "the snapshot that was being replaced was not put back"
+    );
+    assert!(snapshot::verify(&first.dir).unwrap().ok());
+}
+
+/// A second snapshot of the same log state, here after a `schema.sql` change, replaces
+/// the first under the same id and leaves no other folder behind.
+#[test]
+fn test_a_snapshot_with_the_same_id_replaces_the_old_one_whole() {
+    let fixture = Fixture::open(HELLO_DDL);
+    seed_hello(&fixture);
+    let first = fixture.snapshot(at("2026-08-30T03:00:00Z"));
+
+    let widened = "CREATE TABLE profile (
+        id           VARCHAR PRIMARY KEY,
+        display_name VARCHAR NOT NULL,
+        nickname     VARCHAR
+    );";
+    let fixture = fixture.reopen(widened);
+    let second = fixture.snapshot(at("2026-08-30T03:00:00Z"));
+    assert_eq!(second.id, first.id);
+    assert_eq!(
+        files_in(&fixture.snap_dir()),
+        BTreeSet::from([first.id.to_string()])
+    );
+    let ddl = fs::read_to_string(second.dir.join(snapshot::SCHEMA_FILE)).unwrap();
+    assert!(ddl.contains("nickname"), "{ddl}");
+    assert!(snapshot::verify(&second.dir).unwrap().ok());
+}
+
 /// `spec/protocol.md §5.1` — a manifest is a file anyone can edit, so a table name in it
 /// that points outside the snapshot folder is not followed: verification reports it and a
 /// restore reads no file for it, and uses the replay.

@@ -56,6 +56,11 @@ pub const MANIFEST_VERSION: u32 = 1;
 /// than a snapshot whose checksums fail.
 const PART_SUFFIX: &str = ".part";
 
+/// A snapshot directory that a new one with the same id is replacing. Kept under this name
+/// until the new directory is in place, so a crash between the two renames leaves the old
+/// snapshot on disk for the next write to put back.
+const OLD_SUFFIX: &str = ".old";
+
 /// Anything that can go wrong with a snapshot directory short of the engine refusing.
 #[derive(Debug, Error)]
 pub enum SnapshotError {
@@ -656,7 +661,8 @@ impl SnapshotJob {
     /// made it. A write that fails removes the directory itself. An existing
     /// directory with the same id is replaced: the id names a log state, and a second
     /// snapshot of the same state — after a `schema.sql` change, say — is the one that
-    /// should survive.
+    /// should survive. The old directory is renamed to `<id>.old` first and removed only
+    /// once the new one is in place, so no moment leaves that id with no snapshot at all.
     pub fn write(self) -> Result<Snapshot, StoreError> {
         // Before anything is created: every table name is about to become two file names.
         if let Some(table) = self.schema.tables.iter().find(|t| !is_file_stem(&t.name)) {
@@ -677,7 +683,7 @@ impl SnapshotJob {
         let hi_seq = events::hi_seq(&events);
         let id = SnapshotId::new(self.now, &self.dev, hi_lam);
         let winners = winners(&events);
-        remove_stale_parts(&self.snap_dir)?;
+        clean_up_interrupted_writes(&self.snap_dir)?;
         let part = self.snap_dir.join(format!("{id}{PART_SUFFIX}"));
         fs::create_dir_all(&part).map_err(SnapshotError::io(&part))?;
         let mut unfinished = Unfinished::new(&part);
@@ -745,10 +751,27 @@ impl SnapshotJob {
 
         let bytes = dir_bytes(&part)?;
         let dir = self.snap_dir.join(id.to_string());
-        remove_if_present(&dir)?;
-        fs::rename(&part, &dir).map_err(SnapshotError::io(&dir))?;
+        let old = self.snap_dir.join(format!("{id}{OLD_SUFFIX}"));
+        let replacing = match fs::rename(&dir, &old) {
+            Ok(()) => true,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+            Err(error) => return Err(SnapshotError::io(&dir)(error).into()),
+        };
+        if let Err(error) = fs::rename(&part, &dir) {
+            if replacing {
+                // Put the old snapshot back under its id; if that fails too, the next
+                // write does it.
+                let _ = fs::rename(&old, &dir);
+            }
+            return Err(SnapshotError::io(&dir)(error).into());
+        }
         unfinished.finished();
         crate::durable::sync_dir(&self.snap_dir).map_err(SnapshotError::io(&self.snap_dir))?;
+        if replacing {
+            // The new snapshot is in place and on disk. A folder that cannot be removed
+            // now is removed by the next write.
+            let _ = fs::remove_dir_all(&old);
+        }
 
         Ok(Snapshot {
             id,
@@ -882,13 +905,16 @@ impl Drop for Unfinished {
     }
 }
 
-/// Remove every `<id>.part` folder in `snap_dir`: what a write that was stopped before
-/// it could clean up, by a crash or a power cut, left behind.
+/// Tidy what a write that was stopped by a crash or a power cut left in `snap_dir`.
+///
+/// Every `<id>.part` folder is removed. An `<id>.old` folder is the snapshot a write was
+/// replacing: it is removed when `<id>` is there, and renamed back to `<id>` when it is
+/// not, because then the new snapshot never reached its name.
 ///
 /// One job at a time writes an app's snapshots, so no such folder is in use when a
 /// write begins. A name that is not a snapshot id before the suffix is not something
 /// the writer made, and is left alone.
-fn remove_stale_parts(snap_dir: &Path) -> Result<(), SnapshotError> {
+fn clean_up_interrupted_writes(snap_dir: &Path) -> Result<(), SnapshotError> {
     let entries = match fs::read_dir(snap_dir) {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -896,13 +922,29 @@ fn remove_stale_parts(snap_dir: &Path) -> Result<(), SnapshotError> {
     };
     for entry in entries {
         let entry = entry.map_err(SnapshotError::io(snap_dir))?;
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
         let name = entry.file_name();
-        let is_part = name
-            .to_str()
-            .and_then(|name| name.strip_suffix(PART_SUFFIX))
-            .is_some_and(|id| id.parse::<SnapshotId>().is_ok());
-        if is_part && entry.path().is_dir() {
-            remove_if_present(&entry.path())?;
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if name
+            .strip_suffix(PART_SUFFIX)
+            .is_some_and(|id| id.parse::<SnapshotId>().is_ok())
+        {
+            remove_if_present(&path)?;
+        } else if let Some(id) = name
+            .strip_suffix(OLD_SUFFIX)
+            .filter(|id| id.parse::<SnapshotId>().is_ok())
+        {
+            let dir = snap_dir.join(id);
+            if dir.is_dir() {
+                remove_if_present(&path)?;
+            } else {
+                fs::rename(&path, &dir).map_err(SnapshotError::io(&dir))?;
+            }
         }
     }
     Ok(())
