@@ -2,7 +2,7 @@
 // crates/privatium-core/tests/store.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-01
-// Last Modified: 2026-12-27
+// Last Modified: 2026-12-28
 // Summary: Materialization against spec/protocol.md §4.5 and §4.6 — last-write-wins at row granularity,
 //          tombstones, the §4.4 horizon, the §2.1 encodings, a cache that can be deleted, a
 //          log anyone may append to by hand, and the §2.5 property that the incremental apply,
@@ -1278,6 +1278,52 @@ fn test_spec_app_contract_4_5_unique_is_refused_at_load() {
     assert_eq!(plain.indexes.len(), 1);
     assert_eq!(plain.indexes[0].name, "t_code");
     assert_eq!(plain.indexes[0].table, "t");
+}
+
+/// `spec/app-contract.md §4.5` — a table or column name is a plain identifier, and a
+/// schema that declares any other name is refused when it is read.
+///
+/// A table name becomes a file name in a snapshot (`spec/protocol.md §5.1`), so a name
+/// that is an absolute path, or that holds `..` or a separator, would point the snapshot
+/// writer at a file outside the app's own data. The refusal names the offending name.
+#[test]
+fn test_spec_app_contract_4_5_a_name_that_is_not_a_plain_identifier_is_refused_at_load() {
+    let too_long = "a".repeat(65);
+    for name in [
+        "/tmp/example/victim",
+        "../../../escape",
+        "..",
+        "nested/table",
+        "back\\slash",
+        "two words",
+        "1starts_with_a_digit",
+        "",
+        too_long.as_str(),
+    ] {
+        let as_table = format!("CREATE TABLE \"{name}\" (id VARCHAR PRIMARY KEY, v VARCHAR);");
+        let error = Schema::parse(&as_table).unwrap_err().to_string();
+        assert!(error.contains("table name"), "{as_table}: {error}");
+        let start: String = name.chars().take(4).collect();
+        assert!(error.contains(&start), "{as_table}: {error}");
+        assert!(error.contains("Rename it"), "{as_table}: {error}");
+
+        let as_column = format!("CREATE TABLE t (id VARCHAR PRIMARY KEY, \"{name}\" VARCHAR);");
+        let error = Schema::parse(&as_column).unwrap_err().to_string();
+        assert!(error.contains("column name"), "{as_column}: {error}");
+        assert!(error.contains("table `t`"), "{as_column}: {error}");
+        assert!(error.contains(&start), "{as_column}: {error}");
+    }
+
+    // The longest name allowed, a leading underscore, digits after the first character,
+    // and a reserved word in quotes are all plain identifiers.
+    let longest = "b".repeat(64);
+    let plain = Schema::parse(&format!(
+        "CREATE TABLE {longest} (id VARCHAR PRIMARY KEY, _note2 VARCHAR, \"order\" BIGINT);"
+    ))
+    .unwrap();
+    assert_eq!(plain.tables[0].name, longest);
+    assert_eq!(plain.tables[0].columns[0].name, "_note2");
+    assert_eq!(plain.tables[0].columns[1].name, "order");
 }
 
 /// `spec/protocol.md §4.6` with `spec/data-api.md §2` — a `del` in an app with no

@@ -2,7 +2,7 @@
 // crates/privatium-core/src/store/snapshot.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-02
-// Last Modified: 2026-09-05
+// Last Modified: 2026-12-28
 // Summary: spec/protocol.md §5.1, §5.2 and §5.4 — the snapshot id, MANIFEST.json, the writer that
 //          produces one snapshot directory from the log (a SQLite file and a CSV per table),
 //          checksum verification (spec/cli.md §7), retention, and the weekly policy of
@@ -26,7 +26,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::str::FromStr;
 
 use jiff::Timestamp;
@@ -97,6 +97,17 @@ pub enum SnapshotError {
     /// An ISO week that does not name a date.
     #[error("{0}: not an ISO week")]
     Week(String),
+
+    /// A table name that cannot be the name of a file inside a snapshot folder (`§5.1`).
+    #[error(
+        "the table name {table:?} cannot be used as a file name in a snapshot, so no snapshot \
+         was written. Rename the table in schema.sql so that its name holds only letters, \
+         digits and underscores."
+    )]
+    TableName {
+        /// The table.
+        table: String,
+    },
 }
 
 impl SnapshotError {
@@ -382,6 +393,22 @@ fn hex(bytes: &[u8]) -> String {
     out
 }
 
+/// Whether `table` can name a file directly inside a snapshot folder (`§5.1`): exactly one
+/// ordinary path component, with no separator of any platform.
+///
+/// `Path::join` replaces the folder when it is given an absolute path and leaves it when
+/// it is given `..`, so a name that fails this is never joined. A colon is refused as well
+/// because Windows reads one as a drive or as a named stream of another file.
+pub(crate) fn is_file_stem(table: &str) -> bool {
+    let mut components = Path::new(table).components();
+    !table.contains(['/', '\\', ':', '\0'])
+        && matches!(
+            components.next(),
+            Some(Component::Normal(part)) if part == std::ffi::OsStr::new(table)
+        )
+        && components.next().is_none()
+}
+
 /// The name of one table's SQLite file.
 pub(crate) fn sqlite_file(table: &str) -> String {
     format!("{table}.sqlite")
@@ -426,6 +453,16 @@ pub fn verify(dir: &Path) -> Result<Verification, SnapshotError> {
     let id: SnapshotId = manifest.snapshot_id.parse()?;
     let mut tables = Vec::with_capacity(manifest.tables.len());
     for table in &manifest.tables {
+        // The manifest is a file anyone can edit; a name in it is not followed out of `dir`.
+        if !is_file_stem(&table.name) {
+            return Err(SnapshotError::Manifest {
+                path: dir.join(MANIFEST_FILE),
+                problem: format!(
+                    "the table name {:?} is not a file name, so its files were not checked",
+                    table.name
+                ),
+            });
+        }
         let hashes_to = |file: &str, expected: &str| {
             sha256_file(&dir.join(file)).is_ok_and(|actual| actual == expected)
         };
@@ -620,6 +657,13 @@ impl SnapshotJob {
     /// snapshot of the same state — after a `schema.sql` change, say — is the one that
     /// should survive.
     pub fn write(self) -> Result<Snapshot, StoreError> {
+        // Before anything is created: every table name is about to become two file names.
+        if let Some(table) = self.schema.tables.iter().find(|t| !is_file_stem(&t.name)) {
+            return Err(SnapshotError::TableName {
+                table: table.name.clone(),
+            }
+            .into());
+        }
         let events = events::read_log_upto(&self.segments, &self.slug, &self.cutoff)?;
         let hi_lam = events::hi_lam(&events);
         let hi_seq = events::hi_seq(&events);

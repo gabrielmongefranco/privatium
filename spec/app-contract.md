@@ -3,7 +3,7 @@ This file is part of Privatium
 spec/app-contract.md
 Author(s): Gabriel Mongefranco
 Created: 2026-08-28
-Last Modified: 2026-12-23
+Last Modified: 2026-12-28
 Summary: NORMATIVE. What an app is, the three tiers of app, and the three deployment modes. The
          declarative tier is one option, not the model.
 Notes: See README file for documentation and full license information.
@@ -280,6 +280,13 @@ Include it for typed tables and SQL queries; omit it to use the event log as a d
 store. Every table needs `id VARCHAR PRIMARY KEY` — a ULID, unless the app keys a
 singleton itself with a constant the way `apps/animals` keys its `cursor` row
 (`spec/protocol.md §4.1`). Use `DECIMAL(18,2)` for money and `DATE` for dates.
+
+A table or column name MUST be a plain identifier: it starts with an ASCII letter or an
+underscore, holds only ASCII letters, digits and underscores after that, and is at most
+64 characters long, such as `fill` or `copay_amount`. A `schema.sql` that declares any
+other name is refused at load, with a message that names it. A table name becomes a file
+name in a snapshot (`spec/protocol.md §5.1`), so a name that holds a path separator or
+`..` would otherwise point outside the app's own data.
 
 Changing `schema.sql` rematerializes from the logs. Safe at any time, loses nothing; new
 columns are NULL for old events.

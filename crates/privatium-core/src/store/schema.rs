@@ -2,7 +2,7 @@
 // crates/privatium-core/src/store/schema.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-01
-// Last Modified: 2026-09-06
+// Last Modified: 2026-12-28
 // Summary: What a schema.sql declares, learned from SQLite's own catalog rather than from a parser of
 //          its own: tables, the declared type of every column, NOT NULL, and views. The
 //          declared type decides how the materializer stores a column (spec/data-dictionary.md
@@ -33,6 +33,48 @@ use crate::store::{StoreError, decimal, params, sandbox};
 
 /// The column every table must have (`spec/app-contract.md §4.5`).
 pub const ID_COLUMN: &str = "id";
+
+/// The longest table or column name, in characters (`spec/app-contract.md §4.5`).
+pub const MAX_NAME_LEN: usize = 64;
+
+/// Whether `name` is a plain identifier (`spec/app-contract.md §4.5`): an ASCII letter or
+/// an underscore, then ASCII letters, digits or underscores, [`MAX_NAME_LEN`] at most.
+///
+/// A table name becomes a file name in a snapshot and both kinds of name are written into
+/// SQL the framework builds, so anything a quoted SQLite identifier could otherwise hold,
+/// such as a path separator or `..`, is refused when the schema is read.
+#[must_use]
+pub fn is_plain_name(name: &str) -> bool {
+    let mut bytes = name.bytes();
+    name.len() <= MAX_NAME_LEN
+        && bytes
+            .next()
+            .is_some_and(|first| first.is_ascii_alphabetic() || first == b'_')
+        && bytes.all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+}
+
+/// The refusal for a name [`is_plain_name`] does not accept: a table's own name, or the
+/// name of a column in `table`.
+fn refuse_name(name: &str, table: Option<&str>) -> StoreError {
+    // A hostile name may be long or hold control characters; show a short, escaped form.
+    const SHOWN: usize = 80;
+    let mut shown: String = name.escape_debug().take(SHOWN).collect();
+    if name.escape_debug().count() > SHOWN {
+        shown.push_str("...");
+    }
+    let which = match table {
+        Some(table) => format!("column name `{shown}` in table `{table}`"),
+        None => format!("table name `{shown}`"),
+    };
+    StoreError::Schema {
+        problem: format!(
+            "the {which} is not allowed. A table or column name starts with a letter or an \
+             underscore, holds only letters, digits and underscores, and is at most \
+             {MAX_NAME_LEN} characters long (spec/app-contract.md §4.5). Rename it in \
+             schema.sql."
+        ),
+    }
+}
 
 /// How the materializer stores a column, decided from its declared type
 /// (`spec/data-dictionary.md §2`).
@@ -252,6 +294,9 @@ fn read_tables(conn: &Connection) -> Result<Vec<Table>, StoreError> {
     let names = read_names(conn, "table")?;
     let mut tables = Vec::with_capacity(names.len());
     for name in names {
+        if !is_plain_name(&name) {
+            return Err(refuse_name(&name, None));
+        }
         let mut statement = conn
             .prepare("SELECT name, type, \"notnull\" FROM pragma_table_info(?) ORDER BY cid")
             .map_err(StoreError::Sql)?;
@@ -268,6 +313,9 @@ fn read_tables(conn: &Connection) -> Result<Vec<Table>, StoreError> {
         let mut has_id = false;
         for row in rows {
             let (column, ty, not_null) = row.map_err(StoreError::Sql)?;
+            if !is_plain_name(&column) {
+                return Err(refuse_name(&column, Some(&name)));
+            }
             if column == ID_COLUMN {
                 // Present, deliberately unprojected. See `Table::columns`.
                 has_id = true;

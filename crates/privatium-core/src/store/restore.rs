@@ -2,7 +2,7 @@
 // crates/privatium-core/src/store/restore.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-02
-// Last Modified: 2026-12-26
+// Last Modified: 2026-12-28
 // Summary: spec/protocol.md §5.3 — the three-tier read. The snapshot's SQLite files plus the log tail,
 //          then CSV plus schema.sql plus the tail, then the full replay; which tier succeeded,
 //          and why the ones before it did not.
@@ -434,6 +434,15 @@ impl Store {
     ) -> Result<(), SkipReason> {
         let mut files = Vec::with_capacity(self.schema().tables.len());
         for table in &self.schema().tables {
+            // A name that is not one path component would be read from outside the
+            // snapshot folder, so no file is opened for it.
+            if !snapshot::is_file_stem(&table.name) {
+                return Err(SkipReason::Unreadable {
+                    table: table.name.clone(),
+                    problem: "the table name is not a file name, so no snapshot file was read"
+                        .to_owned(),
+                });
+            }
             let entry = candidate
                 .manifest
                 .tables

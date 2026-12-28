@@ -3,7 +3,7 @@ This file is part of Privatium
 spec/protocol.md
 Author(s): Gabriel Mongefranco
 Created: 2026-08-28
-Last Modified: 2026-12-23
+Last Modified: 2026-12-28
 Summary: NORMATIVE. Wire formats, event log, discovery, pairing, session crypto, sync.
 Notes: See README file for documentation and full license information.
 
@@ -529,6 +529,12 @@ data/<slug>/snap/<snapshot-id>/
 The high-water `lam` in the name means the read predicate is derivable from a directory
 listing alone. `<week>` is two digits, zero-padded, as ISO 8601 spells it — `W05`,
 never `W5`.
+
+`<table>` is the table's name, which is a plain identifier (`spec/app-contract.md §4.5`),
+so every file sits directly inside the snapshot folder. An implementation MUST NOT write
+or read a file for a table name that is not a single path component, whether the name
+comes from a schema or from a `MANIFEST.json`: it refuses to write the snapshot, and it
+treats a snapshot whose manifest holds such a name as unreadable.
 
 ### 5.2 MANIFEST.json
 

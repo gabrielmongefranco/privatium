@@ -2,7 +2,7 @@
 // crates/privatium-core/tests/snapshot.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-02
-// Last Modified: 2026-12-27
+// Last Modified: 2026-12-28
 // Summary: spec/protocol.md §5 — the snapshot id and manifest, the three-tier read with real bytes
 //          flipped on disk, when a snapshot does not apply, retention that never prunes the
 //          oldest, verification, the weekly policy, and where the tier used is recorded.
@@ -37,7 +37,9 @@ use common::{
 };
 use privatium_core::local::State;
 use privatium_core::log::{AppLog, Durability};
-use privatium_core::store::{self, LogRetention, Retention, SkipReason, Store, Tier, snapshot};
+use privatium_core::store::{
+    self, LogRetention, Retention, Schema, SkipReason, Store, Tier, snapshot,
+};
 use privatium_core::{Error, Node};
 
 /// Three events, spelled at a fixed instant so a snapshot named for a fixed week sees them.
@@ -304,6 +306,111 @@ fn test_an_empty_or_schemaless_app_snapshots_cleanly() {
             .into_iter()
             .map(str::to_owned)
             .collect()
+    );
+}
+
+/// A store over a schema whose one table is named `name`, built by hand the way an
+/// embedder may build one (`Store::open_with`), because `Schema::parse` refuses any name
+/// that is not a plain identifier.
+fn fixture_with_table_named(root: tempfile::TempDir, name: &str) -> Fixture {
+    let node = Node::open(root.path()).unwrap();
+    let dev = node.id().as_str().to_owned();
+    let state = State::load(&node.paths().local_state()).unwrap();
+    let (_log, _) = AppLog::open(node.paths(), APP, node.id(), Durability::Os, &state).unwrap();
+    let mut schema = Schema::parse(ONE_TABLE_DDL).unwrap();
+    schema.tables[0].name = name.to_owned();
+    let store = Store::open_with(node.paths(), APP, schema).unwrap();
+    Fixture {
+        root,
+        node,
+        store,
+        dev,
+    }
+}
+
+const ONE_TABLE_DDL: &str = "CREATE TABLE t (id VARCHAR PRIMARY KEY, v VARCHAR);";
+
+/// `spec/protocol.md §5.1` — a table name that is not one path component is never joined
+/// to the snapshot folder. An absolute name would replace the folder and a `..` would
+/// leave it, and the CSV writer truncates whatever file it is pointed at.
+#[test]
+fn test_spec_5_1_a_table_name_that_is_not_one_path_component_is_never_written() {
+    for case in ["absolute", "parent", "nested"] {
+        let root = tempfile::tempdir().unwrap();
+        let victim_dir = root.path().join("victim");
+        fs::create_dir_all(&victim_dir).unwrap();
+        let victim = victim_dir.join("budget.csv");
+        fs::write(&victim, "precious,data\n").unwrap();
+        let name = match case {
+            "absolute" => victim_dir.join("budget").display().to_string(),
+            // `snap/<id>.part/` is four folders below the data root.
+            "parent" => "../../../../victim/budget".to_owned(),
+            _ => "nested/budget".to_owned(),
+        };
+
+        let fixture = fixture_with_table_named(root, &name);
+        let error = fixture
+            .store
+            .snapshot(fixture.node.id(), at("2026-08-30T03:00:00Z"))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("budget"), "{case}: {error}");
+        assert!(error.contains("Rename the table"), "{case}: {error}");
+        assert_eq!(
+            fs::read_to_string(&victim).unwrap(),
+            "precious,data\n",
+            "{case}: a file outside the snapshot folder was overwritten"
+        );
+        assert!(!victim_dir.join("budget.sqlite").exists(), "{case}");
+        let snap = fixture.snap_dir();
+        assert!(
+            !snap.exists() || files_in(&snap).is_empty(),
+            "{case}: a snapshot was started"
+        );
+    }
+}
+
+/// `spec/protocol.md §5.1` — a manifest is a file anyone can edit, so a table name in it
+/// that points outside the snapshot folder is not followed: verification reports it and a
+/// restore reads no file for it, and uses the replay.
+#[test]
+fn test_spec_5_1_a_manifest_name_outside_the_snapshot_folder_is_not_read() {
+    let fixture = Fixture::open(ONE_TABLE_DDL);
+    let dev = fixture.dev.clone();
+    fixture.append(&event(1, 1, TS, &dev, "t", "a", Some(r#"{"v":"inside"}"#)));
+    let snapshot = fixture.snapshot(jiff::Timestamp::now());
+
+    // Move the table's two files one folder up and point the manifest at them there.
+    let snap = fixture.snap_dir();
+    fs::rename(snapshot.dir.join("t.sqlite"), snap.join("x.sqlite")).unwrap();
+    fs::rename(snapshot.dir.join("t.csv"), snap.join("x.csv")).unwrap();
+    let manifest_path = snapshot.dir.join("MANIFEST.json");
+    let text = fs::read_to_string(&manifest_path).unwrap();
+    let edited = text.replace("\"name\": \"t\"", "\"name\": \"../x\"");
+    assert_ne!(edited, text, "{text}");
+    fs::write(&manifest_path, edited).unwrap();
+
+    let error = snapshot::verify(&snapshot.dir).unwrap_err().to_string();
+    assert!(error.contains("../x"), "{error}");
+
+    // A store whose schema declares that same name reads neither file.
+    let mut fixture = fixture_with_table_named(fixture.release(), "../x");
+    fs::write(
+        snapshot.dir.join("schema.sql"),
+        snapshot::render_ddl(fixture.store.schema()),
+    )
+    .unwrap();
+    let predicted = fixture.store.restore_dry_run(&store::cutoff_now()).unwrap();
+    assert_eq!(predicted.tier, Tier::Replay, "{predicted:?}");
+    let restored = fixture.restore();
+    assert_eq!(restored.tier, Tier::Replay, "{restored:?}");
+    assert_eq!(restored.skipped.len(), 2, "{restored:?}");
+    assert!(
+        restored.skipped.iter().all(|skipped| matches!(
+            &skipped.reason,
+            SkipReason::Unreadable { table, .. } if table == "../x"
+        )),
+        "{restored:?}"
     );
 }
 
