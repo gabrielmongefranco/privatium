@@ -124,6 +124,19 @@ pub fn run(global: &Global, options: Options) -> Result<u8> {
                     node.paths().root().display(),
                     node.paths().source().describe()
                 );
+                // A portable folder made after the platform directory was used starts a
+                // new space, and nothing else says where the earlier records are.
+                if let Some(other) = node.paths().unused_platform_root() {
+                    eprintln!(
+                        "privatium: there is also a data folder at {}, which this run does \
+                         not use. If the records you expect are missing, look in that \
+                         folder. Stop Privatium, then either remove the {portable} folder to \
+                         use that folder again, or empty the {portable} folder and move that \
+                         folder's contents into it.",
+                        other.display(),
+                        portable = privatium_core::PORTABLE_DIR
+                    );
+                }
                 // An expired or revoked node serves its owner alone (spec/protocol.md
                 // §2.3.1, §2.3.4); said here as well as on the settings page.
                 // A space with no other active space in its cluster renewed its own expired

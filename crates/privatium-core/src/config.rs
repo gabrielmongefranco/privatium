@@ -74,6 +74,7 @@ pub struct Paths {
     root: PathBuf,
     config: PathBuf,
     source: RootSource,
+    unused_platform_root: Option<PathBuf>,
 }
 
 impl Paths {
@@ -96,17 +97,37 @@ impl Paths {
         config: Option<&Path>,
         beside: Option<&Path>,
     ) -> Result<Self> {
-        let (root, source) = match data_dir {
-            Some(explicit) => (explicit.to_path_buf(), RootSource::Flag),
+        Self::resolve_among(data_dir, config, beside, default_root)
+    }
+
+    /// [`resolve_beside`](Self::resolve_beside) with the platform data directory supplied
+    /// as well, so a test can hold the rules to folders of its own. `platform` is asked
+    /// only when no `--data-dir` was given.
+    pub(crate) fn resolve_among(
+        data_dir: Option<&Path>,
+        config: Option<&Path>,
+        beside: Option<&Path>,
+        platform: impl FnOnce() -> Result<PathBuf>,
+    ) -> Result<Self> {
+        let (root, source, unused_platform_root) = match data_dir {
+            Some(explicit) => (explicit.to_path_buf(), RootSource::Flag, None),
             None => match beside.map(|dir| dir.join(PORTABLE_DIR)) {
-                Some(portable) if portable.is_dir() => (portable, RootSource::Portable),
-                _ => (default_root()?, RootSource::Platform),
+                Some(portable) if portable.is_dir() => {
+                    // A platform directory that cannot be found is not an error here:
+                    // the portable folder is the root either way.
+                    let unused = platform()
+                        .ok()
+                        .filter(|other| *other != portable && other.join("data").is_dir());
+                    (portable, RootSource::Portable, unused)
+                }
+                _ => (platform()?, RootSource::Platform, None),
             },
         };
         Ok(Self {
             config: config.map_or_else(|| root.join("config.toml"), Path::to_path_buf),
             root,
             source,
+            unused_platform_root,
         })
     }
 
@@ -118,6 +139,7 @@ impl Paths {
             config: root.join("config.toml"),
             root,
             source: RootSource::Flag,
+            unused_platform_root: None,
         }
     }
 
@@ -131,6 +153,17 @@ impl Paths {
     #[must_use]
     pub fn source(&self) -> RootSource {
         self.source
+    }
+
+    /// The platform data directory, when the root is the portable folder and the
+    /// platform directory holds a `data/` folder of its own; `None` in every other case.
+    ///
+    /// An owner who makes the portable folder after using the program gets a new, empty
+    /// space, and their earlier records stay in the platform directory. A start and the
+    /// launcher name this folder so the owner can find them.
+    #[must_use]
+    pub fn unused_platform_root(&self) -> Option<&Path> {
+        self.unused_platform_root.as_deref()
     }
 
     /// `config.toml`. May be outside the root if `--config` said so.
@@ -603,5 +636,48 @@ mod tests {
                 .app_log("hello", &id)
                 .ends_with(format!("data/hello/log/{id}.jsonl"))
         );
+    }
+
+    /// A portable folder made after the platform folder was used starts a new, empty
+    /// space. The platform folder is reported then, and only then, so a start and the
+    /// launcher can say where the earlier records are.
+    #[test]
+    fn the_portable_root_reports_a_platform_folder_that_holds_data() {
+        let beside = tempfile::tempdir().unwrap();
+        let platform = tempfile::tempdir().unwrap();
+        let named = tempfile::tempdir().unwrap();
+        let resolve = |data_dir: Option<&Path>| {
+            Paths::resolve_among(data_dir, None, Some(beside.path()), || {
+                Ok(platform.path().to_path_buf())
+            })
+            .unwrap()
+        };
+
+        std::fs::create_dir(platform.path().join("data")).unwrap();
+        let in_use = resolve(None);
+        assert_eq!(in_use.source(), RootSource::Platform);
+        assert_eq!(in_use.root(), platform.path());
+        assert_eq!(in_use.unused_platform_root(), None);
+
+        std::fs::create_dir(beside.path().join(PORTABLE_DIR)).unwrap();
+        let portable = resolve(None);
+        assert_eq!(portable.source(), RootSource::Portable);
+        assert_eq!(portable.unused_platform_root(), Some(platform.path()));
+        assert_eq!(resolve(Some(named.path())).unused_platform_root(), None);
+
+        // A platform folder with no `data/` in it was never a space, and a file named
+        // `data` is not a folder of records.
+        std::fs::remove_dir(platform.path().join("data")).unwrap();
+        assert_eq!(resolve(None).unused_platform_root(), None);
+        std::fs::write(platform.path().join("data"), "not a folder").unwrap();
+        assert_eq!(resolve(None).unused_platform_root(), None);
+
+        // With no platform directory to find, the portable folder still resolves.
+        let unknown =
+            Paths::resolve_among(None, None, Some(beside.path()), || Err(Error::NoDataDir))
+                .unwrap();
+        assert_eq!(unknown.source(), RootSource::Portable);
+        assert_eq!(unknown.unused_platform_root(), None);
+        assert_eq!(Paths::rooted("/tmp/root").unused_platform_root(), None);
     }
 }

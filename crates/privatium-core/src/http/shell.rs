@@ -545,6 +545,7 @@ pub fn launcher(cx: &Context<'_>, notice: Option<&Notice>) -> Result<String> {
     }
     let welcome = cx.owner && cx.node.welcome_asked();
     if welcome {
+        other_folder_notice(cx, &mut body);
         welcome_section(cx, &mut body);
     }
     body.push_str("<h2>Apps</h2>\n");
@@ -609,6 +610,38 @@ pub fn launcher(cx: &Context<'_>, notice: Option<&Notice>) -> Result<String> {
     body.push_str("</ul>\n");
     examples_section(cx, &offers, &mut body);
     node_layout(cx, "Apps", Active::Launcher, false, &body)
+}
+
+/// A warning above the first-start question when this space is new in the portable
+/// folder and the platform data directory holds data: the owner's earlier records are in
+/// that directory, and answering the question would add example records beside none of
+/// them. It names both folders and the two ways to get the records back. Nothing is
+/// written when there is no such directory.
+fn other_folder_notice(cx: &Context<'_>, body: &mut String) {
+    let paths = cx.node.paths();
+    let Some(other) = paths.unused_platform_root() else {
+        return;
+    };
+    let _ = writeln!(
+        body,
+        "<div id=\"pv-other-folder\" class=\"pv-notice {class}\" role=\"status\">{icon}<div>\
+         <p><strong>This computer has another Privatium data folder.</strong> It is at \
+         <code>{other}</code>, and this space does not use it. This space is new and keeps \
+         its files in <code>{root}</code>.</p>\
+         <p>If you have used Privatium on this computer before, your records are in the other \
+         folder, so do not answer the question below. Close Privatium, do one of these two \
+         things, and start it again:</p>\
+         <ul><li>To use the other folder again, rename or remove the \
+         <code>{portable}</code> folder.</li>\
+         <li>To keep your records in the <code>{portable}</code> folder, delete what is \
+         inside it and move everything from the other folder into it.</li></ul>\
+         </div></div>",
+        class = NoticeKind::Warn.class(),
+        icon = NoticeKind::Warn.icon(),
+        other = escape(&other.display().to_string()),
+        root = escape(&paths.root().display().to_string()),
+        portable = crate::PORTABLE_DIR,
+    );
 }
 
 /// The first-start question of `spec/app-contract.md §9`, as one form with a button for

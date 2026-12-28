@@ -48,7 +48,10 @@ zip run from Downloads and the same program installed behave the same until the 
 makes that folder. A portable folder that exists and cannot be written is a runtime error
 naming it, never a silent fall-through to the platform directory. Every run of a node
 prints the root it chose and which of the three rules chose it, and the settings data
-page shows the same.
+page shows the same. When the portable folder is the root and the platform data directory
+holds a `data/` folder, the run also names that directory, and the launcher names it above
+the first-start question (`spec/app-contract.md §9`): an owner who made the portable folder
+after using the program has their earlier records there.
 
 `--version` prints the build version and the protocol version it implements on its first
 line, then the project's own facts: the product name, the author, the copyright, the

@@ -1912,4 +1912,81 @@ mod tests {
             assert_eq!(allowed.status(), StatusCode::OK);
         });
     }
+
+    /// A new space in the portable folder, on a computer whose platform folder holds
+    /// data, tells its owner where that folder is before the first-start question. A
+    /// paired device is not told, and a space with no such folder shows nothing.
+    #[test]
+    fn the_launcher_names_an_unused_platform_data_folder_before_the_first_question() {
+        use crate::http::auth::{Session, SessionKind};
+        let beside = tempfile::tempdir().unwrap();
+        let platform = tempfile::tempdir().unwrap();
+        std::fs::create_dir(beside.path().join(crate::PORTABLE_DIR)).unwrap();
+        std::fs::create_dir(platform.path().join("data")).unwrap();
+        let paths = crate::Paths::resolve_among(None, None, Some(beside.path()), || {
+            Ok(platform.path().to_path_buf())
+        })
+        .unwrap();
+        let other = crate::icons::escape(&platform.path().display().to_string());
+        let mut node = Node::open_paths(paths).unwrap();
+        let report = node.load_apps(&[]).unwrap();
+        assert!(node.welcome_asked(), "the first-start question waits");
+        let id = node.id().clone();
+        let handler = Handler::new(node, report);
+
+        let ask = |paired: bool| {
+            let mut request = axum::http::Request::builder()
+                .uri("/")
+                .body(Body::empty())
+                .unwrap();
+            if paired {
+                request.extensions_mut().insert(Session {
+                    device: id.clone(),
+                    node: id.clone(),
+                    x25519: String::new(),
+                    kind: SessionKind::Device,
+                });
+            }
+            request
+        };
+        current_thread().block_on(async {
+            let text = |response: Response| async move {
+                let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+                String::from_utf8_lossy(&bytes).into_owned()
+            };
+
+            let owner = text(handler.dispatch(ask(false)).await).await;
+            let findings = crate::lint::html::element_findings(&crate::lint::html::parse(&owner));
+            assert!(findings.is_empty(), "{findings:#?}");
+            assert!(owner.contains("id=\"pv-other-folder\""), "{owner}");
+            assert!(owner.contains(&format!("<code>{other}</code>")), "{owner}");
+            assert!(
+                owner.contains("do not answer the question below"),
+                "{owner}"
+            );
+            let notice = owner.find("id=\"pv-other-folder\"").unwrap();
+            let question = owner.find("id=\"pv-welcome-heading\"").unwrap();
+            assert!(notice < question, "the notice comes before the question");
+
+            let paired = text(handler.dispatch(ask(true)).await).await;
+            assert!(!paired.contains("pv-other-folder"), "{paired}");
+            assert!(!paired.contains(&other), "{paired}");
+        });
+
+        let alone = tempfile::tempdir().unwrap();
+        let mut node = Node::open(alone.path()).unwrap();
+        let report = node.load_apps(&[]).unwrap();
+        let handler = Handler::new(node, report);
+        current_thread().block_on(async {
+            let request = axum::http::Request::builder()
+                .uri("/")
+                .body(Body::empty())
+                .unwrap();
+            let response = handler.dispatch(request).await;
+            let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+            let page = String::from_utf8_lossy(&bytes);
+            assert!(page.contains("id=\"pv-welcome-heading\""), "{page}");
+            assert!(!page.contains("pv-other-folder"), "{page}");
+        });
+    }
 }

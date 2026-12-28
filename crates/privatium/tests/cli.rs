@@ -2069,6 +2069,46 @@ fn test_spec_cli_1_portable_folder_beside_the_binary_is_the_data_root() {
     assert!(body.contains("named on the command line"), "{body}");
 }
 
+/// A `privatium-data` folder made after the platform directory was used starts a new,
+/// empty space, so the start names the platform directory and the owner can find the
+/// earlier records there. Linux is the one platform where a test can choose the platform
+/// directory, through `XDG_DATA_HOME`; the rule itself is tested on every platform in
+/// `privatium-core`.
+#[cfg(target_os = "linux")]
+#[test]
+fn test_cli_a_portable_start_names_a_platform_folder_that_holds_data() {
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("portable");
+    fs::create_dir_all(home.join("privatium-data")).unwrap();
+    let copy = home.join(Path::new(BIN).file_name().unwrap());
+    fs::copy(BIN, &copy).unwrap();
+    let xdg = root.path().join("xdg");
+    let platform = xdg.join("privatium");
+    fs::create_dir_all(&platform).unwrap();
+    let xdg_text = xdg.to_string_lossy().into_owned();
+    let envs = [
+        ("PRIVATIUM_TEST_NO_CHECKOUT", "1"),
+        ("XDG_DATA_HOME", xdg_text.as_str()),
+    ];
+    let args = ["--port", "0", "--no-discovery"];
+
+    // A platform directory with no `data/` in it was never used, so there is nothing to say.
+    let err = stderr_of_a_short_run_of(&copy, &args, &envs);
+    assert!(!err.contains("there is also a data folder"), "{err}");
+
+    fs::create_dir_all(platform.join("data")).unwrap();
+    let err = stderr_of_a_short_run_of(&copy, &args, &envs);
+    let expected = format!(
+        "privatium: there is also a data folder at {}, which this run does not use.",
+        platform.display()
+    );
+    assert!(err.contains(&expected), "{err}");
+    assert!(err.contains("the privatium-data folder"), "{err}");
+    // The run reads the other folder's name and writes nothing into it.
+    assert_eq!(fs::read_dir(&platform).unwrap().count(), 1);
+    assert_eq!(fs::read_dir(platform.join("data")).unwrap().count(), 0);
+}
+
 // ---------------------------------------------------------------------------------------
 // §2 `--open`, §8 `privatium pair`
 // ---------------------------------------------------------------------------------------

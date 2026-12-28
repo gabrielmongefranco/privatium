@@ -61,8 +61,12 @@ You can run Privatium on Windows, macOS, or Linux. Lua and SQLite are included.
    On Windows, use `./privatium.exe` in place of `./privatium`. The first run writes the
    four [example apps](#example-applications) into its data folder and prints where
    that folder is. To keep everything in one place instead, create a folder named
-   `privatium-data` beside the program: the program uses that folder whenever it
-   exists, and the example apps are written into it on the first run.
+   `privatium-data` beside the program before the first run: the program uses that
+   folder whenever it exists, and the example apps are written into it on the first run.
+   If you have already used Privatium on this computer, your records are in the earlier
+   data folder, and a new `privatium-data` folder starts empty. Close the program and
+   move the contents of the earlier folder into `privatium-data` first. If you forget,
+   the program tells you where the earlier folder is when it starts.
    
    *(Note: On Windows, you may see a "Windows protected your PC" SmartScreen warning on your first run. Simply click **More info** and then **Run anyway**. This does not require administrator rights.)*
 3. **Open it in your browser.** Visit [Privatium on your computer](http://127.0.0.1:8420/).
