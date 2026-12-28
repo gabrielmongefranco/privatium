@@ -33,7 +33,7 @@ use rusqlite::Connection;
 use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 
 use crate::lint::{Columns, Ctx, RuleId, line_of};
-use crate::store::{Schema, decimal, params};
+use crate::store::{Schema, StoreError, decimal, params, schema};
 
 const SCHEMA_FILE: &str = "schema.sql";
 
@@ -264,12 +264,14 @@ fn line_of_table(ctx: &mut Ctx<'_>, table: &str) -> u32 {
     upper.find(&needle).map_or(0, |at| line_of(&text, at))
 }
 
-/// A throwaway in-memory database holding the schema's DDL, for catalog questions.
-fn scratch(schema: &Schema) -> rusqlite::Result<Connection> {
-    let conn = Connection::open_in_memory()?;
-    decimal::register(&conn)?;
-    params::register(&conn)?;
-    conn.execute_batch(&schema.ddl)?;
+/// A throwaway in-memory database holding the schema's DDL, for catalog questions. The
+/// DDL runs as the loader runs it ([`schema::run_ddl`]): under the same authorizer,
+/// deadline and size limits, so the file cannot run here longer than it may at load.
+fn scratch(schema: &Schema) -> Result<Connection, StoreError> {
+    let mut conn = Connection::open_in_memory().map_err(StoreError::Sql)?;
+    decimal::register(&conn).map_err(StoreError::Sql)?;
+    params::register(&conn).map_err(StoreError::Sql)?;
+    schema::run_ddl(&mut conn, &schema.ddl)?;
     Ok(conn)
 }
 
@@ -765,5 +767,16 @@ mod tests {
             )
             .is_empty()
         );
+    }
+
+    /// The catalog database the schema rules read runs the file under the same deadline
+    /// as the loader, so a schema that was built by hand rather than read cannot hold the
+    /// linter forever.
+    #[test]
+    fn the_catalog_database_stops_a_schema_that_never_finishes() {
+        let mut schema = Schema::parse("CREATE TABLE t (id VARCHAR PRIMARY KEY);").unwrap();
+        schema.ddl = format!("{}\n{}", schema.ddl, crate::store::schema::tests::SPIN);
+        let error = scratch(&schema).err().unwrap().to_string();
+        assert!(error.contains("more than 2 seconds"), "{error}");
     }
 }
