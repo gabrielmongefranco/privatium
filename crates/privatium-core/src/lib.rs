@@ -522,7 +522,8 @@ pub enum Error {
 pub enum Standing {
     /// A node with a valid certificate that no revocation names.
     Member,
-    /// The certificate has expired; re-admission is the only way back.
+    /// The certificate has expired. The node is re-admitted, or renews its own certificate
+    /// when no other active member of its cluster exists (`spec/protocol.md §2.3.1`).
     Expired,
     /// `sys_node_revocation` names this node; it is re-initialized, never re-admitted.
     Revoked,
