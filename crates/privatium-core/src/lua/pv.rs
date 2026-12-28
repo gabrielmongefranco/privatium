@@ -44,6 +44,11 @@ pub(crate) const ON_APPEND_KEY: &str = "pv.on_append";
 /// Registry key: the `tx` table `pv.batch` hands its function.
 const TX_KEY: &str = "pv.tx";
 
+/// How many `pv.on('append')` dispatches may be in progress when a handler writes. A
+/// handler that appends fires the handlers again, so this bounds the recursion well before
+/// the Rust stack of a blocking thread runs out, whatever the build profile.
+pub(crate) const MAX_APPEND_DEPTH: u32 = 16;
+
 /// The field that marks a table returned by a handler as a response, and its kinds.
 pub(crate) const RESPONSE_FIELD: &str = "pv_response";
 
@@ -444,6 +449,14 @@ fn write(lua: &Lua, changes: Vec<Event>) -> mlua::Result<()> {
     let (node, slug) = {
         let data = data(lua)?;
         let ctx = data.ctx.as_ref().ok_or_else(|| outside_request("append"))?;
+        if data.append_depth >= MAX_APPEND_DEPTH {
+            return Err(mlua::Error::runtime(format!(
+                "pv.append: {MAX_APPEND_DEPTH} append handlers were already running inside \
+                 each other, so this write was refused. A pv.on('append') handler that \
+                 writes runs the handlers again; check ev.tbl or ev.op before writing \
+                 (spec/lua-api.md §3.4)"
+            )));
+        }
         (ctx.node.clone(), data.slug.clone())
     };
     let appended = {
@@ -454,12 +467,21 @@ fn write(lua: &Lua, changes: Vec<Event>) -> mlua::Result<()> {
     fire_append(lua, &appended)
 }
 
-/// Call every `pv.on('append')` handler with each event's envelope, in order.
+/// Call every `pv.on('append')` handler with each event's envelope, in order. The
+/// dispatch counts toward [`MAX_APPEND_DEPTH`] while it runs, whether or not it fails.
 pub(crate) fn fire_append(lua: &Lua, appended: &Appended) -> mlua::Result<()> {
     let handlers: Table = lua.named_registry_value(ON_APPEND_KEY)?;
     if handlers.raw_len() == 0 {
         return Ok(());
     }
+    data_mut(lua)?.append_depth += 1;
+    let outcome = dispatch_append(lua, &handlers, appended);
+    let mut data = data_mut(lua)?;
+    data.append_depth = data.append_depth.saturating_sub(1);
+    outcome
+}
+
+fn dispatch_append(lua: &Lua, handlers: &Table, appended: &Appended) -> mlua::Result<()> {
     let mut functions = Vec::with_capacity(handlers.raw_len());
     for handler in handlers.sequence_values::<Function>() {
         functions.push(handler?);

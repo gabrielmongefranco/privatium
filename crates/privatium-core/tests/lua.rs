@@ -1729,6 +1729,52 @@ pv.get('/add', function() return pv.text(pv.append('thing', { name = 'added' }))
     assert_eq!(lines[6]["d"]["name"], "added");
 }
 
+/// `spec/lua-api.md §3.4` and §5 — a `pv.on('append')` handler that appends whatever it
+/// is given fires itself again. Past the nesting bound the write is refused with an
+/// ordinary Lua error, so the request fails or recovers and the node keeps serving. This
+/// runs in the test profile on purpose, where Rust frames are largest.
+#[tokio::test]
+async fn test_spec_lua_5_an_append_handler_loop_fails_the_request_not_the_node() {
+    let root = tempfile::tempdir().unwrap();
+    configure(&root, LUA_CONFIG);
+    app(
+        &root,
+        "loop",
+        &format!(
+            "local pv = require 'privatium'\n{OK_ROUTE}{}",
+            r#"
+pv.on('append', function(ev)
+  depth = (depth or 0) + 1
+  if ev.tbl == 'loop' then pv.append('loop', { n = depth }) end
+  if ev.tbl == 'chain' and ev.d.n < 3 then pv.append('chain', { n = ev.d.n + 1 }) end
+end)
+pv.get('/loop', function()
+  local ok, err = pcall(pv.append, 'loop', { n = 0 })
+  return pv.text(tostring(depth) .. '|' .. tostring(ok) .. '|' .. tostring(err))
+end)
+pv.get('/chain', function() pv.append('chain', { n = 0 }); return pv.text(tostring(depth)) end)
+"#
+        ),
+        &[],
+    );
+    let handler = handler_for(&root);
+    let response = handler.handle(get("/a/loop/loop")).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_of(response).await;
+    let parts: Vec<&str> = body.splitn(3, '|').collect();
+    assert_eq!(parts[0], "16", "{body}");
+    assert_eq!(parts[1], "false", "{body}");
+    assert!(parts[2].contains("16 append handlers"), "{body}");
+    let loops = log_lines(&log_path(&handler, "loop"));
+    assert_eq!(loops.len(), 16, "the refused write never reached the log");
+
+    assert_eq!(
+        body_of(handler.handle(get("/a/loop/chain")).await).await,
+        "4"
+    );
+    assert_eq!(body_of(handler.handle(get("/a/loop/ok")).await).await, "ok");
+}
+
 // ---------------------------------------------------------------------------------------
 // §4.0 — url, and the mount
 // ---------------------------------------------------------------------------------------

@@ -422,6 +422,8 @@ pub(crate) struct VmData {
     pub views: Option<Arc<ViewMap>>,
     /// How many renders are in progress: the view is 1, a partial inside it 2.
     pub render_depth: u32,
+    /// How many `pv.on('append')` dispatches are in progress, one inside the other.
+    pub append_depth: u32,
     /// The layout the view asked for, applied when the view returns.
     pub layout: Option<String>,
     /// The menu items the view added with `menu()`, returned with the view.
@@ -706,6 +708,7 @@ impl Host {
             limits: Arc::clone(&limits),
             views: None,
             render_depth: 0,
+            append_depth: 0,
             layout: None,
             menu: Vec::new(),
         });
@@ -844,6 +847,7 @@ impl Vm {
             data.batch = None;
             data.views = Some(views);
             data.render_depth = 0;
+            data.append_depth = 0;
             data.layout = None;
             data.menu.clear();
         }

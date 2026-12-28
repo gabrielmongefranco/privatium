@@ -285,9 +285,11 @@ with `d` decoded — for **every event this node appends**: a handler's `pv.appe
 `pv.delete` or `pv.batch`, and the owner loading `sample/seed.jsonl`
 (`spec/app-contract.md §9`). It fires synchronously after the write, in the VM that wrote
 (any VM, for the seed), once per event in order; a handler that appends fires it again,
-bounded only by the request's limits, so guard against loops. It also fires for accepted
-events arriving from other devices, in a VM checked out by the drain that landed them,
-with `pv.device()` the origin device. It never runs in a request's own VM or under the
+so guard against loops. While 16 dispatches are in progress one inside the other, a
+`pv.append`, `pv.delete` or `pv.batch` from a handler is refused with an ordinary Lua
+error and writes nothing, so a loop fails its request and never the node (§5). It also
+fires for accepted events arriving from other devices, in a VM checked out by the drain
+that landed them, with `pv.device()` the origin device. It never runs in a request's own VM or under the
 node lock. Short batches and rejected future events do not fire it.
 
 Routes and `pv.on` register only while `app.lua` loads; `pv.query`, `pv.append`,
