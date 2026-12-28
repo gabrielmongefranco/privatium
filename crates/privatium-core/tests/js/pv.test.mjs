@@ -488,3 +488,15 @@ test('spec/data-api.md §6: two pages queueing in the same millisecond still rep
   await b.pv.flush();
   assert.deepEqual(posts(b.requests).map(r => r.body.events[0].id), ['01K4B0000000000000000000A1', '01K4B0000000000000000000B1']);
 });
+
+test('test_spec_9_1_pv_url_stays_on_the_node', async () => {
+  // A browser reads `\` as `/` and drops tabs and newlines, so each of these after the
+  // mount's slash would otherwise name another site, such as `//evil.example`.
+  const paths = ['\\evil.example', '/\\evil.example', '/\t/evil.example', '\n\r/evil.example', ' //evil.example', '//evil.example', '\x7f/evil.example'];
+  const solo = await page({ pathname: '/', respond: upNode() });
+  for (const path of paths) assert.equal(solo.pv.url(path), '/evil.example', JSON.stringify(path));
+  const hosted = await page({ respond: upNode() });
+  for (const path of paths) assert.equal(hosted.pv.url(path), '/a/sketch/evil.example', JSON.stringify(path));
+  assert.equal(solo.pv.url('a\\b'), '/a\\b', 'only the start is trimmed');
+  assert.equal(solo.pv.url(), '/');
+});

@@ -2,7 +2,7 @@
 // crates/privatium-core/src/wire/router.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-03
-// Last Modified: 2026-12-19
+// Last Modified: 2026-12-28
 // Summary: The route namespaces of spec/protocol.md §9.1 as one function from a path to a Route.
 //          Framework prefixes win in both modes; everything else belongs to whichever app is
 //          mounted there, and the mount table is Node::mounts(). This is the only place host
@@ -393,10 +393,15 @@ fn is_skill_name(name: &str) -> bool {
 ///
 /// `url("/a/hello/", "/edit")` is `/a/hello/edit`; `url("/", "/edit")` is `/edit`; an empty
 /// `path` is the mount point itself. Lua's `pv.url()` and `pv.js`'s are this function.
+///
+/// The path's leading slashes, backslashes, spaces and control characters are dropped. A
+/// browser reads `\` as `/` and ignores tabs and newlines, so in solo mode, where the
+/// mount is `/`, any of them could turn `url(next)` into `//other.site`, another site.
 #[must_use]
 pub fn url(mount: &str, path: &str) -> String {
     let mount = mount.trim_end_matches('/');
-    let path = path.trim_start_matches('/');
+    let path = path
+        .trim_start_matches(|c: char| c == '/' || c == '\\' || c == ' ' || c.is_ascii_control());
     format!("{mount}/{path}")
 }
 
@@ -591,6 +596,27 @@ mod tests {
         assert_eq!(url("/a/hello/", ""), "/a/hello/");
         assert_eq!(url("/", "/edit"), "/edit");
         assert_eq!(url("/", ""), "/");
+    }
+
+    #[test]
+    fn test_spec_9_1_url_stays_on_the_node() {
+        // A browser reads `\` as `/` and drops tabs and newlines, so any of these after
+        // the mount's slash would make a scheme-relative URL such as `//evil.example`.
+        for path in [
+            "\\evil.example",
+            "\\\\evil.example",
+            "/\\evil.example",
+            "/\t/evil.example",
+            "\t//evil.example",
+            "\n\r/evil.example",
+            " //evil.example",
+            "//evil.example",
+            "\u{7f}/evil.example",
+        ] {
+            assert_eq!(url("/", path), "/evil.example", "{path:?}");
+            assert_eq!(url("/a/hello/", path), "/a/hello/evil.example", "{path:?}");
+        }
+        assert_eq!(url("/", "a\\b"), "/a\\b", "only the start is trimmed");
     }
 
     #[test]

@@ -1484,6 +1484,13 @@ implementations MUST NOT reintroduce them.
 In solo mode the mount prefix is absent and the app owns `/` directly, which is why every
 internal link MUST go through `url()` or `pv.url()` rather than a literal path.
 
+The result of `url(path)` MUST stay on the node, whatever `path` holds. Both functions drop
+the slashes, backslashes, spaces and control characters at the start of `path`, because a
+browser reads `\` as `/` and ignores a tab or a newline, so in solo mode
+`url('\\other.example')` would otherwise be `//other.example`, another site. An app can
+then pass a value from a request, such as a page to return to, through `url()` without
+sending the browser to another site.
+
 ### 9.2 API routes
 
 | Method | Path | Auth | Purpose |

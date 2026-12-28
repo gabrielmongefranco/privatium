@@ -66,7 +66,10 @@ function status(text) {
   if (slot) slot.textContent = String(text ?? '');
 }
 function noteLam(lam) { if (typeof lam === 'number' && lam > state.lam) state.lam = lam; }
-function url(path) { return MOUNT + String(path == null ? '' : path).replace(/^\/+/, ''); }
+// Leading slashes, backslashes, spaces and control characters are dropped, as the node's
+// url() does: a browser reads `\` as `/` and ignores tabs and newlines, so in solo mode
+// any of them could turn a path into `//other.site`.
+function url(path) { return MOUNT + String(path == null ? '' : path).replace(/^[\/\\\x00-\x20\x7f]+/, ''); }
 function qs(params) {
   const q = new URLSearchParams();
   for (const [k, v] of Object.entries(params || {})) if (v != null) q.set(k, v);
