@@ -1615,16 +1615,68 @@ async fn test_settings_pages_render_the_node() {
         data_page.contains(&privatium_core::icons::escape(&data_dir)),
         "{data_page}"
     );
-    assert!(
-        data_page.contains("simply copy the <a href=\"file:///"),
-        "the data folder is a link: {data_page}"
-    );
     assert!(data_page.contains(">Backup and Restore</a>"), "{data_page}");
 
     let devices = body_of(handler.handle(get("/settings/devices")).await).await;
     assert!(devices.contains(&id), "{devices}");
     assert!(devices.contains("this space"), "{devices}");
     assert!(devices.contains("Pair a device"), "{devices}");
+}
+
+/// The Backup section of the Data page names the `data` folder and shows where it is as
+/// text with a copy button, never as a `file:` link, which a browser does not follow from
+/// a page served over HTTP. It states the two rules that keep two programs from writing
+/// one log, and links to the part of the backup guide that explains them.
+#[tokio::test]
+async fn test_settings_data_page_names_the_data_folder_and_the_two_copy_rules() {
+    let root = tempfile::tempdir().unwrap();
+    let handler = handler(&root);
+    let data_dir = {
+        let node = handler.node().lock().unwrap();
+        node.paths().data_dir().display().to_string()
+    };
+
+    let page = body_of(handler.handle(get("/settings/data")).await).await;
+    let findings = a11y::check(&page, Unit::Document);
+    assert!(findings.is_empty(), "{findings:#?}");
+    let backup = page
+        .split("<h3>Backup</h3>")
+        .nth(1)
+        .unwrap_or_else(|| panic!("no Backup section: {page}"));
+
+    assert!(!page.contains("href=\"file:"), "{page}");
+    assert!(
+        backup.contains("copy the <code>data</code> folder"),
+        "{backup}"
+    );
+    assert!(!backup.contains("the folder above"), "{backup}");
+    assert!(
+        backup.contains(&format!(
+            "<code id=\"data-folder-path\">{}</code>",
+            privatium_core::icons::escape(&data_dir)
+        )),
+        "{backup}"
+    );
+    // The button is a real button that starts hidden: chrome.js shows it only where the
+    // browser can copy, so the page never offers a control that does nothing.
+    assert!(
+        backup.contains(
+            "<button type=\"button\" class=\"pv-btn\" data-pv-copy=\"data-folder-path\" hidden>"
+        ),
+        "{backup}"
+    );
+    assert!(backup.contains("Copy folder path</button>"), "{backup}");
+
+    assert!(backup.contains("joined into one cluster"), "{backup}");
+    assert!(
+        backup.contains("Never run Privatium on a second computer from a copy"),
+        "{backup}"
+    );
+    assert!(backup.contains("<code>identity</code>"), "{backup}");
+    assert!(
+        backup.contains("docs/backup-and-restore.md#2-choosing-a-method"),
+        "{backup}"
+    );
 }
 
 /// `spec/protocol.md §8.4` — a request from this machine's own interface address is the

@@ -5,9 +5,9 @@
 //           `node --test`: the footer's status slot is written once per connection change
 //           and never on load, the outbox count is reported as it changes, pv.status()
 //           and the pv:status event write task wording, a page without the slot is left
-//           alone, and an out-of-band swap into a marked region that changes nothing is
-//           skipped while every other swap goes ahead.
-//           See main README.md for full license information.
+//           alone, an out-of-band swap into a marked region that changes nothing is
+//           skipped while every other swap goes ahead, and a copy button appears only
+//           where the browser can copy. See main README.md for full license information.
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -152,4 +152,48 @@ test('test_a_quiet_swap_skips_only_marked_regions_and_swaps_any_change_to_them',
     element: { id: 'pv-banner', innerHTML: words, outerHTML: `<p id="pv-banner" data-pv-quiet>${words}</p>` } }), true);
   assert.equal(oobSwap(doc, banner, { html: banner.outerHTML,
     element: { id: 'pv-banner', innerHTML: words, outerHTML: banner.outerHTML } }), false);
+});
+
+/** A page with one copy button for the element `data-folder-path`, hidden as the node renders it. */
+function copyPage(clipboard) {
+  const { doc, win, writes } = framed();
+  const source = { textContent: '/home/example/privatium/data' };
+  const button = new EventTarget();
+  button.hidden = true;
+  button.dataset = { pvCopy: 'data-folder-path' };
+  const slot = doc.getElementById;
+  doc.getElementById = id => (id === 'data-folder-path' ? source : slot(id));
+  doc.querySelectorAll = selector => (selector === 'button[data-pv-copy]' ? [button] : []);
+  if (clipboard) win.navigator.clipboard = clipboard;
+  return { doc, win, writes, button };
+}
+
+test('a copy button is shown only where the browser can copy, and says what happened', async () => {
+  const { installCopy, COPIED, NOT_COPIED } = await import('../../assets/shell/chrome.js?copy');
+
+  // No clipboard, as on a page served over plain HTTP to another device: the button
+  // stays hidden, so the page offers no control that does nothing.
+  const plain = copyPage(null);
+  assert.equal(installCopy(plain.doc, plain.win), 0);
+  assert.equal(plain.button.hidden, true);
+
+  // With a clipboard the button appears, copies the text of the element it names, and
+  // the status slot says so.
+  const copied = [];
+  const works = copyPage({ writeText: async text => { copied.push(text); } });
+  assert.equal(installCopy(works.doc, works.win), 1);
+  assert.equal(works.button.hidden, false);
+  assert.deepEqual(works.writes, [], 'nothing is said before the button is pressed');
+  works.button.dispatchEvent(new Event('click'));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(copied, ['/home/example/privatium/data']);
+  assert.deepEqual(works.writes, [COPIED]);
+
+  // A browser that refuses the copy is reported in words, with what to do instead.
+  const refuses = copyPage({ writeText: async () => { throw new Error('denied'); } });
+  installCopy(refuses.doc, refuses.win);
+  refuses.button.dispatchEvent(new Event('click'));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(refuses.writes, [NOT_COPIED]);
+  assert.match(NOT_COPIED, /Select the text/);
 });

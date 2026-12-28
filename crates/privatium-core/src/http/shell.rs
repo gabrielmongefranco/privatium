@@ -1253,18 +1253,36 @@ fn data_page(cx: &Context<'_>, body: &mut String) {
          {}.</p>\n</div>\n",
         escape(paths.source().describe())
     );
+    // The folder is shown as text with a copy button, not as a `file:` link: a browser does
+    // not follow a `file:` link from a page served over HTTP. The two rules are the ones a
+    // copy can break with no message at the time (`docs/backup-and-restore.md §2`), so they
+    // are stated where the advice is given.
     let _ = write!(
         body,
         "<h3>Backup</h3>\n\
-         <p><strong>To backup your data, simply copy the {} folder.</strong></p>\n\
-         <p>Point Syncthing, Dropbox, OneDrive, or a monthly USB stick at the folder above.</p>\n\
+         <p><strong>To back up your data, copy the <code>data</code> folder.</strong> It is \
+         here:</p>\n\
+         <p><code id=\"data-folder-path\">{path}</code> \
+         <button type=\"button\" class=\"pv-btn\" data-pv-copy=\"data-folder-path\" hidden>\
+         {clipboard} Copy folder path</button></p>\n\
+         <p>Syncthing, Dropbox, OneDrive, or a monthly USB stick can each keep a copy of the \
+         <code>data</code> folder.</p>\n\
+         <p>Two rules keep your data safe when you copy it:</p>\n<ul>\n\
+         <li>Do not share the <code>data</code> folder with a file-sync program between two \
+         computers that you joined into one cluster. Those computers already sync over the \
+         network, and two programs would then write the same files.</li>\n\
+         <li>Never run Privatium on a second computer from a copy of the whole App Directory, \
+         which includes the <code>identity</code> folder. Both computers would then write \
+         under the same name.</li>\n</ul>\n\
+         <p><a href=\"{PROJECT_URL}/blob/main/docs/backup-and-restore.md#2-choosing-a-method\">Why \
+         these two rules matter, and what to do if one was broken</a>.</p>\n\
          <p>Snapshots under <code>data/&lt;app&gt;/snap/</code> and the SQLite files under \
          <code>cache/</code> are caches. Deleting every one of them loses no data.</p>\n\
          <p>Backups are plain text by design.</p>\n\
          <p class=\"pv-muted\">For more information, see \
-         <a href=\"{}/blob/main/docs/backup-and-restore.md\">Backup and Restore</a>.</p>\n",
-        folder_link(&paths.data_dir(), "data"),
-        PROJECT_URL
+         <a href=\"{PROJECT_URL}/blob/main/docs/backup-and-restore.md\">Backup and Restore</a>.</p>\n",
+        path = escape(&data_dir.display().to_string()),
+        clipboard = icon("clipboard")
     );
 }
 
@@ -1383,39 +1401,6 @@ fn format_directory_size(bytes: u64) -> String {
 /// the binary, so a page an owner reads under stress points at the copy that is always
 /// there rather than at a path that may not exist on this machine.
 const PROJECT_URL: &str = "https://github.com/gabrielmongefranco/privatium";
-
-/// A folder as a link the owner's file manager can open, with `text` as the link's words.
-/// A `file:` URL is built from the path's components rather than from its display form, so
-/// a Windows backslash and a space both arrive intact; a path that cannot be encoded is
-/// rendered as plain code instead of a link that would go nowhere.
-fn folder_link(path: &std::path::Path, text: &str) -> String {
-    let Some(url) = file_url(path) else {
-        return format!("<code>{}</code>", escape(text));
-    };
-    format!(
-        "<a href=\"{}\"><code>{}</code></a>",
-        escape(&url),
-        escape(text)
-    )
-}
-
-/// `file:///…` for an absolute path, percent-encoding everything outside the unreserved
-/// set of RFC 3986 §2.3 so no character in a folder name can end the URL early.
-fn file_url(path: &std::path::Path) -> Option<String> {
-    let text = path.to_str()?;
-    let mut out = String::from("file:///");
-    for byte in text.replace('\\', "/").trim_start_matches('/').bytes() {
-        match byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' | b'/' | b':' => {
-                out.push(char::from(byte));
-            }
-            _ => {
-                let _ = write!(out, "%{byte:02X}");
-            }
-        }
-    }
-    Some(out)
-}
 
 /// The 404 page.
 #[must_use]

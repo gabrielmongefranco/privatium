@@ -55,7 +55,19 @@ anywhere else on this computer (spec/cli.md section 1).
   privatium-data\\data      your information, as plain text files
   privatium-data\\identity  this node's keys; keep private
 
-Back up by copying this whole folder. Move it, and the program follows.
+Back up by copying the privatium-data\\data folder. Two rules keep your data safe:
+
+  - Do not share that folder with a file-sync program between two computers that
+    you joined into one cluster. Those computers already sync over the network,
+    and two programs would then write the same files.
+  - Never run a copy of this whole folder, identity included, on a second
+    computer. Both computers would then write under the same name.
+
+The backup guide explains both rules and what to do if one was broken:
+https://github.com/gabrielmongefranco/privatium/blob/main/docs/backup-and-restore.md
+
+To move Privatium, close it and move this whole folder. Do not leave a copy behind
+that someone could start.
 Delete privatium-data (after copying it) to use the platform data directory instead.
 
 Never run a copy of this folder on another computer while you still use this one.

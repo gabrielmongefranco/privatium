@@ -12,9 +12,10 @@
  *           swaps the next page's main region into the frame, and moves focus to the new
  *           heading. It skips an out-of-band swap into an element marked
  *           `data-pv-quiet` that would change nothing, so a poll leaves focus and status
- *           regions alone. Loaded as a module from every framed page; a document an
- *           app owns loads it with the inserted chrome. See main README.md for full
- *           license information.
+ *           regions alone. It shows a page's copy buttons where the browser can copy,
+ *           and says in the status slot whether a copy worked. Loaded as a module from
+ *           every framed page; a document an app owns loads it with the inserted chrome.
+ *           See main README.md for full license information.
  */
 
 /** The slot's text when the node cannot be reached. Technical detail never goes here. */
@@ -79,6 +80,38 @@ export function install(doc = globalThis.document, win = globalThis) {
   doc?.addEventListener?.('pv:status', event => say(String(event.detail?.text ?? ''), doc));
   if (win?.navigator?.onLine === false) offline();
   return { offline, online, outbox, state };
+}
+
+/** The slot's text after a copy button put its text on the clipboard. */
+export const COPIED = 'Copied.';
+/** The slot's text when the browser refused the copy. */
+export const NOT_COPIED = 'Nothing was copied. Select the text and copy it yourself.';
+
+/**
+ * Wire a page's copy buttons. A button names the element whose text it copies in
+ * `data-pv-copy`, and the page renders the button `hidden`. It is shown only where the
+ * browser offers a clipboard, which it does not on a page another device loads over
+ * plain HTTP, so a page never shows a copy button that cannot work; the text stays on
+ * the page to select either way. The status slot says whether the copy worked. Returns
+ * how many buttons were shown.
+ */
+export function installCopy(doc = globalThis.document, win = globalThis) {
+  const clipboard = win?.navigator?.clipboard;
+  if (typeof clipboard?.writeText !== 'function') return 0;
+  const buttons = [...(doc?.querySelectorAll?.('button[data-pv-copy]') ?? [])];
+  for (const button of buttons) {
+    button.hidden = false;
+    button.addEventListener('click', async () => {
+      const text = doc.getElementById(button.dataset.pvCopy)?.textContent ?? '';
+      try {
+        await clipboard.writeText(text);
+        say(COPIED, doc);
+      } catch {
+        say(NOT_COPIED, doc);
+      }
+    });
+  }
+  return buttons.length;
 }
 
 /**
@@ -291,4 +324,5 @@ if (globalThis.document?.getElementById && !globalThis.document.body?.hasAttribu
   install();
   installNavigation();
   installQuietSwaps();
+  installCopy();
 }

@@ -86,7 +86,15 @@ class ReleaseTests(unittest.TestCase):
                 self.assertEqual(names[0], "privatium.exe")
                 self.assertEqual(bundle.getinfo("privatium.exe").external_attr >> 16 & 0o777, 0o755)
                 self.assertIn("README.txt", names)
-                self.assertIn("privatium-data", bundle.read("README.txt").decode())
+                readme = bundle.read("README.txt").decode()
+                self.assertIn("privatium-data", readme)
+                # The backup advice names the data folder and the two rules of the backup
+                # guide, and never says to copy the whole folder, identity included.
+                self.assertIn("privatium-data\\data", readme)
+                self.assertIn("joined into one cluster", readme)
+                self.assertIn("identity included, on a second", readme)
+                self.assertIn("docs/backup-and-restore.md", readme)
+                self.assertNotIn("Back up by copying this whole folder", readme)
                 for slug in EXAMPLE_APPS:
                     self.assertIn(f"privatium-data/apps/{slug}/app.toml", names)
                     self.assertIn(f"privatium-data/apps/{slug}/views/index.lsp", names)

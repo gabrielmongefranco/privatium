@@ -1,6 +1,6 @@
 /* Project:  Privatium™  |  File: crates/privatium-core/assets/shell/shell.css
  * Authors:  Gabriel Mongefranco (@gabrielmongefranco)
- * Created:  2026-09-03  |  Modified: 2026-12-19
+ * Created:  2026-09-03  |  Modified: 2026-12-28
  * Summary:  The framework's own pages — launcher, settings, error pages, and the main region
  *           of the frame a Tier 1 view renders inside: body, headings, forms, tables, cards
  *           and notices. The colour tokens, the header, the menu and the footer are in
@@ -200,6 +200,8 @@ pre { background: var(--pv-panel); padding: .75rem 1rem; border-radius: 6px; ove
   text-decoration: none;
 }
 .pv-btn:hover { background: var(--pv-panel); }
+/* A button the page renders hidden stays hidden: the display above would otherwise show it. */
+.pv-btn[hidden] { display: none; }
 .pv-btn-primary { background: var(--pv-accent); color: var(--pv-accent-fg); }
 .pv-btn-primary:hover { background: var(--pv-accent); filter: brightness(1.1); }
 .pv-btn-danger { border-color: var(--pv-alert-fg); background: var(--pv-alert-bg); color: var(--pv-alert-fg); }
