@@ -65,12 +65,19 @@ jobs:
         os: ${{ (github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'ci-full-matrix')) && fromJSON('["ubuntu-latest"]') || (github.event_name == 'workflow_dispatch' && inputs.platform != 'all') && fromJSON(format('["{0}"]', inputs.platform)) || fromJSON('["ubuntu-latest", "macos-latest", "windows-latest"]') }}
 
     steps:
+      # No step in this workflow pushes, so the token is not left in .git/config where a
+      # later step or a dependency's build script could read it.
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - name: Install the pinned toolchain
         run: rustup show active-toolchain || rustup toolchain install
 
-      - uses: Swatinem/rust-cache@v2
+      # An action GitHub does not publish itself is named by its full commit, with the
+      # version beside it: a tag can be moved to other code, and release_tools.py trusts
+      # what these jobs report. To update one, change the commit and the version together.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       # Formatting is platform-independent; checking it three times says nothing extra.
       - name: Format
@@ -130,8 +137,9 @@ jobs:
         run: cargo run -p privatium --locked -- --data-dir "$RUNNER_TEMP/lint-node" lint apps/hello apps/animals apps/sketch apps/pantry
 
       # The portable zip has to hold every example app the binary carries, and its
-      # README.txt has to say what an owner may do with the folder. The tests read no
-      # platform-specific path, so one platform is enough.
+      # README.txt has to say what an owner may do with the folder. The same tests check
+      # how these workflows name their actions and that no checkout keeps the token. They
+      # read no platform-specific path, so one platform is enough.
       - name: Release packaging tests
         if: matrix.os == 'ubuntu-latest'
         shell: bash
@@ -145,8 +153,10 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - run: rustup toolchain install stable --profile minimal
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo +stable check --workspace --all-targets --locked
 
   # ADR 0001 declined a GPL-2.0-only dependency on licence grounds. deny.toml is that
@@ -157,5 +167,9 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
-      - uses: taiki-e/install-action@cargo-deny
+        with:
+          persist-credentials: false
+      - uses: taiki-e/install-action@b36b4e6350e00acc48a8ae693c5e5a637a0b4786 # v2.91.11
+        with:
+          tool: cargo-deny
       - run: cargo deny check

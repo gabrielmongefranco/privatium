@@ -2,7 +2,8 @@
 # Authors:  Gabriel Mongefranco (@gabrielmongefranco)
 # Created:  2026-09-05  |  Modified: 2026-12-28
 # Summary:  Verify release archive layout and the exact-commit CI prerequisite, including
-#           the wait for a run still in progress and the refusal of a one-platform run.
+#           the wait for a run still in progress and the refusal of a one-platform run,
+#           and that the workflows name outside actions by commit and keep no token.
 #           See main README.md for full license information.
 
 import re
@@ -197,6 +198,53 @@ class ReleaseTests(unittest.TestCase):
                         timeout=120)
         self.assertLessEqual(sum(naps), 120 + 60)
         self.assertGreater(len(naps), 0)
+
+
+WORKFLOWS = Path(__file__).resolve().parents[1] / "workflows"
+
+# An action named by a full commit, with the version it was taken from in a comment.
+PINNED_ACTION = re.compile(r"[\w.-]+/[\w./-]+@[0-9a-f]{40} # v\d+(\.\d+)*")
+
+
+def actions_not_named_by_commit(workflow):
+    """The actions a workflow uses, other than GitHub's own under actions/, that it names
+    by a tag, a branch or a short commit, or by a full commit with no version beside it."""
+    used = [line.split("uses:", 1)[1].strip() for line in workflow.splitlines() if re.match(r"\s*(- )?uses:", line)]
+    return [action for action in used if not action.startswith("actions/") and not PINNED_ACTION.fullmatch(action)]
+
+
+def checkouts_that_keep_the_token(workflow):
+    """The checkout steps of a workflow that do not set persist-credentials: false."""
+    steps = re.split(r"(?m)^\s*- ", workflow)
+    return [step.splitlines()[0] for step in steps if step.startswith("uses: actions/checkout@")
+            and not re.search(r"(?m)^\s+persist-credentials: false\s*$", step)]
+
+
+class WorkflowTests(unittest.TestCase):
+    def test_workflows_name_every_outside_action_by_its_full_commit(self):
+        """A tag can be moved to other code, and a release trusts what the CI jobs report."""
+        for workflow in sorted(WORKFLOWS.glob("*.yml")):
+            with self.subTest(workflow=workflow.name):
+                self.assertEqual(actions_not_named_by_commit(workflow.read_text(encoding="utf-8")), [])
+        commit = "0123456789abcdef0123456789abcdef01234567"
+        refused = ["example/tool@v2", "example/tool@main", f"example/tool@{commit[:12]} # v2.0.0",
+                   f"example/tool@{commit}"]
+        accepted = [f"example/tool@{commit} # v2.0.0", "actions/checkout@v7"]
+        text = "".join(f"      - uses: {action}\n" for action in refused + accepted)
+        self.assertEqual(actions_not_named_by_commit(text), refused)
+
+    def test_workflow_checkouts_do_not_leave_the_token_for_later_steps(self):
+        """No workflow here pushes with git, so no checkout has a reason to keep the token
+        in .git/config, where every later step and build script could read it."""
+        for workflow in sorted(WORKFLOWS.glob("*.yml")):
+            with self.subTest(workflow=workflow.name):
+                self.assertEqual(checkouts_that_keep_the_token(workflow.read_text(encoding="utf-8")), [])
+        kept = "    steps:\n      - uses: actions/checkout@v7\n      - run: cargo build\n"
+        self.assertEqual(checkouts_that_keep_the_token(kept), ["uses: actions/checkout@v7"])
+        allowed = "      - uses: actions/checkout@v7\n        with:\n          persist-credentials: true\n"
+        self.assertEqual(checkouts_that_keep_the_token(allowed), ["uses: actions/checkout@v7"])
+        dropped = "      - uses: actions/checkout@v7\n        with:\n          persist-credentials: false\n"
+        self.assertEqual(checkouts_that_keep_the_token(dropped), [])
 
 
 if __name__ == "__main__":
