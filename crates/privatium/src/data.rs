@@ -2,7 +2,7 @@
 // crates/privatium/src/data.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-04
-// Last Modified: 2026-12-19
+// Last Modified: 2026-12-28
 // Summary: `privatium snapshot` and `privatium restore` (spec/cli.md §7). Snapshot writes the SQLite +
 //          CSV + schema.sql set of spec/protocol.md §5 for one app or all of them, or with
 //          --verify recomputes every existing snapshot's checksums and writes nothing. Restore
@@ -122,8 +122,13 @@ pub fn restore(global: &Global, from: &Path, app: Option<&str>, dry_run: bool) -
         Plan::build(from, &paths, app).with_context(|| format!("reading {}", from.display()))?;
     println!("restore from {}:", plan.from.display());
     for copy in &plan.copies {
+        let unfinished = if copy.unfinished {
+            "; the backup's last line is unfinished and is left out"
+        } else {
+            ""
+        };
         println!(
-            "  copy  {}/{} ({})",
+            "  copy  {}/{} ({}{unfinished})",
             copy.slug,
             copy.what,
             copy.reason.as_str()
@@ -159,6 +164,7 @@ pub fn restore(global: &Global, from: &Path, app: Option<&str>, dry_run: bool) -
         node.dismiss_welcome()?;
     }
     let mut unexpected = false;
+    let mut not_loaded = 0usize;
     let mut slugs = plan.slugs();
     if let Some(only) = app {
         slugs.retain(|slug| slug == only);
@@ -166,7 +172,19 @@ pub fn restore(global: &Global, from: &Path, app: Option<&str>, dry_run: bool) -
     for slug in &slugs {
         let loaded = slug == sys::SLUG || node.app(slug).is_some();
         if !loaded {
-            println!("{slug}: data in place; no app folder loaded, so its cache is not built");
+            match report.failed.iter().find(|failure| failure.folder == *slug) {
+                Some(failure) => {
+                    println!(
+                        "{slug}: data in place, but the app did not load, so its cache is not \
+                         built: {}",
+                        failure.reason
+                    );
+                    not_loaded += 1;
+                }
+                None => println!(
+                    "{slug}: data in place; no app folder loaded, so its cache is not built"
+                ),
+            }
             continue;
         }
         let restored = if dry_run {
@@ -178,13 +196,26 @@ pub fn restore(global: &Global, from: &Path, app: Option<&str>, dry_run: bool) -
         unexpected |= restored.unexpected();
     }
     node.flush()?;
-    let _ = report;
 
     if unexpected {
         eprintln!(
             "privatium: a snapshot that applied could not be read and the full replay was used \
              (spec/cli.md §7, spec/protocol.md §5.3)"
         );
+    }
+    // A restore whose data no app can use yet has not finished, so it does not succeed.
+    if not_loaded > 0 && !dry_run {
+        let what = if not_loaded == 1 {
+            "1 app did not load. Its data is in place".to_owned()
+        } else {
+            format!("{not_loaded} apps did not load. Their data is in place")
+        };
+        eprintln!(
+            "privatium: {what}. Fix the problem named above, then start Privatium; the cache \
+             is built when the app loads."
+        );
+    }
+    if unexpected || (not_loaded > 0 && !dry_run) {
         return Ok(1);
     }
     Ok(0)

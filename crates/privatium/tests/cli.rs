@@ -7,8 +7,9 @@
 //          the exit codes; the flags, which are exactly the spec's synopsis lines (§1–§9, both
 //          directions); a node on loopback with --port, --solo and --no-discovery (§2); dev
 //          naming the app (§3); new for each tier and from hello (§4); skill list and export
-//          (§6); snapshot, --verify, and restore from a backup with its tier reported and a
-//          diverged log refused (§7); `pair` against a running node and without one (§8);
+//          (§6); snapshot, --verify, and restore from a backup with its tier reported, a
+//          diverged log refused, only whole lines copied, and an app that did not load
+//          named (§7); `pair` against a running node and without one (§8);
 //          `--open`'s QR code and the first-run window (§2); firewall parsing and refusing
 //          (§9); the commands §10 keeps absent.
 // Notes: See README file for documentation and full license information.
@@ -1240,6 +1241,128 @@ fn test_spec_cli_7_restore_refuses_a_diverged_log() {
             .join("data/_sys/snap/2026-W36-zzzz-1")
             .exists()
     );
+}
+
+/// `§7` — a backup copied while a log was being written ends in the middle of a line.
+/// Restore copies the whole lines and leaves the unfinished one out, so this node's own
+/// logs open afterwards, the app loads, and the restore succeeds.
+#[test]
+fn test_spec_cli_7_restore_copies_only_the_whole_lines_of_a_log() {
+    let root = tempfile::tempdir().unwrap();
+    let a = root.path().join("a").to_string_lossy().into_owned();
+    let b = root.path().join("b").to_string_lossy().into_owned();
+    let node = Running::start(&["--data-dir", &a, "--port", "0"]);
+    drop(node);
+    let a_log = fs::read_dir(Path::new(&a).join("data").join("hello").join("log"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let dev = a_log.file_stem().unwrap().to_string_lossy().into_owned();
+    let whole = format!(
+        "{{\"seq\":1,\"lam\":1,\"ts\":\"2026-09-04T00:00:00.000Z\",\"dev\":\"{dev}\",\"app\":\"hello\",\"op\":\"put\",\"tbl\":\"profile\",\"id\":\"01K4B0000000000000000000AA\",\"d\":{{\"display_name\":\"Kept Whole\"}}}}\n"
+    );
+    fs::write(&a_log, &whole).unwrap();
+    let backup = root.path().join("backup");
+    copy_dir(&Path::new(&a).join("data"), &backup.join("data"));
+    // The backup caught both of this node's own logs in the middle of an append.
+    let hello = backup
+        .join("data")
+        .join("hello")
+        .join("log")
+        .join(format!("{dev}.jsonl"));
+    fs::write(&hello, format!("{whole}{{\"seq\":2,\"lam\":2,\"ts\":")).unwrap();
+    let sys = backup
+        .join("data")
+        .join("_sys")
+        .join("log")
+        .join(format!("{dev}.jsonl"));
+    let sys_bytes = fs::read(&sys).unwrap();
+    fs::write(&sys, &sys_bytes[..sys_bytes.len() - 10]).unwrap();
+    // Node B is node A rebuilt: its identity, and the data from the backup.
+    copy_dir(
+        &Path::new(&a).join("identity"),
+        &Path::new(&b).join("identity"),
+    );
+
+    let (code, out, err) = privatium(
+        root.path(),
+        &[
+            "--data-dir",
+            &b,
+            "restore",
+            "--from",
+            backup.to_str().unwrap(),
+        ],
+    );
+
+    assert_eq!(code, 0, "{out}\n{err}");
+    assert!(
+        out.contains(&format!(
+            "copy  hello/log/{dev}.jsonl (absent here; the backup's last line is unfinished \
+             and is left out)"
+        )),
+        "{out}"
+    );
+    assert!(
+        out.contains(&format!(
+            "copy  _sys/log/{dev}.jsonl (absent here; the backup's"
+        )),
+        "{out}"
+    );
+    let restored = Path::new(&b)
+        .join("data")
+        .join("hello")
+        .join("log")
+        .join(format!("{dev}.jsonl"));
+    assert_eq!(fs::read_to_string(&restored).unwrap(), whole);
+    let node = Running::start(&["--data-dir", &b, "--port", "0"]);
+    let (status, body) = node.get("/a/hello/");
+    assert_eq!(status, 200);
+    assert!(body.contains("Kept Whole"), "{body}");
+}
+
+/// `§7` — an app whose folder is here but which does not load is named with the reason,
+/// and restore exits non-zero rather than saying that no app folder was loaded.
+#[test]
+fn test_spec_cli_7_restore_names_an_app_that_did_not_load() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = data_dir(&root);
+    let node = Running::start(&["--data-dir", &dir, "--port", "0"]);
+    drop(node);
+    let backup = root.path().join("backup");
+    copy_dir(&Path::new(&dir).join("data"), &backup);
+    // This node's own hello log ends in the middle of a line, so the app does not load.
+    let log = fs::read_dir(Path::new(&dir).join("data").join("hello").join("log"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let mut file = fs::OpenOptions::new().append(true).open(&log).unwrap();
+    std::io::Write::write_all(&mut file, b"{\"seq\":").unwrap();
+    drop(file);
+
+    let (code, out, err) = privatium(
+        root.path(),
+        &[
+            "--data-dir",
+            &dir,
+            "restore",
+            "--from",
+            backup.to_str().unwrap(),
+        ],
+    );
+
+    assert_eq!(code, 1, "{out}\n{err}");
+    assert!(
+        out.contains("hello: data in place, but the app did not load, so its cache is not built:"),
+        "{out}"
+    );
+    assert!(out.contains("incomplete line"), "{out}");
+    assert!(!out.contains("no app folder loaded"), "{out}");
+    assert!(err.contains("1 app did not load"), "{err}");
 }
 
 fn copy_dir(from: &Path, to: &Path) {

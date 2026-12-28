@@ -439,8 +439,10 @@ of every existing snapshot of those apps against its `MANIFEST.json`, records a 
 out, or a data root containing one (`docs/backup-and-restore.md §1`) — and brings it into
 this node's data root, for `--app` or for every app the backup holds, before rebuilding.
 A log file is copied when this node has none of that name, or when this node's copy is a
-byte-for-byte prefix of the backup's; it is kept when identical or when this node's copy
-is the longer one; and a file that is neither — two writers, or an edited backup — refuses
+byte-for-byte prefix of the backup's; only the backup's whole lines are copied, so bytes
+after its last newline, a line still being written when the backup was taken, are left
+out and the report says so (`spec/protocol.md §4.1`); it is kept when identical or when
+this node's copy is the longer one; and a file that is neither — two writers, or an edited backup — refuses
 the whole restore before anything is written, since a device's log is one writer's
 (`§3.1`). Snapshot directories are copied when absent. `local/` and `cache/` are never
 read from a backup. A copy never overwrites: a log this node lacks is written beside its
@@ -451,7 +453,8 @@ before the plan is read until the rebuild is done, so a node that is running is 
 rather than raced. Then each app's cache is rebuilt by `§5.3`'s three tiers, and
 `restore` reports which tier it used per app and exits non-zero if it fell through to tier
 3 unexpectedly. An app the backup holds but this node has no folder for keeps its data and
-is not rebuilt. `--dry-run` prints what would be copied and, for each app, the tier the
+is not rebuilt. An app whose folder is here but that does not load keeps its data too;
+`restore` names it with the reason and exits non-zero. `--dry-run` prints what would be copied and, for each app, the tier the
 rebuild would use *as the node stands* — a prediction over the logs and snapshots already
 present, since nothing is copied.
 

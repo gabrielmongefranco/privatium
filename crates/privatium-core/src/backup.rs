@@ -7,10 +7,10 @@
 //          this node's data root before the three-tier rebuild runs. A plan first, then an
 //          apply, so `--dry-run` and the real thing read the same decisions. Log files are the
 //          only delicate part — a device's log is one writer's, forever — so a file is copied
-//          only when this root lacks it or holds a strict prefix of it, and a divergence
-//          refuses the whole restore before a byte moves. Snapshots are caches and are copied
-//          when absent. local/ and cache/ are never read from a backup (spec/protocol.md
-//          §3.1).
+//          only when this root lacks it or holds a strict prefix of it, only its whole lines
+//          are copied, and a divergence refuses the whole restore before a byte moves.
+//          Snapshots are caches and are copied when absent. local/ and cache/ are never read
+//          from a backup (spec/protocol.md §3.1).
 // Notes: See README file for documentation and full license information.
 //
 // Copyright © 2026 Gabriel Mongefranco
@@ -117,6 +117,9 @@ pub struct Copy {
     pub to: PathBuf,
     /// Why.
     pub reason: Reason,
+    /// Whether the backup's copy of a log ends in the middle of a line, which is left
+    /// out: only whole lines are copied.
+    pub unfinished: bool,
 }
 
 /// One item the plan leaves alone.
@@ -251,6 +254,7 @@ impl Plan {
                 from: source.clone(),
                 to: target.clone(),
                 reason,
+                unfinished: compared.whole < compared.theirs,
             };
             let skip = |reason: &str| Skip {
                 slug: slug.to_owned(),
@@ -262,6 +266,9 @@ impl Plan {
                 Standing::BackupAhead => self.copies.push(copy(Reason::BackupAhead)),
                 Standing::Identical => self.skipped.push(skip("identical")),
                 Standing::OursAhead => self.skipped.push(skip("this node is ahead")),
+                Standing::OnlyUnfinished => self.skipped.push(skip(
+                    "nothing to copy: the backup's last line is unfinished",
+                )),
                 Standing::Diverged => self.conflicts.push(Conflict {
                     slug: slug.to_owned(),
                     what,
@@ -306,6 +313,7 @@ impl Plan {
                     from: from.join(&id),
                     to: target,
                     reason: Reason::Absent,
+                    unfinished: false,
                 });
             }
         }
@@ -363,14 +371,18 @@ fn list_files(dir: &Path, keep: impl Fn(&str) -> bool) -> Result<Vec<String>, Ba
 /// How a log in the backup stands against this node's copy of it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Standing {
-    /// This node has no file of that name.
+    /// This node has no file of that name; the backup's whole lines are copied.
     Absent,
     /// Both hold the same bytes.
     Identical,
-    /// This node's copy is a strict byte prefix of the backup's.
+    /// This node's copy is a strict byte prefix of the backup's whole lines; the rest of
+    /// them is appended.
     BackupAhead,
     /// The backup's copy is a strict byte prefix of this node's.
     OursAhead,
+    /// The backup holds more than this node only after its last newline: a line that
+    /// was still being written when the backup was taken, so nothing is copied.
+    OnlyUnfinished,
     /// Neither is a prefix of the other.
     Diverged,
 }
@@ -381,24 +393,38 @@ struct Compared {
     standing: Standing,
     /// The backup's copy, in bytes.
     theirs: u64,
+    /// The backup's whole lines, in bytes: up to and including its last newline.
+    whole: u64,
     /// This node's copy, in bytes; 0 when it is absent.
     ours: u64,
 }
 
 /// Compare the backup's copy of a log, open as `source`, with the file at `target`,
 /// reading [`CHUNK`] bytes of each at a time.
+///
+/// A difference anywhere in the bytes both copies hold is a divergence. Only the
+/// backup's whole lines are ever copied, as every reader reads only whole lines
+/// (`spec/protocol.md §4.1`); a log copied from it then never ends in a line that no
+/// one is still writing, which this node would refuse to open when the log is its own.
 fn compare(
     source: &mut fs::File,
     source_path: &Path,
     target: &Path,
 ) -> Result<Compared, BackupError> {
     let theirs = source.metadata().map_err(io_at(source_path))?.len();
+    let whole = whole_lines_len(source, source_path, theirs)?;
     let mut ours_file = match fs::File::open(target) {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let standing = if whole == 0 && theirs > 0 {
+                Standing::OnlyUnfinished
+            } else {
+                Standing::Absent
+            };
             return Ok(Compared {
-                standing: Standing::Absent,
+                standing,
                 theirs,
+                whole,
                 ours: 0,
             });
         }
@@ -411,16 +437,38 @@ fn compare(
         Standing::Diverged
     } else if theirs == ours {
         Standing::Identical
-    } else if theirs > ours {
+    } else if theirs < ours {
+        Standing::OursAhead
+    } else if ours < whole {
         Standing::BackupAhead
     } else {
-        Standing::OursAhead
+        Standing::OnlyUnfinished
     };
     Ok(Compared {
         standing,
         theirs,
+        whole,
         ours,
     })
+}
+
+/// The length of the whole lines among the first `len` bytes of `file`: up to and
+/// including the last newline, or 0 when there is none. Read backwards from `len`,
+/// [`CHUNK`] bytes at a time.
+fn whole_lines_len(file: &mut fs::File, path: &Path, len: u64) -> Result<u64, BackupError> {
+    let mut buffer = vec![0u8; CHUNK];
+    let mut end = len;
+    while end > 0 {
+        let size = usize::try_from(end).map_or(CHUNK, |rest| rest.min(CHUNK));
+        let start = end - size as u64;
+        file.seek(SeekFrom::Start(start)).map_err(io_at(path))?;
+        file.read_exact(&mut buffer[..size]).map_err(io_at(path))?;
+        if let Some(newline) = buffer[..size].iter().rposition(|byte| *byte == b'\n') {
+            return Ok(start + newline as u64 + 1);
+        }
+        end = start;
+    }
+    Ok(0)
 }
 
 /// How many of the first `len` bytes of `a` and `b` agree before the first that differs,
@@ -480,11 +528,12 @@ fn copy_range(
 ///
 /// A device's log is one writer's and only ever grows (`spec/protocol.md §3.1`), so
 /// there are exactly four cases and none of them is "replace": absent here, so the
-/// backup's bytes are written to `<name>.jsonl.part` — a name no reader lists — synced,
-/// and renamed into place; a strict prefix of the backup's, so the suffix is appended and
-/// synced, and a crash mid-way leaves at worst a partial last line the next start
-/// reports; identical, or this node ahead, so nothing; anything else, refused. A file
-/// that moved since the plan therefore gets the same answer the plan would have given it.
+/// backup's whole lines are written to `<name>.jsonl.part` — a name no reader lists —
+/// synced, and renamed into place; a strict prefix of the backup's whole lines, so the
+/// rest of them is appended and synced, and a crash mid-way leaves at worst a partial
+/// last line the next start reports; identical, this node ahead, or behind only by the
+/// backup's unfinished last line, so nothing; anything else, refused. A file that moved
+/// since the plan therefore gets the same answer the plan would have given it.
 /// The backup's file is read through one handle, so the bytes compared are the bytes
 /// copied even if a file syncer renames a new version into the backup meanwhile.
 fn copy_log(from: &Path, to: &Path, slug: &str, what: &str) -> Result<(), BackupError> {
@@ -496,13 +545,13 @@ fn copy_log(from: &Path, to: &Path, slug: &str, what: &str) -> Result<(), Backup
         Standing::Absent => {
             let part = to.with_extension("jsonl.part");
             let mut file = fs::File::create(&part).map_err(io_at(&part))?;
-            copy_range(&mut source, from, 0, compared.theirs, &mut file, &part)?;
+            copy_range(&mut source, from, 0, compared.whole, &mut file, &part)?;
             file.sync_all().map_err(io_at(&part))?;
             drop(file);
             fs::rename(&part, to).map_err(io_at(to))?;
             crate::durable::sync_dir(dir).map_err(io_at(dir))?;
         }
-        Standing::Identical | Standing::OursAhead => {}
+        Standing::Identical | Standing::OursAhead | Standing::OnlyUnfinished => {}
         Standing::BackupAhead => {
             let mut file = fs::OpenOptions::new()
                 .append(true)
@@ -512,7 +561,7 @@ fn copy_log(from: &Path, to: &Path, slug: &str, what: &str) -> Result<(), Backup
                 &mut source,
                 from,
                 compared.ours,
-                compared.theirs,
+                compared.whole,
                 &mut file,
                 to,
             )?;
@@ -762,6 +811,93 @@ mod tests {
         write(&data.join("hello/log/eee.jsonl"), &full);
         Plan::build(&data, &paths, None).unwrap().apply().unwrap();
         assert_eq!(fs::read_to_string(ours.join("eee.jsonl")).unwrap(), full);
+    }
+
+    /// `spec/cli.md §7`: a backup copied while a log was being written ends in the middle
+    /// of a line. Only its whole lines are copied, as every reader reads only whole lines
+    /// (`spec/protocol.md §4.1`), so the copy here never ends in a line no one finished.
+    /// A difference inside the bytes both copies hold is still a divergence.
+    #[test]
+    fn only_the_whole_lines_of_a_backup_log_are_copied() {
+        let backup = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let paths = Paths::rooted(root.path());
+        let data = backup.path().join("data");
+        let ours = paths.app_log_dir("hello");
+        // aaa: absent here. bbb: this node holds a prefix that ends inside a line.
+        write(&data.join("hello/log/aaa.jsonl"), "1\n2\n3");
+        write(&data.join("hello/log/bbb.jsonl"), "1\n22\n3");
+        write(&ours.join("bbb.jsonl"), "1\n2");
+        // ccc: this node holds every whole line already. ddd: so does this node, and
+        // the same unfinished line too.
+        write(&data.join("hello/log/ccc.jsonl"), "1\n2\n3");
+        write(&ours.join("ccc.jsonl"), "1\n2\n");
+        write(&data.join("hello/log/ddd.jsonl"), "1\n2\n3");
+        write(&ours.join("ddd.jsonl"), "1\n2\n3");
+        // eee: the backup holds no whole line. fff: an empty log is still copied.
+        write(&data.join("hello/log/eee.jsonl"), "1");
+        write(&data.join("hello/log/fff.jsonl"), "");
+        // ggg: the unfinished line differs from this node's whole one.
+        write(&data.join("hello/log/ggg.jsonl"), "1\n2\n3");
+        write(&ours.join("ggg.jsonl"), "1\n2\nX\n");
+
+        let plan = Plan::build(&data, &paths, None).unwrap();
+        let copies: Vec<(&str, Reason, bool)> = plan
+            .copies
+            .iter()
+            .map(|c| (c.what.as_str(), c.reason, c.unfinished))
+            .collect();
+        assert_eq!(
+            copies,
+            [
+                ("log/aaa.jsonl", Reason::Absent, true),
+                ("log/bbb.jsonl", Reason::BackupAhead, true),
+                ("log/fff.jsonl", Reason::Absent, false),
+            ]
+        );
+        let skipped: Vec<(&str, &str)> = plan
+            .skipped
+            .iter()
+            .map(|s| (s.what.as_str(), s.reason.as_str()))
+            .collect();
+        assert_eq!(
+            skipped,
+            [
+                (
+                    "log/ccc.jsonl",
+                    "nothing to copy: the backup's last line is unfinished"
+                ),
+                ("log/ddd.jsonl", "identical"),
+                (
+                    "log/eee.jsonl",
+                    "nothing to copy: the backup's last line is unfinished"
+                ),
+            ]
+        );
+        let conflicts: Vec<&str> = plan.conflicts.iter().map(|c| c.what.as_str()).collect();
+        assert_eq!(conflicts, ["log/ggg.jsonl"]);
+
+        fs::remove_file(data.join("hello/log/ggg.jsonl")).unwrap();
+        let plan = Plan::build(&data, &paths, None).unwrap();
+        plan.apply().unwrap();
+        assert_eq!(
+            fs::read_to_string(ours.join("aaa.jsonl")).unwrap(),
+            "1\n2\n"
+        );
+        assert_eq!(
+            fs::read_to_string(ours.join("bbb.jsonl")).unwrap(),
+            "1\n22\n"
+        );
+        assert_eq!(
+            fs::read_to_string(ours.join("ccc.jsonl")).unwrap(),
+            "1\n2\n"
+        );
+        assert_eq!(
+            fs::read_to_string(ours.join("ddd.jsonl")).unwrap(),
+            "1\n2\n3"
+        );
+        assert!(!ours.join("eee.jsonl").exists());
+        assert_eq!(fs::read_to_string(ours.join("fff.jsonl")).unwrap(), "");
     }
 
     #[test]

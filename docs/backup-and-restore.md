@@ -218,6 +218,18 @@ there stops the restore before anything is written (`spec/cli.md §7`). Stop the
 first — a data folder is one process's at a time, and `restore` refuses to run while a
 node has it open.
 
+A backup copied while Privatium was writing can end in the middle of a line. `restore`
+copies only the whole lines and says when it left an unfinished line out. If an app does
+not load after the copy, `restore` names the app, gives the reason, and ends with an
+error. The app's data is in place, and Privatium builds the app's cache once the problem
+is fixed and Privatium starts.
+
+If Privatium stops with a message that one of this computer's own log files has an
+incomplete line, the file ends in a line that was never finished. Privatium never shortens
+its own log files. If a backup holds that file with the line finished, run
+`privatium restore --from <the backup> --app <app>`. It adds the rest of the line. Then
+start Privatium.
+
 ### `identity/` and an older backup
 
 Your copy of `data/` is the newest one only if Privatium did not run on the old computer
