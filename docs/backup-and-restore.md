@@ -231,8 +231,9 @@ is fixed and Privatium starts.
 If Privatium stops with a message that one of this computer's own log files has an
 incomplete line, the file ends in a line that was never finished. Privatium never shortens
 its own log files. If a backup holds that file with the line finished, run
-`privatium restore --from <the backup> --app <app>`. It adds the rest of the line. Then
-start Privatium.
+`privatium restore --from <the backup> --app <app>`. For `<app>`, use the folder name that
+comes after `data/` in the message, such as `hello`, or `_sys` for Privatium's own records.
+`restore` adds the rest of the line. Then start Privatium.
 
 ### `identity/` and an older backup
 
