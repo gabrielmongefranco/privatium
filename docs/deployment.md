@@ -233,6 +233,11 @@ notarized packages are not built yet.
 > [!NOTE]
 > **Windows SmartScreen:** When running the downloaded Windows executable for the first time, you may see a "Windows protected your PC" warning. This is because the executable is not yet signed. Click **More info** and then **Run anyway**. This does not require administrator rights.
 
+If you start `privatium.exe` by double-clicking it and it cannot start, its window stays
+open and says why, for example that another program is using its port. Press Enter to
+close the window. Started from a terminal, it prints the same message and returns to the
+prompt.
+
 ### 6.1 Publishing binaries
 
 1. Let CI pass on the commit you intend to release on `main`. CI runs on pushes to
