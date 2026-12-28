@@ -127,9 +127,30 @@ Keep this file as carefully as the records in it:
 - Do not attach it to an email or a message unless the other person may see every record.
 - Delete copies you no longer need, and then empty the trash.
 
-The button is a quick way to save one app before you use **Clear data**. Restoring from
-this file is not a tested step yet. To restore, use a copy of the whole `data/` folder, as
-section 3 describes.
+The button is a quick way to save one app before you use **Clear data**. The file is a
+copy you can read, and it cannot undo Clear data on this computer. Clear data adds delete
+events to the end of this computer's history file for the app. `privatium restore` adds
+only lines that a history file here lacks. The file holds no such lines, so the records
+stay deleted.
+
+To read the records again, open the file in a folder of its own:
+
+1. Make a new, empty folder outside your real Privatium folder. Section 4 calls such a
+   folder `privatium-test`.
+2. Unzip the file into `privatium-test/data/<app>/`, so that
+   `privatium-test/data/<app>/log` exists. `<app>` is the file's name without
+   `-backup.zip`, such as `hello` for `hello-backup.zip`. If the app is not one of the
+   examples, copy your `apps` folder into `privatium-test` as well.
+3. Start Privatium on the test folder and open the app. Steps 3 and 4 of section 4 give
+   the command and the address to open.
+
+Never join the test folder to your real computer, and never sync the two. The delete
+events would reach the test folder, and the records would disappear there as well. When
+you no longer need the test folder, stop Privatium there with Ctrl-C and delete the
+folder.
+
+To restore a whole computer, use a copy of the whole `data/` folder, as section 3
+describes.
 
 ## 3. Restore
 
@@ -291,9 +312,11 @@ The CSV files open in Excel by double-clicking.
   records the next time it connects. A record made on another device that has not
   reached this space yet is not deleted, and it comes back when that device connects.
   Clear data works by adding delete events, so no file is removed and the old records
-  stay in the files under `data/<app>/log/`. The app cannot show them again, and no
-  button brings them back. Choose **Backup data** first if you may want the records
-  later.
+  stay in the files under `data/<app>/log/`. The app cannot show them again. No button
+  brings them back, and neither does `privatium restore`, because a backup made before
+  the clearing holds nothing this computer lacks. Choose **Backup data** first if you
+  may want to read the records later. Section 2 says how to open that file in a folder
+  of its own.
 - **Losing `identity/` and needing the same node ID.** Nothing recovers that. Store it
   with your passwords, not with your data.
 
