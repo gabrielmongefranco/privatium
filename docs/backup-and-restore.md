@@ -216,15 +216,15 @@ first, and then make the copy. A copy made last month is most likely not the new
 even if you added nothing since, because Privatium writes lines of its own while it
 runs, such as a record of each weekly snapshot.
 
-Privatium does not check this for you. It numbers the lines this computer writes in each
-app, and on a new computer it continues from the last line in your copy. If you put
-`identity/` back with an older copy, it gives new lines numbers that the old computer
-already gave to other lines. That causes two problems:
+Privatium does not check this for you. It numbers the lines this computer writes, in each
+app and in its own records, and on a new computer it continues from the last line in
+your copy. If you put `identity/` back with an older copy, it gives new lines numbers
+that the old computer already gave to other lines. That causes two problems:
 
 - Another computer in your cluster that holds the old computer's later lines does not
   finish syncing with this one. Sync can finish again later, once this computer has
-  written more lines than the old one did. That computer then holds different lines
-  under the same numbers, and nothing warns you.
+  written more lines than the old one did, in each app and in its own records. That
+  computer then holds different lines under the same numbers, and nothing warns you.
 - A newer backup that you find later cannot be restored after this computer has written
   anything new. `privatium restore` stops and writes nothing, because the two copies of
   this computer's history differ.
