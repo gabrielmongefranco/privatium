@@ -1069,6 +1069,30 @@ impl Node {
         Ok(())
     }
 
+    /// Where the page served for `after` of `app`'s log of `dev` should start, when an
+    /// earlier page ended there. Taken, so a second peer asking for the same lines scans
+    /// from the start, which gives the same page.
+    pub(crate) fn take_pull_resume(
+        &mut self,
+        app: &str,
+        dev: &str,
+        after: u64,
+    ) -> Option<source::Resume> {
+        self.pull_resume
+            .remove(&(app.to_owned(), dev.to_owned(), after))
+    }
+
+    /// Remember where a served page ended, for the peer's next request. A catch-up that
+    /// was abandoned leaves its entry behind, so the oldest go once there are too many.
+    pub(crate) fn keep_pull_resume(&mut self, app: &str, dev: &str, resume: source::Resume) {
+        const KEPT: usize = 64;
+        while self.pull_resume.len() >= KEPT {
+            self.pull_resume.pop_first();
+        }
+        self.pull_resume
+            .insert((app.to_owned(), dev.to_owned(), resume.after), resume);
+    }
+
     /// Drain one bounded inbox window, system logs first. Draining all touched apps
     /// prevents an unopened app's pages from accumulating outside the bounded inbox.
     pub(crate) fn drain(&mut self) -> Result<bool> {

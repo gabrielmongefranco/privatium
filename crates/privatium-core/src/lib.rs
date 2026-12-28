@@ -590,6 +590,9 @@ pub struct Node {
     sync_wake: Option<tokio::sync::watch::Sender<u64>>,
     sync_seen: std::collections::BTreeSet<String>,
     sync_expired: std::collections::BTreeSet<String>,
+    /// Where pages served to pulling peers ended, by app, device and the `seq` the next
+    /// page follows. Node-local and in memory (`spec/protocol.md §10.2`).
+    pull_resume: BTreeMap<(String, String, u64), sync::source::Resume>,
     /// The root's lock (`spec/protocol.md §3.1`). Last, so it is released after every
     /// log and store above it has closed.
     lock: DataLock,
@@ -711,6 +714,7 @@ impl Node {
             sync_wake: None,
             sync_seen: std::collections::BTreeSet::new(),
             sync_expired: std::collections::BTreeSet::new(),
+            pull_resume: BTreeMap::new(),
             lock,
         };
         // An expired or revoked node says so once, in the audit table the owner reads

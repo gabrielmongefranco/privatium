@@ -581,7 +581,7 @@ impl Engine {
                 }
             }
         } else if ours > theirs {
-            let source = self.source(app, dev).await.map_err(|reason| {
+            let mut source = self.source(app, dev).await.map_err(|reason| {
                 if self.inbox.is_closed() {
                     Refused::Fault(reason)
                 } else {

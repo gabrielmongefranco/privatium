@@ -633,6 +633,42 @@ async fn test_spec_10_2_a_log_whose_head_cannot_be_read_does_not_stop_the_other_
     assert_eq!((status, body.as_slice()), (200, b"{}".as_slice()));
 }
 
+/// A peer that pulls a long log page by page is served each page from where the page
+/// before it ended, so a catch-up reads each page's own bytes rather than the whole log
+/// up to it. Damaging a line the first page already sent shows whether it was read again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_a_pulled_page_starts_where_the_page_before_it_ended() {
+    let a = common::Fixture::new().await;
+    let b = common::Fixture::new().await;
+    b.join(&a).await;
+    for fixture in [&a, &b] {
+        common::set_body_bound(fixture, 8 * 1024);
+    }
+    let dev = b.id();
+    let lines: Vec<String> = (1..=4)
+        .map(|seq| blocked_line(&dev, seq, 3 * 1024))
+        .collect();
+    write_blocked_log(&b, lines.concat().as_bytes());
+    let pull = |after: u64| format!("/api/v1/sync/pull?app=blocked&dev={dev}&after={after}");
+    let mut client = b.node_connection(&a).await;
+    let (status, headers, body) = client.request("GET", &pull(0), b"").await;
+    assert_eq!(status, 200);
+    let next: usize = headers["pv-next"].parse().unwrap();
+    assert_eq!(next, 2);
+    assert_eq!(body, lines[..next].concat().as_bytes());
+
+    let path = b.root.path().join(format!("data/blocked/log/{dev}.jsonl"));
+    let mut bytes = std::fs::read(&path).unwrap();
+    let damaged = lines[0].replace(&dev, "zzzzzzzz");
+    bytes[..damaged.len()].copy_from_slice(damaged.as_bytes());
+    std::fs::write(&path, &bytes).unwrap();
+
+    let (status, headers, body) = client.request("GET", &pull(next as u64), b"").await;
+    assert_eq!(status, 200);
+    assert_eq!(headers["pv-next"], "4");
+    assert_eq!(body, lines[next..].concat().as_bytes());
+}
+
 /// `spec/protocol.md §10.2`, `§2.3.1`: a peer that holds more of this node's own log
 /// than this node does, as after an older copy of `data/` was restored, is refused for
 /// that log alone. The other logs still sync, and the pass is not completed.
