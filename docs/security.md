@@ -207,8 +207,8 @@ What this does and does not give you:
   pairs with key bytes as on plain HTTP. Its entry on the devices page does not say
   "Signs every connection".
 - The **Forget this pairing and pair again** button, which the browser shows when it
-  cannot verify the space, deletes the stored key objects as well as the `localStorage`
-  entry.
+  cannot verify the space or when the space did not accept the device, deletes the
+  stored key objects as well as the `localStorage` entry.
 
 ## 3. What is encrypted where
 
@@ -426,6 +426,12 @@ revocation is immediate on any node that has received the event.
 
 Revocation is not a delete. The record of what was paired and when survives permanently —
 that history is a security feature.
+
+A revoked browser still holds its old pairing. The next time it opens the space, the page
+says that the space did not accept this device and shows a **Forget this pairing and pair
+again** button. The button removes the old pairing from the browser, and the pairing
+screen then appears. To use that browser again, open a new pairing code on the node and
+enter it there.
 
 **Revoking a node** (`spec/protocol.md §2.3.4`) is the same button on the devices page,
 on a row whose kind is a space. It marks the node's device row revoked and writes a

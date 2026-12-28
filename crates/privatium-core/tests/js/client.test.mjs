@@ -161,6 +161,63 @@ test('test_spec_8_3_browser_with_key_handles_signs_the_confirm_and_sends_none_on
   } finally { Date.now = clock; }
 });
 
+/** A paired record for the fixture's node that holds the device's X25519 private key as bytes. */
+function bytesRecord() {
+  const node = JSON.parse(session.handshake.node_hello);
+  return { v: 1, dev: 'b3nn8t2q', x25519: { secret: b64(new Uint8Array(32).fill(5)) },
+    node: { id: node.id, ed25519: b64(new Uint8Array(32).fill(1)), x25519: session.handshake.node_static_public, cert: node.cert },
+    cluster: { id: 'abcdefgh', pub: session.handshake.cluster_public }, paired_at: session.handshake.now };
+}
+
+/** The error `channel()` rejects with when the socket ends with `ending` before the node's hello. */
+async function handshakeEndedBy(ending) {
+  class Socket extends EventTarget {
+    readyState = 1; sent = [];
+    constructor() { super(); setTimeout(() => { this.dispatchEvent(new Event('open')); this.dispatchEvent(ending); }); }
+    send(data) { this.sent.push(data); }
+    close() { this.readyState = 3; }
+  }
+  globalThis.WebSocket = Socket;
+  globalThis.location = { href: 'http://192.0.2.1:8420/a/hello/', origin: 'http://192.0.2.1:8420', protocol: 'http:', host: '192.0.2.1:8420' };
+  globalThis.localStorage = { getItem: () => JSON.stringify(bytesRecord()) };
+  return channel().then(() => assert.fail('a refused handshake opened a session'), error => error);
+}
+const closed = (code, reason) => Object.assign(new Event('close'), { code, reason });
+const nodeSource = readFileSync(new URL('../../src/wire/channel.rs', import.meta.url), 'utf8');
+
+test('test_a_device_the_space_refuses_learns_that_it_has_to_pair_again', async () => {
+  const reason = 'session refused; pair this device again';
+  assert.ok(nodeSource.includes(`"${reason}"`), 'the node still closes a refused handshake with this reason');
+  const error = await handshakeEndedBy(closed(4403, reason));
+  assert.equal(error.refused, 'device');
+  assert.equal(error.unpaired, undefined, 'the stored pairing is kept until the person forgets it');
+  assert.match(error.message, /did not accept this device/);
+  assert.match(error.message, /forget this pairing/);
+});
+
+test('test_a_space_that_serves_its_owner_alone_does_not_send_the_device_to_pair_again', async () => {
+  const reason = 'this node serves its owner alone until it is re-admitted';
+  assert.ok(nodeSource.includes(`"${reason}"`), 'the node still closes with this reason while it is expired or revoked');
+  const error = await handshakeEndedBy(closed(4403, reason));
+  assert.equal(error.refused, 'space');
+  assert.match(error.message, /Pairing this device again will not help/);
+});
+
+test('test_a_refusal_never_shows_the_text_the_peer_sent', async () => {
+  const error = await handshakeEndedBy(closed(4403, 'synthetic <b>peer</b> text'));
+  assert.equal(error.refused, 'device');
+  assert.ok(!error.message.includes('synthetic'));
+  assert.ok(!JSON.stringify({ ...error }).includes('synthetic'));
+});
+
+test('test_a_handshake_that_ends_any_other_way_is_not_called_a_refusal', async () => {
+  for (const ending of [closed(1006, ''), closed(1000, 'session refused; pair this device again'), new Event('error')]) {
+    const error = await handshakeEndedBy(ending);
+    assert.equal(error.refused, undefined);
+    assert.match(error.message, /Encrypted channel failed/);
+  }
+});
+
 test('test_spec_8_3_browser_bounds_unread_body_and_refuses_future_frames', async () => {
   const { socket, transport } = connection();
   const promise = transport.fetch('/api/events'); await tick();
@@ -598,6 +655,50 @@ test('test_spec_8_1_forgetting_a_pairing_deletes_its_key_handles_before_the_relo
   forget.fire('click');
   await reloaded(2);
   assert.equal(reloads, 2);
+});
+
+test('test_a_refused_device_is_offered_the_one_action_that_lets_it_pair_again', async () => {
+  const { showFailure } = await import('../../assets/shell/client.js');
+  const error = await handshakeEndedBy(closed(4403, 'session refused; pair this device again'));
+  const doc = pairingDocument();
+  const removed = [];
+  showFailure(error, doc, { removeItem: key => removed.push(key) }, null);
+  const [main] = doc.body.children;
+  assert.equal(main.focused, true);
+  const [title, message] = main.children;
+  assert.equal(title.textContent, 'This space did not accept this device');
+  assert.equal(message.getAttribute('role'), 'alert');
+  assert.equal(message.textContent, error.message);
+  const buttons = main.children.filter(child => child.tagName === 'BUTTON');
+  assert.equal(buttons.length, 1);
+  assert.equal(buttons[0].textContent, 'Forget this pairing and pair again');
+  assert.ok(!main.children.some(child => child.tagName === 'DL'), 'no fingerprints: the space was verified or never answered');
+  globalThis.sessionStorage = { removeItem() {} };
+  globalThis.location = { reload() { doc.reloaded = true; } };
+  buttons[0].fire('click');
+  assert.deepEqual(removed, ['pv:device']);
+  assert.equal(doc.reloaded, true, 'the reload finds no pairing and shows the pairing screen');
+});
+
+test('test_a_space_that_serves_its_owner_alone_offers_no_button_that_would_lose_the_pairing', async () => {
+  const { showFailure } = await import('../../assets/shell/client.js');
+  const error = await handshakeEndedBy(closed(4403, 'this node serves its owner alone until it is re-admitted'));
+  const doc = pairingDocument();
+  showFailure(error, doc, { removeItem() { assert.fail('nothing is removed'); } }, null);
+  const [main] = doc.body.children;
+  const [title, message] = main.children;
+  assert.equal(title.textContent, 'This space is not answering devices');
+  assert.equal(message.textContent, error.message);
+  assert.equal(main.children.filter(child => child.tagName === 'BUTTON').length, 0);
+});
+
+test('test_any_other_failure_keeps_the_plain_screen_with_no_forget_button', async () => {
+  const { showFailure } = await import('../../assets/shell/client.js');
+  const doc = pairingDocument();
+  showFailure(await handshakeEndedBy(closed(1006, '')), doc, { removeItem() { assert.fail('nothing is removed'); } }, null);
+  const [main] = doc.body.children;
+  assert.equal(main.children[0].textContent, 'Cannot open this app');
+  assert.equal(main.children.filter(child => child.tagName === 'BUTTON').length, 0);
 });
 
 test('test_spec_8_3_1_after_a_swap_focus_lands_on_the_new_heading_and_the_menu_follows', () => {

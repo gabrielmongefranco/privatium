@@ -1,6 +1,6 @@
 // Project:  Privatium™  |  File: crates/privatium-core/assets/shell/channel.js
 // Authors:  Gabriel Mongefranco (@gabrielmongefranco)
-// Created:  2026-09-05  |  Modified: 2026-12-26
+// Created:  2026-09-05  |  Modified: 2026-12-28
 // Summary:  Origin-confined encrypted requests and streaming responses (§8.3), over a
 //           session opened with the device's key bytes or, where pairing kept handles in
 //           their place, with a signed confirm (§7.6).
@@ -170,6 +170,21 @@ function notPaired() {
   return Object.assign(new Error('This browser is not paired. Pair this device before opening an app.'), { unpaired: true });
 }
 
+/** The reason a node gives when it closes `/ws` because it is expired or revoked (§8.3). */
+const OWNER_ALONE = 'this node serves its owner alone until it is re-admitted';
+
+/**
+ * The error for a handshake the node closed with 4403 (§8.3). `refused` is 'space' when
+ * the node answers no device at all, and 'device' when it turned this device away. The
+ * peer's reason is compared with the one known text and is never shown.
+ */
+function refusal(reason) {
+  if (reason === OWNER_ALONE) {
+    return Object.assign(new Error('This space is not answering devices right now. Its certificate has expired, or it was revoked from its cluster. Pairing this device again will not help. Ask the owner to open Settings on the computer that runs the space. That page says what to do.'), { refused: 'space' });
+  }
+  return Object.assign(new Error('This space did not accept this device. Its owner may have removed it. Reload this page. If you see this message again, forget this pairing, then pair this device again with a new code from the owner.'), { refused: 'device' });
+}
+
 /**
  * Begin the handshake the stored record calls for (§7.6). A record that carries the
  * X25519 private key as bytes gives the unsigned handshake. A record without it means
@@ -209,7 +224,11 @@ export async function channel() {
       let settled = false;
       const timer = setTimeout(refuse, 10000);
       function cleanup() { clearTimeout(timer); socket.removeEventListener('message', hello); socket.removeEventListener('error', refuse); socket.removeEventListener('close', refuse); }
-      function refuse() { if (settled) return; settled = true; cleanup(); handshake.close(); socket.close(); reject(fail()); }
+      function refuse(event) {
+        if (settled) return;
+        settled = true; cleanup(); handshake.close(); socket.close();
+        reject(event?.type === 'close' && event.code === 4403 ? refusal(event.reason) : fail());
+      }
       async function hello(event) {
         socket.removeEventListener('message', hello);
         try {

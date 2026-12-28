@@ -175,8 +175,12 @@ async function pinMarkup(html, full, base) {
  * Replace the document with a failure screen. A pinned-identity refusal (§8.1) is the
  * full-page form: the space's name and ID, both key fingerprints, no way past it, and
  * one action — forget this pairing and pair again, which removes the stored record and
- * the device's key handles (§7.6). `doc`, `storage` and `keys` are the document,
- * localStorage and the key holder of keys.js, replaceable by a test.
+ * the device's key handles (§7.6). A device the space turned away gets the same action,
+ * because its stored pairing would otherwise keep it from the pairing screen. A space
+ * that answers no device gets no such action: pairing again would not help, and
+ * forgetting would lose a pairing that works once the space is a member again.
+ * `doc`, `storage` and `keys` are the document, localStorage and the key holder of
+ * keys.js, replaceable by a test.
  */
 export function showFailure(error, doc = document, storage = globalThis.localStorage, keys = keyHolder()) {
   const main = doc.createElement('main'); main.id = 'main'; main.tabIndex = -1;
@@ -184,18 +188,23 @@ export function showFailure(error, doc = document, storage = globalThis.localSto
   const message = doc.createElement('p'); message.setAttribute('role', 'alert');
   message.textContent = error.message || 'Connection failed. Reconnect and check before submitting again.';
   main.append(title, message);
-  if (error.message?.includes('pinned identity')) {
+  const forget = doc.createElement('button'); forget.type = 'button'; forget.className = 'pv-btn pv-btn-danger'; forget.textContent = 'Forget this pairing and pair again';
+  forget.addEventListener('click', () => {
+    try {
+      storage.removeItem('pv:device'); sessionStorage.removeItem(HANDOFF);
+      // With the record gone no page can use a handle, so the reload does not wait on a key store that refuses.
+      const reload = () => location.reload();
+      if (keys) keys.clear().then(reload, reload); else reload();
+    } catch { message.textContent = 'Cannot clear pairing. Clear this site’s stored data in your browser settings.'; }
+  });
+  if (error.refused === 'device') {
+    title.textContent = 'This space did not accept this device';
+    main.append(forget);
+  } else if (error.refused === 'space') {
+    title.textContent = 'This space is not answering devices';
+  } else if (error.message?.includes('pinned identity')) {
     title.textContent = 'Space identity could not be verified';
     const text = doc.createElement('p'); text.textContent = 'Connection stopped. There is no override and no way past this screen. Check the space with its owner before forgetting this pairing.';
-    const forget = doc.createElement('button'); forget.type = 'button'; forget.className = 'pv-btn pv-btn-danger'; forget.textContent = 'Forget this pairing and pair again';
-    forget.addEventListener('click', () => {
-      try {
-        storage.removeItem('pv:device'); sessionStorage.removeItem(HANDOFF);
-        // With the record gone no page can use a handle, so the reload does not wait on a key store that refuses.
-        const reload = () => location.reload();
-        if (keys) keys.clear().then(reload, reload); else reload();
-      } catch { message.textContent = 'Cannot clear pairing. Clear this site’s stored data in your browser settings.'; }
-    });
     main.append(text, forget);
     if (error.identity) {
       const list = doc.createElement('dl'); list.className = 'pv-card';
