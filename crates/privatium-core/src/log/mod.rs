@@ -359,6 +359,16 @@ impl AppLog {
         self.seq() == 0 && self.heads.is_empty() && !self.misfiled
     }
 
+    /// Fold in a range the sync receiver just added to `dev`'s file, read from the added
+    /// bytes alone instead of by a scan of the whole log (`spec/protocol.md §10.2`,
+    /// `§4.3`): `head` is the file's new head, and `lam` the highest counter among the
+    /// range's events.
+    pub(crate) fn note_received(&mut self, dev: &str, head: u64, lam: u64) {
+        self.lamport.observe(lam);
+        let known = self.heads.entry(dev.to_owned()).or_default();
+        *known = (*known).max(head);
+    }
+
     /// `data/<slug>/log/`.
     #[must_use]
     pub fn log_dir(&self) -> &Path {

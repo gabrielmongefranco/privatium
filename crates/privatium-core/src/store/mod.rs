@@ -597,6 +597,12 @@ impl Store {
         })
     }
 
+    /// The earliest `ts` the tables left out for being past `spec/protocol.md §4.4`'s
+    /// horizon, as last recorded ([`Materialized::deferred`]).
+    pub(crate) fn deferred(&self) -> Option<String> {
+        self.watermark.deferred.clone()
+    }
+
     /// Apply events other devices wrote, which arrived since the tables were last
     /// current, without replaying the log: each changes its row only when it ranks after
     /// the row's recorded winner (`spec/protocol.md §4.5`, [`materialize::apply`]). One
@@ -605,7 +611,9 @@ impl Store {
     /// The caller passes only events the log did not hold when the tables were last
     /// current, read by [`events::read_log_deferring`] so a batch that reached the disk
     /// short and a line past `§4.4`'s horizon are left out exactly as the replay leaves
-    /// them out, and `deferred` is what that read of the whole log reported. Call it only
+    /// them out, and `deferred` is what that read of the whole log reported. Events read
+    /// from the added bytes alone by [`events::read_tail`] qualify too, with `deferred`
+    /// as [`deferred`](Self::deferred) has it, since that read leaves nothing out. Call it only
     /// while [`is_stale`](Self::is_stale) was false before the new lines arrived: an event
     /// that was left out earlier and has since come inside the horizon is not new, and
     /// only a rebuild brings it in. `devs` are the devices whose files the new lines

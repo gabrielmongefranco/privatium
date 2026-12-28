@@ -126,6 +126,19 @@ impl Receiver {
         &self.torn
     }
 
+    /// The segment a range is written to.
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Where that segment's whole lines end: a torn tail starts here, and so do the bytes
+    /// the next range adds.
+    #[must_use]
+    pub fn end(&self) -> u64 {
+        self.offset
+    }
+
     /// Validate the entire newline-terminated range, then append and flush it once.
     /// Empty input is a no-op. A rejected range changes neither bytes nor head. An I/O
     /// failure poisons this receiver; reopen it to inspect whatever prefix landed.

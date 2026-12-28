@@ -673,6 +673,32 @@ fn test_spec_10_2_a_torn_foreign_segment_is_completed_by_its_suffix_never_trunca
     assert_eq!(torn.head(), 1);
 }
 
+/// A received page is read from the bytes it added. The lines the copy already held are
+/// not read again, so a page costs the same however long the log has grown, and a line
+/// damaged earlier in the file does not stop the pages after it from being applied.
+#[test]
+fn test_a_received_page_is_read_from_the_bytes_it_added() {
+    let root = tempfile::tempdir().unwrap();
+    let mut node = Node::open(root.path()).unwrap();
+    node.open_app(APP, DDL).unwrap();
+    node.receive(APP, DEV, &[event(1), event(2)].concat())
+        .unwrap();
+    assert_eq!(count(&node, "profile"), 2);
+
+    // The first line is damaged in place, keeping its length: it now names another device.
+    let first = event(1);
+    let damaged = String::from_utf8(first.clone())
+        .unwrap()
+        .replace(DEV, "zzzzzzzz");
+    let mut bytes = fs::read(path(&node)).unwrap();
+    bytes[..first.len()].copy_from_slice(damaged.as_bytes());
+    fs::write(path(&node), &bytes).unwrap();
+
+    let report = node.receive(APP, DEV, &event(3)).unwrap();
+    assert_eq!(report.head, 3);
+    assert_eq!(count(&node, "profile"), 3);
+}
+
 /// A copy of the origin's log that holds `stored`, in a data root of its own.
 fn copy_holding(stored: &[u8]) -> (tempfile::TempDir, Node) {
     let root = tempfile::tempdir().unwrap();
