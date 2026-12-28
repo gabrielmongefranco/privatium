@@ -247,8 +247,12 @@ pub fn install(global: &Global, zip_path: &Path, yes: bool) -> Result<u8> {
             }
             write_new(&on_disk, data)?;
         }
-        fs::rename(&staging, &target)
-            .with_context(|| format!("moving {} to {}", staging.display(), target.display()))
+        retry_while(
+            || fs::rename(&staging, &target),
+            held_open_on_windows,
+            &RENAME_WAITS,
+        )
+        .with_context(|| format!("moving {} to {}", staging.display(), target.display()))
     };
     if let Err(error) = write_all() {
         return Err(match fs::remove_dir_all(&staging) {
@@ -369,6 +373,45 @@ fn destination(target: &Path, rel: &str) -> Result<PathBuf> {
         return Err(refused());
     }
     Ok(on_disk)
+}
+
+/// How long to wait before each new try to rename the folder the files were written
+/// into, about three seconds in all.
+const RENAME_WAITS: [std::time::Duration; 6] = [
+    std::time::Duration::from_millis(50),
+    std::time::Duration::from_millis(100),
+    std::time::Duration::from_millis(200),
+    std::time::Duration::from_millis(400),
+    std::time::Duration::from_millis(800),
+    std::time::Duration::from_millis(1600),
+];
+
+/// Whether `error` is Windows refusing to rename a folder while a program has one of its
+/// files open. Antivirus and search programs often open a file just after it is written
+/// and close it soon after, so the rename is tried again.
+fn held_open_on_windows(error: &io::Error) -> bool {
+    // ERROR_ACCESS_DENIED (5) and ERROR_SHARING_VIOLATION (32).
+    cfg!(windows) && matches!(error.raw_os_error(), Some(5 | 32))
+}
+
+/// Run `step` until it succeeds, it fails with an error that `passes` does not accept,
+/// or `waits` runs out. Before each new try it sleeps for the next wait. The error of
+/// the last try is returned.
+fn retry_while(
+    mut step: impl FnMut() -> io::Result<()>,
+    passes: impl Fn(&io::Error) -> bool,
+    waits: &[std::time::Duration],
+) -> io::Result<()> {
+    let mut waits = waits.iter();
+    loop {
+        match step() {
+            Err(error) if passes(&error) => match waits.next() {
+                Some(wait) => std::thread::sleep(*wait),
+                None => return Err(error),
+            },
+            done => return done,
+        }
+    }
 }
 
 /// Write `data` to `on_disk`, which must not exist yet.
@@ -715,6 +758,52 @@ tier = "{tier}"
         assert!(err.contains("invalid manifest"), "{err}");
         assert!(err.contains("not an origin"), "{err}");
         assert!(!dir.path().join("apps").join("solo-game").exists());
+    }
+
+    /// A step that fails for a reason that passes is tried again after each wait, and
+    /// its last error is returned once the waits run out. Any other error is returned at
+    /// once, with no wait.
+    #[test]
+    fn retry_while_tries_again_only_while_the_error_passes() {
+        let waits = [std::time::Duration::ZERO; 3];
+        let busy = || io::Error::from(io::ErrorKind::PermissionDenied);
+        let passes = |error: &io::Error| error.kind() == io::ErrorKind::PermissionDenied;
+
+        let mut tries = 0;
+        let result = retry_while(
+            || {
+                tries += 1;
+                if tries < 3 { Err(busy()) } else { Ok(()) }
+            },
+            passes,
+            &waits,
+        );
+        assert!(result.is_ok());
+        assert_eq!(tries, 3);
+
+        let mut tries = 0;
+        let result = retry_while(
+            || {
+                tries += 1;
+                Err(busy())
+            },
+            passes,
+            &waits,
+        );
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(tries, waits.len() + 1);
+
+        let mut tries = 0;
+        let result = retry_while(
+            || {
+                tries += 1;
+                Err(io::Error::from(io::ErrorKind::NotFound))
+            },
+            passes,
+            &waits,
+        );
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::NotFound);
+        assert_eq!(tries, 1);
     }
 
     #[test]
