@@ -2,7 +2,7 @@
 // crates/privatium-core/src/store/events.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-03
-// Last Modified: 2026-12-27
+// Last Modified: 2026-12-28
 // Summary: The staged log: every sane event of one app, read from data/<slug>/log/*.jsonl once, and
 //          spec/protocol.md §4.5's ranking over it. The materializer, the three restore tiers
 //          and the snapshot writer all work from this one reading, which is what keeps the
@@ -137,9 +137,9 @@ pub(crate) fn read_log_deferring(
         }
     };
     segments.sort();
-    let mut deferred = None;
+    let mut deferred = Deferred::default();
     let events = read_upto(&segments, app, cutoff, &mut deferred)?;
-    Ok((events, deferred.map(crate::log::format_ts)))
+    Ok((events, deferred.earliest.map(crate::log::format_ts)))
 }
 
 /// A segment's length, read from the file rather than from the folder listing, without
@@ -173,21 +173,37 @@ pub(crate) fn is_segment(entry: &fs::DirEntry) -> bool {
 /// on appending, sees exactly that state. A length that cuts a line — a hand `echo` in
 /// progress at the moment of the stat — leaves a fragment the parser skips, as it skips
 /// any line that is not an envelope.
+///
+/// Returned with the events is the lowest `lam` among the events left out for being
+/// past `cutoff` (`§4.4`), or `None` when none was. A snapshot must not claim to cover
+/// such an event (`§5.2`), and this is the `lam` it has to stop below.
 pub(crate) fn read_log_upto(
     segments: &[(PathBuf, u64)],
     app: &str,
     cutoff: &str,
-) -> Result<Vec<Event>, StoreError> {
-    read_upto(segments, app, cutoff, &mut None)
+) -> Result<(Vec<Event>, Option<u64>), StoreError> {
+    let mut deferred = Deferred::default();
+    let events = read_upto(segments, app, cutoff, &mut deferred)?;
+    Ok((events, deferred.lowest_lam))
 }
 
-/// [`read_log_upto`], lowering `deferred` to the `ts` of every event it leaves out for
-/// being past `cutoff`.
+/// What a reading left out for being past its cutoff (`§4.4`). Both fields are `None`
+/// when it left nothing out.
+#[derive(Debug, Default, Clone, Copy)]
+struct Deferred {
+    /// The earliest `ts` among those events: the instant the first of them comes due.
+    earliest: Option<jiff::Timestamp>,
+    /// The lowest `lam` among them.
+    lowest_lam: Option<u64>,
+}
+
+/// [`read_log_upto`], lowering `deferred` to the `ts` and the `lam` of every event it
+/// leaves out for being past `cutoff`.
 fn read_upto(
     segments: &[(PathBuf, u64)],
     app: &str,
     cutoff: &str,
-    deferred: &mut Option<jiff::Timestamp>,
+    deferred: &mut Deferred,
 ) -> Result<Vec<Event>, StoreError> {
     let horizon: Option<jiff::Timestamp> = cutoff.parse().ok();
     let mut events = Vec::new();
@@ -279,10 +295,10 @@ fn read_tail_within(
     }
 
     let horizon: Option<jiff::Timestamp> = cutoff.parse().ok();
-    let mut deferred = None;
+    let mut deferred = Deferred::default();
     let mut events = Vec::new();
     keep(lines, &[], app, horizon, &mut deferred, &mut events);
-    Ok(deferred.is_none().then_some(events))
+    Ok(deferred.earliest.is_none().then_some(events))
 }
 
 /// The error for a segment that could not be read.
@@ -329,7 +345,7 @@ fn keep(
     short: &[std::ops::Range<usize>],
     app: &str,
     horizon: Option<jiff::Timestamp>,
-    deferred: &mut Option<jiff::Timestamp>,
+    deferred: &mut Deferred,
     events: &mut Vec<Event>,
 ) {
     for (index, line) in lines.into_iter().enumerate() {
@@ -366,7 +382,7 @@ fn sane(
     line: Line<'_>,
     app: &str,
     horizon: Option<jiff::Timestamp>,
-    deferred: &mut Option<jiff::Timestamp>,
+    deferred: &mut Deferred,
 ) -> Option<Event> {
     if line.app.as_deref() != Some(app) {
         return None;
@@ -376,7 +392,8 @@ fn sane(
         && let Ok(at) = ts.parse::<jiff::Timestamp>()
         && at > horizon
     {
-        *deferred = Some(deferred.map_or(at, |earliest| earliest.min(at)));
+        deferred.earliest = Some(deferred.earliest.map_or(at, |earliest| earliest.min(at)));
+        deferred.lowest_lam = Some(deferred.lowest_lam.map_or(lam, |lowest| lowest.min(lam)));
         return None;
     }
     let op = match line.op.as_deref() {
@@ -532,11 +549,11 @@ mod tests {
         let path = dir.path().join("aaaaaaaa.jsonl");
         fs::write(&path, lines.concat()).unwrap();
         let total = lines.concat().len() as u64;
-        let whole = read_log_upto(&[(path.clone(), total)], "hello", CUTOFF).unwrap();
+        let (whole, _) = read_log_upto(&[(path.clone(), total)], "hello", CUTOFF).unwrap();
 
         let mut from = 0u64;
         for (index, line) in lines.iter().enumerate() {
-            let first = read_log_upto(&[(path.clone(), from)], "hello", CUTOFF).unwrap();
+            let (first, _) = read_log_upto(&[(path.clone(), from)], "hello", CUTOFF).unwrap();
             for lookback in [1, TAIL_LOOKBACK] {
                 let tail = read_tail_within(&path, from, total, "hello", CUTOFF, lookback).unwrap();
                 assert_eq!(

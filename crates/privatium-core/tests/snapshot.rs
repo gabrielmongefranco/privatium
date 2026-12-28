@@ -621,6 +621,83 @@ fn test_spec_5_3_non_causal_tail_falls_to_replay() {
     assert_eq!(fixture.digests("profile"), digests);
 }
 
+/// `§5.2` — an event `§4.4` holds back for its date is not in the snapshot, so the marks
+/// stop below it. Marks that covered it would keep it out of the tail for good: once the
+/// clock reaches the event, tier 1 would build a table without a row the replay holds.
+#[test]
+fn test_spec_5_2_a_snapshot_stops_below_an_event_held_back_for_its_date() {
+    let mut fixture = Fixture::open(HELLO_DDL);
+    let dev = fixture.dev.clone();
+    let now = jiff::Timestamp::now();
+    let recent = ts_offset_secs(-60);
+    fixture.append(&event(
+        1,
+        1,
+        &recent,
+        &dev,
+        "profile",
+        "a",
+        Some(r#"{"display_name":"before"}"#),
+    ));
+    fixture.append(&event(
+        2,
+        2,
+        &ts_offset_secs(48 * 60 * 60),
+        &dev,
+        "profile",
+        "held",
+        Some(r#"{"display_name":"dated two days ahead"}"#),
+    ));
+    fixture.append(&event(
+        3,
+        3,
+        &recent,
+        &dev,
+        "profile",
+        "b",
+        Some(r#"{"display_name":"after"}"#),
+    ));
+
+    let snapshot = fixture.snapshot(now);
+    assert_eq!(snapshot.manifest.hi_lam, 1, "{:?}", snapshot.manifest);
+    assert_eq!(
+        snapshot.manifest.hi_seq.get(dev.as_str()),
+        Some(&1),
+        "{:?}",
+        snapshot.manifest
+    );
+    assert_eq!(
+        snapshot.manifest.tables[0].rows, 1,
+        "only what the marks cover"
+    );
+
+    // Today the event is still held back, and the snapshot plus the tail is the replay.
+    let restored = fixture.restore();
+    assert_eq!(restored.tier, Tier::Sqlite, "{restored:?}");
+    assert_eq!(fixture.cell("profile", "held", "display_name"), "<MISSING>");
+    assert_eq!(fixture.cell("profile", "b", "display_name"), "after");
+    let today = fixture.digests("profile");
+    fixture.rematerialize();
+    assert_eq!(fixture.digests("profile"), today);
+
+    // Three days on the event is due, and the same snapshot must still give the replay.
+    let later = store::cutoff_from(now + jiff::SignedDuration::from_hours(72));
+    let restored = fixture.store.restore(&later).unwrap();
+    assert_eq!(restored.tier, Tier::Sqlite, "{restored:?}");
+    assert_eq!(
+        fixture.cell("profile", "held", "display_name"),
+        "dated two days ahead",
+        "the event came due and the snapshot kept it out"
+    );
+    let from_snapshot = fixture.digests("profile");
+    fixture.store.materialize(&later).unwrap();
+    assert_eq!(
+        fixture.digests("profile"),
+        from_snapshot,
+        "tier 1 and the replay disagree"
+    );
+}
+
 /// `§5.3`'s second condition and `§5`'s "snapshots carry no authority" — a log replaced by
 /// an older copy is replayed as it is; the snapshot does not resurrect what the log lost.
 #[test]

@@ -664,7 +664,14 @@ impl SnapshotJob {
             }
             .into());
         }
-        let events = events::read_log_upto(&self.segments, &self.slug, &self.cutoff)?;
+        let (mut events, held_back) =
+            events::read_log_upto(&self.segments, &self.slug, &self.cutoff)?;
+        // `§5.2`: an event `§4.4` holds back for its date is not in the files, so the
+        // marks must not cover it. The snapshot stops below the lowest such `lam`; what
+        // lies above is the tail, and the held-back event joins it when it comes due.
+        if let Some(lam) = held_back {
+            events.retain(|event| event.lam < lam);
+        }
         let hi_lam = events::hi_lam(&events);
         let hi_seq = events::hi_seq(&events);
         let id = SnapshotId::new(self.now, &self.dev, hi_lam);

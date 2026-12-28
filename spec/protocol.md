@@ -558,6 +558,13 @@ treats a snapshot whose manifest holds such a name as unreadable.
 above is illustrative: it names whichever engine wrote the `.sqlite` files, and a reader
 MUST NOT expect a particular version.
 
+`hi_lam` is the highest `lam` among the events the snapshot's files hold, and `hi_seq` is the
+highest `seq` per device among those same events. The marks MUST NOT cover an event the
+files leave out. An event that §4.4 holds back for its `ts` is left out, so while the log
+holds such an event a snapshot MUST hold only the events whose `lam` is below the lowest
+`lam` held back. Every later event then stays in the log tail (§5.3), and the held-back
+event joins the tail when the clock reaches it.
+
 ### 5.3 Read precedence
 
 An implementation MUST attempt, in order, and MUST record which tier succeeded:
