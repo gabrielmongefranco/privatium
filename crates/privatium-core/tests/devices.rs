@@ -1296,10 +1296,11 @@ async fn test_spec_9_2_the_pairing_card_reports_an_admission_only_once_it_ends()
     assert_clean("pairing card, admission pending", &card);
 
     // The other space goes away before `joined`.
+    let window_id = window["id"].as_str().unwrap().to_owned();
     h.node()
         .lock()
         .unwrap()
-        .pairing_abandon(&fresh_id, source(31))
+        .pairing_abandon(&fresh_id, &window_id, source(31))
         .unwrap();
     let (_, window) = json_of(h.handle(owner(Method::GET, "/api/v1/pair")).await).await;
     assert_eq!(window["outcome"], "failed");

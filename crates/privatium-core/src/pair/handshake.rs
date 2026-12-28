@@ -437,6 +437,9 @@ pub struct Exchange {
     device_pub: String,
     kind: String,
     source: IpAddr,
+    /// The ID of the window the attempt was counted against. A window the owner has
+    /// since closed or replaced is closed for the attempt (`spec/protocol.md §7.4.2`).
+    window: String,
     /// The window's code generation the attempt was counted against. A `cA` for a code
     /// the window has since replaced cannot finish (`spec/protocol.md §7.4.2`).
     generation: u32,
@@ -498,6 +501,7 @@ impl Exchange {
         let pa = decode32(&start.pa)?;
 
         let w = pairing.begin_attempt(source, now)?;
+        let window = pairing.id().to_owned();
         let generation = pairing.generation();
         let ids = Identities::new(&start.public, &identity.public_key_base64());
         let state = State::start_with(Side::B, &w, secret).map_err(|_| PairError::Format)?;
@@ -520,6 +524,7 @@ impl Exchange {
                 device_pub: start.public,
                 kind: start.kind,
                 source,
+                window,
                 generation,
                 shared,
             },
@@ -545,6 +550,12 @@ impl Exchange {
         self.source
     }
 
+    /// The ID of the window the attempt was counted against.
+    #[must_use]
+    pub fn window(&self) -> &str {
+        &self.window
+    }
+
     /// Whether the client is a node asking to be admitted (`§7.4.2`).
     #[must_use]
     pub fn is_node(&self) -> bool {
@@ -553,8 +564,9 @@ impl Exchange {
 
     /// Verify the device's `cA` at `now`. The window is checked before the message is
     /// read: a code the window has replaced since `pA` is [`PairError::Exhausted`], and a
-    /// window another device has consumed or that has expired is [`PairError::Closed`]
-    /// — neither seals anything (`spec/protocol.md §7.4.2`). A confirmation that does
+    /// window another device has consumed, that has expired, or that is not the window
+    /// the attempt was counted against is [`PairError::Closed`] — neither seals anything
+    /// (`spec/protocol.md §7.4.2`). A confirmation that does
     /// not verify is the wrong code: the failure is recorded on the window and
     /// [`PairError::WrongCode`] returned. On success the node's sealed message is
     /// returned as the bytes to send, and the state moves on to the device's sealed
@@ -568,6 +580,9 @@ impl Exchange {
         now: jiff::Timestamp,
         flags: Option<(Flags, Option<String>)>,
     ) -> Result<(Sealed, Vec<u8>), PairError> {
+        if pairing.id() != self.window {
+            return Err(PairError::Closed);
+        }
         if pairing.generation() != self.generation {
             return Err(PairError::Exhausted);
         }
@@ -607,6 +622,7 @@ impl Exchange {
                 device_pub: self.device_pub,
                 kind: self.kind,
                 source: self.source,
+                window: self.window,
                 send,
                 receive,
                 transcript: self.shared.transcript.clone(),
@@ -632,6 +648,8 @@ pub struct Sealed {
     device_pub: String,
     kind: String,
     source: IpAddr,
+    /// The ID of the window the attempt was counted against.
+    window: String,
     send: Frame,
     receive: Frame,
     transcript: Zeroizing<Vec<u8>>,
@@ -650,6 +668,12 @@ impl Sealed {
     #[must_use]
     pub fn source(&self) -> IpAddr {
         self.source
+    }
+
+    /// The ID of the window the attempt was counted against.
+    #[must_use]
+    pub fn window(&self) -> &str {
+        &self.window
     }
 
     /// Whether the client is a node asking to be admitted (`§7.4.2`).

@@ -2,7 +2,7 @@
 // crates/privatium-core/src/wire/channel.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-05
-// Last Modified: 2026-12-27
+// Last Modified: 2026-12-28
 // Summary: Encrypted WebSocket adapter over core::handle and live pairing (§7.4, §8.3), including a
 //          node's admission in either direction (§2.3.1) and the refusal an expired or revoked
 //          node gives every channel.
@@ -40,6 +40,7 @@ use tokio::task::{AbortHandle, JoinHandle, JoinSet};
 
 use super::{ApiSettings, Body, Handler, Peer, Request, Response};
 use crate::http::{auth::Session, headers};
+use crate::pair::handshake::Exchange;
 use crate::pair::{Admission, AdmitPending, PairOutcome};
 use crate::session::handshake::{DevicePins, Handshake};
 use crate::{Node, identity::NodeId};
@@ -203,7 +204,7 @@ mod tests {
                 let begun = node
                     .pairing_begin(source, jiff::Timestamp::now(), &start)
                     .unwrap();
-                *device = Some(begun.0.device().to_owned());
+                *device = Some(Counted::of(&begun.0));
                 begun
             })
             .await
@@ -384,7 +385,7 @@ mod tests {
                 let begun = node
                     .pairing_begin(source, jiff::Timestamp::now(), &start)
                     .unwrap();
-                *device = Some(begun.0.device().to_owned());
+                *device = Some(Counted::of(&begun.0));
                 counted_tx.send(()).unwrap();
             });
             let mut begun = Box::pin(begun);
@@ -1256,11 +1257,28 @@ async fn send_response(response: Response, id: u64, tx: mpsc::Sender<Frame>) -> 
 /// are held.
 #[derive(Default)]
 struct Pending {
-    /// The device of a counted attempt the node has not yet audited an outcome for.
-    /// Empty while a step holds it on a blocking thread.
-    device: Option<String>,
+    /// The counted attempt the node has not yet audited an outcome for. Empty while a
+    /// step holds it on a blocking thread.
+    device: Option<Counted>,
     /// The socket's task has left the attempt; whoever holds `device` audits it.
     gone: bool,
+}
+
+/// A counted attempt (`spec/protocol.md §7.5`): the device, and the window the attempt
+/// was counted against, which is the one an abandonment is charged to (`§7.4.2`).
+pub(crate) struct Counted {
+    device: String,
+    window: String,
+}
+
+impl Counted {
+    /// The attempt the node accepted as `exchange`.
+    pub(crate) fn of(exchange: &Exchange) -> Self {
+        Self {
+            device: exchange.device().to_owned(),
+            window: exchange.window().to_owned(),
+        }
+    }
 }
 
 /// One pairing attempt on `/ws/pair`. Each step that reads or writes the node runs on a
@@ -1280,14 +1298,16 @@ pub(crate) struct Attempt {
 struct Abandon {
     handler: Handler,
     peer: Peer,
-    device: Option<String>,
+    device: Option<Counted>,
 }
 
 impl Abandon {
     /// Write the row with the node already in hand.
     fn record(&mut self, node: &mut Node) {
-        if let Some(device) = self.device.take()
-            && node.pairing_abandon(&device, self.peer.0.ip()).is_err()
+        if let Some(counted) = self.device.take()
+            && node
+                .pairing_abandon(&counted.device, &counted.window, self.peer.0.ip())
+                .is_err()
         {
             eprintln!("privatium: could not record an abandoned pairing attempt");
         }
@@ -1320,7 +1340,7 @@ struct Running {
     handler: Handler,
     peer: Peer,
     state: Arc<Mutex<Pending>>,
-    device: Option<String>,
+    device: Option<Counted>,
     settled: bool,
 }
 
@@ -1388,7 +1408,7 @@ impl Attempt {
     /// or is audited as abandoned when the attempt has already been left.
     pub(crate) async fn step<T: Send + 'static>(
         &self,
-        work: impl FnOnce(&mut Node, &mut Option<String>) -> T + Send + 'static,
+        work: impl FnOnce(&mut Node, &mut Option<Counted>) -> T + Send + 'static,
     ) -> T {
         let device = self
             .state
@@ -1533,7 +1553,7 @@ async fn pair(handler: Handler, peer: Peer, mut socket: impl Wire) {
         let (exchange, reply) = attempt
             .step(move |node, device| {
                 let begun = node.pairing_begin(source, jiff::Timestamp::now(), &start)?;
-                *device = Some(begun.0.device().to_owned());
+                *device = Some(Counted::of(&begun.0));
                 Ok::<_, crate::Error>(begun)
             })
             .await?;

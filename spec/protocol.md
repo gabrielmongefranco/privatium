@@ -992,11 +992,13 @@ client → sealed {"x25519":"<base64>","label":"Pixel 9","ua":"<user agent, or a
   attempt, and the transport reports it as one.
 - An accepted `pA` is an attempt against that code and that window and no other. A `cA`
   that arrives after five failures replaced the code is refused with 4429, and one that
-  arrives after another device consumed the window, after the window expired, or after
-  the window closed for attempts (§7.5) is refused with 4404 — in each case before the message is read and before anything is
-  sealed; a sealed message that arrives after the window closed is refused the same
-  way, before it is opened, and writes no row. Each such refusal is audited as one
-  failed attempt.
+  arrives after another device consumed the window, after the window expired, after the
+  owner closed it, or after the window closed for attempts (§7.5) is refused with 4404,
+  whatever window is open by then — in each case before the message is read and before
+  anything is sealed; a sealed message that arrives after the window closed is refused
+  the same way, before it is opened, and writes no row. Each such refusal is audited as
+  one failed attempt. A client that goes away after its window closed is audited the
+  same way, and neither counts against a window opened since.
 - A node SHOULD bound the time a handshake may take and close a peer that falls silent,
   counting nothing and writing no audit row for it: the exchange is machine-paced, since
   the person has already typed the code when the socket opens. The reference node

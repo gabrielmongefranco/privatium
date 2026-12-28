@@ -364,7 +364,8 @@ impl Node {
     }
 
     /// Open the client's sealed message and act on it (`§7.4` steps 5 and 6). The window
-    /// is checked before the message is opened: one that closed since `cA` is refused.
+    /// is checked before the message is opened: one that closed since `cA`, or that is
+    /// not the window the attempt was counted against, is refused.
     ///
     /// For a device, its key must not already be in the registry — active or revoked,
     /// a key is never re-registered — and its `sys_device` row and `pair.success` are
@@ -385,8 +386,15 @@ impl Node {
         let device = sealed.device().to_owned();
         let source = sealed.source();
         let node_client = sealed.is_node();
+        let window_id = sealed.window().to_owned();
         self.refresh()?;
-        if !self.pairing_open(now) {
+        // A window the owner closed or replaced since the attempt began is closed for
+        // it, whatever window is open now (§7.4.2).
+        if !self
+            .pairing
+            .as_ref()
+            .is_some_and(|held| held.id() == window_id && held.is_open(now))
+        {
             self.audit_pair_failed(&device, source, "window closed before registration", false)?;
             return Err(PairError::Closed.into());
         }
@@ -405,11 +413,6 @@ impl Node {
                 return Err(error.into());
             }
         };
-        let window_id = self
-            .pairing
-            .as_ref()
-            .map(|w| w.id().to_owned())
-            .ok_or(PairError::Closed)?;
         match finished {
             Finished::Device(paired) => {
                 self.write_device_row(&paired, &window_id, now)?;
@@ -895,10 +898,17 @@ impl Node {
     /// window was consumed — a node that went away between its sealed message and
     /// `joined` — the window stays consumed, the abandonment is audited alone, and the
     /// window's outcome becomes a failure when `device` is the node that consumed it
-    /// (`§9.2`).
-    pub fn pairing_abandon(&mut self, device: &str, source: IpAddr) -> Result<()> {
-        let Some(window) = self.pairing.as_mut() else {
-            return Ok(());
+    /// (`§9.2`). `window` is the ID of the window the attempt was counted against: once
+    /// the owner has closed or replaced it, the abandonment is audited alone and the
+    /// window held now, if any, is left as it is (`§7.4.2`).
+    pub fn pairing_abandon(&mut self, device: &str, window: &str, source: IpAddr) -> Result<()> {
+        let Some(window) = self.pairing.as_mut().filter(|held| held.id() == window) else {
+            return self.audit_pair_failed(
+                device,
+                source,
+                "abandoned after the window closed",
+                false,
+            );
         };
         if window.consumed_by().is_some() {
             if window.consumed_by() == Some(device) {

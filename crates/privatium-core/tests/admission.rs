@@ -852,9 +852,11 @@ fn test_spec_9_2_a_failed_admission_is_reported_as_failed_and_never_as_a_success
     let sealed = seal(&mut a, &mut b, later);
     assert_eq!(window_outcome(&mut a, later), (Some("pending"), None));
     // Another attempt's device leaving is not this admission failing.
-    a.pairing_abandon("zzzzzzzz", source(9)).unwrap();
+    let window = a.pairing().unwrap().id().to_owned();
+    a.pairing_abandon("zzzzzzzz", &window, source(9)).unwrap();
     assert_eq!(window_outcome(&mut a, later), (Some("pending"), None));
-    a.pairing_abandon(b.id().as_str(), source(9)).unwrap();
+    a.pairing_abandon(b.id().as_str(), &window, source(9))
+        .unwrap();
     let (outcome, failure) = window_outcome(&mut a, later);
     assert_eq!(outcome, Some("failed"));
     assert!(failure.is_some());
