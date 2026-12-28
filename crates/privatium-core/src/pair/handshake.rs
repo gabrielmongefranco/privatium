@@ -626,6 +626,7 @@ impl Exchange {
             .map_err(|_| PairError::Format)?;
         Ok((
             Sealed {
+                cluster_id: identity.cluster_id().to_string(),
                 device: self.device,
                 device_pub: self.device_pub,
                 kind: self.kind,
@@ -658,6 +659,9 @@ pub struct Sealed {
     source: IpAddr,
     /// The ID of the window the attempt was counted against.
     window: String,
+    /// This node's cluster as the sealed message named it, which an admission that
+    /// follows checks is still this node's before it writes (`§2.3.1`).
+    cluster_id: String,
     send: Frame,
     receive: Frame,
     transcript: Zeroizing<Vec<u8>>,
@@ -746,6 +750,7 @@ impl Sealed {
                 expired,
             },
             own,
+            cluster_id: self.cluster_id,
             send: self.send,
             receive: self.receive,
         }))
@@ -770,11 +775,20 @@ pub struct NodePeer {
     pub flags: Flags,
     /// This side's own flags, as it sent them.
     pub own: Flags,
+    /// This side's cluster when it sent its flags.
+    cluster_id: String,
     send: Frame,
     receive: Frame,
 }
 
 impl NodePeer {
+    /// This side's cluster when it sent its flags: the cluster the admission was decided
+    /// for (`§2.3.1`).
+    #[must_use]
+    pub fn cluster_id(&self) -> &str {
+        &self.cluster_id
+    }
+
     /// Which side admits (`§2.3.1`), from this side's flags as the node's and the peer's
     /// as the client's.
     pub fn direction(&self) -> Result<Direction, PairError> {

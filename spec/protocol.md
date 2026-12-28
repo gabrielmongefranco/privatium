@@ -160,6 +160,13 @@ on receiving `joined`. An `admit` that draws no `joined` writes no row: the join
 disposable, is joined again against a new window. The joiner writes no `sys_cluster` row
 for the cluster it joined; that row is the founder's and arrives by sync.
 
+Each side reads its own flags, its cluster and its registry's word on the other when the
+exchange begins, and checks them again just before it writes. A joiner that has paired a
+device, admitted a node or changed clusters since then adopts nothing and sends no
+`joined`. An admitter that has changed clusters, or whose registry now says something
+else about the joiner, such as a revocation, writes no row. The side that owns the window
+audits either refusal as one failure and closes with 4403 (§7.4.2).
+
 `expires_at` MUST be `issued_at + 180 days`. Certificates renew automatically whenever two
 nodes complete a sync, so an in-use node never expires. A node offline longer than 180 days
 MUST be re-admitted.

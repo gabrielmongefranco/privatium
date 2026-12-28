@@ -139,6 +139,13 @@ pub enum PairError {
     /// `Node::pair` was asked for a window outside one second to two minutes.
     #[error("a pairing window lasts between 1 and 120 seconds (spec/protocol.md §7.5)")]
     Ttl,
+    /// What a node told the other at the start of an admission no longer holds when it
+    /// comes to write: it paired or admitted someone, changed clusters, or its registry
+    /// now says something else about the other node (`§2.3`, `§2.3.1`).
+    #[error(
+        "cannot finish the admission: this node paired a device, joined or admitted a node, or revoked the other node while it ran; open a new window and try again"
+    )]
+    Changed,
 }
 
 impl PairError {
@@ -155,7 +162,8 @@ impl PairError {
             | Self::TwoClusters
             | Self::NoAdmitter(_)
             | Self::Revoked
-            | Self::DeviceKnown => 4403,
+            | Self::DeviceKnown
+            | Self::Changed => 4403,
         }
     }
 }
@@ -204,6 +212,10 @@ pub(crate) const FAILED_NOT_VERIFIED: &str =
     "this space could not verify what the other space sent, so it joined nothing";
 /// This node could not write what the outcome needs: the row, or its own identity.
 pub(crate) const FAILED_NOT_SAVED: &str = "this space could not save the result";
+/// This node paired, joined, admitted or revoked something while the admission ran, so
+/// what it said at the start no longer held and it wrote nothing.
+pub(crate) const FAILED_CHANGED: &str =
+    "this space changed while the admission ran, so nothing was written";
 
 /// The one open pairing window (`spec/data-dictionary.md §3.3`), in memory only.
 ///

@@ -36,8 +36,8 @@ use super::handshake::{
     NodePeer, Paired, Sealed,
 };
 use super::{
-    FAILED_NOT_CONFIRMED, FAILED_NOT_SAVED, FAILED_NOT_VERIFIED, FAILED_STOPPED, Joined, Outcome,
-    PairError, Pairing, PairingSnapshot,
+    FAILED_CHANGED, FAILED_NOT_CONFIRMED, FAILED_NOT_SAVED, FAILED_NOT_VERIFIED, FAILED_STOPPED,
+    Joined, Outcome, PairError, Pairing, PairingSnapshot,
 };
 use crate::local::PeerHint;
 use crate::store::events::{Op, read_log};
@@ -74,6 +74,8 @@ pub struct AdmitPending {
     readmission: bool,
     paired_at: String,
     window: String,
+    /// The cluster whose key `admit` carried, which the row is written into.
+    cluster_id: String,
 }
 
 /// What the registry says about a node key that asked to be admitted (`§2.3.1`).
@@ -497,6 +499,7 @@ impl Node {
         let certificate = self.identity.sign_certificate(&joiner_key, now)?;
         let paired_at = log::format_ts(now);
         let lam = self.sys.lam();
+        let cluster_id = self.identity.cluster_id().as_str().to_owned();
         let mut admitter = peer.into_admitter();
         let bytes = admitter.admit(&self.identity.cluster_seed(), &certificate, &paired_at, lam)?;
         Ok((
@@ -506,6 +509,7 @@ impl Node {
                 readmission,
                 paired_at,
                 window,
+                cluster_id,
             },
             bytes,
         ))
@@ -516,8 +520,10 @@ impl Node {
     /// `replica = true`, both keys, the `paired_at` that was sent, `paired_via = 'lan'`,
     /// its label, no user agent — and `node.admitted` as one batch. A re-admission writes
     /// the audit row alone. A `joined` that does not arrive or does not open writes no
-    /// row and is audited as `pair.failed`. Either way the window is told how the
-    /// admission ended (`§9.2`).
+    /// row and is audited as `pair.failed`, and so does an admission whose facts changed
+    /// since `admit` was sealed: this node left the cluster `admit` was for, or its
+    /// registry no longer says what it said of the joiner, revoked included. Either way
+    /// the window is told how the admission ended (`§9.2`).
     pub fn pairing_admitted(
         &mut self,
         pending: AdmitPending,
@@ -530,11 +536,22 @@ impl Node {
             readmission,
             paired_at,
             window,
+            cluster_id,
         } = pending;
         if let Err(error) = admitter.admitted(ciphertext) {
             self.settle_window(&window, Outcome::Failed(FAILED_NOT_CONFIRMED));
             self.audit_pair_failed(&paired.device, paired.source, "joined not received", false)?;
             return Err(error.into());
+        }
+        if !self.admission_holds(&cluster_id, &paired.device, readmission, now)? {
+            self.settle_window(&window, Outcome::Failed(FAILED_CHANGED));
+            self.audit_pair_failed(
+                &paired.device,
+                paired.source,
+                "this node changed during the admission",
+                false,
+            )?;
+            return Err(PairError::Changed.into());
         }
         let detail = serde_json::to_string(&serde_json::json!({
             "source": paired.source.to_string(),
@@ -567,10 +584,30 @@ impl Node {
             },
         );
         written?;
-        let _ = now;
         self.refresh()?;
         self.publish_facts()?;
         Ok(paired)
+    }
+
+    /// Whether an admission this node began is still the one it decided (`§2.3.1`): this
+    /// node is in the cluster `cluster_id` it handed over, and its registry still says of
+    /// the joiner what it said then, which is unknown, or a member to re-admit when
+    /// `readmission`. A revocation or a row written since makes it false.
+    pub(crate) fn admission_holds(
+        &self,
+        cluster_id: &str,
+        joiner: &str,
+        readmission: bool,
+        now: jiff::Timestamp,
+    ) -> Result<bool> {
+        if self.identity.cluster_id().as_str() != cluster_id {
+            return Ok(false);
+        }
+        Ok(match self.registered(joiner, now)? {
+            Registered::Unknown => !readmission,
+            Registered::Readmit => readmission,
+            Registered::Refused(_) => false,
+        })
     }
 
     /// The client admits this node (`§2.3.1`): open and verify its `admit`, adopt the
@@ -588,6 +625,7 @@ impl Node {
         let Admission { peer, window, .. } = admission;
         let paired = peer.paired.clone();
         let readmission = peer.own.expired;
+        let cluster_id = peer.cluster_id().to_owned();
         // An expired node is re-admitted into its own cluster and no other (§2.3.1),
         // so the key in `admit` has to be the cluster key this node already holds.
         let own_cluster = self.identity.cluster_public();
@@ -619,16 +657,26 @@ impl Node {
                 url: None,
             },
             readmission,
+            &cluster_id,
             now,
         );
+        let changed = matches!(joined, Err(Error::Pair(PairError::Changed)));
         self.settle_window(
             &window,
-            if joined.is_ok() {
-                Outcome::Joined
-            } else {
-                Outcome::Failed(FAILED_NOT_SAVED)
+            match (&joined, changed) {
+                (Ok(_), _) => Outcome::Joined,
+                (Err(_), true) => Outcome::Failed(FAILED_CHANGED),
+                (Err(_), false) => Outcome::Failed(FAILED_NOT_SAVED),
             },
         );
+        if changed {
+            self.audit_pair_failed(
+                &paired.device,
+                paired.source,
+                "this node changed during the admission",
+                false,
+            )?;
+        }
         let joined = joined?;
         let bytes = joiner.joined()?;
         Ok((joined, bytes))
@@ -643,14 +691,24 @@ impl Node {
     /// exchange, so the admitter wrote no row — replaces the certificate and the hint
     /// alone; `readmission` is that fact, and it is the caller's because the `admit`
     /// message does not carry it.
+    ///
+    /// `decided_in` is the cluster this node was in when it told the other node its
+    /// flags. A node that has changed clusters since, or that is no longer disposable
+    /// and is not being re-admitted, adopts nothing and is refused with
+    /// [`PairError::Changed`] (`§2.3`): the other node decided on facts that no longer
+    /// hold.
     pub(crate) fn adopt_cluster(
         &mut self,
         admitted: ClientAdmitted,
         hint: PeerHint,
         readmission: bool,
+        decided_in: &str,
         now: jiff::Timestamp,
     ) -> Result<Joined> {
         let previous = self.identity.cluster_id().as_str().to_owned();
+        if previous != decided_in || (!readmission && !self.is_disposable()?) {
+            return Err(PairError::Changed.into());
+        }
         let readmitted = readmission && admitted.certificate.cluster_id == previous;
         let ClientAdmitted {
             cluster_key,

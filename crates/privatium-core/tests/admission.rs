@@ -1675,3 +1675,168 @@ fn record(id: &str, cluster: &str) -> Discovered {
         instance: format!("{id}._privatium._tcp.local."),
     }
 }
+
+/// A revocation row for `id`, as the owner's **Revoke** on another node writes it.
+fn revoke_key(node: &mut Node, id: &str) {
+    node.sys_log_mut()
+        .put(
+            sys::REVOCATION,
+            id,
+            &json!({ "revoked_at": "2026-09-06T10:00:00.000Z", "revoked_by": "zzzzzzzz" }),
+        )
+        .unwrap();
+    node.refresh().unwrap();
+}
+
+/// `spec/protocol.md §2.3` — a node discards the cluster it founded only while it is
+/// disposable, judged when it adopts and not only when the exchange began. A joiner that
+/// paired something, or that joined another cluster, while the exchange ran adopts
+/// nothing, sends no `joined`, and keeps its identity, whichever side owns the window.
+#[test]
+fn test_spec_2_3_a_joiner_that_changed_during_the_exchange_adopts_nothing() {
+    // The dialer joins, and pairs a browser while the exchange runs.
+    let (root_a, root_b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let mut a = open(&root_a);
+    let mut b = open(&root_b);
+    pair_a_browser(&mut a, "b3nn8t2q");
+    let founded_by_b = cluster_of(&b);
+    let when = now();
+    let midway = seal(&mut a, &mut b, when);
+    assert!(midway.node_admits);
+    let JoinStep::AwaitAdmit(mut awaiting) = midway.decided.next(when).unwrap() else {
+        panic!("the window's node admits");
+    };
+    let (_pending, sealed_admit) = a.pairing_admit(midway.admission, when).unwrap();
+    let applied = awaiting.verify(&sealed_admit, when).unwrap();
+    pair_a_browser(&mut b, "c4pp9v3r");
+    let refused = b.join_apply_at(applied, when).unwrap_err();
+    assert!(
+        matches!(refused, Error::Pair(PairError::Changed)),
+        "{refused}"
+    );
+    assert_eq!(cluster_of(&b), founded_by_b, "nothing was adopted");
+    assert_ne!(cluster_key(&root_b), cluster_key(&root_a));
+
+    // The window's node joins, and pairs something while the exchange runs.
+    let (root_c, root_d) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let mut c = open(&root_c);
+    let mut d = open(&root_d);
+    pair_a_browser(&mut d, "b3nn8t2q");
+    let founded_by_c = cluster_of(&c);
+    let when = now();
+    let midway = seal(&mut c, &mut d, when);
+    assert!(!midway.node_admits);
+    let JoinStep::SendAdmit { bytes, .. } = midway.decided.next(when).unwrap() else {
+        panic!("the dialer admits");
+    };
+    pair_a_browser(&mut c, "c4pp9v3r");
+    let failed_before = audit_rows(&mut c, "pair.failed").len();
+    let refused = c.pairing_adopt(midway.admission, &bytes, when).unwrap_err();
+    assert!(
+        matches!(refused, Error::Pair(PairError::Changed)),
+        "{refused}"
+    );
+    assert_eq!(PairError::Changed.close_code(), 4403);
+    assert_eq!(cluster_of(&c), founded_by_c, "nothing was adopted");
+    assert_eq!(audit_rows(&mut c, "pair.failed").len(), failed_before + 1);
+    let (outcome, failure) = window_outcome(&mut c, when);
+    assert_eq!(outcome, Some("failed"));
+    assert!(
+        failure.is_some_and(|why| why.contains("changed")),
+        "{failure:?}"
+    );
+
+    // The window's node joins another cluster first, from its own join form.
+    let (root_e, root_f, root_g) = (
+        tempfile::tempdir().unwrap(),
+        tempfile::tempdir().unwrap(),
+        tempfile::tempdir().unwrap(),
+    );
+    let mut e = open(&root_e);
+    let mut f = open(&root_f);
+    let mut g = open(&root_g);
+    pair_a_browser(&mut f, "b3nn8t2q");
+    pair_a_browser(&mut g, "b3nn8t2q");
+    let when = now();
+    let midway = seal(&mut e, &mut f, when);
+    let JoinStep::SendAdmit { bytes, .. } = midway.decided.next(when).unwrap() else {
+        panic!("the dialer admits");
+    };
+    let later = when + jiff::SignedDuration::from_secs(1);
+    admit(&mut g, &mut e, later).unwrap();
+    let joined_g = cluster_of(&e);
+    assert_eq!(joined_g, cluster_of(&g));
+    let refused = e
+        .pairing_adopt(midway.admission, &bytes, later)
+        .unwrap_err();
+    assert!(
+        matches!(refused, Error::Pair(PairError::Changed)),
+        "{refused}"
+    );
+    assert_eq!(
+        cluster_of(&e),
+        joined_g,
+        "the second cluster was not adopted"
+    );
+}
+
+/// `spec/protocol.md §2.3.1` — the admitter's registry check holds when it writes, not
+/// only when the exchange began. When the joiner's key is revoked while the exchange
+/// runs, the admitter writes no row and no `node.admitted`, whichever side owns the
+/// window; the window's side also audits the refusal and reports the admission failed.
+#[test]
+fn test_spec_2_3_1_an_admitter_whose_registry_changed_during_the_exchange_writes_no_row() {
+    // The window's node admits the dialer.
+    let (root_a, root_b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let mut a = open(&root_a);
+    let mut b = open(&root_b);
+    pair_a_browser(&mut a, "b3nn8t2q");
+    let id_b = b.id().as_str().to_owned();
+    let when = now();
+    let midway = seal(&mut a, &mut b, when);
+    let JoinStep::AwaitAdmit(mut awaiting) = midway.decided.next(when).unwrap() else {
+        panic!("the window's node admits");
+    };
+    let (pending, sealed_admit) = a.pairing_admit(midway.admission, when).unwrap();
+    let applied = awaiting.verify(&sealed_admit, when).unwrap();
+    b.join_apply_at(applied, when).unwrap();
+    let joined = awaiting.joined().unwrap();
+    revoke_key(&mut a, &id_b);
+    let failed_before = audit_rows(&mut a, "pair.failed").len();
+    let refused = a.pairing_admitted(pending, &joined, when).unwrap_err();
+    assert!(
+        matches!(refused, Error::Pair(PairError::Changed)),
+        "{refused}"
+    );
+    assert!(sys_row(&a, "sys_device", &id_b).is_none());
+    assert!(audit_rows(&mut a, "node.admitted").is_empty());
+    assert_eq!(audit_rows(&mut a, "pair.failed").len(), failed_before + 1);
+    let (outcome, failure) = window_outcome(&mut a, when);
+    assert_eq!(outcome, Some("failed"));
+    assert!(
+        failure.is_some_and(|why| why.contains("changed")),
+        "{failure:?}"
+    );
+
+    // The dialer admits the window's node.
+    let (root_c, root_d) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let mut c = open(&root_c);
+    let mut d = open(&root_d);
+    pair_a_browser(&mut d, "b3nn8t2q");
+    let id_c = c.id().as_str().to_owned();
+    let when = now();
+    let midway = seal(&mut c, &mut d, when);
+    let JoinStep::SendAdmit { bytes, pending } = midway.decided.next(when).unwrap() else {
+        panic!("the dialer admits");
+    };
+    let (_, joined) = c.pairing_adopt(midway.admission, &bytes, when).unwrap();
+    let applied = pending.admitted(&joined).unwrap();
+    revoke_key(&mut d, &id_c);
+    let refused = d.join_apply_at(applied, when).unwrap_err();
+    assert!(
+        matches!(refused, Error::Pair(PairError::Changed)),
+        "{refused}"
+    );
+    assert!(sys_row(&d, "sys_device", &id_c).is_none());
+    assert!(audit_rows(&mut d, "node.admitted").is_empty());
+}

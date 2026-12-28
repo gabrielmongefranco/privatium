@@ -75,6 +75,9 @@ pub struct JoinClient {
     /// The public key of the cluster this node is in, which an expired node compares
     /// with the cluster that offers to admit it (`§2.3.1`).
     own_cluster: VerifyingKey,
+    /// The ID of that cluster, which the outcome checks is still this node's before it
+    /// writes anything (`§2.3.1`).
+    cluster_id: String,
     url: String,
 }
 
@@ -111,6 +114,9 @@ pub enum JoinOutcome {
         /// Whether this node was re-admitted with its own key — it was expired at the
         /// exchange — in which case the certificate alone is replaced.
         readmission: bool,
+        /// The cluster this node was in when the exchange began. A node that has left it
+        /// since, or is no longer disposable, adopts nothing (`§2.3`).
+        cluster_id: String,
     },
     /// This node admitted the other: write its row and `node.admitted`.
     Admitted {
@@ -122,6 +128,10 @@ pub enum JoinOutcome {
         paired_at: String,
         /// Whether this was a re-admission of a key already registered.
         readmission: bool,
+        /// The cluster whose key `admit` carried. A node that has left it since, or whose
+        /// registry no longer says what it said of the other node, writes nothing
+        /// (`§2.3.1`).
+        cluster_id: String,
     },
 }
 
@@ -284,6 +294,7 @@ impl Node {
                 own_id: self.id().as_str().to_owned(),
                 own_pub: self.identity().verifying_key(),
                 own_cluster: self.identity().cluster_public(),
+                cluster_id: self.identity().cluster_id().as_str().to_owned(),
                 url: url.to_owned(),
             },
             text,
@@ -291,20 +302,29 @@ impl Node {
     }
 
     /// Apply what the exchange produced (`§2.3.1`): adopt the peer's cluster, or write
-    /// the peer's `sys_device` row and `node.admitted` as the admitter does.
+    /// the peer's `sys_device` row and `node.admitted` as the admitter does. The facts
+    /// the exchange was decided on were read when it began, and the lock was released
+    /// while it ran, so they are checked again here: a node that changed clusters,
+    /// paired or admitted someone, or whose registry now says something else about the
+    /// peer, writes nothing and is refused with [`PairError::Changed`].
     pub fn join_apply_at(&mut self, outcome: JoinOutcome, now: jiff::Timestamp) -> Result<Joined> {
         match outcome {
             JoinOutcome::Adopt {
                 admitted,
                 peer,
                 readmission,
-            } => self.adopt_cluster(admitted, peer, readmission, now),
+                cluster_id,
+            } => self.adopt_cluster(admitted, peer, readmission, &cluster_id, now),
             JoinOutcome::Admitted {
                 url,
                 paired,
                 paired_at,
                 readmission,
+                cluster_id,
             } => {
+                if !self.admission_holds(&cluster_id, &paired.device, readmission, now)? {
+                    return Err(PairError::Changed.into());
+                }
                 let detail = serde_json::to_string(&serde_json::json!({
                     "source": paired.source.to_string(),
                     "dialed": true,
@@ -420,6 +440,7 @@ impl JoinClient {
                 own_id: self.own_id,
                 own_pub: self.own_pub,
                 own_cluster: self.own_cluster,
+                cluster_id: self.cluster_id,
                 url,
             },
             bytes,
@@ -443,6 +464,7 @@ pub struct JoinExchange {
     own_id: String,
     own_pub: VerifyingKey,
     own_cluster: VerifyingKey,
+    cluster_id: String,
     url: String,
 }
 
@@ -476,6 +498,7 @@ pub struct JoinAwaiting {
     peer: PeerHint,
     /// This node was expired at the exchange, so what follows is a re-admission.
     readmission: bool,
+    cluster_id: String,
     url: String,
 }
 
@@ -485,6 +508,7 @@ pub struct JoinAdmitting {
     paired: Paired,
     paired_at: String,
     readmission: bool,
+    cluster_id: String,
     url: String,
 }
 
@@ -529,6 +553,7 @@ impl JoinExchange {
                         url: Some(self.url.clone()),
                     },
                     readmission,
+                    cluster_id: self.cluster_id,
                     url: self.url,
                 })))
             }
@@ -569,6 +594,7 @@ impl JoinExchange {
                         },
                         paired_at,
                         readmission,
+                        cluster_id: self.cluster_id,
                         url: self.url,
                     }),
                 })
@@ -600,6 +626,7 @@ impl JoinAwaiting {
             admitted,
             peer: self.peer.clone(),
             readmission: self.readmission,
+            cluster_id: self.cluster_id.clone(),
         })
     }
 
@@ -627,6 +654,7 @@ impl JoinAdmitting {
             paired: self.paired,
             paired_at: self.paired_at,
             readmission: self.readmission,
+            cluster_id: self.cluster_id,
         })
     }
 }
