@@ -28,6 +28,7 @@
 use serde_json::{Map, Value};
 
 use crate::store::Decimal;
+use crate::store::decimal::MAX_DIGITS;
 use crate::store::schema::{Column, Kind, Table};
 
 /// Which way round `3/9/2026` reads when neither number is past twelve.
@@ -142,7 +143,17 @@ fn decimal(value: &Value, scale: u8) -> Result<String, String> {
         _ => return Err(NOT_A_DECIMAL.to_owned()),
     };
     let parsed = Decimal::parse(&text).ok_or_else(|| NOT_A_DECIMAL.to_owned())?;
-    let scaled = parsed.with_scale(scale);
+    // Checked, because a padding that saturates would be written as a different number,
+    // and one past `MAX_DIGITS` would read back from the log as NULL.
+    let scaled = parsed.checked_with_scale(scale).ok_or_else(|| {
+        let before_point = MAX_DIGITS.saturating_sub(usize::from(scale));
+        format!(
+            "the value is too long for this column; at {} it holds at most {} before the \
+             decimal point",
+            count(usize::from(scale), "decimal place", "decimal places"),
+            count(before_point, "digit", "digits")
+        )
+    })?;
     if scaled.compare(parsed) != std::cmp::Ordering::Equal {
         return Err(format!(
             "the value has more than {}, which this column cannot hold",
@@ -655,6 +666,33 @@ mod tests {
         d.insert("amount".to_owned(), serde_json::json!("12.300"));
         normalize_row(&table, &mut d, DateOrder::MonthFirst).unwrap();
         assert_eq!(d["amount"], "12.30");
+    }
+
+    /// Padding a value to the column's scale must not overflow into a different number.
+    /// The cache reads back at most `MAX_DIGITS` digits, so a value that needs more once
+    /// padded is refused before it reaches the log.
+    #[test]
+    fn a_decimal_too_long_for_its_scale_is_refused_not_saturated() {
+        let table = Table {
+            name: "fill".to_owned(),
+            columns: vec![column("amount", "DECIMAL(18,4)")],
+        };
+        let write = |text: String| {
+            let mut d = Map::new();
+            d.insert("amount".to_owned(), Value::String(text));
+            normalize_row(&table, &mut d, DateOrder::MonthFirst).map(|()| d["amount"].clone())
+        };
+        let room = MAX_DIGITS - 4;
+        assert_eq!(
+            write("9".repeat(room)).unwrap(),
+            format!("{}.0000", "9".repeat(room)),
+            "the longest value that fits at four places"
+        );
+        for digits in [room + 1, 35] {
+            let refused = write("9".repeat(digits)).unwrap_err();
+            assert_eq!(refused.column, "amount");
+            assert!(refused.problem.contains("too long"), "{}", refused.problem);
+        }
     }
 
     /// A refused value may be a name or a phone number typed into the wrong field, and the
