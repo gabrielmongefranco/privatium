@@ -90,6 +90,7 @@ the device's two private keys as keys that scripts cannot read (section 2.3).
 | Another account or program on the node's own computer | **Wins while Privatium runs.** The node treats every request from its own computer as the owner's. See §1.1. |
 | Someone who steals your backup folder | **Wins.** Backups are plain text by design. Encrypt the destination. |
 | A malicious app folder you installed | **Contained, not eliminated.** See §6. |
+| Another account on the same computer, opening the data folder's files directly | **Refused on Linux and macOS** when Privatium created the data folder, because only your account and an administrator can open it. A folder that already existed, such as a `privatium-data` folder you made or one an earlier version created, keeps its permissions, and Privatium warns at start when other accounts can open it. On Windows, the folder's access list decides. File permissions do not stop an account from using Privatium while it runs. |
 | A nation-state | Out of scope. This is a refill tracker. |
 
 ### 1.1 Other accounts and programs on the node's computer

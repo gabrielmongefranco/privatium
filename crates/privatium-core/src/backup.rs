@@ -601,7 +601,7 @@ fn copy_range(
 fn copy_log(from: &Path, to: &Path, slug: &str, what: &str) -> Result<bool, BackupError> {
     let mut source = fs::File::open(from).map_err(io_at(from))?;
     let dir = to.parent().unwrap_or(to);
-    fs::create_dir_all(dir).map_err(io_at(dir))?;
+    crate::config::create_private_dir_all(dir).map_err(io_at(dir))?;
     let compared = compare(&mut source, from, to)?;
     match compared.standing {
         Standing::Absent => {
@@ -653,7 +653,7 @@ fn copy_dir(from: &Path, to: &Path) -> Result<(), BackupError> {
     if part.exists() {
         fs::remove_dir_all(&part).map_err(io_at(&part))?;
     }
-    fs::create_dir_all(&part).map_err(io_at(&part))?;
+    crate::config::create_private_dir_all(&part).map_err(io_at(&part))?;
     for entry in fs::read_dir(from).map_err(io_at(from))? {
         let entry = entry.map_err(io_at(from))?;
         let path = entry.path();

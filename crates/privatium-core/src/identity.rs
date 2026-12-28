@@ -399,7 +399,7 @@ impl Identity {
             if staging.try_exists().map_err(io_at(&staging))? {
                 fs::remove_dir_all(&staging).map_err(io_at(&staging))?;
             }
-            fs::create_dir(&staging).map_err(io_at(&staging))?;
+            crate::config::create_private_dir_all(&staging).map_err(io_at(&staging))?;
             write_private(&staging.join("cluster.key"), cluster.as_bytes())?;
             let public_path = staging.join("cluster.pub");
             crate::durable::write_synced(&public_path, public.as_bytes())

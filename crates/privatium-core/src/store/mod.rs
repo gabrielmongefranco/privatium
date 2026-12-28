@@ -267,7 +267,7 @@ impl Store {
     pub fn open_with(paths: &Paths, slug: &str, schema: Schema) -> Result<Self, StoreError> {
         let path = paths.app_cache_db(slug);
         if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).map_err(|source| StoreError::Schema {
+            crate::config::create_private_dir_all(parent).map_err(|source| StoreError::Schema {
                 problem: format!("{}: {source}", parent.display()),
             })?;
         }

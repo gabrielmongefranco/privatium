@@ -2,7 +2,7 @@
 // crates/privatium/src/new.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-04
-// Last Modified: 2026-09-06
+// Last Modified: 2026-12-28
 // Summary: `privatium new` (spec/cli.md §4): decide what to write — an empty app for the tier, a
 //          rewritten copy of an existing one, the CRUD screens for a table, or with --examples
 //          every example app the binary carries — from the generator in the core, then write
@@ -33,6 +33,7 @@ use privatium_core::Schema;
 use privatium_core::app::examples;
 use privatium_core::app::manifest::{self, Tier};
 use privatium_core::app::scaffold::{self, File};
+use privatium_core::config::create_private_dir_all;
 
 use crate::cli::{Global, HELP};
 use crate::node;
@@ -146,11 +147,12 @@ pub fn new(
             );
         }
     }
-    fs::create_dir_all(&target).with_context(|| format!("creating {}", target.display()))?;
+    create_private_dir_all(&target).with_context(|| format!("creating {}", target.display()))?;
     for (path, contents) in &files {
         let on_disk = target.join(path);
         if let Some(parent) = on_disk.parent() {
-            fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+            create_private_dir_all(parent)
+                .with_context(|| format!("creating {}", parent.display()))?;
         }
         fs::write(&on_disk, contents).with_context(|| format!("writing {}", on_disk.display()))?;
         println!("{}", relative(&on_disk, &apps_dir));
@@ -200,7 +202,7 @@ pub fn write_examples(apps_dir: &Path) -> Result<Vec<PathBuf>> {
         for file in files {
             let on_disk = target.join(&file.path);
             if let Some(parent) = on_disk.parent() {
-                fs::create_dir_all(parent)
+                create_private_dir_all(parent)
                     .with_context(|| format!("creating {}", parent.display()))?;
             }
             fs::write(&on_disk, &file.contents)

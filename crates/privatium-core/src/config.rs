@@ -278,16 +278,46 @@ impl Paths {
     /// Per-app `data/<slug>/` directories belong to the app loader. `_sys` is the one
     /// exception, because the framework's own log must exist before any app is read
     /// (`docs/plans/phase-1.md §2.6`).
+    ///
+    /// Every folder it adds is the owner's alone ([`create_private_dir_all`]); one that
+    /// already exists keeps its mode, and [`open_to_others`](Self::open_to_others) is how a
+    /// start finds out that other accounts can open it.
     pub fn create_tree(&self) -> Result<()> {
-        create_dir(&self.root)?;
-        create_private_dir(&self.identity_dir())?;
-        create_dir(&self.apps_dir())?;
-        create_dir(&self.data_dir())?;
-        create_dir(&self.app_log_dir(crate::sys::SLUG))?;
-        create_dir(&self.app_snap_dir(crate::sys::SLUG))?;
-        create_dir(&self.local_dir())?;
-        create_dir(&self.cache_dir())?;
+        for dir in [
+            self.root.clone(),
+            self.identity_dir(),
+            self.apps_dir(),
+            self.data_dir(),
+            self.app_log_dir(crate::sys::SLUG),
+            self.app_snap_dir(crate::sys::SLUG),
+            self.local_dir(),
+            self.cache_dir(),
+        ] {
+            create_private_dir_all(&dir).map_err(io_at(&dir))?;
+        }
         Ok(())
+    }
+
+    /// The data root and `identity/`, whichever of the two other accounts on this
+    /// computer can open: any permission for the group or for others. Unix only, since
+    /// Windows folders carry access lists instead; a folder that does not exist is not
+    /// listed.
+    #[must_use]
+    pub fn open_to_others(&self) -> Vec<PathBuf> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            [self.root.clone(), self.identity_dir()]
+                .into_iter()
+                .filter(|dir| {
+                    fs::metadata(dir).is_ok_and(|meta| meta.permissions().mode() & 0o077 != 0)
+                })
+                .collect()
+        }
+        #[cfg(not(unix))]
+        {
+            Vec::new()
+        }
     }
 }
 
@@ -306,17 +336,16 @@ fn default_root() -> Result<PathBuf> {
     Ok(base.data_local_dir().join(DIR_NAME))
 }
 
-fn create_dir(path: &Path) -> Result<()> {
-    fs::create_dir_all(path).map_err(io_at(path))
-}
-
-/// `identity/` holds the node's private key, so it is `0700` where that means anything.
+/// Create `path` and every missing folder above it, each `0700` on Unix, so only the
+/// account that runs Privatium can open what is kept there. A folder that already exists
+/// keeps the mode it has.
 ///
-/// `spec/protocol.md §2.1` pins the mode of `node.key` and says nothing about its
-/// directory; this is defence in depth around that requirement, and matches
-/// `docs/backup-and-restore.md §1`, which tells owners to back `identity/` up
-/// "separately and privately".
-fn create_private_dir(path: &Path) -> Result<()> {
+/// Every folder a node creates in its data root goes through here: records are plain text
+/// by design, and the data root may sit where other accounts can reach it, such as a
+/// portable folder or a `--data-dir` outside the home folder. `spec/protocol.md §2.1`
+/// pins only the mode of `node.key`; the folders are defence in depth around that, and
+/// `docs/security.md §1` tells owners what the modes do and do not prevent.
+pub fn create_private_dir_all(path: &Path) -> std::io::Result<()> {
     let mut builder = fs::DirBuilder::new();
     builder.recursive(true);
 
@@ -326,7 +355,7 @@ fn create_private_dir(path: &Path) -> Result<()> {
         builder.mode(0o700);
     }
 
-    builder.create(path).map_err(io_at(path))
+    builder.create(path)
 }
 
 /// `config.toml` (`spec/app-contract.md §2`, `spec/lua-api.md §5`).
@@ -642,6 +671,60 @@ mod tests {
         let unknown = Paths::resolve_beside(Some(elsewhere.path()), None, None).unwrap();
         assert_eq!(unknown.source(), RootSource::Flag);
         assert_eq!(Paths::rooted("/tmp/root").source(), RootSource::Flag);
+    }
+
+    /// The mode bits of a folder, without the file type.
+    #[cfg(unix)]
+    fn mode_of(path: &Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    /// On Unix every folder the tree adds is `0700`, the root among them, so other
+    /// accounts on the computer cannot open what the node keeps there.
+    #[cfg(unix)]
+    #[test]
+    fn the_tree_is_created_for_the_owner_alone() {
+        let parent = tempfile::tempdir().unwrap();
+        let paths = Paths::rooted(parent.path().join("root"));
+        paths.create_tree().unwrap();
+        for dir in [
+            paths.root().to_path_buf(),
+            paths.identity_dir(),
+            paths.apps_dir(),
+            paths.data_dir(),
+            paths.app_log_dir(crate::sys::SLUG),
+            paths.app_snap_dir(crate::sys::SLUG),
+            paths.local_dir(),
+            paths.cache_dir(),
+        ] {
+            assert_eq!(mode_of(&dir), 0o700, "{}", dir.display());
+        }
+        assert!(paths.open_to_others().is_empty());
+    }
+
+    /// A folder that already exists keeps its mode, and one other accounts can open is
+    /// reported, so a start can say so instead of changing it.
+    #[cfg(unix)]
+    #[test]
+    fn an_existing_root_keeps_its_mode_and_is_reported_when_open() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let parent = tempfile::tempdir().unwrap();
+        let root = parent.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let paths = Paths::rooted(&root);
+        paths.create_tree().unwrap();
+        assert_eq!(mode_of(&root), 0o755, "an existing folder keeps its mode");
+        assert_eq!(paths.open_to_others(), vec![root.clone()]);
+
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(paths.identity_dir(), std::fs::Permissions::from_mode(0o750))
+            .unwrap();
+        assert_eq!(paths.open_to_others(), vec![paths.identity_dir()]);
+        std::fs::set_permissions(paths.identity_dir(), std::fs::Permissions::from_mode(0o700))
+            .unwrap();
+        assert!(paths.open_to_others().is_empty());
     }
 
     #[test]

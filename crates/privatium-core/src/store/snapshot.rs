@@ -685,7 +685,7 @@ impl SnapshotJob {
         let winners = winners(&events);
         clean_up_interrupted_writes(&self.snap_dir)?;
         let part = self.snap_dir.join(format!("{id}{PART_SUFFIX}"));
-        fs::create_dir_all(&part).map_err(SnapshotError::io(&part))?;
+        crate::config::create_private_dir_all(&part).map_err(SnapshotError::io(&part))?;
         let mut unfinished = Unfinished::new(&part);
 
         let mut tables = Vec::with_capacity(self.schema.tables.len());

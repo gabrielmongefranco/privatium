@@ -448,6 +448,66 @@ fn stderr_of_a_short_run_of(bin: &Path, args: &[&str], envs: &[(&str, &str)]) ->
     String::from_utf8_lossy(&output.stderr).into_owned()
 }
 
+/// The mode bits of a folder, without the file type.
+#[cfg(unix)]
+fn mode_of(path: &Path) -> u32 {
+    use std::os::unix::fs::PermissionsExt as _;
+    fs::metadata(path).unwrap().permissions().mode() & 0o777
+}
+
+/// On Unix a node creates its data folder and every folder in it for the owner's account
+/// alone (`0700`), the example apps of a first run included. A data folder that already
+/// exists keeps its mode, and a start where other accounts can open it says so once,
+/// with the command that fixes it.
+#[cfg(unix)]
+#[test]
+fn test_cli_a_data_folder_is_created_for_the_owner_alone() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let root = tempfile::tempdir().unwrap();
+    let dir = data_dir(&root);
+    let err = stderr_of_a_short_run_of(
+        Path::new(BIN),
+        &["--data-dir", &dir, "--port", "0", "--no-discovery"],
+        &[("PRIVATIUM_TEST_NO_CHECKOUT", "1")],
+    );
+    assert!(!err.contains("other accounts"), "{err}");
+    let dir = Path::new(&dir);
+    for sub in [
+        "",
+        "identity",
+        "apps",
+        "apps/hello",
+        "data",
+        "data/_sys/log",
+        "data/hello",
+        "data/hello/log",
+        "data/hello/snap",
+        "local",
+        "cache",
+    ] {
+        assert_eq!(mode_of(&dir.join(sub)), 0o700, "{sub}");
+    }
+
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o755)).unwrap();
+    let err = stderr_of_a_short_run(&[
+        "--data-dir",
+        dir.to_str().unwrap(),
+        "--port",
+        "0",
+        "--no-discovery",
+    ]);
+    assert_eq!(
+        err.matches("other accounts on this computer").count(),
+        1,
+        "{err}"
+    );
+    assert!(
+        err.contains(&format!("run: chmod 700 {}", dir.display())),
+        "{err}"
+    );
+    assert_eq!(mode_of(dir), 0o755, "a start changes no existing folder");
+}
+
 /// `§2`, `spec/protocol.md §6` — `--no-discovery` starts neither mDNS nor the UDP
 /// responder and says so; without it a node reports each mechanism under `--verbose`
 /// and writes a `discovery.method` audit row either way, naming what started.

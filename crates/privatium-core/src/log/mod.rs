@@ -23,7 +23,6 @@
 // with this program. If not, see <https://www.gnu.org/licenses/>.
 
 use std::collections::BTreeMap;
-use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
@@ -113,7 +112,7 @@ impl AppLog {
         state: &State,
     ) -> Result<(Self, Recovered)> {
         let log_dir = paths.app_log_dir(slug);
-        fs::create_dir_all(&log_dir).map_err(io_at(&log_dir))?;
+        crate::config::create_private_dir_all(&log_dir).map_err(io_at(&log_dir))?;
 
         let known = state.get(slug);
         let known_lam = known.map_or(0, |record| record.lam);
@@ -392,6 +391,8 @@ impl AppLog {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use super::*;
 
     #[test]

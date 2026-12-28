@@ -33,7 +33,7 @@ use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context as _, Result, bail};
 use privatium_core::app::manifest::{Manifest, Tier};
-use privatium_core::config::Mode;
+use privatium_core::config::{Mode, create_private_dir_all};
 use privatium_core::zip;
 
 use crate::cli::Global;
@@ -225,7 +225,7 @@ pub fn install(global: &Global, zip_path: &Path, yes: bool) -> Result<u8> {
     // folder by one rename once every file is there. Its name starts with `_`, so the
     // loader never reads it as an app, and a failure removes it, so no partly written app
     // is left to load or to block the next try.
-    fs::create_dir_all(&apps_dir).with_context(|| format!("creating {}", apps_dir.display()))?;
+    create_private_dir_all(&apps_dir).with_context(|| format!("creating {}", apps_dir.display()))?;
     let staging = apps_dir.join(format!("_install-{slug}-{}", std::process::id()));
     match fs::create_dir(&staging) {
         Ok(()) => {}
@@ -242,7 +242,7 @@ pub fn install(global: &Global, zip_path: &Path, yes: bool) -> Result<u8> {
         for (rel, _, data) in &files {
             let on_disk = destination(&staging, rel)?;
             if let Some(parent) = on_disk.parent() {
-                fs::create_dir_all(parent)
+                create_private_dir_all(parent)
                     .with_context(|| format!("creating {}", parent.display()))?;
             }
             write_new(&on_disk, data)?;

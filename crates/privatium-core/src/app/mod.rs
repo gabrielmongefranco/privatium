@@ -2062,7 +2062,7 @@ impl Node {
     /// app and for an embedder's ([`open_app`](Self::open_app)) alike.
     fn materialize(&mut self, slug: &str, schema: Schema, cutoff: &str) -> Result<(AppLog, Store)> {
         for dir in [self.paths.app_log_dir(slug), self.paths.app_snap_dir(slug)] {
-            fs::create_dir_all(&dir).map_err(io_at(&dir))?;
+            crate::config::create_private_dir_all(&dir).map_err(io_at(&dir))?;
         }
 
         let (log, recovered) = AppLog::open(

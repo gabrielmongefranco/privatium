@@ -275,7 +275,7 @@ impl Receiver {
             .path
             .parent()
             .ok_or_else(|| invalid("missing log directory"))?;
-        fs::create_dir_all(parent).map_err(io_at(parent))?;
+        crate::config::create_private_dir_all(parent).map_err(io_at(parent))?;
         let existed = self.path.exists();
         let mut file = fs::OpenOptions::new()
             .create(true)

@@ -27,13 +27,14 @@
 // You should have received a copy of the GNU General Public License along
 // with this program. If not, see <https://www.gnu.org/licenses/>.
 
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context as _, Result, bail};
 use privatium::adapter;
 use privatium_core::store::snapshot;
-use privatium_core::{Handler, Mode, Node};
+use privatium_core::{Handler, Mode, Node, Paths};
 
 use crate::cli::Global;
 use crate::{new, node};
@@ -125,6 +126,12 @@ pub fn run(global: &Global, options: Options) -> Result<u8> {
                     node.paths().root().display(),
                     node.paths().source().describe()
                 );
+                // The node creates its folders for the owner alone and never changes the
+                // mode of one that already exists, so a folder others can open is said
+                // here, with the command that closes it.
+                if let Some(warning) = open_folder_warning(node.paths()) {
+                    eprintln!("{warning}");
+                }
                 // A portable folder made after the platform directory was used starts a
                 // new space, and nothing else says where the earlier records are.
                 if let Some(other) = node.paths().unused_platform_root() {
@@ -293,6 +300,48 @@ fn write_examples_on_first_run(global: &Global) -> Result<()> {
         written.len()
     );
     Ok(())
+}
+
+/// One warning when other accounts on this computer can open the data root or its
+/// `identity/` folder, naming them and the command that lets only the owner in, or `None`.
+fn open_folder_warning(paths: &Paths) -> Option<String> {
+    let open = paths.open_to_others();
+    let root_open = open.iter().any(|dir| dir == paths.root());
+    let identity_open = open.iter().any(|dir| *dir == paths.identity_dir());
+    let what = match (root_open, identity_open) {
+        (false, false) => return None,
+        (true, false) => format!("the data folder {}", paths.root().display()),
+        (false, true) => format!(
+            "the folder {}, which holds this space's keys",
+            paths.identity_dir().display()
+        ),
+        (true, true) => format!(
+            "the data folder {} and the keys in its identity folder",
+            paths.root().display()
+        ),
+    };
+    let command: Vec<String> = open.iter().map(|dir| shell_quoted(dir)).collect();
+    Some(format!(
+        "privatium: other accounts on this computer can open {what}. To let only your \
+         account open {it}, stop Privatium and run: chmod 700 {}",
+        command.join(" "),
+        it = if open.len() == 1 { "it" } else { "them" }
+    ))
+}
+
+/// A path as a shell reads it: as it is when it holds only characters a shell leaves
+/// alone, otherwise in single quotes, with each single quote inside written as `'\''`.
+fn shell_quoted(path: &Path) -> String {
+    let text = path.display().to_string();
+    let plain = !text.is_empty()
+        && text
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "/._-+,:@%=".contains(c));
+    if plain {
+        text
+    } else {
+        format!("'{}'", text.replace('\'', "'\\''"))
+    }
 }
 
 /// What to say when the node cannot listen on `port`, by the kind of refusal: a port
@@ -520,11 +569,13 @@ fn maintain_once(handler: &Arc<Handler>, slugs: &[String], verbose: bool) {
     }
 }
 
+// AGENTS.md, Style: unwrap() is permitted in tests.
+#[allow(clippy::unwrap_used, clippy::expect_used)]
 #[cfg(test)]
 mod tests {
     use std::io::ErrorKind;
 
-    use super::bind_failure;
+    use super::{bind_failure, open_folder_warning, shell_quoted};
 
     /// A port the system would not give this program is not blamed on another program,
     /// and a port another program holds is. Both say what the owner can do.
@@ -545,5 +596,59 @@ mod tests {
         let other = bind_failure(8420, ErrorKind::Other);
         assert!(other.contains("port 8420"), "{other}");
         assert!(!other.contains("in use"), "{other}");
+    }
+
+    /// A path a shell would split or expand is quoted, and one it reads as typed is not.
+    #[test]
+    fn a_path_is_quoted_only_when_a_shell_needs_it() {
+        use std::path::Path;
+        assert_eq!(shell_quoted(Path::new("/srv/privatium")), "/srv/privatium");
+        assert_eq!(
+            shell_quoted(Path::new("/home/x/My Data")),
+            "'/home/x/My Data'"
+        );
+        assert_eq!(shell_quoted(Path::new("/tmp/it's")), "'/tmp/it'\\''s'");
+        assert_eq!(shell_quoted(Path::new("/tmp/$HOME")), "'/tmp/$HOME'");
+    }
+
+    /// One warning names whichever folders others can open, with one command for both,
+    /// and reads as a sentence for one folder and for two. No warning when neither is.
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_others_can_open_is_named_once_with_its_fix() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let parent = tempfile::tempdir().unwrap();
+        let paths = privatium_core::Paths::rooted(parent.path().join("root"));
+        paths.create_tree().unwrap();
+        assert_eq!(open_folder_warning(&paths), None);
+        let open = |dir: &std::path::Path, mode: u32| {
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+
+        open(paths.root(), 0o755);
+        let one = open_folder_warning(&paths).unwrap();
+        assert!(one.contains("can open the data folder"), "{one}");
+        assert!(one.contains("open it, stop Privatium"), "{one}");
+        assert!(
+            one.ends_with(&format!("chmod 700 {}", paths.root().display())),
+            "{one}"
+        );
+
+        open(&paths.identity_dir(), 0o755);
+        let two = open_folder_warning(&paths).unwrap();
+        assert!(two.contains("and the keys in its identity folder"), "{two}");
+        assert!(two.contains("open them, stop Privatium"), "{two}");
+        assert!(
+            two.ends_with(&format!(
+                "chmod 700 {} {}",
+                paths.root().display(),
+                paths.identity_dir().display()
+            )),
+            "{two}"
+        );
+
+        open(paths.root(), 0o700);
+        let keys = open_folder_warning(&paths).unwrap();
+        assert!(keys.contains("which holds this space's keys"), "{keys}");
     }
 }
