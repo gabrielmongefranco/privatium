@@ -51,9 +51,10 @@ The Windows one is hidden by default; paste the path into the Explorer address b
 
 The first start creates both keys, including when you upgrade a folder made by an earlier
 build. The node renews its certificate by itself when fewer than ninety days remain: at
-each start, once a day while it runs, and after each completed sync. A node that joins another node's cluster (`docs/deployment.md §3`) replaces
-its `cluster.key`, `cluster.pub` and `node.cert` with that cluster's, in one swap a
-crash cannot leave half done; its `node.key` never changes. Ordinary data backups never
+each start, once a day while it runs, and after each completed sync. A node that joins
+another node's cluster (`docs/deployment.md §3`) replaces its `cluster.key`,
+`cluster.pub` and `node.cert` with that cluster's, in one swap a crash cannot leave half
+done; its `node.key` never changes. Ordinary data backups never
 include either private key.
 
 **A damaged key file.** If `node.key` or `cluster.key` is cut short or empty, Privatium
