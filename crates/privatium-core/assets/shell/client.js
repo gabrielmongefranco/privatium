@@ -1,6 +1,6 @@
 // Project:  Privatium™  |  File: crates/privatium-core/assets/shell/client.js
 // Authors:  Gabriel Mongefranco (@gabrielmongefranco)
-// Created:  2026-09-05  |  Modified: 2026-12-26
+// Created:  2026-09-05  |  Modified: 2026-12-28
 // Summary:  Bootstrap rendering, the pairing screen (§7.2), the refusal screen (§8.1),
 //           encrypted HTMX and its server-sent events, in-document page swaps beneath the
 //           mount, and fresh-document navigation everywhere else (§8.3, §8.3.1).
@@ -9,7 +9,7 @@
 import { channel, channelFetch, closeChannel, eventSource, localUrl } from './channel.js';
 import { isSwap } from './chrome.js';
 import { keyHolder } from './keys.js';
-import { pair, parseCode } from './pair.js';
+import { PAIR_TIMEOUT_MS, pair, parseCode } from './pair.js';
 import { base64, decode64 } from './session.js';
 import { sha256 } from './vendor/noble/hashes/sha2.js';
 
@@ -232,7 +232,9 @@ function suggestedLabel() {
  * the field are the same sixteen bits; the Pair button sends whichever is complete.
  * The three outcomes — paired, wrong code, closed — are said in the status region.
  * `options.pair(code, label)` performs the exchange (the real one opens /ws/pair);
- * `options.doc` is the document. Returns the controller, for a test.
+ * `options.doc` is the document; `options.timeout` is how many milliseconds the real
+ * exchange may take, from opening the socket to the node's close, and defaults to
+ * `PAIR_TIMEOUT_MS`. Returns the controller, for a test.
  */
 export function pairingScreen(options = {}) {
   const doc = options.doc || document;
@@ -248,9 +250,17 @@ export function pairingScreen(options = {}) {
     chosen.textContent = labels.length ? `${labels.join(', ')} (${labels.length} of 4)` : 'none yet';
   };
   const perform = options.pair || (async (code, name) => {
+    // One time limit covers the whole exchange, so a connection that never opens or goes
+    // quiet ends with a message and the Pair button back.
+    const limit = options.timeout ?? PAIR_TIMEOUT_MS, deadline = Date.now() + limit;
     const socket = new WebSocket(`${location.protocol === 'https:' ? 'wss:' : 'ws:'}//${location.host}/ws/pair`);
-    await new Promise((resolve, reject) => { socket.addEventListener('open', resolve, { once: true }); socket.addEventListener('error', () => reject(new Error('cannot pair: the space did not answer; check that it is running and that you are on its network')), { once: true }); });
-    return pair(socket, code, { label: name, userAgent: globalThis.navigator?.userAgent });
+    await new Promise((resolve, reject) => {
+      const silent = () => reject(new Error('cannot pair: the space did not answer; check that it is running and that you are on its network'));
+      const timer = setTimeout(() => { try { socket.close(); } catch { /* Given up on all the same. */ } silent(); }, limit);
+      socket.addEventListener('open', () => { clearTimeout(timer); resolve(); }, { once: true });
+      socket.addEventListener('error', () => { clearTimeout(timer); silent(); }, { once: true });
+    });
+    return pair(socket, code, { label: name, userAgent: globalThis.navigator?.userAgent, timeout: Math.max(0, deadline - Date.now()) });
   });
   const controller = {
     press(index) { if (presses.length < 4) { presses.push(index); show(); } },

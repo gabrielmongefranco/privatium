@@ -1,6 +1,6 @@
 // Project:  Privatium™  |  File: crates/privatium-core/tests/js/client.test.mjs
 // Authors:  Gabriel Mongefranco (@gabrielmongefranco)
-// Created:  2026-09-05  |  Modified: 2026-12-26
+// Created:  2026-09-05  |  Modified: 2026-12-28
 // Summary:  Browser channel framing, streaming, cancellation and origin confinement (§8.3),
 //           what the frame does with a swapped page: focus, title and menu (§8.3.1), and
 //           a session opened with key handles in place of key bytes (§7.6, §8.3), and the
@@ -471,6 +471,7 @@ test('test_spec_7_2_pad_and_word_field_yield_the_same_sixteen_bits', async () =>
     ['too many attempts, or the code was replaced; read the code on the node now and try again in a moment', /too many tries, or a new code/],
     ['cannot pair: the node ended the connection (1006)', /^cannot pair: the space ended the connection \(1006\)$/],
     ['cannot pair: this browser will not keep the pairing; enable site storage and try again', /site storage/],
+    ['cannot pair: the node stopped answering; check that you are on its network and try again', /^cannot pair: the space stopped answering/],
   ]) {
     const failing = pairingScreen({ doc, pair: async () => { throw new Error(thrown); } });
     doc.byId['pv-words'].value = words;
@@ -485,6 +486,41 @@ test('test_spec_7_2_pad_and_word_field_yield_the_same_sixteen_bits', async () =>
   doc.byId['pv-words'].value = 'not a code at all';
   assert.equal(await empty.submit(), false);
   assert.match(doc.byId['pv-pair-status'].textContent, /not recognized/);
+});
+
+test('the_pairing_screen_gives_pair_back_when_the_space_falls_silent', async () => {
+  const { pairingScreen } = await import('../../assets/shell/client.js');
+  const { encodeCode } = await import('../../assets/shell/pair.js');
+  const saved = { WebSocket: globalThis.WebSocket, location: globalThis.location, localStorage: globalThis.localStorage, isSecureContext: globalThis.isSecureContext };
+  try {
+    globalThis.location = { href: 'http://192.0.2.1:8420/', origin: 'http://192.0.2.1:8420', protocol: 'http:', host: '192.0.2.1:8420' };
+    const values = new Map();
+    globalThis.localStorage = { getItem: key => values.get(key) ?? null, setItem: (key, value) => values.set(key, value), removeItem: key => values.delete(key) };
+    globalThis.isSecureContext = false;
+    const opened = [];
+    // A socket that never opens, and one that opens and then sends nothing.
+    for (const [opens, expected] of [[false, /^cannot pair: the space did not answer/], [true, /^cannot pair: the space stopped answering/]]) {
+      globalThis.WebSocket = class extends EventTarget {
+        constructor(url) {
+          super(); this.url = url; this.closes = 0; opened.push(this);
+          if (opens) setTimeout(() => this.dispatchEvent(new Event('open')), 0);
+        }
+        send() {}
+        close() { this.closes++; }
+      };
+      const doc = pairingDocument();
+      const screen = pairingScreen({ doc, timeout: 50, onPaired() { assert.fail('nothing paired'); } });
+      doc.byId['pv-words'].value = encodeCode(0x7F2E).words.join(' ');
+      assert.equal(await screen.submit(), false);
+      assert.match(doc.byId['pv-pair-status'].textContent, expected);
+      assert.equal(doc.byId['pv-pair-submit'].disabled, false, 'Pair can be pressed again');
+      assert.equal(opened.at(-1).url, 'ws://192.0.2.1:8420/ws/pair');
+      assert.equal(opened.at(-1).closes, 1, 'the socket is closed once');
+      assert.equal(values.get('pv:device'), undefined);
+    }
+  } finally {
+    Object.assign(globalThis, saved);
+  }
 });
 
 test('test_spec_7_7_pairing_screen_lifts_the_bootstraps_quiet_delay', async () => {
