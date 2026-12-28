@@ -516,6 +516,38 @@ fn test_spec_5_3_tier1_sqlite() {
     );
 }
 
+/// `§5.3` tier 1 — the snapshot's SQLite file is opened where it is, whatever the folder
+/// above it is called. In a `file:` address a `#` ends the file name and a `%` starts an
+/// escape, so a data folder named with either would lose tier 1, and a `#` would also
+/// create an empty file beside the data folder, named by the text before the `#`.
+#[test]
+fn test_tier1_reads_a_data_folder_named_with_a_hash_or_a_percent_sign() {
+    for prefix in ["family #2 ", "half 50%41 ", "both %23 #x "] {
+        let outer = tempfile::tempdir().unwrap();
+        let root = tempfile::Builder::new()
+            .prefix(prefix)
+            .tempdir_in(outer.path())
+            .unwrap();
+        let fixture = Fixture::open_in(root, HELLO_DDL);
+        seed_hello(&fixture);
+        fixture.snapshot(jiff::Timestamp::now());
+        tail_hello(&fixture);
+
+        let (mut fixture, restored) = fixture.reopen_restoring(HELLO_DDL);
+        assert_eq!(restored.tier, Tier::Sqlite, "{prefix:?}: {restored:?}");
+        assert!(restored.skipped.is_empty(), "{prefix:?}: {restored:?}");
+        assert_eq!(
+            files_in(outer.path()).len(),
+            1,
+            "{prefix:?}: a file was created beside the data folder: {:?}",
+            files_in(outer.path())
+        );
+        let digests = fixture.digests("profile");
+        fixture.rematerialize();
+        assert_eq!(fixture.digests("profile"), digests, "{prefix:?}");
+    }
+}
+
 /// `§5.3` tier 1 — after the snapshot's tables are loaded, the tombstones, the ranks, the
 /// indexes and the views are written in one more transaction, as the replay writes them.
 /// Each statement committed on its own writes and flushes a journal file, one per row,
