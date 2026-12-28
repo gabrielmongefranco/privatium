@@ -1840,3 +1840,48 @@ fn test_spec_2_3_1_an_admitter_whose_registry_changed_during_the_exchange_writes
     assert!(sys_row(&d, "sys_device", &id_c).is_none());
     assert!(audit_rows(&mut d, "node.admitted").is_empty());
 }
+
+/// A joiner records its adoption in its registry as one batch right after the identity
+/// swap: the tombstone of the cluster it founded, its amended `sys_node` row and its
+/// amended `sys_device` row reach the `_sys` log together or not at all
+/// (`spec/protocol.md §2.3`, `§4.1`).
+#[test]
+fn a_joiner_amends_its_registry_in_one_batch() {
+    let (root_a, root_b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let mut a = open(&root_a);
+    let mut b = open(&root_b);
+    pair_a_browser(&mut a, "b3nn8t2q");
+    let founded = cluster_of(&b);
+    admit(&mut a, &mut b, now()).unwrap();
+    let joined = cluster_of(&b);
+    let id_b = b.id().as_str().to_owned();
+    let lines: Vec<Value> = fs::read_to_string(b.paths().app_log("_sys", b.id()))
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let first = lines
+        .iter()
+        .position(|line| line["tbl"] == "sys_cluster" && line["op"] == "del")
+        .expect("the founded cluster is tombstoned");
+    assert_eq!(lines[first]["id"], founded.as_str());
+    assert_eq!(lines[first]["batch"], 3, "{}", lines[first]);
+    let batch = &lines[first..first + 3];
+    let seq = lines[first]["seq"].as_u64().unwrap();
+    for (offset, line) in batch.iter().enumerate() {
+        assert_eq!(line["ts"], lines[first]["ts"], "{line}");
+        assert_eq!(line["seq"].as_u64(), Some(seq + offset as u64), "{line}");
+    }
+    assert!(
+        batch.iter().any(|line| line["tbl"] == "sys_node"
+            && line["id"] == id_b.as_str()
+            && line["d"]["cluster_id"] == joined.as_str()),
+        "{batch:?}"
+    );
+    assert!(
+        batch.iter().any(|line| line["tbl"] == "sys_device"
+            && line["id"] == id_b.as_str()
+            && line["d"]["paired_via"] == "lan"),
+        "{batch:?}"
+    );
+}

@@ -687,10 +687,11 @@ impl Node {
     /// files (`§2.3`), tombstone the empty cluster this node founded, amend `sys_node`,
     /// re-assert this node's own `sys_device` row with the facts the admitter writes
     /// (`spec/data-dictionary.md §3.2`), remember the admitter as a peer hint (`§3.7`),
-    /// and advertise the new cluster. A re-admission — this node was expired at the
-    /// exchange, so the admitter wrote no row — replaces the certificate and the hint
-    /// alone; `readmission` is that fact, and it is the caller's because the `admit`
-    /// message does not carry it.
+    /// and advertise the new cluster. The tombstone and the two amendments are one
+    /// `_sys` batch, written right after the swap. A re-admission — this node was
+    /// expired at the exchange, so the admitter wrote no row — replaces the certificate
+    /// and the hint alone; `readmission` is that fact, and it is the caller's because
+    /// the `admit` message does not carry it.
     ///
     /// `decided_in` is the cluster this node was in when it told the other node its
     /// flags. A node that has changed clusters since, or that is no longer disposable
@@ -717,31 +718,33 @@ impl Node {
             lam,
         } = admitted;
         self.sys.observe_lam(lam);
+        let id = self.identity.id().as_str().to_owned();
+        // Read before the swap: once it commits, this node is in the new cluster whatever
+        // happens next, and the registry follows in one batch below, so it is amended
+        // whole or not at all (§4.1).
+        let retire = !readmitted
+            && self.sys_row(sys::CLUSTER, &previous)?.is_some_and(|row| {
+                row.get("created_by").is_some_and(|by| {
+                    serde_json::from_str::<String>(by.get()).ok().as_deref() == Some(&id)
+                })
+            });
+        let (display_name, _) = self.node_row_public_facts()?;
         self.identity
             .adopt(&self.paths.identity_dir(), &cluster_key, certificate, now)?;
-        let id = self.identity.id().as_str().to_owned();
-        if !readmitted
-            && let Some(row) = self.sys_row(sys::CLUSTER, &previous)?
-            && row.get("created_by").is_some_and(|by| {
-                serde_json::from_str::<String>(by.get()).ok().as_deref() == Some(&id)
-            })
-        {
-            self.sys_log_mut().del(sys::CLUSTER, &previous)?;
-        }
         let cert = self.identity.certificate().to_base64()?;
         let expires = self.identity.certificate().expires_at.clone();
         let cluster_id = self.identity.cluster_id().as_str().to_owned();
-        self.amend_sys_row(sys::NODE, &id, |row| {
+        let node_row = self.amended_sys_row(sys::NODE, &id, |row| {
             row.insert("cluster_id".into(), to_raw_value(&cluster_id)?);
             row.insert("cert".into(), to_raw_value(&cert)?);
             row.insert("cert_expires_at".into(), to_raw_value(&expires)?);
             Ok(())
         })?;
+        let mut device_row = None;
         if !readmitted {
-            let (display_name, _) = self.node_row_public_facts()?;
             let ed25519 = self.identity.public_key_base64();
             let x25519 = self.identity.x25519_public_base64();
-            self.amend_sys_row(sys::DEVICE, &id, |row| {
+            device_row = self.amended_sys_row(sys::DEVICE, &id, |row| {
                 row.insert("kind".into(), to_raw_value("node")?);
                 row.insert("replica".into(), to_raw_value(&true)?);
                 row.insert("ed25519_pub".into(), to_raw_value(&ed25519)?);
@@ -760,6 +763,20 @@ impl Node {
                     }
                 }
                 row.remove("user_agent");
+                Ok(())
+            })?;
+        }
+        if retire || node_row.is_some() || device_row.is_some() {
+            self.sys.batch(|batch| {
+                if retire {
+                    batch.del(sys::CLUSTER, &previous)?;
+                }
+                if let Some(row) = &node_row {
+                    batch.put(sys::NODE, &id, row)?;
+                }
+                if let Some(row) = &device_row {
+                    batch.put(sys::DEVICE, &id, row)?;
+                }
                 Ok(())
             })?;
         }
