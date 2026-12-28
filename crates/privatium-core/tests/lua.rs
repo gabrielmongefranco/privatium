@@ -1107,6 +1107,100 @@ end)
     assert_eq!(read["rows"][1]["big"], 2);
 }
 
+/// `spec/lua-api.md §3.2` — a `nil` parameter binds `NULL`, wherever it is in the list.
+/// A `nil` at the end is counted when the table says how many values it holds, as
+/// `table.pack` does, so the optional-filter idiom works. A list with too many or too few
+/// values, or a key that is not a position, is an error that says so.
+#[tokio::test]
+async fn test_pv_query_binds_a_nil_parameter_as_null() {
+    let root = tempfile::tempdir().unwrap();
+    configure(&root, LUA_CONFIG);
+    app(
+        &root,
+        "nilp",
+        r#"
+local pv = require 'privatium'
+local none
+local cases = {
+  hole = function() return pv.query1('SELECT ? IS NULL AS a, ? AS b', { nil, 42 }) end,
+  packed = function() return pv.query1('SELECT ? IS NULL AS a, ? IS NULL AS b', table.pack(none, none)) end,
+  counted = function() return pv.query1('SELECT ? AS a, ? IS NULL AS b', { 'x', nil, n = 2 }) end,
+  filter_off = function()
+    return pv.query1("SELECT count(*) AS c FROM (SELECT 'x' AS d UNION ALL SELECT 'y') WHERE (? IS NULL OR d = ?)", table.pack(none, none))
+  end,
+  filter_on = function()
+    return pv.query1("SELECT count(*) AS c FROM (SELECT 'x' AS d UNION ALL SELECT 'y') WHERE (? IS NULL OR d = ?)", { 'x', 'x' })
+  end,
+  many = function() return pv.query('SELECT ?', { 1, 2 }) end,
+  few = function() return pv.query('SELECT ?, ?', { 1, nil }) end,
+  named = function() return pv.query('SELECT ?', { drug = 'x' }) end,
+  far = function() return pv.query('SELECT ?', { [1000000000] = 1 }) end,
+  low_n = function() return pv.query('SELECT ?, ?', { 1, 2, n = 1 }) end,
+  bad_n = function() return pv.query('SELECT ?', { 1, n = 'one' }) end,
+  float_n = function() return pv.query1('SELECT ? AS a, ? IS NULL AS b', { 'x', n = 2.0 }) end,
+}
+pv.get('/p', function(req)
+  local ok, value = pcall(cases[req.query.case])
+  return pv.json({ ok = ok, row = ok and value or nil, error = (not ok) and tostring(value) or nil })
+end)
+"#,
+        &[],
+    );
+    let handler = handler_for(&root);
+    let probe = |case: &str| {
+        let path = format!("/a/nilp/p?case={case}");
+        let handler = &handler;
+        async move { json_of(handler.handle(get(&path)).await).await }
+    };
+    let hole = probe("hole").await;
+    assert_eq!(
+        hole["row"],
+        serde_json::json!({ "a": 1, "b": 42 }),
+        "{hole}"
+    );
+    let packed = probe("packed").await;
+    assert_eq!(
+        packed["row"],
+        serde_json::json!({ "a": 1, "b": 1 }),
+        "{packed}"
+    );
+    let counted = probe("counted").await;
+    assert_eq!(
+        counted["row"],
+        serde_json::json!({ "a": "x", "b": 1 }),
+        "{counted}"
+    );
+    let float_n = probe("float_n").await;
+    assert_eq!(
+        float_n["row"],
+        serde_json::json!({ "a": "x", "b": 1 }),
+        "{float_n}"
+    );
+    assert_eq!(probe("filter_off").await["row"]["c"], 2);
+    assert_eq!(probe("filter_on").await["row"]["c"], 1);
+
+    for (case, expected) in [
+        ("many", "2 values for a statement with 1 parameter"),
+        ("few", "1 value for a statement with 2 parameters"),
+        ("named", "not a position"),
+        ("far", "1000000000 values for a statement with 1 parameter"),
+        ("low_n", "n = 1"),
+        ("bad_n", "whole number"),
+    ] {
+        let refused = probe(case).await;
+        assert_eq!(refused["ok"], false, "{case}: {refused}");
+        assert!(
+            refused["error"].as_str().unwrap().contains(expected),
+            "{case}: {refused}"
+        );
+    }
+    let few = probe("few").await;
+    assert!(
+        few["error"].as_str().unwrap().contains("table.pack"),
+        "the error says how to pass a nil at the end: {few}"
+    );
+}
+
 /// `spec/app-contract.md §7` — a `pv.query` that writes is a Lua error the handler can
 /// catch, never a node failure: the table is untouched and the next request answers.
 #[tokio::test]

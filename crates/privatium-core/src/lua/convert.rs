@@ -392,15 +392,66 @@ fn table_to_json(table: &Table, walk: &mut Walk<'_>) -> mlua::Result<serde_json:
     Ok(json)
 }
 
-/// The bound parameters of `pv.query`: a sequence of strings, integers, floats, booleans
-/// and decimals. Nothing is ever interpolated (`spec/lua-api.md §3.2`).
-pub fn bind_params(params: Option<Table>) -> mlua::Result<Vec<rusqlite::types::Value>> {
+/// The bound parameters of `pv.query`: a list of strings, integers, floats, booleans,
+/// decimals and `nil`s, for a statement with `expected` placeholders. Nothing is ever
+/// interpolated (`spec/lua-api.md §3.2`).
+///
+/// A `nil` is `NULL`. Lua keeps no `nil` in a table, so the list's length is its largest
+/// position, or its `n` when it has one, as `table.pack` writes; that is how a `nil` at
+/// the end is counted. The length is checked against `expected` before anything is built,
+/// so `{[1e9] = 1}` costs nothing.
+pub fn bind_params(
+    params: Option<Table>,
+    expected: usize,
+) -> mlua::Result<Vec<rusqlite::types::Value>> {
     let Some(params) = params else {
-        return Ok(Vec::new());
+        return count_mismatch(0, expected).map(|()| Vec::new());
     };
-    let mut out = Vec::with_capacity(params.raw_len());
-    for (index, value) in params.sequence_values::<Value>().enumerate() {
-        out.push(match value? {
+    let mut largest: usize = 0;
+    let mut counted: Option<usize> = None;
+    for pair in params.pairs::<Value, Value>() {
+        let (key, value) = pair?;
+        match (&key, &value) {
+            (Value::Integer(position), _) if *position >= 1 => {
+                largest = largest.max(usize::try_from(*position).unwrap_or(usize::MAX));
+            }
+            (Value::String(name), _) if name.as_bytes() == b"n" => {
+                let n = match value {
+                    Value::Integer(n) => u64::try_from(n).ok(),
+                    Value::Number(n) if n >= 0.0 && n.fract() == 0.0 => Some(n as u64),
+                    _ => None,
+                };
+                let Some(n) = n else {
+                    return Err(mlua::Error::runtime(
+                        "pv.query: the parameters' n is how many values the list holds, so it \
+                         is a whole number of 0 or more",
+                    ));
+                };
+                counted = Some(usize::try_from(n).unwrap_or(usize::MAX));
+            }
+            _ => {
+                return Err(mlua::Error::runtime(format!(
+                    "pv.query: the parameters are a list such as {{a, b}}, and key {} is not \
+                     a position in it; only n, a count of the values, may be named",
+                    describe_key(&key)
+                )));
+            }
+        }
+    }
+    let length = match counted {
+        Some(n) if n < largest => {
+            return Err(mlua::Error::runtime(format!(
+                "pv.query: the parameters say n = {n} but hold a value at position {largest}; \
+                 n is how many values the list holds, nils included"
+            )));
+        }
+        Some(n) => n,
+        None => largest,
+    };
+    count_mismatch(length, expected)?;
+    let mut out = Vec::with_capacity(length);
+    for position in 1..=length {
+        out.push(match params.raw_get::<Value>(position)? {
             Value::Nil => rusqlite::types::Value::Null,
             Value::Boolean(b) => rusqlite::types::Value::Integer(i64::from(b)),
             Value::Integer(i) => rusqlite::types::Value::Integer(i),
@@ -411,15 +462,47 @@ pub fn bind_params(params: Option<Table>) -> mlua::Result<Vec<rusqlite::types::V
             }
             other => {
                 return Err(mlua::Error::runtime(format!(
-                    "pv.query: parameter {} is a {}; bind strings, numbers, booleans or \
-                     decimals",
-                    index + 1,
+                    "pv.query: parameter {position} is a {}; bind strings, numbers, booleans, \
+                     decimals or nil",
                     other.type_name()
                 )));
             }
         });
     }
     Ok(out)
+}
+
+/// An error when a list of `given` values does not fit a statement with `expected`
+/// placeholders. Too few gets a hint, since the usual cause is a `nil` at the end.
+fn count_mismatch(given: usize, expected: usize) -> mlua::Result<()> {
+    if given == expected {
+        return Ok(());
+    }
+    let values = if given == 1 { "value" } else { "values" };
+    let parameters = if expected == 1 {
+        "parameter"
+    } else {
+        "parameters"
+    };
+    let hint = if given < expected {
+        ". Lua does not count a nil at the end of a table, so when the last value may be \
+         nil, pass {a, b, n = 2} or table.pack(a, b)"
+    } else {
+        ""
+    };
+    Err(mlua::Error::runtime(format!(
+        "pv.query: {given} {values} for a statement with {expected} {parameters}{hint}"
+    )))
+}
+
+/// A table key as an error names it: a string quoted, anything else by its type and value.
+fn describe_key(key: &Value) -> String {
+    match key {
+        Value::String(name) => format!("{:?}", name.to_string_lossy()),
+        Value::Integer(i) => i.to_string(),
+        Value::Number(n) => n.to_string(),
+        other => format!("of type {}", other.type_name()),
+    }
 }
 
 /// One row as a Lua table keyed by column name. A NULL is an absent key. The columns are

@@ -197,7 +197,7 @@ fn query(lua: &Lua, (sql, params): (String, Option<Table>)) -> mlua::Result<Tabl
     let ctx = data.ctx.as_ref().ok_or_else(|| outside_request("query"))?;
     let mut statement = ctx.conn.prepare(&sql).map_err(sql_error)?;
     let columns = column_types(&statement, &data.schema);
-    let params = bind_params(params)?;
+    let params = bind_params(params, statement.parameter_count())?;
     let mut rows = statement
         .query(rusqlite::params_from_iter(params))
         .map_err(sql_error)?;
@@ -215,7 +215,7 @@ fn query1(lua: &Lua, (sql, params): (String, Option<Table>)) -> mlua::Result<Val
     let ctx = data.ctx.as_ref().ok_or_else(|| outside_request("query1"))?;
     let mut statement = ctx.conn.prepare(&sql).map_err(sql_error)?;
     let columns = column_types(&statement, &data.schema);
-    let params = bind_params(params)?;
+    let params = bind_params(params, statement.parameter_count())?;
     let mut rows = statement
         .query(rusqlite::params_from_iter(params))
         .map_err(sql_error)?;

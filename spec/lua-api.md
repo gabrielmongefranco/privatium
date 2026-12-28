@@ -128,7 +128,11 @@ local row  = pv.get_row('fill', id)
 Runs on the sandboxed SQLite connection (`spec/app-contract.md §7`), with
 `cache/_sys.sqlite` attached read-only as `sys`, so `pv.query('SELECT * FROM
 sys.v_app_nav')` answers (`spec/data-dictionary.md §4`). Parameters are bound, never
-interpolated; string concatenation into SQL MUST be rejected by the linter. Sums over
+interpolated; string concatenation into SQL MUST be rejected by the linter. A `nil`
+parameter binds `NULL`. Lua keeps no `nil` in a table, so the list's length is its last
+position, or its `n` when it has one: when the last value may be `nil`, pass
+`{a, b, n = 2}` or `table.pack(a, b)`, as in `WHERE (? IS NULL OR drug = ?)`. A list whose
+length differs from the statement's number of placeholders is an error. Sums over
 `DECIMAL` columns use `decimal_sum()`; date arithmetic uses `date(x, '+30 days')`
 (`spec/data-dictionary.md §2`). A view that reads a `$name` placeholder
 (`spec/data-api.md §1`) reads NULL here — the query string that binds one belongs to the
