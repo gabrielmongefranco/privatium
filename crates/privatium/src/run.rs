@@ -2,7 +2,7 @@
 // crates/privatium/src/run.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-04
-// Last Modified: 2026-12-27
+// Last Modified: 2026-12-28
 // Summary: Bare `privatium` (spec/cli.md §2) and `privatium dev` (§3): write the example apps on a
 //          first run, open the node, apply the run's overrides, load every app, bind the LAN,
 //          start discovery on the bound port, and serve `core::handle` until Ctrl-C. `dev` is
@@ -221,7 +221,9 @@ async fn drain_on_sync(handler: Arc<Handler>, mut wake: Option<tokio::sync::watc
             }
         }
         if let Err(error) = handler.drain_sync().await {
-            eprintln!("privatium: synchronized data could not be applied: {error}");
+            eprintln!(
+                "privatium: synchronized data could not be applied, and the node tries again when more arrives: {error}"
+            );
         }
         if let Some(receiver) = &mut wake
             && receiver.changed().await.is_err()

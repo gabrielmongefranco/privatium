@@ -77,6 +77,56 @@ async fn test_spec_lua_3_4_on_append_fires_for_synced_events_with_the_origin_dev
     assert_eq!(origin, DEV);
 }
 
+/// `spec/lua-api.md §3.4`: an app whose edit did not load is kept as last loaded until
+/// the next edit. It must not stop the drain that follows a sync from bringing the other
+/// apps up to date and running their callbacks for what arrived.
+#[tokio::test]
+async fn test_spec_lua_3_4_an_app_that_did_not_reload_does_not_hold_back_other_apps_callbacks() {
+    let root = tempfile::tempdir().unwrap();
+    let mut node = Node::open(root.path()).unwrap();
+    // The slug sorts before the app that has the callback, so a drain meets it first.
+    let broken = common::write_lua_app(&node.paths().apps_dir(), "broken", &[]);
+    common::write_lua_app(
+        &node.paths().apps_dir(),
+        APP,
+        &[
+            (
+                "schema.sql",
+                "CREATE TABLE profile (id TEXT PRIMARY KEY, display_name TEXT); CREATE TABLE origin (id TEXT PRIMARY KEY, device TEXT);",
+            ),
+            (
+                "app.lua",
+                "local pv = require 'privatium'\npv.on('append', function(ev) if ev.tbl == 'profile' then pv.append('origin', ev.id, {device=pv.device()}) end end)\n",
+            ),
+        ],
+    );
+    let report = node
+        .load_apps(&[privatium_core::AppRoot::local(node.paths().apps_dir())])
+        .unwrap();
+    fs::write(broken.join("app.lua"), "this is not lua (\n").unwrap();
+    node.receive(APP, DEV, &event(1)).unwrap();
+    let handler = privatium_core::Handler::new(node, report);
+    tokio::time::timeout(std::time::Duration::from_secs(5), handler.drain_sync())
+        .await
+        .unwrap()
+        .unwrap();
+    let shared = handler.node();
+    let mut node = shared.lock().unwrap();
+    let origin: String = node
+        .app(APP)
+        .unwrap()
+        .store()
+        .conn()
+        .query_row("SELECT device FROM origin", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(origin, DEV);
+    // The app whose edit did not load still says so to whoever opens it.
+    assert!(matches!(
+        node.refresh_app("broken"),
+        Err(Error::AppReloadFailed { .. })
+    ));
+}
+
 /// `spec/data-api.md §3`: a subscriber sees an event that arrived from another device
 /// even though its counter is below the mark the subscriber resumed from. Causal order
 /// is not arrival order once more than one device writes, so a filter on `lam` would

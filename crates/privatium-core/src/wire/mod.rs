@@ -2,7 +2,7 @@
 // crates/privatium-core/src/wire/mod.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-03
-// Last Modified: 2026-12-27
+// Last Modified: 2026-12-28
 // Summary: core::handle(Request) -> Response (ADR 0003): the one entry point for application traffic.
 //          Bodies are streams in both directions. The router is built from Node::mounts(); the
 //          auth layer runs here so every adapter gets it; the §9.3 headers go on every
@@ -1170,23 +1170,35 @@ impl Handler {
     }
 
     /// [`Handler::drain_sync`] for a caller already on a blocking thread.
+    ///
+    /// Each app is brought up to date on its own, and every app's callbacks run, so one
+    /// app that cannot be refreshed holds back none of the others. The first such
+    /// failure is returned once all of them were tried. An edit that did not load is not
+    /// a failure here: the received lines are already on disk, and the reason is
+    /// recorded in `sys_app.last_error` and shown when the owner opens that app.
     pub fn drain_sync_now(&self) -> crate::Result<()> {
-        let slugs = {
+        let (slugs, failure) = {
             let mut node = self.lock();
             node.refresh()?;
             let slugs = node
                 .apps()
                 .map(|app| app.slug().to_owned())
                 .collect::<Vec<_>>();
+            let mut failure = None;
             for slug in &slugs {
-                node.refresh_app(slug)?;
+                match node.refresh_app(slug) {
+                    Ok(_) | Err(crate::Error::AppReloadFailed { .. }) => {}
+                    Err(error) => {
+                        failure.get_or_insert(error);
+                    }
+                }
             }
-            slugs
+            (slugs, failure)
         };
         for slug in slugs {
             self.fire_pending_now(&slug);
         }
-        Ok(())
+        failure.map_or(Ok(()), Err)
     }
 
     /// `POST /settings/apps/<slug>/seed`: the owner's explicit act
