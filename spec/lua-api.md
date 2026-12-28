@@ -535,7 +535,8 @@ a table — is the VM's baseline and is visible to every request on that VM. A g
 assigned inside a handler, or in a `lib/` module a handler calls, **lives until that
 request ends and is never seen by another request**, on that VM or any other: the host runs
 app code in an environment whose assignments are request-scoped, so one request's data
-cannot leak into the next and nothing can be cached across requests by assignment. What a
+cannot leak into the next and nothing can be cached across requests by assignment.
+`rawset(_G, k, v)` is the same assignment as `_G[k] = v` and follows the same rule. What a
 handler can still do is mutate a table the baseline holds (`cache[k] = v` where `cache =
 {}` was defined at load); that persists per VM and is not shared, which is the footgun the
 linter checks. Apps needing shared state MUST use the event log.

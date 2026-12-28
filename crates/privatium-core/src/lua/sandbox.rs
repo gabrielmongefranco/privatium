@@ -2,7 +2,7 @@
 // crates/privatium-core/src/lua/sandbox.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-03
-// Last Modified: 2026-09-06
+// Last Modified: 2026-12-28
 // Summary: The state an app runs in (spec/lua-api.md §5): the retained standard libraries and nothing
 //          else, the closed list of removed names, `require` replaced by a loader confined to
 //          the app's lib/ plus 'privatium', `print` routed to the diagnostic log, the
@@ -29,7 +29,7 @@ use std::fs;
 use std::path::PathBuf;
 
 use mlua::chunk::ChunkMode;
-use mlua::{Lua, LuaOptions, StdLib, Table, Value};
+use mlua::{Function, Lua, LuaOptions, StdLib, Table, Value};
 
 use crate::config::LuaConfig;
 use crate::icons;
@@ -48,6 +48,9 @@ const ENV_KEY: &str = "pv.env";
 
 /// The registry key of the table that holds a request's global assignments.
 const SCRATCH_KEY: &str = "pv.scratch";
+
+/// The registry key of the standard library's `rawset`.
+const RAWSET_KEY: &str = "pv.rawset";
 
 /// The environment every app chunk — `app.lua`, and each `lib/` module — runs in
 /// (`spec/lua-api.md §5`, "global state").
@@ -75,9 +78,27 @@ pub(crate) fn install_env(lua: &Lua) -> mlua::Result<Table> {
     env.set_metatable(Some(meta))?;
 
     globals.raw_set("_G", env.clone())?;
+    // `rawset` skips `__newindex`, so a raw write to the environment would land on the
+    // proxy itself, which no request end clears. It is routed like any assignment instead.
+    let rawset: Function = globals.raw_get("rawset")?;
+    lua.set_named_registry_value(RAWSET_KEY, rawset)?;
+    globals.raw_set("rawset", lua.create_function(rawset_routed)?)?;
     lua.set_named_registry_value(ENV_KEY, env.clone())?;
     lua.set_named_registry_value(SCRATCH_KEY, scratch)?;
     Ok(env)
+}
+
+/// `rawset(t, k, v)`: the standard function for every table but the environment, where it
+/// is the same assignment as `_G[k] = v` (`spec/lua-api.md §5`, "global state").
+fn rawset_routed(lua: &Lua, (table, key, value): (Value, Value, Value)) -> mlua::Result<Value> {
+    if let Value::Table(target) = &table
+        && *target == env(lua)?
+    {
+        assign_global(lua, (target.clone(), key, value))?;
+        return Ok(table);
+    }
+    let rawset: Function = lua.named_registry_value(RAWSET_KEY)?;
+    rawset.call((table, key, value))
 }
 
 /// `__newindex` of the environment: baseline while loading, scratch during a request. A

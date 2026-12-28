@@ -771,6 +771,51 @@ end)
     assert_eq!(hit("/meta").await, "string/false/0");
 }
 
+/// `spec/lua-api.md §5`, global state — `rawset` on the environment is an assignment
+/// like any other: at load it sets the baseline, in a handler or template it lasts one
+/// request. With one VM, a value set raw in one request is gone by the next.
+#[tokio::test]
+async fn test_spec_lua_5_rawset_on_the_environment_lasts_one_request() {
+    let root = tempfile::tempdir().unwrap();
+    configure(&root, &LUA_CONFIG.replace("pool_size = 2", "pool_size = 1"));
+    app(
+        &root,
+        "raw",
+        r#"
+local pv = require 'privatium'
+rawset(_G, 'base', 'b')
+pv.get('/set', function(req)
+  rawset(_G, 'leak', req.query.v)
+  rawset(_ENV, 'leak_env', req.query.v)
+  local t = {}
+  local same = rawset(t, 'k', 1) == t
+  return pv.text(tostring(leak) .. '/' .. tostring(leak_env) .. '/' .. tostring(same) .. '/' .. t.k)
+end)
+pv.get('/get', function()
+  return pv.text(tostring(leak) .. '/' .. tostring(leak_env) .. '/' .. tostring(rawget(_G, 'leak')) .. '/' .. base)
+end)
+pv.get('/view', function(req) return pv.render('v', { v = req.query.v }) end)
+"#,
+        &[(
+            "views/v.lsp",
+            "<? rawset(_G, 'from_view', v) ?><p>[<?= tostring(from_view) ?>]</p>",
+        )],
+    );
+    let handler = handler_for(&root);
+    let hit = |path: &str| {
+        let path = format!("/a/raw{path}");
+        let handler = &handler;
+        async move { body_of(handler.handle(get(&path)).await).await }
+    };
+    assert_eq!(hit("/set?v=one").await, "one/one/true/1");
+    assert_eq!(hit("/get").await, "nil/nil/nil/b");
+    assert_eq!(hit("/get").await, "nil/nil/nil/b");
+    let view = hit("/view?v=two").await;
+    assert!(view.contains("[two]"), "{view}");
+    let view = hit("/view").await;
+    assert!(view.contains("[nil]"), "{view}");
+}
+
 // ---------------------------------------------------------------------------------------
 // §2.4 — the route index
 // ---------------------------------------------------------------------------------------
