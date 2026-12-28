@@ -57,6 +57,15 @@ anywhere else on this computer (spec/cli.md section 1).
 
 Back up by copying this whole folder. Move it, and the program follows.
 Delete privatium-data (after copying it) to use the platform data directory instead.
+
+Never run a copy of this folder on another computer while you still use this one.
+The copy holds this node's keys, and two computers must never write with the same
+keys. To use Privatium on a second computer, download it again there and join the
+two: open Devices on this computer and choose Admit a space, then open Space
+settings on the other one and use Join a cluster.
+
+The backup and restore steps are in docs/backup-and-restore.md at
+https://github.com/gabrielmongefranco/privatium
 """
 
 

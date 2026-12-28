@@ -56,6 +56,14 @@ class ReleaseTests(unittest.TestCase):
         count = {3: "three", 4: "four", 5: "five", 6: "six"}[len(EXAMPLE_APPS)]
         self.assertIn(f"{count} examples to start with", PORTABLE_README)
 
+    def test_portable_readme_warns_against_running_a_copy_on_another_computer(self):
+        """The folder holds the node's keys, and this file is the one a portable owner is
+        sure to see, so it carries the rule and says where the backup steps are."""
+        text = " ".join(PORTABLE_README.split())
+        self.assertIn("Never run a copy of this folder on another computer", text)
+        self.assertIn("join the two", text)
+        self.assertIn("docs/backup-and-restore.md", text)
+
     def test_portable_zip_holds_the_binary_the_readme_and_the_example_apps(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
