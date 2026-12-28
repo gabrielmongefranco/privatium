@@ -233,8 +233,11 @@ The archive may be flat (`app.toml` at the root) or wrapped in a single top-leve
 (`spec/app-contract.md §3`).
 
 Before unpacking anything:
-- Refuses archive entries with path-traversal names (such as containing `..` or beginning
-  with `/` or `\`).
+- Refuses the archive when the name of any entry is not a plain relative path. Each part
+  between `/` characters must be non-empty, must not be `.` or `..`, must not contain `:`,
+  `\` or a NUL, and must not end with a dot or a space. A name with a drive letter or a
+  network share, which Windows would write outside the app's folder, is refused by this
+  rule on every platform.
 - Refuses if `<data-dir>/apps/<slug>/` or any target file already exists (`install` never
   overwrites).
 - Displays the app's title, slug, and destination folder, alongside the list of files to

@@ -2,12 +2,13 @@
 // crates/privatium/src/install.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-10-15
-// Last Modified: 2026-10-16
+// Last Modified: 2026-12-28
 // Summary: `privatium install <zip> [--yes]` (spec/cli.md §4.1): read an app zip, show what
 //          will be written, surface security and privacy warnings, ask for confirmation
 //          (unless --yes), then extract into <data-dir>/apps/<slug>/.
 //          No file is written before the user confirms. The zip reader in
-//          privatium_core::zip refuses path-traversal names before this function runs.
+//          privatium_core::zip accepts only plain relative names, and every destination
+//          is checked to be inside the app's folder before the owner is asked.
 // Notes: See README file for documentation and full license information.
 //
 // Copyright © 2026 Gabriel Mongefranco
@@ -26,7 +27,7 @@
 
 use std::fs;
 use std::io::{self, Write as _};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context as _, Result, bail};
 use privatium_core::app::manifest::{Manifest, Tier};
@@ -74,13 +75,14 @@ pub fn install(global: &Global, zip_path: &Path, yes: bool) -> Result<u8> {
     }
 
     // ### Collect files that will be written ###
-    let files: Vec<(PathBuf, &[u8])> = all
-        .iter()
-        .filter_map(|(name, data)| {
-            let rel = strip_prefix(name, strip)?;
-            Some((PathBuf::from(rel), data.as_slice()))
-        })
-        .collect();
+    // Each is the path inside the app's folder as the archive spells it, the place it is
+    // written, and its bytes. A name that would leave the folder stops the command here.
+    let mut files: Vec<(&str, PathBuf, &[u8])> = Vec::new();
+    for (name, data) in &all {
+        if let Some(rel) = strip_prefix(name, strip) {
+            files.push((rel, destination(&target, rel)?, data.as_slice()));
+        }
+    }
 
     if files.is_empty() {
         bail!("install: zip contains no files to extract");
@@ -88,8 +90,7 @@ pub fn install(global: &Global, zip_path: &Path, yes: bool) -> Result<u8> {
 
     // Check that the required file for the tier exists
     if let Some(required) = manifest.app.tier.required_file() {
-        let req_path = Path::new(required);
-        if !files.iter().any(|(rel, _)| rel == req_path) {
+        if !files.iter().any(|(rel, _, _)| *rel == required) {
             bail!(
                 "install: app declares tier {:?} but zip is missing required file {:?}",
                 manifest.app.tier.as_str(),
@@ -110,8 +111,8 @@ pub fn install(global: &Global, zip_path: &Path, yes: bool) -> Result<u8> {
         files.len(),
         target.display()
     );
-    for (rel, _) in &files {
-        eprintln!("    {}", rel.display());
+    for (rel, _, _) in &files {
+        eprintln!("    {rel}");
     }
 
     // Security warning (`spec/app-contract.md §9`)
@@ -167,8 +168,7 @@ pub fn install(global: &Global, zip_path: &Path, yes: bool) -> Result<u8> {
     // ### Write the files ###
     // Refuse before writing anything if any destination file already exists, then write
     // all at once - consistent with `new` (spec/cli.md §4).
-    for (rel, _) in &files {
-        let on_disk = target.join(rel);
+    for (_, on_disk, _) in &files {
         if on_disk.exists() {
             bail!(
                 "{}: exists; `privatium install` never overwrites",
@@ -177,13 +177,12 @@ pub fn install(global: &Global, zip_path: &Path, yes: bool) -> Result<u8> {
         }
     }
     fs::create_dir_all(&target).with_context(|| format!("creating {}", target.display()))?;
-    for (rel, data) in &files {
-        let on_disk = target.join(rel);
+    for (_, on_disk, data) in &files {
         if let Some(parent) = on_disk.parent() {
             fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
         }
-        fs::write(&on_disk, data).with_context(|| format!("writing {}", on_disk.display()))?;
-        println!("{}", relative(&on_disk, &apps_dir));
+        fs::write(on_disk, data).with_context(|| format!("writing {}", on_disk.display()))?;
+        println!("{}", relative(on_disk, &apps_dir));
     }
     eprintln!(
         "privatium install: {slug} installed to {} - `privatium dev --app {slug}` runs it",
@@ -255,6 +254,35 @@ fn strip_prefix(name: &str, strip: usize) -> Option<&str> {
     if rest.is_empty() { None } else { Some(rest) }
 }
 
+/// Where the archive path `rel` is written under `target`.
+///
+/// Each `/`-separated part is added by itself, and only when this platform reads it as
+/// one ordinary name. A part the platform reads as a drive, a root, the current folder
+/// or the parent folder is refused whatever the zip reader accepted, because joining it
+/// would replace or leave `target`. The result is confirmed to be inside `target`.
+fn destination(target: &Path, rel: &str) -> Result<PathBuf> {
+    let refused = || {
+        anyhow::anyhow!(
+            "{}",
+            zip::ZipError::PathTraversal {
+                name: rel.to_owned()
+            }
+        )
+    };
+    let mut on_disk = target.to_path_buf();
+    for part in rel.split('/') {
+        let mut components = Path::new(part).components();
+        match (components.next(), components.next()) {
+            (Some(Component::Normal(name)), None) if name == part => on_disk.push(name),
+            _ => return Err(refused()),
+        }
+    }
+    if !on_disk.starts_with(target) {
+        return Err(refused());
+    }
+    Ok(on_disk)
+}
+
 fn relative(path: &Path, base: &Path) -> String {
     path.strip_prefix(base)
         .unwrap_or(path)
@@ -323,6 +351,31 @@ tier = "{tier}"
             ("folder2/index.html".to_string(), b"hello".to_vec()),
         ];
         assert!(locate_manifest(&entries).is_err());
+    }
+
+    /// An ordinary path lands inside the app's folder. A part that is not one ordinary
+    /// name is refused, so no joined path replaces or leaves the folder.
+    #[test]
+    fn destination_stays_inside_the_app_folder() {
+        let target = Path::new("apps").join("sample");
+        assert_eq!(
+            destination(&target, "web/index.html").unwrap(),
+            target.join("web").join("index.html")
+        );
+        for rel in ["..", "web/../../x", "", "web//x", ".", "web/./x", "/x"] {
+            assert!(destination(&target, rel).is_err(), "{rel:?} was accepted");
+        }
+    }
+
+    /// On Windows a drive letter or a network share in a part replaces the folder it is
+    /// joined onto, and a backslash separates two names.
+    #[cfg(windows)]
+    #[test]
+    fn destination_refuses_a_drive_a_share_and_a_backslash_on_windows() {
+        let target = Path::new("apps").join("sample");
+        for rel in ["C:x", "C:/x", "C:\\x", "\\\\server\\share\\x", "web\\x"] {
+            assert!(destination(&target, rel).is_err(), "{rel:?} was accepted");
+        }
     }
 
     #[test]

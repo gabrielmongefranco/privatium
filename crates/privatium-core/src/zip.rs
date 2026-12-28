@@ -2,11 +2,12 @@
 // crates/privatium-core/src/zip.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-10-08
-// Last Modified: 2026-10-16
+// Last Modified: 2026-12-28
 // Summary: A stored-only zip writer (PKWARE APPNOTE 6.3.x) and a minimal zip reader for
 //          the same format. Writer: local file headers, a central directory, and the
 //          end-of-central-directory record — method 0, no data descriptors, no zip64.
-//          Reader: walks local file headers, validates CRC-32, refuses path traversal.
+//          Reader: walks local file headers, validates CRC-32, and accepts only names
+//          that are plain relative paths.
 // Notes: See README file for documentation and full license information.
 //
 // Copyright © 2026 Gabriel Mongefranco
@@ -131,8 +132,9 @@ pub enum ZipError {
     Compressed { name: String, method: u16 },
     /// An entry name is not valid UTF-8.
     BadName,
-    /// An entry name contains `..` or starts with `/` or `\`, which would write outside
-    /// the target folder — refused before any file is written.
+    /// An entry name is not a plain relative path (see `is_plain_path`): joined onto a
+    /// target folder it could be written outside that folder or over another entry's
+    /// file. Refused before any file is written.
     PathTraversal { name: String },
 }
 
@@ -149,9 +151,12 @@ impl std::fmt::Display for ZipError {
                 "zip: {name:?} uses compression method {method}; only stored (0) is supported"
             ),
             ZipError::BadName => write!(f, "zip: entry name is not valid UTF-8"),
-            ZipError::PathTraversal { name } => {
-                write!(f, "zip: {name:?} would write outside the target folder")
-            }
+            ZipError::PathTraversal { name } => write!(
+                f,
+                "zip: the file name {name:?} in this zip file is not allowed, because it \
+                 could be written outside the app's folder or over another file. Nothing \
+                 was written. Ask the app's author for a corrected zip file."
+            ),
         }
     }
 }
@@ -160,9 +165,9 @@ impl std::error::Error for ZipError {}
 
 /// Walk every local file header in `data` and return `(name, file_data)` pairs in order.
 ///
-/// Only method 0 (stored) is accepted. CRC-32 is verified for every entry. Entry names
-/// that contain `..` or start with `/` or `\` are refused so the caller can write
-/// directly into a target folder without a second path-traversal check.
+/// Only method 0 (stored) is accepted. CRC-32 is verified for every entry. An entry name
+/// that is not a plain relative path (`is_plain_path`) is refused, so a returned name
+/// joined onto a target folder names a file inside that folder on every platform.
 ///
 /// Directory entries (names ending with `/`) are silently skipped; callers need files.
 pub fn entries(data: &[u8]) -> Result<Vec<(String, Vec<u8>)>, ZipError> {
@@ -223,14 +228,8 @@ pub fn entries(data: &[u8]) -> Result<Vec<(String, Vec<u8>)>, ZipError> {
             continue;
         }
 
-        // Refuse names that would write outside the target folder (path traversal).
-        if name.starts_with('/') || name.starts_with('\\') {
+        if !is_plain_path(&name) {
             return Err(ZipError::PathTraversal { name });
-        }
-        for component in name.split('/').chain(name.split('\\')) {
-            if component == ".." {
-                return Err(ZipError::PathTraversal { name });
-            }
         }
 
         // Only method 0 (stored) is supported. Deflate needs an inflate implementation
@@ -252,6 +251,20 @@ pub fn entries(data: &[u8]) -> Result<Vec<(String, Vec<u8>)>, ZipError> {
     }
 
     Ok(out)
+}
+
+/// Whether `name` is a relative path of plain parts separated by `/`.
+///
+/// A part is refused when it is empty, `.` or `..`, which covers a leading `/`. A part is
+/// also refused when it holds `:` or `\`, which Windows reads as a drive letter, a file
+/// stream or a separator, so that joining the name onto a folder can leave that folder.
+/// A part that ends with a dot or a space is refused because Windows drops those
+/// characters, which makes two names reach one file. NUL is refused because no file
+/// system stores it.
+fn is_plain_path(name: &str) -> bool {
+    name.split('/').all(|part| {
+        !part.is_empty() && !part.contains([':', '\\', '\0']) && !part.ends_with(['.', ' '])
+    })
 }
 
 // AGENTS.md, Style: unwrap() is permitted in tests. The crate-level deny reaches unit
@@ -308,5 +321,72 @@ mod tests {
     fn path_traversal_absolute() {
         let zip = stored(&[("/etc/passwd".to_owned(), b"bad".as_slice())]);
         assert!(matches!(entries(&zip), Err(ZipError::PathTraversal { .. })));
+    }
+
+    /// Windows reads a drive letter, a colon, a backslash and a network share in a name,
+    /// and joining such a name onto a folder leaves that folder. Each is refused on
+    /// every platform, at the top of the archive and below a folder.
+    #[test]
+    fn names_that_windows_resolves_outside_the_folder_are_refused() {
+        for name in [
+            "C:x",
+            "C:/x",
+            "c:\\x",
+            "C:",
+            "app/C:x",
+            "app/C:/x",
+            "\\\\server\\share\\x",
+            "//server/share/x",
+            "web\\..\\..\\x",
+            "web\\index.html",
+            "notes.txt:stream",
+        ] {
+            let zip = stored(&[(name.to_owned(), b"bad".as_slice())]);
+            assert!(
+                matches!(entries(&zip), Err(ZipError::PathTraversal { .. })),
+                "{name:?} was accepted"
+            );
+        }
+    }
+
+    /// A second spelling of a path another entry may hold is refused: an empty part, a
+    /// `.` part, a part that ends with a dot or a space, and a NUL.
+    #[test]
+    fn names_that_spell_another_path_are_refused() {
+        for name in [
+            "./app.toml",
+            "web/./index.html",
+            "web//index.html",
+            "app.toml.",
+            "app.toml ",
+            "web /index.html",
+            "web./index.html",
+            "app.toml\0.txt",
+        ] {
+            let zip = stored(&[(name.to_owned(), b"bad".as_slice())]);
+            assert!(
+                matches!(entries(&zip), Err(ZipError::PathTraversal { .. })),
+                "{name:?} was accepted"
+            );
+        }
+    }
+
+    /// Ordinary names pass, including a dot inside a part and a part that starts with one.
+    #[test]
+    fn plain_names_are_accepted() {
+        let names = [
+            "app.toml",
+            "web/index.html",
+            "web/.well-known/a b.txt",
+            "static/v1.2/app.min.js",
+            "views/caf\u{e9}.lsp",
+        ];
+        let listed: Vec<(String, &[u8])> = names
+            .iter()
+            .map(|name| ((*name).to_owned(), b"ok".as_slice()))
+            .collect();
+        let got = entries(&stored(&listed)).unwrap();
+        let got: Vec<&str> = got.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(got, names);
     }
 }

@@ -744,6 +744,70 @@ tier = "web"
     assert!(err.contains("already exists"), "{err}");
 }
 
+/// `§4.1` — an archive that holds a name with a drive letter, a network share, a
+/// backslash or a `..` part is refused whole: the command exits with an error that names
+/// the entry and says what to do, and writes no file inside or outside the data root.
+#[test]
+fn test_spec_cli_4_1_install_refuses_a_name_that_is_not_a_plain_relative_path() {
+    let manifest = r#"[app]
+slug = "cool-app"
+title = "Cool App"
+version = "0.1.0"
+api = 1
+tier = "web"
+"#;
+    for bad in [
+        "C:startup.bat",
+        "C:/startup.bat",
+        "cool-app/C:startup.bat",
+        "\\\\server\\share\\startup.bat",
+        "web\\..\\..\\startup.bat",
+        "../startup.bat",
+        "/startup.bat",
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let dir = data_dir(&root);
+        // A wrapped archive when the bad name sits under the folder, else a flat one.
+        let prefix = if bad.starts_with("cool-app/") {
+            "cool-app/"
+        } else {
+            ""
+        };
+        let zip_bytes = privatium_core::zip::stored(&[
+            (format!("{prefix}app.toml"), manifest.as_bytes()),
+            (
+                format!("{prefix}web/index.html"),
+                b"<h1>Cool</h1>".as_slice(),
+            ),
+            (bad.to_owned(), b"echo synthetic".as_slice()),
+        ]);
+        let zip_path = root.path().join("cool-app.zip");
+        fs::write(&zip_path, zip_bytes).unwrap();
+        let before = walk(root.path());
+
+        let (code, out, err) = privatium(
+            root.path(),
+            &[
+                "--data-dir",
+                &dir,
+                "install",
+                zip_path.to_str().unwrap(),
+                "--yes",
+            ],
+        );
+        assert_ne!(code, 0, "{bad:?}: {out}{err}");
+        assert!(out.is_empty(), "{bad:?}: {out}");
+        assert!(err.contains("is not allowed"), "{bad:?}: {err}");
+        assert!(err.contains("startup.bat"), "{bad:?}: {err}");
+        assert!(err.contains("Nothing was written"), "{bad:?}: {err}");
+        assert!(
+            !Path::new(&dir).join("apps").join("cool-app").exists(),
+            "{bad:?}"
+        );
+        assert_eq!(walk(root.path()), before, "{bad:?}: a file was written");
+    }
+}
+
 /// `§5` — `lint` exits 0 on a clean app and 3 on findings (`§1`); `--format json` is one
 /// object per finding with the seven fields of `§5.2`; `--severity error` hides a
 /// warn-only fixture; `--fix` rewrites a mount path and reports what it touched (`§5.3`);
