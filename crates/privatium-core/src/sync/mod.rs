@@ -1082,8 +1082,10 @@ impl Node {
             .remove(&(app.to_owned(), dev.to_owned(), after))
     }
 
-    /// Remember where a served page ended, for the peer's next request. A catch-up that
-    /// was abandoned leaves its entry behind, so the oldest go once there are too many.
+    /// Remember where a served page ended, for the peer's next request. A finished or
+    /// abandoned catch-up leaves its entry behind, so once there are too many the entry
+    /// that sorts first by app, device and sequence is dropped. A page whose entry was
+    /// dropped is read from the start of the log, which gives the same page.
     pub(crate) fn keep_pull_resume(&mut self, app: &str, dev: &str, resume: source::Resume) {
         const KEPT: usize = 64;
         while self.pull_resume.len() >= KEPT {
