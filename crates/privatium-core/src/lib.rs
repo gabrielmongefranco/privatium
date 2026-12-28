@@ -246,6 +246,20 @@ pub enum Error {
         path: PathBuf,
     },
 
+    /// **Backup data** found more files or more bytes under the app's folder in `data/`
+    /// than one zip file made by Privatium can hold. A zip with wrong sizes in it would
+    /// download and then fail to open, so none is made.
+    #[error(
+        "Privatium did not make a backup file, because {source}. To save this app's data, \
+         copy the folder {path} to a safe place instead."
+    )]
+    BackupTooLarge {
+        /// The app's folder in `data/`.
+        path: PathBuf,
+        /// The limit that was reached.
+        source: zip::TooLarge,
+    },
+
     /// `config.toml` did not parse.
     #[error("{path}: {source}")]
     Config {

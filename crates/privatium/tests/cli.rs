@@ -702,7 +702,8 @@ tier = "web"
             "cool-app/web/index.html".to_owned(),
             b"<!DOCTYPE html><html><body><h1>Cool App</h1></body></html>".as_slice(),
         ),
-    ]);
+    ])
+    .unwrap();
 
     let zip_path = root.path().join("cool-app.zip");
     fs::write(&zip_path, zip_bytes).unwrap();
@@ -780,7 +781,8 @@ tier = "web"
                 b"<h1>Cool</h1>".as_slice(),
             ),
             (bad.to_owned(), b"echo synthetic".as_slice()),
-        ]);
+        ])
+        .unwrap();
         let zip_path = root.path().join("cool-app.zip");
         fs::write(&zip_path, zip_bytes).unwrap();
         let before = walk(root.path());
@@ -831,7 +833,8 @@ tier = "web"
             ("app.toml".to_owned(), manifest.as_bytes()),
             ("web/index.html".to_owned(), b"<h1>Cool</h1>".as_slice()),
             (bad.to_owned(), b"synthetic".as_slice()),
-        ]);
+        ])
+        .unwrap();
         let zip_path = root.path().join("cool-app.zip");
         fs::write(&zip_path, zip_bytes).unwrap();
         let before = walk(root.path());
@@ -876,7 +879,8 @@ tier = "web"
     let zip_bytes = privatium_core::zip::stored(&[
         ("app.toml".to_owned(), manifest.as_bytes()),
         ("web/index.html".to_owned(), b"<h1>Cool</h1>".as_slice()),
-    ]);
+    ])
+    .unwrap();
     let zip_path = root.path().join("cool-app.zip");
     fs::write(&zip_path, zip_bytes).unwrap();
 
@@ -924,7 +928,8 @@ tier = "web"
             "cool-app/web/index.html".to_owned(),
             b"<h1>Cool</h1>".as_slice(),
         ),
-    ]);
+    ])
+    .unwrap();
     // The method field of the first local file header: 8 is deflate.
     zip_bytes[8] = 8;
     let zip_path = root.path().join("cool-app.zip");
@@ -973,7 +978,8 @@ tier = "web"
             ("app.toml".to_owned(), shown.as_bytes()),
             ("web/index.html".to_owned(), b"<h1>Twin</h1>".as_slice()),
             (second.to_owned(), hidden.as_bytes()),
-        ]);
+        ])
+        .unwrap();
         let zip_path = root.path().join("twin.zip");
         fs::write(&zip_path, zip_bytes).unwrap();
 

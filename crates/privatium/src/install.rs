@@ -492,7 +492,8 @@ tier = "{tier}"
                 "myweb/web/index.html".to_string(),
                 b"<h1>Test</h1>".as_slice(),
             ),
-        ]);
+        ])
+        .unwrap();
 
         let zip_path = dir.path().join("myweb.zip");
         fs::write(&zip_path, zip_bytes).unwrap();
@@ -531,7 +532,8 @@ tier = "{tier}"
                 ("app.toml".to_string(), shown.as_bytes()),
                 ("web/index.html".to_string(), b"<h1>Twin</h1>".as_slice()),
                 (second.to_string(), hidden.as_bytes()),
-            ]);
+            ])
+            .unwrap();
             let zip_path = dir.path().join("twin.zip");
             fs::write(&zip_path, zip_bytes).unwrap();
 
@@ -563,7 +565,8 @@ tier = "{tier}"
                 "twin/Web/INDEX.html".to_string(),
                 b"<h1>Two</h1>".as_slice(),
             ),
-        ]);
+        ])
+        .unwrap();
         let zip_path = dir.path().join("twin.zip");
         fs::write(&zip_path, zip_bytes).unwrap();
 
@@ -619,7 +622,8 @@ tier = "{tier}"
         };
 
         let manifest = sample_manifest("mylua", "lua");
-        let zip_bytes = zip::stored(&[("mylua/app.toml".to_string(), manifest.as_bytes())]);
+        let zip_bytes =
+            zip::stored(&[("mylua/app.toml".to_string(), manifest.as_bytes())]).unwrap();
 
         let zip_path = dir.path().join("mylua.zip");
         fs::write(&zip_path, zip_bytes).unwrap();

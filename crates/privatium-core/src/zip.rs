@@ -5,7 +5,9 @@
 // Last Modified: 2026-12-28
 // Summary: A stored-only zip writer (PKWARE APPNOTE 6.3.x) and a minimal zip reader for
 //          the same format. Writer: local file headers, a central directory, and the
-//          end-of-central-directory record — method 0, no data descriptors, no zip64.
+//          end-of-central-directory record — method 0, no data descriptors, no zip64,
+//          and an error instead of an archive when a size, an offset or the entry count
+//          does not fit its field.
 //          Reader: walks local file headers, validates CRC-32, and accepts only names
 //          that are plain relative paths and hold no control character.
 // Notes: See README file for documentation and full license information.
@@ -29,17 +31,148 @@
 const DOS_TIME: u16 = 0;
 const DOS_DATE: u16 = ((2026 - 1980) << 9) | (1 << 5) | 1;
 
+/// The length of a local file header before its name, and of a central directory entry
+/// before its name.
+const LOCAL_HEADER_LEN: u64 = 30;
+const CENTRAL_ENTRY_LEN: u64 = 46;
+
+/// Why [`stored`] made no archive: a value does not fit the field the zip format has for
+/// it. All ones in a size, an offset or the entry count tells a reader to look for a
+/// Zip64 record (APPNOTE 4.4.8), and this writer makes none, so that value is refused too.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TooLarge {
+    /// More than 65,534 entries.
+    Entries {
+        /// How many entries were given.
+        count: usize,
+    },
+    /// A name longer than 65,535 bytes.
+    Name {
+        /// The name.
+        name: String,
+    },
+    /// A file of 4 GiB less one byte or more.
+    File {
+        /// The entry's name.
+        name: String,
+        /// Its size in bytes.
+        size: u64,
+    },
+    /// The archive would reach 4 GiB less one byte: an entry or the central directory
+    /// would start there or later, or the central directory would be that long.
+    Archive,
+}
+
+impl std::fmt::Display for TooLarge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            TooLarge::Entries { .. } => f.write_str(
+                "the zip file would hold more than 65,534 files, which is the most a zip file \
+                 made by Privatium can hold",
+            ),
+            TooLarge::Name { name } => write!(
+                f,
+                "the name of the file {name:?} is longer than 65,535 bytes, which is the \
+                 longest name a zip file made by Privatium can hold"
+            ),
+            TooLarge::File { name, .. } => write!(
+                f,
+                "the file {name:?} is about 4 GB or larger, and a zip file made by Privatium \
+                 can only hold smaller files"
+            ),
+            TooLarge::Archive => f.write_str(
+                "the zip file would be about 4 GB or larger, which is more than a zip file \
+                 made by Privatium can hold",
+            ),
+        }
+    }
+}
+
+impl std::error::Error for TooLarge {}
+
+/// Where one entry goes, in the widths its fields have.
+#[derive(Debug)]
+struct Placed {
+    /// Where its local file header starts.
+    offset: u32,
+    /// The length of its data.
+    size: u32,
+    /// The length of its name.
+    name_len: u16,
+}
+
+/// Where every part of an archive goes, in the widths its fields have.
+#[derive(Debug)]
+struct Layout {
+    /// One per entry, in order.
+    placed: Vec<Placed>,
+    central_offset: u32,
+    central_size: u32,
+    count: u16,
+}
+
+/// Plan the archive of `entries`, given as `(name, data length)`, from the names and
+/// lengths alone. Every value the archive records is checked against its field before a
+/// byte is written, so a value that does not fit is an error and never a wrong header.
+fn layout<'a>(entries: impl ExactSizeIterator<Item = (&'a str, u64)>) -> Result<Layout, TooLarge> {
+    let total = entries.len();
+    let count = u16::try_from(total)
+        .ok()
+        .filter(|count| *count != u16::MAX)
+        .ok_or(TooLarge::Entries { count: total })?;
+    let fits = |value: u64| u32::try_from(value).ok().filter(|value| *value != u32::MAX);
+
+    let mut placed = Vec::with_capacity(total);
+    let mut next_offset = 0u64;
+    let mut central_size = 0u64;
+    for (name, size) in entries {
+        let name_len = u16::try_from(name.len()).map_err(|_| TooLarge::Name {
+            name: name.to_owned(),
+        })?;
+        let size32 = fits(size).ok_or_else(|| TooLarge::File {
+            name: name.to_owned(),
+            size,
+        })?;
+        let offset = fits(next_offset).ok_or(TooLarge::Archive)?;
+        placed.push(Placed {
+            offset,
+            size: size32,
+            name_len,
+        });
+        next_offset = next_offset
+            .saturating_add(LOCAL_HEADER_LEN + u64::from(name_len))
+            .saturating_add(size);
+        central_size = central_size.saturating_add(CENTRAL_ENTRY_LEN + u64::from(name_len));
+    }
+    Ok(Layout {
+        placed,
+        central_offset: fits(next_offset).ok_or(TooLarge::Archive)?,
+        central_size: fits(central_size).ok_or(TooLarge::Archive)?,
+        count,
+    })
+}
+
 /// Write `entries` as `(name, bytes)`, in the order given.
-#[must_use]
-pub fn stored(entries: &[(String, &[u8])]) -> Vec<u8> {
+///
+/// Returns [`TooLarge`], and writes nothing, when the entries do not fit a zip file
+/// without Zip64 records: more than 65,534 entries, a name longer than 65,535 bytes, or
+/// a file or the whole archive of about 4 GiB or more.
+pub fn stored(entries: &[(String, &[u8])]) -> Result<Vec<u8>, TooLarge> {
+    let layout = layout(
+        entries
+            .iter()
+            .map(|(name, data)| (name.as_str(), u64::try_from(data.len()).unwrap_or(u64::MAX))),
+    )?;
     let mut out = Vec::new();
     let mut central = Vec::new();
-    for (name, data) in entries {
+    for ((name, data), placed) in entries.iter().zip(&layout.placed) {
         let name = name.as_bytes();
         let crc = crc32(data);
-        let offset = u32::try_from(out.len()).unwrap_or(u32::MAX);
-        let size = u32::try_from(data.len()).unwrap_or(u32::MAX);
-        let name_len = u16::try_from(name.len()).unwrap_or(u16::MAX);
+        let Placed {
+            offset,
+            size,
+            name_len,
+        } = *placed;
 
         // Local file header.
         put32(&mut out, 0x0403_4b50);
@@ -77,21 +210,18 @@ pub fn stored(entries: &[(String, &[u8])]) -> Vec<u8> {
         central.extend_from_slice(name);
     }
 
-    let central_offset = u32::try_from(out.len()).unwrap_or(u32::MAX);
-    let central_size = u32::try_from(central.len()).unwrap_or(u32::MAX);
-    let count = u16::try_from(entries.len()).unwrap_or(u16::MAX);
     out.extend_from_slice(&central);
 
     // End of central directory.
     put32(&mut out, 0x0605_4b50);
     put16(&mut out, 0); // this disk
     put16(&mut out, 0); // central directory disk
-    put16(&mut out, count);
-    put16(&mut out, count);
-    put32(&mut out, central_size);
-    put32(&mut out, central_offset);
+    put16(&mut out, layout.count);
+    put16(&mut out, layout.count);
+    put32(&mut out, layout.central_size);
+    put32(&mut out, layout.central_offset);
     put16(&mut out, 0); // comment
-    out
+    Ok(out)
 }
 
 /// CRC-32 (IEEE 802.3, reflected, polynomial `0xEDB88320`), as zip requires.
@@ -293,7 +423,7 @@ mod tests {
     fn round_trip() {
         let hello = b"hello world".as_slice();
         let empty = b"".as_slice();
-        let zip = stored(&[("a/b.txt".to_owned(), hello), ("a/c.txt".to_owned(), empty)]);
+        let zip = stored(&[("a/b.txt".to_owned(), hello), ("a/c.txt".to_owned(), empty)]).unwrap();
         let got = entries(&zip).expect("parse");
         assert_eq!(got.len(), 2);
         assert_eq!(got[0].0, "a/b.txt");
@@ -305,7 +435,7 @@ mod tests {
     /// A bad signature at offset 0 is rejected.
     #[test]
     fn bad_signature() {
-        let mut zip = stored(&[("x.txt".to_owned(), b"x".as_slice())]);
+        let mut zip = stored(&[("x.txt".to_owned(), b"x".as_slice())]).unwrap();
         zip[0] = 0xFF;
         assert!(matches!(
             entries(&zip),
@@ -316,7 +446,7 @@ mod tests {
     /// CRC mismatch in payload is caught.
     #[test]
     fn crc_mismatch() {
-        let mut zip = stored(&[("x.txt".to_owned(), b"x".as_slice())]);
+        let mut zip = stored(&[("x.txt".to_owned(), b"x".as_slice())]).unwrap();
         // Flip a byte in the payload (past the 30-byte header + 5-char name).
         let payload_pos = 30 + 5;
         zip[payload_pos] ^= 0xFF;
@@ -327,7 +457,7 @@ mod tests {
     /// naming a method number.
     #[test]
     fn compressed_entry_is_refused_in_plain_words() {
-        let mut zip = stored(&[("x.txt".to_owned(), b"x".as_slice())]);
+        let mut zip = stored(&[("x.txt".to_owned(), b"x".as_slice())]).unwrap();
         // The method field of the first local file header: 8 is deflate.
         zip[8] = 8;
         let error = entries(&zip).unwrap_err();
@@ -343,14 +473,14 @@ mod tests {
     /// Path traversal with `..` is refused.
     #[test]
     fn path_traversal_dotdot() {
-        let zip = stored(&[("../evil.txt".to_owned(), b"bad".as_slice())]);
+        let zip = stored(&[("../evil.txt".to_owned(), b"bad".as_slice())]).unwrap();
         assert!(matches!(entries(&zip), Err(ZipError::PathTraversal { .. })));
     }
 
     /// Absolute path is refused.
     #[test]
     fn path_traversal_absolute() {
-        let zip = stored(&[("/etc/passwd".to_owned(), b"bad".as_slice())]);
+        let zip = stored(&[("/etc/passwd".to_owned(), b"bad".as_slice())]).unwrap();
         assert!(matches!(entries(&zip), Err(ZipError::PathTraversal { .. })));
     }
 
@@ -372,7 +502,7 @@ mod tests {
             "web\\index.html",
             "notes.txt:stream",
         ] {
-            let zip = stored(&[(name.to_owned(), b"bad".as_slice())]);
+            let zip = stored(&[(name.to_owned(), b"bad".as_slice())]).unwrap();
             assert!(
                 matches!(entries(&zip), Err(ZipError::PathTraversal { .. })),
                 "{name:?} was accepted"
@@ -393,7 +523,7 @@ mod tests {
             "web /index.html",
             "web./index.html",
         ] {
-            let zip = stored(&[(name.to_owned(), b"bad".as_slice())]);
+            let zip = stored(&[(name.to_owned(), b"bad".as_slice())]).unwrap();
             assert!(
                 matches!(entries(&zip), Err(ZipError::PathTraversal { .. })),
                 "{name:?} was accepted"
@@ -417,7 +547,7 @@ mod tests {
             "web/a\u{85}b.txt",
             "web/\u{9b}2Knote.txt",
         ] {
-            let zip = stored(&[(name.to_owned(), b"bad".as_slice())]);
+            let zip = stored(&[(name.to_owned(), b"bad".as_slice())]).unwrap();
             let error = match entries(&zip) {
                 Err(error @ ZipError::ControlCharacter { .. }) => error.to_string(),
                 other => panic!("{name:?} gave {other:?}"),
@@ -426,6 +556,95 @@ mod tests {
             assert!(error.contains('\\'), "{error}");
             assert!(error.contains("Nothing was written"), "{error}");
         }
+    }
+
+    /// The end record counts the entries in 16 bits, and a count of 65,535 there tells a
+    /// reader to look for a Zip64 record, which this writer does not make. So an archive
+    /// holds at most 65,534 entries, and one more is refused instead of written with a
+    /// count that is wrong.
+    #[test]
+    fn stored_refuses_more_entries_than_the_count_field_holds() {
+        let names: Vec<String> = (0..65_535).map(|n| format!("f{n}")).collect();
+        let listed: Vec<(String, &[u8])> = names
+            .iter()
+            .map(|name| (name.clone(), b"".as_slice()))
+            .collect();
+        assert!(matches!(
+            stored(&listed),
+            Err(TooLarge::Entries { count: 65_535 })
+        ));
+
+        let fits = stored(&listed[..65_534]).unwrap();
+        let eocd = fits.len() - 22;
+        assert_eq!(
+            u16::from_le_bytes([fits[eocd + 10], fits[eocd + 11]]),
+            65_534
+        );
+        assert_eq!(entries(&fits).unwrap().len(), 65_534);
+    }
+
+    /// A name's length is a 16-bit field. A longer name is refused instead of written
+    /// behind a length that is too short, which would make the reader take the end of the
+    /// name as the start of the file.
+    #[test]
+    fn stored_refuses_a_name_longer_than_its_length_field_holds() {
+        let too_long = "a".repeat(65_536);
+        assert!(matches!(
+            stored(&[(too_long, b"x".as_slice())]),
+            Err(TooLarge::Name { ref name }) if name.len() == 65_536
+        ));
+
+        let longest = "a".repeat(65_535);
+        let zip = stored(&[(longest.clone(), b"x".as_slice())]).unwrap();
+        let got = entries(&zip).unwrap();
+        assert_eq!(got, [(longest, b"x".to_vec())]);
+    }
+
+    /// Sizes and offsets are 32-bit fields, and `0xFFFF_FFFF` in one tells a reader to
+    /// look for a Zip64 record. The layout is planned from names and sizes alone, so no
+    /// gigabytes are needed to check that a file of 4 GiB, an entry that would start
+    /// past 4 GiB, and a central directory that would start past it are each refused.
+    #[test]
+    fn layout_refuses_a_size_or_an_offset_that_32_bits_do_not_hold() {
+        const LARGEST: u64 = 0xFFFF_FFFE;
+        let one = |size: u64| layout([("a", size)].into_iter());
+
+        assert!(matches!(
+            one(LARGEST + 1),
+            Err(TooLarge::File { ref name, size }) if name == "a" && size == LARGEST + 1
+        ));
+        // A local header is 30 bytes and the name is 1, so this file ends exactly where
+        // the largest offset the central directory may have begins.
+        let fits = one(LARGEST - 31).unwrap();
+        assert_eq!(u64::from(fits.central_offset), LARGEST);
+        assert_eq!(u64::from(fits.placed[0].size), LARGEST - 31);
+        assert!(matches!(one(LARGEST - 30), Err(TooLarge::Archive)));
+        assert!(matches!(one(LARGEST), Err(TooLarge::Archive)));
+
+        let two_gib = 1u64 << 31;
+        let two = layout([("a", two_gib), ("b", two_gib - 100)].into_iter()).unwrap();
+        assert_eq!(u64::from(two.placed[1].offset), two_gib + 31);
+        assert!(matches!(
+            layout([("a", two_gib), ("b", two_gib), ("c", 0)].into_iter()),
+            Err(TooLarge::Archive)
+        ));
+    }
+
+    /// The message about a refused archive says why in plain words, with the limit the
+    /// owner went past.
+    #[test]
+    fn too_large_says_which_limit_was_reached() {
+        let text = TooLarge::Entries { count: 70_000 }.to_string();
+        assert!(text.contains("65,534 files"), "{text}");
+        let text = TooLarge::Archive.to_string();
+        assert!(text.contains("4 GB"), "{text}");
+        let text = TooLarge::File {
+            name: "snap/big.db".to_owned(),
+            size: 1 << 33,
+        }
+        .to_string();
+        assert!(text.contains("snap/big.db"), "{text}");
+        assert!(text.contains("4 GB"), "{text}");
     }
 
     /// Ordinary names pass, including a dot inside a part and a part that starts with one.
@@ -442,7 +661,7 @@ mod tests {
             .iter()
             .map(|name| ((*name).to_owned(), b"ok".as_slice()))
             .collect();
-        let got = entries(&stored(&listed)).unwrap();
+        let got = entries(&stored(&listed).unwrap()).unwrap();
         let got: Vec<&str> = got.iter().map(|(name, _)| name.as_str()).collect();
         assert_eq!(got, names);
     }

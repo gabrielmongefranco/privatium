@@ -136,6 +136,10 @@ The file is complete, or it is not made. If Privatium cannot read one of the app
 or finds a link where it expects a file, nothing downloads. The **Apps** tab then shows a
 warning that names the file and says what to do.
 
+One backup file holds at most 65,534 files and about 4 GB in all. If the app's folder
+is larger, nothing downloads, and the warning tells you to copy the app's folder from
+`data/` instead.
+
 Keep this file as carefully as the records in it:
 
 - The file has no password and no encryption. Anyone who opens it can read every record,

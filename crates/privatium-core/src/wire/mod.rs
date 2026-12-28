@@ -616,11 +616,18 @@ impl Handler {
                 if !get {
                     return headers::method_not_allowed("GET, HEAD");
                 }
-                let etag = skills::bundle_etag();
+                let (Ok(bundle), Some(etag)) = (skills::bundle(), skills::bundle_etag()) else {
+                    return headers::text(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "This build of Privatium could not make the skills zip file. To save \
+                         the skills as files instead, run `privatium skill export` on the \
+                         computer that runs Privatium.",
+                    );
+                };
                 let mut response = if headers::matches_etag(request.headers(), etag) {
                     headers::with_body(StatusCode::NOT_MODIFIED, headers::ZIP, Body::empty())
                 } else {
-                    headers::with_body(StatusCode::OK, headers::ZIP, skills::bundle())
+                    headers::with_body(StatusCode::OK, headers::ZIP, bundle)
                 };
                 headers::cache_asset(&mut response, false, etag);
                 response

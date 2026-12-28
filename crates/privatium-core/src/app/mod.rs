@@ -1662,8 +1662,10 @@ impl Node {
     ///
     /// The zip is whole or it is not made. A file or a folder that cannot be read is
     /// [`Error::BackupUnreadable`], and an entry that is neither, such as a symbolic
-    /// link, is [`Error::BackupNotAFile`]; each names the path. An app that has no folder
-    /// in `data/` yet has nothing to save, and its zip is empty.
+    /// link, is [`Error::BackupNotAFile`]; each names the path. A folder with more files
+    /// or more bytes than a zip file without Zip64 records holds is
+    /// [`Error::BackupTooLarge`]. An app that has no folder in `data/` yet has nothing to
+    /// save, and its zip is empty.
     pub fn backup_app_zip(&self, slug: &str) -> Result<Vec<u8>> {
         let _ = self.apps.get(slug).ok_or_else(|| Error::AppNotLoaded {
             slug: slug.to_owned(),
@@ -1710,7 +1712,10 @@ impl Node {
             .iter()
             .map(|(k, v)| (k.clone(), v.as_slice()))
             .collect();
-        Ok(crate::zip::stored(&refs))
+        crate::zip::stored(&refs).map_err(|source| Error::BackupTooLarge {
+            path: data_dir,
+            source,
+        })
     }
 
     /// One folder through `§8`, writing its row and its audit as it goes.

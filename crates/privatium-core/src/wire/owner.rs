@@ -681,13 +681,16 @@ impl Handler {
                 }
                 response
             }
-            Err(error @ (Error::BackupUnreadable { .. } | Error::BackupNotAFile { .. })) => self
-                .settings_notice(
-                    SettingsPage::Apps,
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    NoticeKind::Warn,
-                    error.to_string(),
-                ),
+            Err(
+                error @ (Error::BackupUnreadable { .. }
+                | Error::BackupNotAFile { .. }
+                | Error::BackupTooLarge { .. }),
+            ) => self.settings_notice(
+                SettingsPage::Apps,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                NoticeKind::Warn,
+                error.to_string(),
+            ),
             Err(error) => self.failure(&error),
         }
     }
