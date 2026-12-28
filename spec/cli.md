@@ -437,26 +437,28 @@ of every existing snapshot of those apps against its `MANIFEST.json`, records a 
 
 `restore --from <path>` takes a backup — a `data/` folder as `spec/protocol.md §3` lays it
 out, or a data root containing one (`docs/backup-and-restore.md §1`) — and brings it into
-this node's data root, for `--app` or for every app the backup holds, before rebuilding.
-A log file is copied when this node has none of that name, or when this node's copy is a
+this node's data root, for `--app` or for every app the backup holds, before rebuilding. A
+log file is copied when this node has none of that name, or when this node's copy is a
 byte-for-byte prefix of the backup's; only the backup's whole lines are copied, so bytes
-after its last newline, a line still being written when the backup was taken, are left
-out and the report says so (`spec/protocol.md §4.1`); it is kept when identical or when
-this node's copy is the longer one; and a file that is neither — two writers, or an edited backup — refuses
-the whole restore before anything is written, since a device's log is one writer's
-(`§3.1`). Snapshot directories are copied when absent. `local/` and `cache/` are never
-read from a backup. A copy never overwrites: a log this node lacks is written beside its
-destination and renamed into place, a log this node holds a prefix of grows by the
+after its last newline, a line still being written when the backup was taken, are left out
+and the report says so (`spec/protocol.md §4.1`); it is kept when identical or when this
+node's copy is the longer one; and a file that is neither — two writers, or an edited
+backup — refuses the whole restore before anything is written, since a device's log is one
+writer's (`§3.1`). Snapshot directories are copied when absent. `local/` and `cache/` are
+never read from a backup. A copy never overwrites: a log this node lacks is written beside
+its destination and renamed into place, a log this node holds a prefix of grows by the
 backup's suffix, appended and synced, and each file is decided again against the disk at
-the moment it is written; the root's lock (`§1`, `spec/protocol.md §3.1`) is held from
-before the plan is read until the rebuild is done, so a node that is running is refused
-rather than raced. Then each app's cache is rebuilt by `§5.3`'s three tiers, and
+the moment it is written, so a log that stops matching after other files were copied, such
+as a backup a file syncer is still writing, stops the restore there with a message that
+says how many files were copied; the root's lock (`§1`, `spec/protocol.md §3.1`) is held
+from before the plan is read until the rebuild is done, so a node that is running is
+refused rather than raced. Then each app's cache is rebuilt by `§5.3`'s three tiers, and
 `restore` reports which tier it used per app and exits non-zero if it fell through to tier
 3 unexpectedly. An app the backup holds but this node has no folder for keeps its data and
 is not rebuilt. An app whose folder is here but that does not load keeps its data too;
-`restore` names it with the reason and exits non-zero. `--dry-run` prints what would be copied and, for each app, the tier the
-rebuild would use *as the node stands* — a prediction over the logs and snapshots already
-present, since nothing is copied.
+`restore` names it with the reason and exits non-zero. `--dry-run` prints what would be
+copied and, for each app, the tier the rebuild would use *as the node stands* — a
+prediction over the logs and snapshots already present, since nothing is copied.
 
 Neither is required for normal operation — snapshots are written automatically and restore
 is ordinarily "copy the folder back" (`docs/backup-and-restore.md`).

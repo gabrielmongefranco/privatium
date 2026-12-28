@@ -218,6 +218,10 @@ there stops the restore before anything is written (`spec/cli.md §7`). Stop the
 first — a data folder is one process's at a time, and `restore` refuses to run while a
 node has it open.
 
+If the backup changes while `restore` runs, for example because a file sync program is
+still copying it, `restore` can stop after it has copied some files. Its message says how
+many. Nothing is damaged. Wait until the backup stops changing, then run it again.
+
 A backup copied while Privatium was writing can end in the middle of a line. `restore`
 copies only the whole lines and says when it left an unfinished line out. If an app does
 not load after the copy, `restore` names the app, gives the reason, and ends with an

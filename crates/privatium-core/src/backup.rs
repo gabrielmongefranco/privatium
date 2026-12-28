@@ -59,11 +59,12 @@ pub enum BackupError {
         path: PathBuf,
     },
 
-    /// A log in the backup and the one here have gone different ways.
+    /// A log in the backup and the one here have gone different ways. Found before
+    /// anything was copied.
     #[error(
-        "refusing to restore: {count} log file(s) diverge from this node's copy (the first is \
-         {first}); nothing was written. A device's log is one writer's — resolve it by hand \
-         (spec/protocol.md §3.1)"
+        "refusing to restore: {} from this node's copy (the first is {first}); nothing was \
+         written. A device's log is one writer's — resolve it by hand (spec/protocol.md §3.1)",
+        diverging(*.count)
     )]
     Diverged {
         /// How many.
@@ -71,6 +72,43 @@ pub enum BackupError {
         /// The first, as `<slug>/log/<file>`.
         first: String,
     },
+
+    /// A log in the backup stopped matching the one here after the plan was made, because
+    /// a program was still changing the backup or ignored the root's lock, and the restore
+    /// had already copied other files. Each of those holds only whole lines that
+    /// continue this node's copy, so nothing is damaged; the rebuild has not run.
+    #[error(
+        "refusing to restore {what}: this log changed while the restore ran, and the \
+         backup's copy no longer matches this node's copy. The restore had already copied \
+         {}, each of them whole lines from the backup, and stopped before rebuilding. Make \
+         sure no program, such as a file sync program, is still changing the backup folder \
+         or the data folder, then run the restore again",
+        log_files(*.copied)
+    )]
+    ChangedDuringRestore {
+        /// The log that no longer matches, as `<slug>/log/<file>`.
+        what: String,
+        /// How many log files were copied before it.
+        copied: usize,
+    },
+}
+
+/// "1 log file" or "3 log files".
+fn log_files(count: usize) -> String {
+    if count == 1 {
+        "1 log file".to_owned()
+    } else {
+        format!("{count} log files")
+    }
+}
+
+/// "1 log file diverges" or "3 log files diverge".
+fn diverging(count: usize) -> String {
+    if count == 1 {
+        "1 log file diverges".to_owned()
+    } else {
+        format!("{count} log files diverge")
+    }
 }
 
 fn io_at(path: &Path) -> impl FnOnce(std::io::Error) -> BackupError {
@@ -221,7 +259,9 @@ impl Plan {
     /// destination and renamed into place, grown by the backup's suffix, left alone, or
     /// refused (`copy_log`). The caller holds the root's lock (`spec/protocol.md §3.1`)
     /// from before the plan until the rebuild is done, so "this moment" is also the
-    /// only moment anything else could have moved the file.
+    /// only moment anything else could have moved this node's file. Only the backup
+    /// folder can still change, and a log refused for that after others were copied is
+    /// [`BackupError::ChangedDuringRestore`], which says so.
     pub fn apply(&self) -> Result<(), BackupError> {
         if let Some(first) = self.conflicts.first() {
             return Err(BackupError::Diverged {
@@ -229,11 +269,21 @@ impl Plan {
                 first: format!("{}/{}", first.slug, first.what),
             });
         }
+        let mut copied = 0usize;
         for copy in &self.copies {
             if copy.from.is_dir() {
                 copy_dir(&copy.from, &copy.to)?;
-            } else {
-                copy_log(&copy.from, &copy.to, &copy.slug, &copy.what)?;
+                continue;
+            }
+            match copy_log(&copy.from, &copy.to, &copy.slug, &copy.what) {
+                Ok(wrote) => copied += usize::from(wrote),
+                Err(BackupError::Diverged { first, .. }) if copied > 0 => {
+                    return Err(BackupError::ChangedDuringRestore {
+                        what: first,
+                        copied,
+                    });
+                }
+                Err(error) => return Err(error),
             }
         }
         Ok(())
@@ -536,7 +586,8 @@ fn copy_range(
 /// since the plan therefore gets the same answer the plan would have given it.
 /// The backup's file is read through one handle, so the bytes compared are the bytes
 /// copied even if a file syncer renames a new version into the backup meanwhile.
-fn copy_log(from: &Path, to: &Path, slug: &str, what: &str) -> Result<(), BackupError> {
+/// Returns whether anything was written.
+fn copy_log(from: &Path, to: &Path, slug: &str, what: &str) -> Result<bool, BackupError> {
     let mut source = fs::File::open(from).map_err(io_at(from))?;
     let dir = to.parent().unwrap_or(to);
     fs::create_dir_all(dir).map_err(io_at(dir))?;
@@ -551,7 +602,9 @@ fn copy_log(from: &Path, to: &Path, slug: &str, what: &str) -> Result<(), Backup
             fs::rename(&part, to).map_err(io_at(to))?;
             crate::durable::sync_dir(dir).map_err(io_at(dir))?;
         }
-        Standing::Identical | Standing::OursAhead | Standing::OnlyUnfinished => {}
+        Standing::Identical | Standing::OursAhead | Standing::OnlyUnfinished => {
+            return Ok(false);
+        }
         Standing::BackupAhead => {
             let mut file = fs::OpenOptions::new()
                 .append(true)
@@ -574,7 +627,7 @@ fn copy_log(from: &Path, to: &Path, slug: &str, what: &str) -> Result<(), Backup
             });
         }
     }
-    Ok(())
+    Ok(true)
 }
 
 /// Copy a snapshot directory: its files, one level, which is all `§5.1` has, each copied
@@ -898,6 +951,54 @@ mod tests {
         );
         assert!(!ours.join("eee.jsonl").exists());
         assert_eq!(fs::read_to_string(ours.join("fff.jsonl")).unwrap(), "");
+    }
+
+    /// A log that diverges only after earlier files were copied is refused with a message
+    /// that says how many were copied and what to do, since "nothing was written" would
+    /// no longer be true. A refusal before any copy still says nothing was written.
+    #[test]
+    fn a_divergence_found_after_a_copy_says_what_was_already_copied() {
+        let backup = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let paths = Paths::rooted(root.path());
+        let data = backup.path().join("data");
+        let ours = paths.app_log_dir("hello");
+        write(&data.join("hello/log/aaa.jsonl"), "1\n2\n");
+        write(&data.join("hello/log/bbb.jsonl"), "1\n2\n");
+        write(&ours.join("bbb.jsonl"), "1\n");
+        let plan = Plan::build(&data, &paths, None).unwrap();
+        assert_eq!(plan.copies.len(), 2);
+
+        // A file syncer rewrites the backup's copy between the plan and the copy.
+        write(&data.join("hello/log/bbb.jsonl"), "X\n2\n");
+        let error = plan.apply().unwrap_err();
+        let message = error.to_string();
+
+        assert!(
+            matches!(error, BackupError::ChangedDuringRestore { copied: 1, .. }),
+            "{message}"
+        );
+        assert!(message.contains("hello/log/bbb.jsonl"), "{message}");
+        assert!(message.contains("already copied 1 log file,"), "{message}");
+        assert!(message.contains("run the restore again"), "{message}");
+        assert!(!message.contains("nothing was written"), "{message}");
+        assert_eq!(
+            fs::read_to_string(ours.join("aaa.jsonl")).unwrap(),
+            "1\n2\n"
+        );
+        assert_eq!(fs::read_to_string(ours.join("bbb.jsonl")).unwrap(), "1\n");
+
+        // Planned again, the same refusal comes before anything is copied.
+        let error = Plan::build(&data, &paths, None)
+            .unwrap()
+            .apply()
+            .unwrap_err();
+        let message = error.to_string();
+        assert!(
+            message.contains("1 log file diverges from this node's copy"),
+            "{message}"
+        );
+        assert!(message.contains("nothing was written"), "{message}");
     }
 
     #[test]
