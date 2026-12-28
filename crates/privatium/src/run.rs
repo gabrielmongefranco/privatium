@@ -9,7 +9,8 @@
 //          the same node with the app named — the reloading is the host's own, a stat on the
 //          next request (§3, spec/lua-api.md §7), so there is nothing for this file to watch.
 //          The weekly snapshots of spec/protocol.md §5 are written by a daily pass here, since
-//          a node with no request loop of its own had nobody to write them.
+//          a node with no request loop of its own had nobody to write them, and the same pass
+//          renews the node certificate when it is due (§2.3.1).
 // Notes: See README file for documentation and full license information.
 //
 // Copyright © 2026 Gabriel Mongefranco
@@ -122,11 +123,21 @@ pub fn run(global: &Global, options: Options) -> Result<u8> {
                 );
                 // An expired or revoked node serves its owner alone (spec/protocol.md
                 // §2.3.1, §2.3.4); said here as well as on the settings page.
+                // A space with no other active space in its cluster renewed its own expired
+                // certificate at start, so only one with other members is told to wait.
+                if node.renewed_alone() {
+                    eprintln!(
+                        "privatium: this space's certificate had expired; it is the only active \
+                         space in its cluster, so it renewed the certificate itself and paired \
+                         devices can connect again (spec/protocol.md §2.3.1)"
+                    );
+                }
                 match node.standing(jiff::Timestamp::now()) {
                     Ok(privatium_core::Standing::Expired) => eprintln!(
                         "privatium: this space's certificate has expired; it serves this computer \
-                         alone until it is re-admitted with `privatium pair --join` \
-                         (spec/protocol.md §2.3.1)"
+                         alone until another space of its cluster re-admits it: run \
+                         `privatium pair --node` on one of the two and `privatium pair --join` \
+                         on the other (spec/protocol.md §2.3.1)"
                     ),
                     Ok(privatium_core::Standing::Revoked) => eprintln!(
                         "privatium: this space was revoked from its cluster; it serves this computer \
@@ -380,8 +391,9 @@ fn flush(handler: &Arc<Handler>) {
     }
 }
 
-/// The scheduled maintenance of `spec/protocol.md §5`: a snapshot when one is due under
-/// the policy, then retention — for `_sys` and every loaded app, now and once a day. On
+/// The scheduled maintenance of `spec/protocol.md §5`: the certificate renewal check of
+/// `§2.3.1`, then a snapshot when one is due under the policy, then retention — for
+/// `_sys` and every loaded app, now and once a day. On
 /// a blocking thread, and under the node lock only to decide and to record: the job takes
 /// each log segment's length under the lock, then reads that bounded prefix and writes the
 /// files with it released, so a request never waits on a read or a checksum.
@@ -406,6 +418,19 @@ fn maintain_once(handler: &Arc<Handler>, slugs: &[String], verbose: bool) {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     };
     let now = jiff::Timestamp::now();
+    // Daily as well as at start and after a completed sync, so a space with no other space
+    // to sync with renews too (spec/protocol.md §2.3.1). An expired space with other active
+    // members waits for re-admission, which its start message explained.
+    match lock().renew_certificate_if_due(now) {
+        Ok(true) => eprintln!("privatium: node certificate renewed (spec/protocol.md §2.3.1)"),
+        Ok(false) => {}
+        Err(privatium_core::Error::Certificate(
+            privatium_core::identity::CertificateError::Expired,
+        )) => {}
+        Err(error) => eprintln!(
+            "privatium: node certificate not renewed: {error}; it is tried again tomorrow and at the next start"
+        ),
+    }
     for slug in std::iter::once(privatium_core::sys::SLUG).chain(slugs.iter().map(String::as_str)) {
         // Decide under the lock; read and write with it released; record under it again.
         let job = lock().snapshot_due(slug, now);

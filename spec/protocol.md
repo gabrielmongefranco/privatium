@@ -167,9 +167,10 @@ admitted a node since then, adopts nothing and sends no `joined`. An admitter th
 else about the joiner, such as a revocation, writes no row. The side that owns the window
 audits either refusal as one failure and closes with 4403 (§7.4.2).
 
-`expires_at` MUST be `issued_at + 180 days`. Certificates renew automatically whenever two
-nodes complete a sync, so an in-use node never expires. A node offline longer than 180 days
-MUST be re-admitted.
+`expires_at` MUST be `issued_at + 180 days`. A running node renews its own certificate at
+start, once a day and after every completed sync (below), so a node in use never expires,
+whether or not it has another node to sync with. A node offline longer than 180 days MUST
+be re-admitted, unless no other active member of its cluster exists (below).
 
 The signed message is the JSON object `{"node_id","node_pub","cluster_id","issued_at",
 "expires_at"}` with the keys in that order, no whitespace, UTF-8 — `node_pub` in base64,
@@ -177,20 +178,27 @@ the two instants spelled as §4.1 spells `ts`. `sig` is the base64 Ed25519 signa
 those bytes, and the certificate is that object with `sig` added; `sys_node.cert` holds it
 base64-encoded (`spec/data-dictionary.md §3.1`). Every node holds the cluster key, so a
 node renews its own **unexpired** certificate whenever fewer than ninety days remain —
-at start, and after every **completed** sync: heads exchanged for every app, every range
-this node asked for arrived whole, and every range it offered accepted. A refusal is not
-a completion: a 409 means the peer's head moved, so the pass stops and the next trigger
-starts from fresh heads (§10.2). A pass that stopped early renews nothing. At or after
-`expires_at`, it MUST refuse self-renewal and require re-admission instead.
+at start, once a day while it runs, and after every **completed** sync: heads exchanged
+for every app, every range this node asked for arrived whole, and every range it offered
+accepted. A refusal is not a completion: a 409 means the peer's head moved, so the pass
+stops and the next trigger starts from fresh heads (§10.2). A pass that stopped early
+renews nothing. At or after `expires_at`, it MUST refuse self-renewal and require
+re-admission instead, with one exception. A node whose `sys_node` table holds no other
+**active** member of its cluster MUST renew its own expired certificate, at start and at
+the daily check, because no member exists that could re-admit it. Another node's row is
+an active member while its `cluster_id` is this node's cluster, its `cert_expires_at` is
+later than now, its `sys_device` row is not revoked and `sys_node_revocation` does not
+name it. A node whose own ID is in `sys_node_revocation` never renews this way (§2.3.4).
 
 **The expired state.** A node whose own certificate has expired still starts, for its
 owner alone: it answers loopback and in-process callers as the owner (§8.4), presents no
 certificate on `/ws` — every non-loopback handshake is refused with close code 4403 —
 opens no channel to a peer, opens no pairing window for devices, advertises with
 `pair = 0`, records `cert.expired` once (`spec/data-dictionary.md §3.10`) and says so on
-its settings page. Re-admission is the only way out: the node is joined to its own
-cluster again, from either side as reachability allows, and keeps its key, its row and
-its cluster.
+its settings page. For a node with another active member, re-admission is the only way
+out: the node is joined to its own cluster again, from either side as reachability
+allows, and keeps its key, its row and its cluster. A node with no other active member
+renews its own certificate instead, as above, and its settings page says so.
 
 **Re-admission.** An admitter that finds the joiner's key already in `sys_device`,
 active, with `kind = 'node'`, its `sys_node.cluster_id` the admitter's own cluster and
@@ -257,8 +265,10 @@ tells its owner on its settings page. Its key is never admitted again — a regi
 key is refused at pairing (§7.4.2) — and it is re-initialized instead (§2.4).
 
 There is no CRL and no online check. The gap is bounded by the 180-day certificate lifetime:
-a revoked node stays trusted by a device that never syncs, for at most that long. An owner
-who needs a hard cut MUST rotate the cluster (§2.3.5).
+a revoked node stays trusted by a device that never syncs, for at most that long. One case
+has no bound: a revoked node that has not heard of its revocation and finds no other active
+member in its own `sys_node` table renews its own certificate (§2.3.1). An owner who needs
+a hard cut MUST rotate the cluster (§2.3.5).
 
 #### 2.3.5 Cluster rotation
 
@@ -1902,7 +1912,7 @@ An implementation claiming `pv/1` conformance MUST satisfy all of:
 - [ ] Sync rejects `seq` gaps (§10.2)
 - [ ] Refuses apps declaring a higher `api` (§12)
 - [ ] Cluster private key never leaves nodes; devices receive the public key only (§2.3.3)
-- [ ] Node certificates expire at 180 days and renew on sync (§2.3.1)
+- [ ] Node certificates expire at 180 days and renew at start, daily and on sync (§2.3.1)
 - [ ] A device pinned to a cluster trusts a node it has never met, if signed (§2.3.2)
 - [ ] Cluster-key mismatch has no override path (§2.3.2, §8.1)
 - [ ] Discovery filters by TXT `cl` once paired (§6.1)

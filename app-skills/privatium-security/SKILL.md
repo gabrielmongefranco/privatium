@@ -205,10 +205,11 @@ never by the first row or an assumption that the whole registry has one row. A p
 record alone grants no cluster trust and cannot replace pairing, admission or pinned-key
 verification.
 
-A node renews its own certificate at startup only while it is unexpired and fewer than
-ninety days remain (`spec/protocol.md §2.3.1`). An expired certificate requires
-re-admission; do not bypass expiry by signing a replacement. Node admission is not built
-yet, so the current build refuses an expired certificate.
+A node renews its own certificate when fewer than ninety days remain: at start, once a
+day while it runs, and after each completed sync (`spec/protocol.md §2.3.1`). An expired
+certificate requires re-admission, unless the node's `sys_node` table holds no other
+active member of its cluster; that node renews its own certificate, because nobody could
+re-admit it. Do not bypass expiry in any other way, such as by signing a replacement.
 
 The cluster private key lives in `identity/cluster.key` on nodes only. It MUST NOT be sent to
 a phone, tablet, or browser, and MUST NOT appear in any event, log, snapshot, or backup
@@ -219,8 +220,10 @@ every node holds the key. That is the accepted trade — the alternative is node
 failing whenever one particular machine is off. Nodes are machines the owner physically
 controls; devices are not.
 
-Revocation is bounded by the 180-day certificate lifetime, not instant. An owner needing a
-hard cut must rotate the cluster and re-pair everything.
+Revocation is bounded by the 180-day certificate lifetime, not instant. A revoked node
+that has not heard of its revocation and finds no other active member renews its own
+certificate, so the bound does not hold for it. An owner needing a hard cut must rotate
+the cluster and re-pair everything.
 
 ## Discovery and relays
 

@@ -277,7 +277,8 @@ impl Identity {
     /// Renew this node's own certificate at runtime when fewer than ninety days remain
     /// (`spec/protocol.md §2.3.1`), writing `node.cert` as startup does. `Ok(false)` when
     /// it is not due; refused with [`CertificateError::Expired`] at or after expiry, since
-    /// possession of the cluster key does not permit self-renewal then.
+    /// possession of the cluster key does not permit self-renewal then. The one exception,
+    /// a node with no other active member, is `Node::renew_certificate_if_due`'s to judge.
     pub fn renew(&mut self, dir: &Path, now: jiff::Timestamp) -> Result<bool> {
         if self.is_expired(now) {
             return Err(CertificateError::Expired.into());
@@ -285,11 +286,21 @@ impl Identity {
         if self.certificate.expires()?.duration_since(now) >= RENEWAL_WINDOW {
             return Ok(false);
         }
+        self.renew_alone(dir, now)?;
+        Ok(true)
+    }
+
+    /// Issue and write this node's certificate at `now`, whatever its expiry.
+    /// [`renew`](Self::renew) calls it when the certificate is due, and
+    /// `Node::renew_certificate_if_due` calls it for an expired certificate only after
+    /// checking that no other active member of the cluster could re-admit this node
+    /// (`spec/protocol.md §2.3.1`).
+    pub(crate) fn renew_alone(&mut self, dir: &Path, now: jiff::Timestamp) -> Result<()> {
         let certificate = Certificate::issue(&self.cluster, &self.signing.verifying_key(), now)?;
         write_certificate(dir, &certificate)?;
         self.certificate = certificate;
         self.renewed = true;
-        Ok(true)
+        Ok(())
     }
 
     /// Adopt the cluster an admitter handed this node (`spec/protocol.md §2.3.1`): its

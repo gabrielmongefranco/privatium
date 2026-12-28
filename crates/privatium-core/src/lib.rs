@@ -593,6 +593,9 @@ pub struct Node {
     /// Where pages served to pulling peers ended, by app, device and the `seq` the next
     /// page follows. Node-local and in memory (`spec/protocol.md §10.2`).
     pull_resume: BTreeMap<(String, String, u64), sync::source::Resume>,
+    /// Whether this start renewed an expired certificate because no other active member
+    /// of the cluster could re-admit this node (`spec/protocol.md §2.3.1`).
+    renewed_alone: bool,
     /// The root's lock (`spec/protocol.md §3.1`). Last, so it is released after every
     /// log and store above it has closed.
     lock: DataLock,
@@ -715,15 +718,35 @@ impl Node {
             sync_seen: std::collections::BTreeSet::new(),
             sync_expired: std::collections::BTreeSet::new(),
             pull_resume: BTreeMap::new(),
+            renewed_alone: false,
             lock,
         };
+        // A node with no other active member renews its own expired certificate at start,
+        // since no member exists that could re-admit it (spec/protocol.md §2.3.1). It reads
+        // the tables, so it runs once they exist. An unexpired one renewed with the keys.
+        let now = jiff::Timestamp::now();
+        if node.identity.is_expired(now) {
+            match node.renew_certificate_if_due(now) {
+                Ok(renewed) => node.renewed_alone = renewed,
+                Err(Error::Certificate(identity::CertificateError::Expired)) => {}
+                Err(error) => return Err(error),
+            }
+        }
         // An expired or revoked node says so once, in the audit table the owner reads
         // (spec/protocol.md §2.3.1, §2.3.4) — after the tables exist, since the check
         // reads them, and refreshed once more so the row is visible.
-        if node.audit_standing(jiff::Timestamp::now())? {
+        if node.audit_standing(now)? {
             node.refresh()?;
         }
         Ok(node)
+    }
+
+    /// Whether this start renewed this node's expired certificate itself, because its
+    /// `sys_node` table holds no other active member that could re-admit it
+    /// (`spec/protocol.md §2.3.1`). A caller tells the owner; nothing else depends on it.
+    #[must_use]
+    pub fn renewed_alone(&self) -> bool {
+        self.renewed_alone
     }
 
     /// This node's standing in its cluster (`spec/protocol.md §2.3.1`, `§2.3.4`):

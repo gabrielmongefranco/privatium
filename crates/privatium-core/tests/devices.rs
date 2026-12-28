@@ -1379,6 +1379,65 @@ async fn test_spec_9_2_the_pairing_card_reports_an_admission_only_once_it_ends()
     assert_clean("pairing card, joined", &card);
 }
 
+/// `spec/protocol.md §2.3.1` — the Space settings page names the way back an expired
+/// space has: re-admission while another space of its cluster is active, and its own
+/// renewal at the next start or daily check once it is the only active space.
+#[tokio::test]
+async fn test_spec_2_3_1_the_space_page_names_the_way_back_for_an_expired_space() {
+    let root = tempfile::tempdir().unwrap();
+    {
+        let mut node = Node::open(root.path()).unwrap();
+        let cluster = node.identity().cluster_id().as_str().to_owned();
+        let until = jiff::Timestamp::now() + jiff::SignedDuration::from_hours(24 * 100);
+        node.sys_log_mut()
+            .put(
+                sys::NODE,
+                "c4mm9t3r",
+                &json!({
+                    "cluster_id": cluster,
+                    "cert_expires_at": privatium_core::log::format_ts(until),
+                }),
+            )
+            .unwrap();
+        let cert = node
+            .identity()
+            .sign_certificate(
+                &node.identity().verifying_key(),
+                jiff::Timestamp::now() - jiff::SignedDuration::from_hours(24 * 181),
+            )
+            .unwrap();
+        std::fs::write(
+            node.paths().identity_dir().join("node.cert"),
+            serde_json::to_vec(&cert).unwrap(),
+        )
+        .unwrap();
+    }
+    let h = handler(&root);
+    let page = body_of(h.handle(owner(Method::GET, "/settings")).await).await;
+    assert!(page.contains("until it is re-admitted"), "{page}");
+    assert!(!page.contains("only active space"), "{page}");
+    // The other space is revoked, so this one is the only active space of its cluster.
+    {
+        let mut node = h.node().lock().unwrap();
+        node.sys_log_mut()
+            .put(
+                sys::REVOCATION,
+                "c4mm9t3r",
+                &json!({ "revoked_at": "2026-09-07T00:00:00.000Z", "revoked_by": "as3nn9tm" }),
+            )
+            .unwrap();
+        node.refresh().unwrap();
+    }
+    let page = body_of(h.handle(owner(Method::GET, "/settings")).await).await;
+    assert!(page.contains("only active space in its cluster"), "{page}");
+    assert!(page.contains("restart Privatium"), "{page}");
+    assert!(!page.contains("until it is re-admitted"), "{page}");
+    assert_clean(
+        "/settings for an expired space with no other active space",
+        &page,
+    );
+}
+
 /// `spec/cli.md §5.1` PV401–PV407, over the join form, the *Admit a space* button and
 /// the node page's two lists (`tests/common/a11y.rs`): the node page for the owner and
 /// for a session, the devices page with the button, and the code page for a node window.

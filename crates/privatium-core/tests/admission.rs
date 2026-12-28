@@ -109,6 +109,39 @@ fn expire_certificate(root: &tempfile::TempDir, at: jiff::Timestamp, days_ago: i
     fs::write(path, serde_json::to_vec(&cert).unwrap()).unwrap();
 }
 
+/// Record another node of `node`'s cluster, as sync brings its rows: a `sys_device` row
+/// of kind node and a `sys_node` row whose certificate is valid until `until`. While
+/// `until` is ahead it is an active member, and this node's own expired certificate
+/// then waits for re-admission (`spec/protocol.md §2.3.1`).
+fn add_member(node: &mut Node, id: &str, until: jiff::Timestamp) {
+    let cluster = cluster_of(node);
+    node.sys_log_mut()
+        .put(
+            sys::DEVICE,
+            id,
+            &json!({
+                "kind": "node",
+                "replica": true,
+                "ed25519_pub": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+                "x25519_pub": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+                "paired_at": "2026-09-06T10:00:00.000Z",
+                "paired_via": "lan",
+            }),
+        )
+        .unwrap();
+    node.sys_log_mut()
+        .put(
+            sys::NODE,
+            id,
+            &json!({
+                "cluster_id": cluster,
+                "cert_expires_at": privatium_core::log::format_ts(until),
+            }),
+        )
+        .unwrap();
+    node.refresh().unwrap();
+}
+
 /// The outcome of one exchange, as each side reports it.
 #[derive(Debug)]
 struct Exchanged {
@@ -1111,12 +1144,15 @@ fn test_spec_2_3_2_a_join_between_clocks_two_days_apart_is_refused_as_a_clock_pr
 // §2.3.1 — the expired state, re-admission, renewal at runtime
 // ---------------------------------------------------------------------------------------
 
-/// `§2.3.1` — an expired node starts for its owner alone: it opens, its standing says
-/// expired, `cert.expired` is written once across restarts, it opens no window for
-/// devices and advertises `pair = 0`, and it refuses to admit anyone.
+/// `§2.3.1` — an expired node with another active member starts for its owner alone: it
+/// opens, its standing says expired, `cert.expired` is written once across restarts, it
+/// opens no window for devices and advertises `pair = 0`, and it refuses to admit anyone.
 #[test]
 fn test_spec_2_3_1_an_expired_node_starts_for_its_owner_and_refuses_every_channel() {
     let root = tempfile::tempdir().unwrap();
+    let mut node = open(&root);
+    add_member(&mut node, "c4mm9t3r", now() + days(100));
+    drop(node);
     expire_certificate(&root, now(), 1);
     let mut node = open(&root);
     assert_eq!(node.standing(now()).unwrap(), Standing::Expired);
@@ -1170,6 +1206,11 @@ fn test_spec_2_3_1_an_expired_node_is_readmitted_with_its_own_key_and_no_new_row
     node_row_b["cert_expires_at"] = Value::String(expired_at.clone());
     a.sys_log_mut().put(sys::NODE, &id_b, &node_row_b).unwrap();
     a.refresh().unwrap();
+    // B holds A's row after sync too, so A is an active member and B waits for it.
+    let node_row_a = sys_row(&a, "sys_node", a.id().as_str()).unwrap();
+    b.sys_log_mut()
+        .put(sys::NODE, a.id().as_str(), &node_row_a)
+        .unwrap();
     drop(b);
     expire_certificate(&root_b, now(), 1);
     let mut b = open(&root_b);
@@ -1374,9 +1415,9 @@ fn test_spec_2_3_1_an_expired_node_refuses_an_admission_into_another_cluster() {
     assert!(audit_rows(&mut a, "node.admitted").is_empty());
 }
 
-/// `§2.3.1` — the certificate renews at runtime under ninety days and never at expiry:
-/// a fake clock at 91 days sees no renewal, at 89 days a renewal with the `sys_node`
-/// amendment and `cert.renewed`, at 180 days a refusal.
+/// `§2.3.1` — the certificate renews at runtime under ninety days and never at expiry
+/// while another member is active: a fake clock at 89 days sees no renewal, at 91 days
+/// a renewal with the `sys_node` amendment and `cert.renewed`, and past expiry a refusal.
 #[test]
 fn test_spec_2_3_1_certificate_renews_at_runtime_under_ninety_days_and_never_at_expiry() {
     let root = tempfile::tempdir().unwrap();
@@ -1408,6 +1449,7 @@ fn test_spec_2_3_1_certificate_renews_at_runtime_under_ninety_days_and_never_at_
         .unwrap(),
         after
     );
+    add_member(&mut node, "c4mm9t3r", issued + days(400));
     let refused = node
         .renew_certificate_if_due(issued + days(91 + 180))
         .unwrap_err();
@@ -1419,6 +1461,129 @@ fn test_spec_2_3_1_certificate_renews_at_runtime_under_ninety_days_and_never_at_
         "{refused}"
     );
     assert_eq!(node.identity().certificate(), &after);
+}
+
+/// `§2.3.1` — a node whose `sys_node` table holds no other active member renews its own
+/// expired certificate, at start and at the daily check, since no member exists that
+/// could re-admit it. It is a member again, says so in `cert.renewed`, and is never told
+/// it expired. A node that finds itself revoked never renews this way.
+#[test]
+fn test_spec_2_3_1_an_expired_node_with_no_other_active_member_renews_its_own_certificate() {
+    let root = tempfile::tempdir().unwrap();
+    let node = open(&root);
+    let renewed_before = common::audit_rows(&node, "cert.renewed").len();
+    drop(node);
+
+    // At start.
+    expire_certificate(&root, now(), 1);
+    let mut node = open(&root);
+    assert_eq!(node.standing(now()).unwrap(), Standing::Member);
+    assert!(!node.identity().is_expired(now()));
+    assert!(node.renewed_alone());
+    let cert = node.identity().certificate().clone();
+    assert_eq!(
+        sys_row(&node, "sys_node", node.id().as_str()).unwrap()["cert_expires_at"],
+        cert.expires_at
+    );
+    assert_eq!(
+        serde_json::from_slice::<privatium_core::identity::Certificate>(
+            &fs::read(node.paths().identity_dir().join("node.cert")).unwrap()
+        )
+        .unwrap(),
+        cert
+    );
+    // Replacing node.cert by hand is itself recorded as a renewal at start, so the count
+    // is only known to have grown.
+    assert!(audit_rows(&mut node, "cert.renewed").len() > renewed_before);
+    assert!(audit_rows(&mut node, "cert.expired").is_empty());
+
+    // At the daily check, with a clock past the renewed certificate's expiry. Members of
+    // another cluster, revoked members and expired members do not count.
+    let issued: jiff::Timestamp = cert.issued_at.parse().unwrap();
+    let later = issued + days(181);
+    add_member(&mut node, "d5nn0v4s", later - days(1));
+    add_member(&mut node, "e6pp1w5t", later + days(30));
+    let mut revoked = sys_row(&node, "sys_device", "e6pp1w5t").unwrap();
+    revoked["revoked_at"] = Value::String("2026-09-07T00:00:00.000Z".into());
+    node.sys_log_mut()
+        .put(sys::DEVICE, "e6pp1w5t", &revoked)
+        .unwrap();
+    add_member(&mut node, "f7qq2x6v", later + days(30));
+    node.sys_log_mut()
+        .put(
+            sys::REVOCATION,
+            "f7qq2x6v",
+            &json!({ "revoked_at": "2026-09-07T00:00:00.000Z", "revoked_by": "as3nn9tm" }),
+        )
+        .unwrap();
+    node.sys_log_mut()
+        .put(
+            sys::NODE,
+            "g8rr3y7w",
+            &json!({ "cluster_id": "zzzzzzzz", "cert_expires_at": privatium_core::log::format_ts(later + days(30)) }),
+        )
+        .unwrap();
+    node.refresh().unwrap();
+    assert!(node.renew_certificate_if_due(later).unwrap());
+    assert!(!node.identity().is_expired(later));
+    assert_eq!(
+        node.identity().certificate().issued_at,
+        privatium_core::log::format_ts(later)
+    );
+
+    // A node named in sys_node_revocation is re-initialized, never renewed.
+    drop(node);
+    let root = tempfile::tempdir().unwrap();
+    let mut node = open(&root);
+    let id = node.id().as_str().to_owned();
+    node.sys_log_mut()
+        .put(
+            sys::REVOCATION,
+            &id,
+            &json!({ "revoked_at": "2026-09-07T00:00:00.000Z", "revoked_by": "c4mm9t3r" }),
+        )
+        .unwrap();
+    drop(node);
+    expire_certificate(&root, now(), 1);
+    let mut node = open(&root);
+    assert_eq!(node.standing(now()).unwrap(), Standing::Revoked);
+    assert!(node.identity().is_expired(now()));
+    assert!(!node.renewed_alone());
+    let refused = node.renew_certificate_if_due(now()).unwrap_err();
+    assert!(
+        matches!(
+            refused,
+            Error::Certificate(privatium_core::identity::CertificateError::Expired)
+        ),
+        "{refused}"
+    );
+}
+
+/// `§2.3.1` — a node with another active member still needs re-admission: its expired
+/// certificate is not renewed at start or at the daily check, and its standing says
+/// expired until a member re-admits it.
+#[test]
+fn test_spec_2_3_1_an_expired_node_with_another_active_member_still_needs_readmission() {
+    let root = tempfile::tempdir().unwrap();
+    let mut node = open(&root);
+    add_member(&mut node, "c4mm9t3r", now() + days(100));
+    drop(node);
+    expire_certificate(&root, now(), 1);
+    let mut node = open(&root);
+    assert_eq!(node.standing(now()).unwrap(), Standing::Expired);
+    assert!(!node.renewed_alone());
+    let before = node.identity().certificate().clone();
+    let refused = node.renew_certificate_if_due(now()).unwrap_err();
+    assert!(
+        matches!(
+            refused,
+            Error::Certificate(privatium_core::identity::CertificateError::Expired)
+        ),
+        "{refused}"
+    );
+    assert_eq!(node.identity().certificate(), &before);
+    assert_eq!(node.standing(now()).unwrap(), Standing::Expired);
+    assert_eq!(audit_rows(&mut node, "cert.expired").len(), 1);
 }
 
 // ---------------------------------------------------------------------------------------

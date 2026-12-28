@@ -140,7 +140,7 @@ A node's `sys_device` row is what makes it revocable (§3.1c) and what carries i
 | `build` | `VARCHAR` | `official` \| `custom` \| `fork:<name>` |
 | `cluster_id` | `VARCHAR` | → `sys_cluster.id` |
 | `cert` | `VARCHAR` | This node's cluster-signed certificate, base64 |
-| `cert_expires_at` | `TIMESTAMPTZ` | Renewed on every successful sync |
+| `cert_expires_at` | `TIMESTAMPTZ` | Moves on at each renewal: at start, daily and after a completed sync (`spec/protocol.md §2.3.1`) |
 
 ### 3.1b `sys_cluster`
 

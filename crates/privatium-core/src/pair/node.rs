@@ -891,11 +891,22 @@ impl Node {
         Ok(RegisteredNode::Refused)
     }
 
-    /// Renew this node's certificate at runtime when fewer than ninety days remain
-    /// (`spec/protocol.md §2.3.1`), amending `sys_node` and writing `cert.renewed`.
-    /// Returns whether it did; refused at or after expiry.
+    /// Renew this node's certificate when fewer than ninety days remain
+    /// (`spec/protocol.md §2.3.1`), amending `sys_node` and writing `cert.renewed`; the
+    /// caller runs it at start, once a day and after a completed sync. Returns whether it
+    /// renewed. At or after expiry it renews only a node that
+    /// [`renews_alone`](Self::renews_alone), and advertises it as a member again;
+    /// otherwise it is refused with `CertificateError::Expired` and the node waits for
+    /// re-admission.
     pub fn renew_certificate_if_due(&mut self, now: jiff::Timestamp) -> Result<bool> {
-        if !self.identity.renew(&self.paths.identity_dir(), now)? {
+        let dir = self.paths.identity_dir();
+        let expired = self.identity.is_expired(now);
+        if expired {
+            if !self.renews_alone(now)? {
+                return Err(crate::identity::CertificateError::Expired.into());
+            }
+            self.identity.renew_alone(&dir, now)?;
+        } else if !self.identity.renew(&dir, now)? {
             return Ok(false);
         }
         let id = self.identity.id().as_str().to_owned();
@@ -908,6 +919,50 @@ impl Node {
         })?;
         self.audit_pair(sys::KIND_CERT_RENEWED, false, &id, "{}")?;
         self.refresh()?;
+        if expired {
+            self.publish_facts()?;
+        }
+        Ok(true)
+    }
+
+    /// Whether this node may renew its own expired certificate (`spec/protocol.md
+    /// §2.3.1`): no revocation names it, and its `sys_node` table holds no other active
+    /// member of its cluster, so no member exists that could re-admit it. Another node's
+    /// row is an active member while its `cluster_id` is this cluster's, its
+    /// `cert_expires_at` is after `now`, its `sys_device` row is not revoked and
+    /// `sys_node_revocation` does not name it. An expiry that cannot be read counts as
+    /// active, so doubt keeps the node waiting for re-admission.
+    pub fn renews_alone(&self, now: jiff::Timestamp) -> Result<bool> {
+        let own = self.identity.id().as_str();
+        if self.node_revoked(own)? {
+            return Ok(false);
+        }
+        let sql = format!(
+            "SELECT n.cert_expires_at FROM {} n LEFT JOIN {} d ON d.id = n.id \
+             WHERE n.id <> ?1 AND n.cluster_id = ?2 AND d.revoked_at IS NULL \
+             AND n.id NOT IN (SELECT id FROM {})",
+            sys::NODE,
+            sys::DEVICE,
+            sys::REVOCATION
+        );
+        let sql_error = |error| Error::Store(Box::new(StoreError::Sql(error)));
+        let conn = self.store.conn();
+        let mut statement = conn.prepare(&sql).map_err(sql_error)?;
+        let expiries = statement
+            .query_map(
+                rusqlite::params![own, self.identity.cluster_id().as_str()],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .map_err(sql_error)?;
+        for expiry in expiries {
+            let active = expiry
+                .map_err(sql_error)?
+                .and_then(|text| text.parse::<jiff::Timestamp>().ok())
+                .is_none_or(|expires| now < expires);
+            if active {
+                return Ok(false);
+            }
+        }
         Ok(true)
     }
 

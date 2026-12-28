@@ -434,8 +434,10 @@ refuses that node's channels and never admits its key again. The revoked node it
 once the row reaches it, stops syncing, refuses every channel, and tells its owner; to
 use that machine again, stop it, delete its `identity/` folder, start it, and admit it as
 a new space. A phone or a browser that never syncs keeps trusting the revoked node's
-certificate until that certificate expires, at most 180 days; an owner who needs a hard
-cut rotates the cluster.
+certificate until that certificate expires, at most 180 days. There is one exception: a
+revoked node that has not heard of its revocation, and finds no other active space of its
+cluster in its own records, renews its own certificate (`spec/protocol.md §2.3.1`), so
+that limit does not hold for it. An owner who needs a hard cut rotates the cluster.
 
 **Rotating the cluster** (`spec/protocol.md §2.3.5`) is a procedure, not a command. On
 each node you keep: stop it, delete `identity/cluster.key`, `identity/cluster.pub` and

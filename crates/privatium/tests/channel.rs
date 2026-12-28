@@ -2,7 +2,7 @@
 // crates/privatium/tests/channel.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-05
-// Last Modified: 2026-12-20
+// Last Modified: 2026-12-28
 // Summary: Actual WebSocket pairing, authenticated routing, streaming and refusal (§8); the owner-only
 //          acts a session is refused (§9.2), the session device an app sees, and the refusal a
 //          paired client makes of a re-keyed node (§8.1).
@@ -1053,12 +1053,25 @@ fn copy_dir(from: &Path, to: &Path) {
 /// `spec/protocol.md §2.3.1` — an expired node refuses every channel: `/ws` closes with
 /// 4403 before the hello is read, `/ws/pair` answers a device with `open: false` since
 /// no device window can open, and the manifest says `pair: false`; the owner's own
-/// requests are answered as before.
+/// requests are answered as before. Another space of its cluster is active, so the node
+/// waits for re-admission rather than renewing its own certificate.
 #[tokio::test]
 async fn test_spec_2_3_1_an_expired_node_refuses_every_channel_over_a_socket() {
     let root = tempfile::tempdir().unwrap();
     {
-        let node = Node::open(root.path()).unwrap();
+        let mut node = Node::open(root.path()).unwrap();
+        let cluster = node.identity().cluster_id().as_str().to_owned();
+        let until = jiff::Timestamp::now() + jiff::SignedDuration::from_secs(100 * 86_400);
+        node.sys_log_mut()
+            .put(
+                privatium_core::sys::NODE,
+                "c4mm9t3r",
+                &serde_json::json!({
+                    "cluster_id": cluster,
+                    "cert_expires_at": privatium_core::log::format_ts(until),
+                }),
+            )
+            .unwrap();
         let cert = node
             .identity()
             .sign_certificate(

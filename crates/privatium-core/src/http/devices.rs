@@ -606,7 +606,9 @@ fn standing_section(cx: &Context<'_>, body: &mut String) {
             dl(
                 body,
                 "Certificate",
-                &format!("valid until {expires}; renewed on every completed sync"),
+                &format!(
+                    "valid until {expires}; this space renews it by itself when fewer than 90 days remain"
+                ),
             );
             dl(
                 body,
@@ -614,6 +616,21 @@ fn standing_section(cx: &Context<'_>, body: &mut String) {
                 "Your admitted spaces synchronize over the local network when discovered, \
                  every minute, and one second after a write. Each keeps every device's \
                  logs. Joining combines the app data already held by both spaces.",
+            );
+        }
+        // The only active space of its cluster renews its own certificate, since nobody
+        // could re-admit it (spec/protocol.md §2.3.1); this shows until it has.
+        Ok(crate::Standing::Expired) if cx.node.renews_alone(now).unwrap_or(false) => {
+            dl(
+                body,
+                "Certificate",
+                &format!(
+                    "<span class=\"pv-badge pv-badge-warn\">{} expired</span> on {expires}. \
+                     This is the only active space in its cluster, so it renews its own \
+                     certificate at its next start or daily check. Until then it serves you \
+                     here and answers no other device. To renew it now, restart Privatium.",
+                    icon("shield-exclamation")
+                ),
             );
         }
         Ok(crate::Standing::Expired) => {

@@ -50,8 +50,8 @@ platform's data directory — `%LOCALAPPDATA%\privatium` on Windows,
 The Windows one is hidden by default; paste the path into the Explorer address bar.
 
 The first start creates both keys, including when you upgrade a folder made by an earlier
-build. Each start renews the node certificate if it is still valid and fewer than ninety
-days remain. A node that joins another node's cluster (`docs/deployment.md §3`) replaces
+build. The node renews its certificate by itself when fewer than ninety days remain: at
+each start, once a day while it runs, and after each completed sync. A node that joins another node's cluster (`docs/deployment.md §3`) replaces
 its `cluster.key`, `cluster.pub` and `node.cert` with that cluster's, in one swap a
 crash cannot leave half done; its `node.key` never changes. Ordinary data backups never
 include either private key.
@@ -61,12 +61,14 @@ does not start, and its message names the file. Privatium never replaces a key f
 itself, because that would give this computer a new identity. Copy the file back from
 your backup of `identity/`, then start Privatium again.
 
-**An expired certificate.** A node off for more than 180 days starts anyway, for you
-alone: it serves this computer, answers no phone and no other node, and says so on its
-Space settings page and when it starts. The way back is to re-admit it to its own
-cluster — run `privatium pair --node` on another node of the cluster and
-`privatium pair --join` on this one, or the other way round — which keeps its identity,
-its data and its devices and issues a fresh certificate.
+**An expired certificate.** A node off for more than 180 days starts anyway. If it is
+the only node in its cluster, it renews its own certificate as it starts and says so, and
+your phones work again. If the cluster has another node, the expired one serves you alone:
+it serves this computer, answers no phone and no other node, and says so on its Space
+settings page and when it starts. The way back is to re-admit it to its own cluster. Run
+`privatium pair --node` on another node of the cluster and `privatium pair --join` on
+this one, or the other way round. That keeps its identity, its data and its devices and
+issues a fresh certificate.
 
 Restoring `data/` preserves records of the original nodes and clusters. Your keys in
 `identity/` determine which node and cluster this installation uses. Other records can
