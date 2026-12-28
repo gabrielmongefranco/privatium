@@ -3,7 +3,7 @@ This file is part of Privatium
 spec/cli.md
 Author(s): Gabriel Mongefranco
 Created: 2026-08-30
-Last Modified: 2026-12-19
+Last Modified: 2026-12-28
 Summary: NORMATIVE. The command-line interface, including the linter that makes the skills system
          enforceable rather than advisory.
 Notes: See README file for documentation and full license information.
@@ -266,19 +266,20 @@ Rule IDs are stable. Removing or renumbering one is a breaking change to the ski
 
 **Contract — `PV1xx`**
 
-| ID | Rule |
-|---|---|
-| `PV101` | `app.toml` parses and carries `slug`, `title`, `version`, `api`, `tier` |
-| `PV102` | Slug matches `^[a-z][a-z0-9-]{1,30}$` and is not reserved (`spec/protocol.md §1.1`) |
-| `PV103` | `api` does not exceed the framework's supported version |
-| `PV104` | Slug directory name matches `app.slug` |
-| `PV105` | Tier-required files present — `app.lua` for `lua`, `web/index.html` for `web` — and every `app.lua`, `lib/*.lua` and `views/*.lsp` parses |
-| `PV106` | Every table in `schema.sql` has `id VARCHAR PRIMARY KEY` |
-| `PV107` | `schema.sql` contains only `CREATE TABLE`, `CREATE VIEW`, `CREATE INDEX` and comments |
-| `PV108` | No `UNIQUE` constraint or index beyond `id`'s primary key (`spec/app-contract.md §4.5`) |
-| `PV109` | A document that takes the standard chrome — a Tier 2 HTML document, or the document a `layout()` owns — has `</head>`, `<body>`, `</body>` and a main region with `id="main"` (`spec/app-contract.md §5`) |
-| `PV110` | Every `[ui]` reference resolves: `scripts` and `styles` name files under `static/` and belong to a Tier 1 app, whose frame loads them; every menu item has a label and a mount-relative path; `navigation = "swap"` is not declared by a Tier 2 app (`spec/app-contract.md §3`) |
-| `PV111` | A view of an app with `navigation = "swap"` carries no `<script>` or `<link rel="stylesheet">`; they belong in `[ui] scripts` and `[ui] styles`, which the frame's head loads once (`spec/lua-api.md §4.1`) |
+| ID | Rule | Severity |
+|---|---|---|
+| `PV101` | `app.toml` parses and carries `slug`, `title`, `version`, `api`, `tier` | error |
+| `PV102` | Slug matches `^[a-z][a-z0-9-]{1,30}$` and is not reserved (`spec/protocol.md §1.1`) | error |
+| `PV103` | `api` does not exceed the framework's supported version | error |
+| `PV104` | Slug directory name matches `app.slug` | error |
+| `PV105` | Tier-required files present — `app.lua` for `lua`, `web/index.html` for `web` — and every `app.lua`, `lib/*.lua` and `views/*.lsp` parses | error |
+| `PV106` | Every table in `schema.sql` has `id VARCHAR PRIMARY KEY` | error |
+| `PV107` | `schema.sql` contains only `CREATE TABLE`, `CREATE VIEW`, `CREATE INDEX` and comments | error |
+| `PV108` | No `UNIQUE` constraint or index beyond `id`'s primary key (`spec/app-contract.md §4.5`) | error |
+| `PV109` | A document that takes the standard chrome — a Tier 2 HTML document, or the document a `layout()` owns — has `</head>`, `<body>`, `</body>` and a main region with `id="main"` (`spec/app-contract.md §5`) | error |
+| `PV110` | Every `[ui]` reference resolves: `scripts` and `styles` name files under `static/` and belong to a Tier 1 app, whose frame loads them; every menu item has a label and a mount-relative path; `navigation = "swap"` is not declared by a Tier 2 app (`spec/app-contract.md §3`) | error |
+| `PV111` | A view of an app with `navigation = "swap"` carries no `<script>` or `<link rel="stylesheet">`; they belong in `[ui] scripts` and `[ui] styles`, which the frame's head loads once (`spec/lua-api.md §4.1`) | error |
+| `PV112` | No column in `schema.sql` declares a `DEFAULT`: the framework stores NULL for a key an event leaves out, so a default is never applied (`spec/app-contract.md §4.5`) | warn |
 
 **Security — `PV2xx`**
 
@@ -344,7 +345,7 @@ tags — is judged over a syntax tree, never by pattern-matching the text. A tem
 read through the same front end that compiles it, so a `<? if ?>` is a branch and each
 branch is a state of the page; the HTML between tags is parsed as it would render, with
 `icon()` and `csrf()` standing in for what they emit. `schema.sql` is judged by the
-engine: `PV106` and `PV108` ask the catalog, and `PV107` prepares each statement and
+engine: `PV106`, `PV108` and `PV112` ask the catalog, and `PV107` prepares each statement and
 classifies it by the actions SQLite reports, never by its first word. The SQL literals handed to
 `pv.query`, `pv.query1` and `pv.sql`, and the bodies of `CREATE VIEW`, are tokenized for
 `PV303` and `PV308`. A Tier 2 app's JavaScript is lexed — strings, template literals,

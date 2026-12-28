@@ -2,7 +2,7 @@
 // crates/privatium-core/tests/lint.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-05
-// Last Modified: 2026-10-04
+// Last Modified: 2026-12-28
 // Summary: The linter against its corpus (spec/cli.md §5.4): every rule's pass fixture is clean and its
 //          fail fixture trips the rule, a rule with no pair fails the suite, the reference
 //          apps lint clean, every finding's spec reference resolves against this checkout
@@ -133,6 +133,7 @@ rule_tests! {
     PV109 => (test_lint_rule_pv109_passes, test_lint_rule_pv109_fails),
     PV110 => (test_lint_rule_pv110_passes, test_lint_rule_pv110_fails),
     PV111 => (test_lint_rule_pv111_passes, test_lint_rule_pv111_fails),
+    PV112 => (test_lint_rule_pv112_passes, test_lint_rule_pv112_fails),
     PV201 => (test_lint_rule_pv201_passes, test_lint_rule_pv201_fails),
     PV202 => (test_lint_rule_pv202_passes, test_lint_rule_pv202_fails),
     PV203 => (test_lint_rule_pv203_passes, test_lint_rule_pv203_fails),
@@ -189,6 +190,23 @@ fn test_spec_4_1_pv111_reports_a_script_or_stylesheet_in_a_view_of_a_swap_app() 
         .filter(|f| f.id == RuleId::PV110 && f.message.contains("navigation = \"swap\""))
         .count();
     assert_eq!(swap_on_web, 1);
+}
+
+/// `spec/app-contract.md §4.5`: a `DEFAULT` is reported as a warning that names the
+/// column, on the line of its table, because the framework never applies one.
+#[test]
+fn test_pv112_names_the_column_with_a_default_as_a_warning() {
+    let findings = lint_corpus("fail", RuleId::PV112);
+    let pv112: Vec<&Finding> = findings.iter().filter(|f| f.id == RuleId::PV112).collect();
+    assert_eq!(pv112.len(), 1, "{}", describe(&findings));
+    assert_eq!(pv112[0].severity, lint::Severity::Warn);
+    assert!(
+        pv112[0].message.contains("`task.status`"),
+        "{}",
+        pv112[0].message
+    );
+    assert!(pv112[0].file.ends_with("schema.sql"), "{}", pv112[0].file);
+    assert_eq!(pv112[0].line, 27, "{}", pv112[0].message);
 }
 
 /// The meta-test: every rule has a pass and a fail fixture, and the pair of tests above.

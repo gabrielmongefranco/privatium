@@ -2,7 +2,7 @@
 // crates/privatium-core/src/lint/mod.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-05
-// Last Modified: 2026-10-04
+// Last Modified: 2026-12-28
 // Summary: `privatium lint` (spec/cli.md §5): the rule table with its stable IDs, severities and spec
 //          citations; a finding and its JSON shape (§5.2); the walk over an app folder that
 //          hands each file to the rule module that reads it — the manifest, the schema through
@@ -140,7 +140,7 @@ macro_rules! rule_ids {
 
 rule_ids! {
     PV101, PV102, PV103, PV104, PV105, PV106, PV107, PV108, PV109, PV110,
-    PV111,
+    PV111, PV112,
     PV201, PV202, PV203, PV204, PV205, PV206, PV207, PV208,
     PV301, PV302, PV303, PV304, PV305, PV306, PV307, PV308,
     PV401, PV402, PV403, PV404, PV405, PV406, PV407, PV408,
@@ -275,6 +275,15 @@ pub static RULES: &[Rule] = &[
         title: "A view of an app with navigation = \"swap\" carries no <script> or <link rel=\"stylesheet\">; they belong in ui.scripts and ui.styles",
         reads: "views/*.lsp, when app.toml sets [ui] navigation = \"swap\"",
         spec: "spec/lua-api.md §4.1",
+        criterion: None,
+    },
+    Rule {
+        id: RuleId::PV112,
+        class: Class::Contract,
+        severity: Severity::Warn,
+        title: "No DEFAULT on a column in schema.sql: a key an event leaves out is stored as NULL",
+        reads: "schema.sql, through the engine's catalog",
+        spec: "spec/app-contract.md §4.5",
         criterion: None,
     },
     Rule {

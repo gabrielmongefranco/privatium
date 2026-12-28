@@ -1,0 +1,12 @@
+# Project:  Privatium™  |  File: apps/_lint/pass/PV112/pv112ok/app.toml
+# Authors:  Gabriel Mongefranco (@gabrielmongefranco)
+# Created:  2026-12-28  |  Modified: 2026-12-28
+# Summary:  A schema that leaves a value out of a column, rather than defaulting it.
+#           See main README.md for full license information.
+
+[app]
+slug    = "pv112ok"
+title   = "Lint PV112"
+version = "1.0.0"
+api     = 1
+tier    = "lua"

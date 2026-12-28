@@ -249,6 +249,9 @@ ULID — unless the table is a singleton you key by a constant, the way `apps/an
 its `cursor` row `'cursor'`. Use `DECIMAL(18,2)` for money and `DATE` for dates — never
 text.
 
+Leave `DEFAULT` out of a column: the framework never applies one, so set the value in the
+handler that writes the row (`PV112`). A `REFERENCES` clause is accepted and not enforced.
+
 Changing `schema.sql` rematerializes from the logs. This is safe at any time and loses
 nothing; new columns are simply NULL for old events.
 

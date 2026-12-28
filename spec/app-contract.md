@@ -311,6 +311,11 @@ A `REFERENCES` clause is accepted and not enforced. Rows from different devices 
 any order, and deleting a row does not delete the rows that refer to it, so a child row is
 stored whether or not its parent is there. Use the clause to document a join.
 
+`DEFAULT` is not supported. A row is stored with every declared column bound, NULL for a
+key its event leaves out, so a default value is never applied and a `NOT NULL` column
+whose key is missing refuses the write. Set the value in the code that writes the row; the
+linter warns about a `DEFAULT` (`PV112`).
+
 `migrations/` is **reserved and not implemented in `pv/1`** (`spec/data-dictionary.md §3.11`).
 It would be needed only when the *meaning* of stored data changes — a unit conversion, a
 re-encoding — and no such case exists yet. A migration will transform events at replay time;
