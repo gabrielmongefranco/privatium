@@ -2007,10 +2007,16 @@ pv.on('append', function(ev)
   depth = (depth or 0) + 1
   if ev.tbl == 'loop' then pv.append('loop', { n = depth }) end
   if ev.tbl == 'chain' and ev.d.n < 3 then pv.append('chain', { n = ev.d.n + 1 }) end
+  if ev.tbl == 'gone' then pv.delete('gone', ev.id) end
+  if ev.tbl == 'pair' then pv.batch(function(tx) tx.append('pair', { n = 1 }) end) end
 end)
 pv.get('/loop', function()
   local ok, err = pcall(pv.append, 'loop', { n = 0 })
   return pv.text(tostring(depth) .. '|' .. tostring(ok) .. '|' .. tostring(err))
+end)
+pv.get('/refused', function(req)
+  local ok, err = pcall(pv.append, req.query.tbl, { n = 0 })
+  return pv.text(tostring(ok) .. '|' .. tostring(err))
 end)
 pv.get('/chain', function() pv.append('chain', { n = 0 }); return pv.text(tostring(depth)) end)
 "#
@@ -2027,6 +2033,19 @@ pv.get('/chain', function() pv.append('chain', { n = 0 }); return pv.text(tostri
     assert!(parts[2].contains("16 append handlers"), "{body}");
     let loops = log_lines(&log_path(&handler, "loop"));
     assert_eq!(loops.len(), 16, "the refused write never reached the log");
+
+    // The refusal names the function the handler called.
+    for (tbl, function) in [("gone", "pv.delete:"), ("pair", "pv.batch:")] {
+        let body = body_of(
+            handler
+                .handle(get(&format!("/a/loop/refused?tbl={tbl}")))
+                .await,
+        )
+        .await;
+        assert!(body.starts_with("false|"), "{tbl}: {body}");
+        assert!(body.contains(function), "{tbl}: {body}");
+        assert!(body.contains("16 append handlers"), "{tbl}: {body}");
+    }
 
     assert_eq!(
         body_of(handler.handle(get("/a/loop/chain")).await).await,

@@ -352,7 +352,7 @@ fn append(lua: &Lua, args: (String, Value, Option<Value>)) -> mlua::Result<Strin
         }
     }
     let id = change.id.clone();
-    write(lua, vec![change])?;
+    write(lua, "pv.append", vec![change])?;
     Ok(id)
 }
 
@@ -374,7 +374,7 @@ fn delete(lua: &Lua, (tbl, id): (String, String)) -> mlua::Result<()> {
             ));
         }
     }
-    write(lua, vec![Event { tbl, id, d: None }])
+    write(lua, "pv.delete", vec![Event { tbl, id, d: None }])
 }
 
 /// `pv.batch(function(tx) … end)`: every event or none, contiguous `seq`, one `ts`.
@@ -398,7 +398,7 @@ fn batch(lua: &Lua, build: Function) -> mlua::Result<()> {
     if staged.is_empty() {
         return Ok(());
     }
-    write(lua, staged)
+    write(lua, "pv.batch", staged)
 }
 
 /// `tx.append`: staged, and the ULID is minted now so later events can reference it.
@@ -444,14 +444,17 @@ fn stage(lua: &Lua, what: &str, change: Event, bytes: usize) -> mlua::Result<()>
 }
 
 /// Append `changes` through the node, apply them to the cache, then fire `pv.on('append')`
-/// for each in this VM.
-fn write(lua: &Lua, changes: Vec<Event>) -> mlua::Result<()> {
+/// for each in this VM. `what` is the function the app called, as its errors name it.
+fn write(lua: &Lua, what: &str, changes: Vec<Event>) -> mlua::Result<()> {
     let (node, slug) = {
         let data = data(lua)?;
-        let ctx = data.ctx.as_ref().ok_or_else(|| outside_request("append"))?;
+        let ctx = data
+            .ctx
+            .as_ref()
+            .ok_or_else(|| outside_request(what.trim_start_matches("pv.")))?;
         if data.append_depth >= MAX_APPEND_DEPTH {
             return Err(mlua::Error::runtime(format!(
-                "pv.append: {MAX_APPEND_DEPTH} append handlers were already running inside \
+                "{what}: {MAX_APPEND_DEPTH} append handlers were already running inside \
                  each other, so this write was refused. A pv.on('append') handler that \
                  writes runs the handlers again; check ev.tbl or ev.op before writing \
                  (spec/lua-api.md §3.4)"
@@ -463,7 +466,7 @@ fn write(lua: &Lua, changes: Vec<Event>) -> mlua::Result<()> {
         let mut node = node.lock().unwrap_or_else(PoisonError::into_inner);
         node.append_batch(&slug, changes)
     }
-    .map_err(|error| mlua::Error::runtime(format!("pv.append: {error}")))?;
+    .map_err(|error| mlua::Error::runtime(format!("{what}: {error}")))?;
     fire_append(lua, &appended)
 }
 
