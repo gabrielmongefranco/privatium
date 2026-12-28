@@ -100,8 +100,14 @@ impl Limits {
     /// Start a run: reset the count, set the deadline, forget any earlier verdict.
     pub fn arm(&self) {
         self.executed.store(0, Ordering::Relaxed);
-        *self.deadline.lock().unwrap_or_else(PoisonError::into_inner) =
-            Instant::now() + Duration::from_secs(self.max_seconds);
+        let now = Instant::now();
+        // `config.toml` caps the wall clock at an hour, but a `LuaConfig` built in code is
+        // not checked. A value past what the clock can hold leaves a century, never a panic.
+        let deadline = now
+            .checked_add(Duration::from_secs(self.max_seconds))
+            .or_else(|| now.checked_add(Duration::from_secs(100 * 365 * 24 * 3_600)))
+            .unwrap_or(now);
+        *self.deadline.lock().unwrap_or_else(PoisonError::into_inner) = deadline;
         *self.tripped.lock().unwrap_or_else(PoisonError::into_inner) = None;
     }
 
@@ -237,5 +243,26 @@ pub fn is_memory_error(error: &mlua::Error) -> bool {
         mlua::Error::MemoryError(_) => true,
         mlua::Error::CallbackError { cause, .. } => is_memory_error(cause),
         _ => false,
+    }
+}
+
+// AGENTS.md, Style: unwrap() is permitted in tests. The crate-level deny reaches unit
+// tests inside src/, so each one opts out where it is declared.
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An embedder can build a `LuaConfig` without `config.toml`'s range check, so arming
+    /// with a wall clock too large for the platform's clock must not panic.
+    #[test]
+    fn arming_with_a_huge_wall_clock_does_not_panic() {
+        let limits = Limits::new(&LuaConfig {
+            max_seconds: u64::MAX,
+            ..LuaConfig::default()
+        });
+        limits.arm();
+        assert!(!limits.over_time());
+        assert_eq!(limits.tripped(), None);
     }
 }

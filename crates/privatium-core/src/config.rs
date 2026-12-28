@@ -2,7 +2,7 @@
 // crates/privatium-core/src/config.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-01
-// Last Modified: 2026-09-06
+// Last Modified: 2026-12-28
 // Summary: Where the node's data lives (spec/protocol.md §3) and what config.toml may say about it.
 //          Both halves are here because --data-dir picks the root and --config defaults to a
 //          file inside it, so neither resolves without the other.
@@ -319,19 +319,22 @@ impl Config {
         Ok(config)
     }
 
-    /// The one way this file can be internally inconsistent.
+    /// Solo mode without an app, and a `[lua]` limit outside its range.
     ///
     /// Whether the named app exists, whether its slug is well formed, and whether it is a
     /// reserved slug (`spec/protocol.md §1.1`) are all questions for the app loader, which
     /// is the only thing that can answer them.
     fn validate(&self, path: &Path) -> Result<()> {
+        let invalid = |problem: String| Error::ConfigInvalid {
+            path: path.to_path_buf(),
+            problem,
+        };
         if self.node.mode == Mode::Solo && self.node.app.is_none() {
-            return Err(Error::ConfigInvalid {
-                path: path.to_path_buf(),
-                problem: "[node] mode = \"solo\" requires [node] app = \"<slug>\"".into(),
-            });
+            return Err(invalid(
+                "[node] mode = \"solo\" requires [node] app = \"<slug>\"".into(),
+            ));
         }
-        Ok(())
+        self.lua.validate().map_err(invalid)
     }
 }
 
@@ -389,8 +392,65 @@ impl Default for LuaConfig {
             max_instructions: 50_000_000,
             max_memory_mb: 64,
             max_seconds: 5,
-            pool_size: std::thread::available_parallelism().map_or(1, |cpus| cpus.get()),
+            pool_size: std::thread::available_parallelism()
+                .map_or(1, |cpus| cpus.get())
+                .min(LuaConfig::MAX_POOL_SIZE),
         }
+    }
+}
+
+impl LuaConfig {
+    /// The longest wall clock a request may have: an hour.
+    pub const MAX_SECONDS: u64 = 3_600;
+    /// The most memory one VM may have, in megabytes: 64 GiB.
+    pub const MAX_MEMORY_MB: u64 = 65_536;
+    /// The most VMs one app's pool may hold. The node builds them all when the app loads.
+    pub const MAX_POOL_SIZE: usize = 1_024;
+
+    /// Each limit inside its range. Zero is refused everywhere: it would stop every request
+    /// at once, build no VM, or (for memory) remove the limit `spec/lua-api.md §5` requires.
+    /// A value past an upper bound is almost always a typing mistake, and a wall clock too
+    /// large for the platform's clock used to stop the node at start.
+    fn validate(&self) -> std::result::Result<(), String> {
+        let outside = |key: &str, value: &dyn std::fmt::Display, range: &str, default: &str| {
+            format!(
+                "[lua] {key} = {value} is not allowed. Use {range}, or delete the line to use \
+                 the default of {default}."
+            )
+        };
+        if !(1..=Self::MAX_SECONDS).contains(&self.max_seconds) {
+            return Err(outside(
+                "max_seconds",
+                &self.max_seconds,
+                &format!("a number from 1 to {} seconds", Self::MAX_SECONDS),
+                "5 seconds",
+            ));
+        }
+        if !(1..=Self::MAX_MEMORY_MB).contains(&self.max_memory_mb) {
+            return Err(outside(
+                "max_memory_mb",
+                &self.max_memory_mb,
+                &format!("a number from 1 to {} megabytes", Self::MAX_MEMORY_MB),
+                "64 megabytes",
+            ));
+        }
+        if self.max_instructions == 0 {
+            return Err(outside(
+                "max_instructions",
+                &self.max_instructions,
+                "a number of 1 or more",
+                "50000000",
+            ));
+        }
+        if !(1..=Self::MAX_POOL_SIZE).contains(&self.pool_size) {
+            return Err(outside(
+                "pool_size",
+                &self.pool_size,
+                &format!("a number from 1 to {}", Self::MAX_POOL_SIZE),
+                "the number of processor cores",
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -426,6 +486,59 @@ mod tests {
             toml::from_str("[node]\nmode = \"solo\"\napp  = \"medtracker\"\n").unwrap();
         assert_eq!(config.node.mode, Mode::Solo);
         assert_eq!(config.node.app.as_deref(), Some("medtracker"));
+    }
+
+    /// Write `text` as a config file and load it.
+    fn load_text(text: &str) -> Result<Config> {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, text).unwrap();
+        Config::load(&path)
+    }
+
+    /// `spec/lua-api.md §5` — a `[lua]` value outside its range stops the node at start
+    /// with a message naming the setting and the range, never a panic.
+    #[test]
+    fn test_spec_lua_5_a_limit_outside_its_range_is_refused_naming_the_setting() {
+        for (line, key, range) in [
+            (
+                "max_seconds = 18446744073709551615",
+                "max_seconds",
+                "1 to 3600",
+            ),
+            ("max_seconds = 0", "max_seconds", "1 to 3600"),
+            ("max_seconds = 3601", "max_seconds", "1 to 3600"),
+            ("max_memory_mb = 0", "max_memory_mb", "1 to 65536"),
+            ("max_memory_mb = 65537", "max_memory_mb", "1 to 65536"),
+            ("max_instructions = 0", "max_instructions", "1 or more"),
+            ("pool_size = 0", "pool_size", "1 to 1024"),
+            ("pool_size = 100000", "pool_size", "1 to 1024"),
+        ] {
+            let error = load_text(&format!("[lua]\n{line}\n")).unwrap_err();
+            let text = error.to_string();
+            assert!(
+                matches!(error, Error::ConfigInvalid { .. }),
+                "{line}: {text}"
+            );
+            assert!(text.contains(&format!("[lua] {key}")), "{line}: {text}");
+            assert!(text.contains(range), "{line}: {text}");
+            assert!(text.contains("config.toml"), "{line}: {text}");
+        }
+    }
+
+    #[test]
+    fn the_lua_limits_at_their_bounds_and_the_defaults_load() {
+        let config = load_text(
+            "[lua]\nmax_seconds = 3600\nmax_memory_mb = 65536\n\
+             max_instructions = 18446744073709551615\npool_size = 1024\n",
+        )
+        .unwrap();
+        assert_eq!(config.lua.max_seconds, 3600);
+        let config =
+            load_text("[lua]\nmax_seconds = 1\nmax_memory_mb = 1\npool_size = 1\n").unwrap();
+        assert_eq!(config.lua.pool_size, 1);
+        let defaults = load_text("[node]\nport = 9000\n").unwrap();
+        assert_eq!(defaults.lua, LuaConfig::default());
     }
 
     #[test]

@@ -504,6 +504,11 @@ Retained: `os.time`, `os.date`, `os.clock`, `string`, `table`, `math`, `coroutin
 | Wall clock per request | 5 s | `lua.max_seconds` |
 | VM pool size | CPU count | `lua.pool_size` |
 
+Each setting is a whole number in a range: `max_seconds` from 1 to 3600, `max_memory_mb`
+from 1 to 65536, `max_instructions` 1 or more, and `pool_size` from 1 to 1024 (the default
+is the CPU count, at most 1024). A node whose `config.toml` holds a value outside its range
+MUST refuse to start with a message that names the setting and its range.
+
 Instruction limits are enforced with a debug hook installed by the host before app code
 runs; memory via a custom allocator. Exceeding a limit aborts the request, returns 500, and
 writes a `lua.limit_exceeded` audit event. It MUST NOT take down the node.
