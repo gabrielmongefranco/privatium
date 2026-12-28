@@ -857,6 +857,28 @@ fn test_public_key_file_is_rebuilt_from_the_private_key() {
     );
 }
 
+/// A deleted `node.key` gives the node a new key, and `node.pub` is rewritten for it
+/// rather than left naming the old one, as the rotation of `spec/protocol.md §2.3.5`
+/// needs.
+#[test]
+fn test_a_new_node_key_replaces_the_old_public_key_file() {
+    let root = tempfile::tempdir().unwrap();
+    let first = Node::open(root.path()).unwrap();
+    let old_id = first.id().clone();
+    let public = first.paths().node_pub();
+    let key = first.paths().identity_dir().join("node.key");
+    drop(first);
+    for file in ["node.key", "cluster.key", "cluster.pub", "node.cert"] {
+        fs::remove_file(key.with_file_name(file)).unwrap();
+    }
+    let second = Node::open(root.path()).unwrap();
+    assert_ne!(second.id(), &old_id);
+    assert_eq!(
+        fs::read(&public).unwrap(),
+        second.identity().verifying_key().as_bytes()
+    );
+}
+
 /// A truncated or overwritten `node.key` fails loudly and names the file.
 ///
 /// The alternative — deriving an ID from whatever bytes are there — would silently give

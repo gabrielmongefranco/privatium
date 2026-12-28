@@ -168,16 +168,18 @@ impl Identity {
         complete_adoption(dir)?;
         let key_path = dir.join("node.key");
 
-        let signing = if key_path.try_exists().map_err(io_at(&key_path))? {
-            load_signing_key(&key_path)?
+        let (signing, generated) = if key_path.try_exists().map_err(io_at(&key_path))? {
+            (load_signing_key(&key_path)?, false)
         } else {
             let signing = SigningKey::generate(&mut rand::rng());
             write_private(&key_path, signing.as_bytes())?;
-            signing
+            (signing, true)
         };
 
+        // A new key also replaces a `node.pub` left from the key before it, as when the
+        // owner deletes `node.key` to give a node a new key (spec/protocol.md §2.3.5).
         let public_path = dir.join("node.pub");
-        if !public_path.exists() {
+        if generated || !public_path.exists() {
             let public = signing.verifying_key();
             fs::write(&public_path, public.as_bytes()).map_err(io_at(&public_path))?;
         }

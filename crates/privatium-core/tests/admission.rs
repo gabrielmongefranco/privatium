@@ -1903,6 +1903,136 @@ fn test_spec_7_4_2_a_revoked_nodes_key_cannot_be_admitted_again() {
 }
 
 // ---------------------------------------------------------------------------------------
+// §2.3.5 — cluster rotation
+// ---------------------------------------------------------------------------------------
+
+/// Copy each node's own `_sys` log into the other's log folder, as a file syncer would,
+/// so that each holds the rows the other wrote (`spec/protocol.md §10.5`).
+fn sync_sys(a: &mut Node, b: &mut Node) {
+    let from_a = fs::read(a.paths().app_log(sys::SLUG, a.id())).unwrap();
+    let from_b = fs::read(b.paths().app_log(sys::SLUG, b.id())).unwrap();
+    common::deliver_file(
+        &b.paths().app_log_dir(sys::SLUG),
+        &format!("{}.jsonl", a.id()),
+        &from_a,
+    );
+    common::deliver_file(
+        &a.paths().app_log_dir(sys::SLUG),
+        &format!("{}.jsonl", b.id()),
+        &from_b,
+    );
+    a.refresh().unwrap();
+    b.refresh().unwrap();
+}
+
+/// Two nodes of one cluster, each holding the other's rows: A with a paired browser
+/// admits B, and their `_sys` logs cross. Returns the old IDs of A and B.
+fn two_synced_nodes(
+    root_a: &tempfile::TempDir,
+    root_b: &tempfile::TempDir,
+) -> (Node, Node, String, String) {
+    let mut a = open(root_a);
+    let mut b = open(root_b);
+    pair_a_browser(&mut a, "b3nn8t2q");
+    admit(&mut a, &mut b, now()).unwrap();
+    sync_sys(&mut a, &mut b);
+    let (id_a, id_b) = (a.id().as_str().to_owned(), b.id().as_str().to_owned());
+    assert!(sys_row(&a, "sys_node", &id_b).is_some());
+    assert!(sys_row(&b, "sys_node", &id_a).is_some());
+    assert!(sys_row(&b, "sys_device", "b3nn8t2q").is_some());
+    (a, b, id_a, id_b)
+}
+
+/// `§2.3.5` — the rotation procedure, end to end with two synced nodes: each node is
+/// stopped, its whole `identity/` folder deleted and started again, so it has a new key
+/// and founds a cluster of its own. One opens a window for a node and the other joins it
+/// as a new node, although both still hold the old cluster's rows. The old rows, the
+/// two nodes' old IDs among them, are then revoked from the devices page.
+#[test]
+fn test_spec_2_3_5_rotation_gives_each_node_a_new_key_and_two_synced_nodes_join_again() {
+    let (root_a, root_b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (a, b, old_a, old_b) = two_synced_nodes(&root_a, &root_b);
+    let old_cluster = cluster_of(&a);
+    drop((a, b));
+    for root in [&root_a, &root_b] {
+        fs::remove_dir_all(root.path().join("identity")).unwrap();
+    }
+    let mut a = open(&root_a);
+    let mut b = open(&root_b);
+    assert_ne!(a.id().as_str(), old_a);
+    assert_ne!(b.id().as_str(), old_b);
+    assert_ne!(cluster_of(&a), old_cluster);
+    assert_ne!(cluster_of(&a), cluster_of(&b));
+    assert!(a.is_disposable().unwrap() && b.is_disposable().unwrap());
+    // The old cluster's rows are still there, and do not stand in the way.
+    assert!(sys_row(&a, "sys_device", &old_b).is_some());
+    assert!(sys_row(&b, "sys_device", &old_a).is_some());
+
+    let outcome = admit(&mut a, &mut b, now()).unwrap();
+    assert!(outcome.client.joined && !outcome.client.readmitted);
+    assert_eq!(cluster_of(&b), cluster_of(&a));
+    assert_eq!(b.standing(now()).unwrap(), Standing::Member);
+    assert_eq!(
+        sys_row(&a, "sys_device", b.id().as_str()).unwrap()["kind"],
+        "node"
+    );
+
+    // Every row the old cluster paired is revoked, the two old node IDs included.
+    a.revoke_node(&old_a, Some("cluster rotated"), now())
+        .unwrap();
+    a.revoke_node(&old_b, Some("cluster rotated"), now())
+        .unwrap();
+    a.revoke_device("b3nn8t2q", Some("cluster rotated"), now())
+        .unwrap();
+    for id in [&old_a, &old_b] {
+        assert!(a.node_revoked(id).unwrap(), "{id}");
+    }
+    assert!(sys_row(&a, "sys_device", "b3nn8t2q").unwrap()["revoked_at"].is_string());
+    assert_eq!(a.standing(now()).unwrap(), Standing::Member);
+}
+
+/// `§2.3.5`, `§2.3.1` — a node re-founded with the key it had is refused as already
+/// registered, from either side, and the refusal tells the owner what to do with a
+/// node: delete its identity folder and join again. It never asks for a new device key.
+#[test]
+fn test_spec_2_3_5_a_node_refounded_with_its_old_key_is_told_to_join_with_a_new_one() {
+    let (root_a, root_b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (a, b, _, _) = two_synced_nodes(&root_a, &root_b);
+    drop((a, b));
+    for root in [&root_a, &root_b] {
+        for file in ["cluster.key", "cluster.pub", "node.cert"] {
+            fs::remove_file(root.path().join("identity").join(file)).unwrap();
+        }
+    }
+    let mut a = open(&root_a);
+    let mut b = open(&root_b);
+    assert!(a.is_disposable().unwrap() && b.is_disposable().unwrap());
+
+    // The window's side refuses the dialer's key at its registry check.
+    let refused = admit(&mut a, &mut b, now()).unwrap_err();
+    assert!(
+        matches!(refused, Error::Pair(PairError::NodeKnown)),
+        "{refused}"
+    );
+    let message = refused.to_string();
+    assert!(message.contains("identity folder"), "{message}");
+    assert!(!message.contains("device key"), "{message}");
+    assert!(
+        message.len() <= 120,
+        "a close reason carries it whole: {message}"
+    );
+    assert_ne!(cluster_of(&b), cluster_of(&a));
+
+    // The dialer refuses the window's key when it is the side that admits.
+    pair_a_browser(&mut a, "c4mm9t3r");
+    let refused = admit(&mut b, &mut a, now()).unwrap_err();
+    let message = refused.to_string();
+    assert!(message.contains("identity folder"), "{message}");
+    assert!(!message.contains("device key"), "{message}");
+    assert_ne!(cluster_of(&b), cluster_of(&a));
+}
+
+// ---------------------------------------------------------------------------------------
 // §6.1 — the cluster filter
 // ---------------------------------------------------------------------------------------
 

@@ -440,13 +440,15 @@ cluster in its own records, renews its own certificate (`spec/protocol.md §2.3.
 that limit does not hold for it. An owner who needs a hard cut rotates the cluster.
 
 **Rotating the cluster** (`spec/protocol.md §2.3.5`) is a procedure, not a command. On
-each node you keep: stop it, delete `identity/cluster.key`, `identity/cluster.pub` and
-`identity/node.cert`, and start it again. Each now stands alone in a fresh cluster.
-Admit them to one another as `docs/deployment.md §3` describes — a window on one, `pair
---join` from each other. Then, on the devices page, revoke every device row the old
-cluster had — phones, browsers and nodes alike — because a row's keys are accepted by
-every node that holds the row, whatever cluster it was paired into, and a node cannot
-tell an old cluster's row from a new one on its own. Pair the devices again.
+each node you keep, stop it, delete its whole `identity/` folder, and start it again.
+Each node then has a new key, so a new ID, and stands alone in a fresh cluster. The new
+key is needed because every node still holds the old rows, and a node that comes back
+with a key the others already know is refused. Admit the nodes to one another as
+`docs/deployment.md §3` describes: a window on one, and `pair --join` from each other.
+Each joins as a new node. Then, on the devices page, revoke every device row the old
+cluster had, which means phones, browsers and the nodes' old IDs alike. A row's keys are
+accepted by every node that holds the row, whatever cluster it was paired into, and a
+node cannot tell an old cluster's row from a new one on its own. Pair the devices again.
 
 There is no key rotation in `pv/1` (`spec/protocol.md §2.3`). A compromised *node* key
 means re-initializing the node and re-pairing every device. This is a known gap.

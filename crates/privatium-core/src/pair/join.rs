@@ -567,7 +567,7 @@ impl JoinExchange {
                     Registered::Unknown => false,
                     Registered::Readmit => true,
                     Registered::Refused(RefusedWhy::Known) => {
-                        return Err(refuse(PairError::DeviceKnown.to_string()));
+                        return Err(refuse(PairError::NodeKnown.to_string()));
                     }
                 };
                 let certificate =

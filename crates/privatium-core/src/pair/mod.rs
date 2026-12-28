@@ -142,6 +142,14 @@ pub enum PairError {
         "this device key is already registered on the node; generate a new device key and pair again"
     )]
     DeviceKnown,
+    /// A joining node's key is already in the registry and is not re-admissible
+    /// (`§2.3.1`, `§7.4.2`), as for a node re-founded with the key it had. A node joins
+    /// again only as a new node, with a new key (`§2.3.5`). Short enough to arrive whole
+    /// as a close reason.
+    #[error(
+        "cannot admit: the joining node's key is already registered; stop it, delete its identity folder, start it and join again"
+    )]
+    NodeKnown,
     /// `Node::pair` was asked for a window outside one second to two minutes.
     #[error("a pairing window lasts between 1 and 120 seconds (spec/protocol.md §7.5)")]
     Ttl,
@@ -170,7 +178,8 @@ impl PairError {
             | Self::Revoked
             | Self::Clock
             | Self::DeviceKnown
-            | Self::Changed => 4403,
+            | Self::Changed
+            | Self::NodeKnown => 4403,
         }
     }
 }

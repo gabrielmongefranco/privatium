@@ -845,7 +845,7 @@ impl Node {
         Ok(match self.registered_node(device, now)? {
             super::join::RegisteredNode::Unknown => Registered::Unknown,
             super::join::RegisteredNode::Readmit => Registered::Readmit,
-            super::join::RegisteredNode::Refused => Registered::Refused(PairError::DeviceKnown),
+            super::join::RegisteredNode::Refused => Registered::Refused(PairError::NodeKnown),
         })
     }
 

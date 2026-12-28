@@ -210,8 +210,9 @@ its `sys_node.cert_expires_at` at or before now, re-admits it: no disposability 
 and no new row — the reply carries a fresh certificate and the cluster key the node
 already holds, `node.admitted` says so, and the joiner replaces `node.cert` alone. A
 registered key whose certificate has not expired, whose row is revoked, or whose ID is
-in `sys_node_revocation`, is refused with 4403 as §7.4.2 says; a node that wants
-another cluster re-founds first (§2.3.5).
+in `sys_node_revocation`, is refused with 4403 as §7.4.2 says, and the refusal tells
+the owner to give the joining node a new key; a node that wants another cluster
+re-founds with a new key first (§2.3.5).
 
 An expired joiner whose key the admitter's registry does not hold belongs to another
 cluster. The admitter MUST refuse it with 4403 and one audited failure, on whichever
@@ -280,14 +281,17 @@ Generating a new cluster keypair and re-admitting the good nodes invalidates eve
 outstanding certificate. All devices must re-pair. This is the nuclear option and the only
 one available in `pv/1`.
 
-It is a procedure, not a command. On each good node, stop it, delete
-`identity/cluster.key`, `cluster.pub` and `node.cert`, and start it again: each founds
-a cluster of its own and is disposable (§2.3). Open a window for a node on one of them
-and join every other to it (§2.3.1). Then, from the devices page, revoke every device
-row the old cluster had paired, nodes included: a `sys_device` row's keys are accepted
-by every node that holds the row, whatever cluster it was paired into, and a `pv/1`
-node cannot tell an old cluster's row from a new one by itself. Devices then pair
-again.
+It is a procedure, not a command. On each good node, stop it, delete its whole
+`identity/` folder, and start it again. The folder holds `node.key` as well as
+`cluster.key`, `cluster.pub` and `node.cert`, so each node starts with a new node key,
+and so a new Node ID, founds a cluster of its own and is disposable (§2.3). The new key
+is needed because every node still holds the others' old rows, and a registered key
+whose certificate has not expired is refused at admission (§2.3.1). Open a window for a
+node on one of them and join every other to it (§2.3.1); each joins as a new node. Then,
+from the devices page, revoke every device row the old cluster had paired, the good
+nodes' old IDs included: a `sys_device` row's keys are accepted by every node that holds
+the row, whatever cluster it was paired into, and a `pv/1` node cannot tell an old
+cluster's row from a new one by itself. Devices then pair again.
 
 ### 2.4 Key rotation
 
