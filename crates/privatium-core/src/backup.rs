@@ -362,7 +362,6 @@ impl Plan {
     }
 }
 
-/// `from` itself when it holds `<slug>/log/` directories, else `from/data` when that does.
 /// Every app folder the backup at `from` holds, by name — `_sys` among them — read the
 /// way [`Plan::build`] reads them, so a caller can check an `--app` name before it
 /// creates or locks anything.
@@ -383,6 +382,7 @@ fn app_folders(data: &Path) -> Result<Vec<String>, BackupError> {
     Ok(names)
 }
 
+/// `from` itself when it holds `<slug>/log/` directories, else `from/data` when that does.
 fn resolve_data_dir(from: &Path) -> Result<PathBuf, BackupError> {
     if holds_app_dirs(from)? {
         return Ok(from.to_path_buf());
