@@ -297,6 +297,66 @@ test('test_a_request_made_while_earlier_data_is_still_being_sent_is_refused_alon
   transport.close();
 });
 
+/** Answer request `id` with JSON, as the node's `/api/node` would. */
+function answerJson(socket, id, value, status = 200) {
+  socket.reply({ id, kind: 'res', status, headers: { 'content-type': 'application/json' } });
+  socket.reply({ id, kind: 'chunk' }, JSON.stringify(value));
+  socket.reply({ id, kind: 'end' });
+}
+
+test('test_a_request_larger_than_the_space_accepts_is_answered_413_before_it_is_sent', async () => {
+  const { socket, transport } = connection();
+  const upload = transport.fetch('/a/hello/api/events', { method: 'POST', body: new Uint8Array(150000) });
+  await tick();
+  // A body this large needs the limit: the transport asks the app's /api/node once.
+  assert.deepEqual(socket.sent.map(frame => [frame.head.method, frame.head.path]), [['GET', '/a/hello/api/node']]);
+  answerJson(socket, 1, { id: 'k7m2q9xf', app: 'hello', max_body: 100000 });
+  const refused = await upload;
+  assert.equal(refused.status, 413);
+  assert.match(await refused.text(), /413 Payload Too Large/);
+  assert.equal(socket.sent.length, 1, 'the body never left the browser');
+  assert.equal(transport.closed, false, 'the session stays open');
+  // A large body within the limit is sent, with no second question.
+  const fits = transport.fetch('/a/hello/api/events', { method: 'POST', body: new Uint8Array(80000) });
+  await tick();
+  assert.equal(socket.sent.length, 2);
+  assert.equal(socket.sent[1].head.path, '/a/hello/api/events');
+  assert.equal(socket.sent[1].payload.length, 80000);
+  socket.reply({ id: 2, kind: 'res', status: 204, headers: {} }); socket.reply({ id: 2, kind: 'end' });
+  assert.equal((await fits).status, 204);
+  // Once the limit is known, a small body over it is refused here too.
+  const known = connection();
+  const first = known.transport.fetch('/a/hello/api/events', { method: 'POST', body: new Uint8Array(70000) });
+  await tick();
+  answerJson(known.socket, 1, { id: 'k7m2q9xf', app: 'hello', max_body: 10 });
+  assert.equal((await first).status, 413);
+  assert.equal((await known.transport.fetch('/a/hello/api/events', { method: 'POST', body: 'more than ten bytes' })).status, 413);
+  assert.equal(known.socket.sent.length, 1);
+  transport.close(); known.transport.close();
+});
+
+test('test_a_small_body_is_sent_at_once_and_a_large_one_without_a_known_limit_is_left_to_the_space', async () => {
+  const { socket, transport } = connection();
+  // Head and body within 64 KiB always reach the node, which answers 413 itself if needed.
+  const small = transport.fetch('/a/hello/api/events', { method: 'POST', body: new Uint8Array(60000) });
+  await tick();
+  assert.deepEqual(socket.sent.map(frame => frame.head.path), ['/a/hello/api/events']);
+  socket.reply({ id: 1, kind: 'res', status: 204, headers: {} }); socket.reply({ id: 1, kind: 'end' });
+  await small;
+  // A framework page has no /api/node; the request goes as it is and the node decides.
+  const large = transport.fetch('/settings/data', { method: 'POST', body: new Uint8Array(70000) });
+  await tick();
+  assert.equal(socket.sent.at(-1).head.path, '/api/node');
+  answerJson(socket, 2, { error: '404 Not Found' }, 404);
+  await tick();
+  assert.equal(socket.sent.at(-1).head.path, '/settings/data');
+  assert.equal(socket.sent.at(-1).payload.length, 70000);
+  socket.reply({ id: 3, kind: 'res', status: 413, headers: {} }); socket.reply({ id: 3, kind: 'end' });
+  assert.equal((await large).status, 413);
+  assert.equal(transport.closed, false);
+  transport.close();
+});
+
 test('test_spec_8_3_1_browser_handoff_is_metadata_and_resume_has_no_original_body', async () => {
   const { socket, transport } = connection();
   const promise = transport.fetch('/a/hello/name', { method: 'POST', body: 'synthetic', navigation: true }); await tick();

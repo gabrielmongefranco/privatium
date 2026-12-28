@@ -5,7 +5,8 @@
 //           `node --test`: the outbox queues while the node is unreachable and replays in
 //           order when it is back; an empty replay leaves the helper able to replay later;
 //           the node's own trouble keeps an entry and a refusal drops it, while a 403 or 404
-//           and a replay that cannot ask /api/node keep every entry; an append during
+//           and a replay that cannot ask /api/node keep every entry; a write past
+//           max_body is refused before it is sent and never holds the queue; an append during
 //           a replay is not lost; no storage is still a queue; a replay carries its mark
 //           and each row's rank for the node to judge, and a landed or conflicting answer
 //           is honoured; an entry queued for another app or another node is refused; two
@@ -185,6 +186,36 @@ test('spec/data-api.md §6: a 403, 404 or 408 to an entry\'s own POST keeps it w
   await p.pv.flush();
   assert.equal(stored(p.store).length, 0, '400: dropped');
   assert.deepEqual(rejected.map(r => r.error.status), [400, 400]);
+});
+
+test('spec/data-api.md §6: a write larger than max_body is refused before it is sent, and a queued one is dropped and reported', async () => {
+  const up = upNode();
+  const limited = (m, path, body) => {
+    const out = up(m, path, body);
+    return path.endsWith('/api/node') ? { json: { ...out.json, max_body: 1000 } } : out;
+  };
+  const p = await page({ respond: limited });
+  await p.settle(); await p.pv.node();
+  const rejected = [];
+  p.pv.on('rejected', e => rejected.push(e));
+  const large = { text: 'x'.repeat(2000) };
+  await assert.rejects(p.pv.put('stroke', '01K4B0000000000000000000A0', large), e => e.status === 413);
+  assert.equal(posts(p.requests).length, 0, 'nothing was sent');
+  assert.equal(stored(p.store).length, 0, 'nothing was queued');
+  // Queued while the node was away, the large entry does not hold back the one behind it.
+  p.respond(downNode());
+  await p.pv.put('stroke', '01K4B0000000000000000000A1', { n: 1 });
+  await p.pv.put('stroke', '01K4B0000000000000000000A2', large);
+  await p.pv.put('stroke', '01K4B0000000000000000000A3', { n: 3 });
+  assert.equal(stored(p.store).length, 3);
+  p.respond(limited);
+  p.fire('online');
+  await p.pv.flush();
+  assert.deepEqual(posts(p.requests).map(r => r.body.events[0].id), ['01K4B0000000000000000000A1', '01K4B0000000000000000000A3']);
+  assert.equal(rejected.length, 1);
+  assert.equal(rejected[0].error.status, 413);
+  assert.equal(rejected[0].events[0].id, '01K4B0000000000000000000A2');
+  assert.equal(stored(p.store).length, 0);
 });
 
 test('spec/data-api.md §6: an append during a replay is queued behind it, not lost', async () => {

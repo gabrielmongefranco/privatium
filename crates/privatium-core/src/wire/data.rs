@@ -2,7 +2,7 @@
 // crates/privatium-core/src/wire/data.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-03
-// Last Modified: 2026-12-27
+// Last Modified: 2026-12-28
 // Summary: The data API of spec/data-api.md beneath an app's mount — the one namespace the framework
 //          reserves there (spec/protocol.md §9.1). Reads run on the sandboxed connection off
 //          the node lock; writes go through Node::append like every other writer; /api/events
@@ -1441,7 +1441,9 @@ impl Handler {
 
     /// `GET /api/node` (`spec/data-api.md §4`): no application data. `app` is the slug
     /// this API is scoped to — what a page at a solo mount cannot read from its path,
-    /// and what `pv.js` keys its outbox by (`§6`).
+    /// and what `pv.js` keys its outbox by (`§6`). `max_body` is `api.max_body`, so a
+    /// browser can refuse a larger request before it sends one and closes its channel
+    /// (`spec/protocol.md §8.3`).
     ///
     /// `device` is the device the request came from; a request that names none is
     /// answered with the node's own ID.
@@ -1451,10 +1453,10 @@ impl Handler {
             .peek(move |node| {
                 node.app(&mounted)
                     .is_some()
-                    .then(|| node_facts(node, &mounted))
+                    .then(|| (node_facts(node, &mounted), ApiSettings::read(node).max_body))
             })
             .await;
-        let Some(facts) = facts else {
+        let Some((facts, max_body)) = facts else {
             return not_found(&format!("no app is mounted as {slug}"));
         };
         let device = device.unwrap_or_else(|| facts.id.clone());
@@ -1468,6 +1470,7 @@ impl Handler {
                 "solo": facts.solo,
                 "peers": facts.peers,
                 "restore_tier": facts.restore_tier,
+                "max_body": max_body,
             }),
         )
     }

@@ -344,11 +344,11 @@ An app with no `schema.sql` has empty `tables` and `views`.
 ### `GET /a/<slug>/api/node`
 
 Node ID, device ID, display name, the app's slug, `solo` flag, the number of paired nodes
-(`peers`, counted as `spec/lua-api.md §3.4` counts them), restore tier in use. No
-application data.
+(`peers`, counted as `spec/lua-api.md §3.4` counts them), restore tier in use, and the
+largest request body the node accepts. No application data.
 
 ```json
-{ "id": "k7m2q9xf", "dev": "k7m2q9xf", "name": "Study", "app": "medtracker", "solo": false, "peers": 0, "restore_tier": 3 }
+{ "id": "k7m2q9xf", "dev": "k7m2q9xf", "name": "Study", "app": "medtracker", "solo": false, "peers": 0, "restore_tier": 3, "max_body": 4194304 }
 ```
 
 `name` falls back to the Node ID while the owner has set none (`spec/protocol.md §9.2`);
@@ -356,7 +356,11 @@ application data.
 paired device's through the channel (`spec/protocol.md §8.3`); `app`
 is the slug this API is scoped to, which a page at a solo mount cannot read from its path
 and which `pv.js` keys its outbox entries by (§6); `restore_tier` is `null` for an app
-this node has not materialized.
+this node has not materialized. `max_body` is `api.max_body` in bytes (§7), read when the
+request is answered. A browser refuses a request whose body is larger before it sends
+anything, and answers it with a 413 of its own, because the node closes the encrypted
+channel on a frame that large (`spec/protocol.md §8.3`); `pv.js` does so for every call
+once it has read this answer.
 
 ---
 
@@ -464,7 +468,8 @@ can introduce the divergence they were meant to prevent.
 
 An entry the node refuses — a 4xx answer to that entry's own POST other than 403, 404, 408
 and 429, such as `§4.6`'s reused id — is dropped and reported through `pv.on('rejected')`,
-as is one the helper refuses: a conflict, whose
+as is one the helper refuses: a body larger than the `max_body` of `/api/node`, which
+the helper answers with 413 itself and never sends (§4); a conflict, whose
 error carries `status` 409 and `conflict: { tbl, id }`; an entry queued while the mount
 served another app, which a solo node's `/` can across an `app.toml` change; an entry
 queued against another node — a different data root answering on the same port — which

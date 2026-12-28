@@ -5,7 +5,8 @@
  * Summary:  The data API helper of spec/data-api.md §5, served at /static/pv.js. Uses the
  *           encrypted channel when present. Queued writes carry their high-water mark,
  *           observed row ranks, app and node; the node judges replay against the log
- *           (spec/protocol.md §10.6). DECIMAL stays a string. Connection and outbox
+ *           (spec/protocol.md §10.6). A body past the node's max_body is answered 413
+ *           here and never sent. DECIMAL stays a string. Connection and outbox
  *           changes are reported twice over: to pv.on() handlers, and as pv:online,
  *           pv:offline and pv:outbox events on the document, which the page frame's
  *           status slot listens for (spec/app-contract.md §5.2).
@@ -73,13 +74,25 @@ function qs(params) {
   return s ? '?' + s : '';
 }
 
+// The data API's own answer to a body past `max_body`, given here without sending the body,
+// which would otherwise close the encrypted channel (spec/data-api.md §4).
+function tooLarge(limit) {
+  const error = '413 Payload Too Large: a request body is at most ' + limit + ' bytes (api.max_body)';
+  return new Response(JSON.stringify({ error }), { status: 413, statusText: 'Payload Too Large', headers: { 'content-type': 'application/json' } });
+}
+const utf8 = new TextEncoder();
+
 async function call(method, path, body) {
   const init = { method, credentials: 'same-origin', headers: {} };
   if (body !== undefined) { init.headers['content-type'] = 'application/json'; init.body = JSON.stringify(body); }
+  const limit = state.node?.max_body;
   let res;
-  try { res = await (globalThis.__pv_channel?.fetch || fetch)(url('api/' + path), init); }
-  catch (e) { setOnline(false); throw new PvOffline(e.message); }
-  setOnline(true);
+  if (init.body !== undefined && Number.isSafeInteger(limit) && utf8.encode(init.body).length > limit) res = tooLarge(limit);
+  else {
+    try { res = await (globalThis.__pv_channel?.fetch || fetch)(url('api/' + path), init); }
+    catch (e) { setOnline(false); throw new PvOffline(e.message); }
+    setOnline(true);
+  }
   if (!res.ok) {
     let detail = null;
     try { detail = await res.json(); } catch { /* not JSON */ }

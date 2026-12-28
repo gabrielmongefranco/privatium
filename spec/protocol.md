@@ -1304,6 +1304,16 @@ chosen by the client and unique for the life of the connection, and `kind`:
 | `end` | s2c | — | none |
 | `cancel` | c2s | — | none; the node abandons that response |
 
+A node closes the connection on a message larger than `api.max_body` plus 65556 bytes,
+the most a head and the framing around it can add, and answers a `req` that fits but
+whose body is larger than `api.max_body` with 413. A browser therefore refuses a request
+whose body is larger than `api.max_body` before it sends it, and answers that request
+with a 413 of its own, so the connection and the other requests on it go on. It learns the
+value as `max_body` from the `/api/node` of the app the request is for
+(`spec/data-api.md §4`). A `req` whose head and body together are at most 65536 bytes
+always reaches the node whatever its `api.max_body`, so a browser that does not know the
+value yet MAY send it and leave the 413 to the node.
+
 A `req` is answered by one `res`, zero or more `chunk`s and one `end`. Answers to
 different ids MAY interleave, which is what lets a stream (`spec/data-api.md §3`) share a
 connection with a page. A `chunk` from the client — a streamed request body — is reserved

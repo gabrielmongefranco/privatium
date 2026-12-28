@@ -3,7 +3,8 @@
 // Created:  2026-09-05  |  Modified: 2026-12-28
 // Summary:  Origin-confined encrypted requests and streaming responses (§8.3), over a
 //           session opened with the device's key bytes or, where pairing kept handles in
-//           their place, with a signed confirm (§7.6).
+//           their place, with a signed confirm (§7.6). A request body larger than the
+//           node's max_body is answered 413 here and never sent.
 //           See main README.md for full license information.
 
 import { clientHandshake, signedClientHandshake, decode64 } from './session.js';
@@ -16,6 +17,15 @@ const fail = () => new Error('Encrypted channel failed. Reconnect and check befo
 const busy = () => new Error('This request was not sent, because the connection is still sending earlier data. Wait a moment and try again.');
 const fields = new Set(['id', 'kind', 'method', 'path', 'status', 'headers', 'navigation', 'handoff']);
 const reference = value => typeof value === 'string' && /^[0-7][0-9A-HJKMNP-TV-Z]{25}$/.test(value);
+// A frame whose head and body together are at most this many bytes always reaches the node,
+// whatever its api.max_body, and the node answers 413 itself to a body that is too large.
+// A larger frame past the node's limit would close the session instead (§8.3).
+const ALWAYS_READ = 65536;
+// The node's own words for a body past api.max_body, answered here without sending it.
+const tooLarge = () => new Response('413 Payload Too Large — request exceeds api.max_body; send a smaller request\n',
+  { status: 413, statusText: 'Payload Too Large', headers: { 'content-type': 'text/plain; charset=utf-8' } });
+// The /api/node that names the body limit for a path: the app mount's, or the solo mount's.
+const nodeInfo = url => (url.pathname.match(/^\/a\/[a-z][a-z0-9-]{1,30}\//)?.[0] ?? '/') + 'api/node';
 
 /** Encode a protocol header and raw body into one plaintext frame. */
 export function encode(head, payload = new Uint8Array()) {
@@ -50,10 +60,11 @@ export function localUrl(path) {
 
 /**
  * Own one session, its counters, and bounded response streams. Never retries a request,
- * and refuses a new one while more than 1 MiB of earlier frames waits to be sent.
+ * refuses a new one while more than 1 MiB of earlier frames waits to be sent, and answers
+ * a request whose body is larger than the node's `max_body` with 413 without sending it.
  */
 export class Transport {
-  #socket; #crypto; #next = 0; #pending = new Map(); #cancelled = new Set(); #closed = false; #limit;
+  #socket; #crypto; #next = 0; #pending = new Map(); #cancelled = new Set(); #closed = false; #limit; #bodyLimits = new Map();
   /** A lower ID budget permits boundary tests; the protocol resource ceiling cannot rise. */
   constructor(socket, crypto, limit = 65536) {
     if (!Number.isSafeInteger(limit) || limit < 1 || limit > 65536) throw fail();
@@ -111,7 +122,30 @@ export class Transport {
       if (['GET', 'HEAD'].includes(method)) throw fail();
       head.navigation = true;
     }
+    if (payload.length) {
+      const large = utf8.encode(JSON.stringify({ id: this.#next + 1, ...head })).length + payload.length > ALWAYS_READ;
+      const path = nodeInfo(url);
+      const limit = large ? await this.#bodyLimit(path) : this.#bodyLimits.get(path);
+      if (Number.isSafeInteger(limit) && payload.length > limit) return tooLarge();
+    }
     return this.#request(head, payload, init.signal);
+  }
+  /**
+   * The `max_body` that `path`, an `/api/node`, names, asked once per session, or null
+   * when it names none: a framework page in host mode has no `/api/node`, and the node
+   * then decides alone. A request that fails is not remembered, so a later one asks again.
+   */
+  async #bodyLimit(path) {
+    if (this.#bodyLimits.has(path)) return this.#bodyLimits.get(path);
+    let limit = null;
+    try {
+      const response = await this.#request({ kind: 'req', method: 'GET', path, headers: { accept: 'application/json' } }, new Uint8Array());
+      if (response.ok) limit = (await response.json())?.max_body;
+      else await response.body?.cancel();
+    } catch { return null; }
+    limit = Number.isSafeInteger(limit) && limit >= 0 ? limit : null;
+    this.#bodyLimits.set(path, limit);
+    return limit;
   }
   /** Consume an already-produced response; carries no original request body. */
   resume(handoff) { if (!reference(handoff)) return Promise.reject(fail()); return this.#request({ kind: 'resume', handoff }); }

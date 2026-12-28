@@ -7,7 +7,7 @@
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { bridgeHtmx, formRequest, freshDocument, saveHandoff, takeHandoff, resourceIntegrity } from '../../assets/shell/client.js';
+import { bridgeHtmx, formRequest, freshDocument, saveHandoff, takeHandoff, resourceIntegrity, formNotKept } from '../../assets/shell/client.js';
 import { createHash } from 'node:crypto';
 import { storage, framedPage, boosted } from './harness.mjs';
 import { inScope, isSwap, installNavigation } from '../../assets/shell/chrome.js';
@@ -78,6 +78,14 @@ test('test_a_form_that_posts_back_to_its_own_page_with_a_fragment_loads_a_fresh_
   // Any other page loads a document anyway and keeps its fragment.
   assert.equal(freshDocument(formRequest(form('/a/hello/other#list'), null, here).destination, here), 'http://192.0.2.1/a/hello/other#list');
   assert.equal(freshDocument(formRequest(form('?sort=age#list'), null, here).destination, here), 'http://192.0.2.1/a/hello/items?sort=age#list');
+});
+
+test('test_a_form_too_large_to_send_says_that_nothing_was_saved', () => {
+  const large = formNotKept(413);
+  assert.match(large.message, /^Nothing was saved, because what you entered is too large to send\./);
+  assert.doesNotMatch(large.message, /may have completed/);
+  assert.match(formNotKept(429).message, /^Form was not sent\./);
+  assert.match(formNotKept(500).message, /may have completed/);
 });
 
 test('test_spec_8_3_htmx_keeps_its_lifecycle_and_never_sends_plaintext', async () => {

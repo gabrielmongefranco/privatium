@@ -2,7 +2,7 @@
 // crates/privatium-core/tests/data.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-03
-// Last Modified: 2026-12-22
+// Last Modified: 2026-12-28
 // Summary: The data API against spec/data-api.md, every test through core::handle with no listener: the
 //          client's four fields and nothing stamped (§2, PV304), batches all or nothing with
 //          the offending index, the limits, ad-hoc SQL behind its permission with bound
@@ -1301,6 +1301,21 @@ async fn test_api_schema_and_node() {
     for forbidden in ["drug", "count", "fill", "profile"] {
         assert!(!text.contains(forbidden), "{forbidden} in {text}");
     }
+}
+
+/// `spec/data-api.md §4` — `/api/node` names the largest request body the node accepts,
+/// so a browser can refuse a larger one before it sends anything; the value follows
+/// `api.max_body`.
+#[tokio::test]
+async fn test_api_node_announces_the_request_body_limit() {
+    let root = tempfile::tempdir().unwrap();
+    let handler = handler(&root);
+    let (status, node) = json_of(handler.handle(get("/a/sketch/api/node")).await).await;
+    assert_eq!(status, StatusCode::OK, "{node}");
+    assert_eq!(node["max_body"], 4 * 1024 * 1024, "{node}");
+    set_setting(&handler, "api.max_body", "1000");
+    let (_, node) = json_of(handler.handle(get("/a/sketch/api/node")).await).await;
+    assert_eq!(node["max_body"], 1000, "{node}");
 }
 
 /// `spec/data-api.md §7` — `api.sql_rate` per session, 429 with `Retry-After` past it.

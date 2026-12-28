@@ -399,6 +399,18 @@ export function formRequest(form, button, base = document.baseURI) {
   return { destination, method, encoding };
 }
 
+/**
+ * The error for a form whose answer the node did not keep for a fresh document and that
+ * is no redirect. A 413 means the form was larger than the space accepts, and a 429 that
+ * too many page responses are waiting; in both cases the node did not run the form. Any
+ * other answer may follow a form that ran, so the person is told to check.
+ */
+export function formNotKept(status) {
+  if (status === 413) return new Error('Nothing was saved, because what you entered is too large to send. Make it smaller, for example by choosing a smaller file, then try again.');
+  if (status === 429) return new Error('Form was not sent. Finish another navigation before submitting.');
+  return uncertainty();
+}
+
 async function submit(form, button, node) {
   if (!form) throw new Error('Cannot submit this action. Use a form with an accessible submit button.');
   const { destination, method, encoding } = formRequest(form, button);
@@ -418,8 +430,7 @@ async function submit(form, button, node) {
   }
   if (!response.handoff) {
     await response.body?.cancel();
-    if (response.status === 429) throw new Error('Form was not sent. Finish another navigation before submitting.');
-    throw uncertainty();
+    throw formNotKept(response.status);
   }
   try { saveHandoff(response.handoff, destination.href, node); }
   catch { await connection.release(response.handoff); throw uncertainty(); }
