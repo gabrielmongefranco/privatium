@@ -1,6 +1,6 @@
 # Project:  Privatium™  |  File: Cargo.toml
 # Authors:  Gabriel Mongefranco (@gabrielmongefranco)
-# Created:  2026-08-31  |  Modified: 2026-10-04
+# Created:  2026-08-31  |  Modified: 2026-12-28
 # Summary:  Workspace root: the core library, the binary and the repository's own checks,
 #           one pinned dependency table, and the MSRV every member inherits.
 #           See main README.md for full license information.
@@ -33,6 +33,12 @@ axum       = { version = "0.8.9", default-features = false }
 tower      = "0.5.3"
 tower-http = "0.7.1"
 tokio      = "1.53.1"
+# The binary's listener (crates/privatium/src/lib.rs) serves each connection with hyper's
+# HTTP/1 server directly, because `axum::serve` sets no timer and so cannot close a
+# connection that sends no request. Both crates were already in the graph beneath axum,
+# with the features named here, so no new compile unit.
+hyper      = { version = "1.11.1", default-features = false }
+hyper-util = { version = "0.1.20", default-features = false }
 # Streams. The SSE body of spec/data-api.md §3 is a channel receiver polled as a
 # stream, and `Body::from_stream` wants a `futures_core::Stream`. The trait crate alone —
 # already in the graph beneath axum, so no new compile unit — rather than `tokio-stream`
@@ -44,6 +50,11 @@ futures-util = { version = "0.3.32", default-features = false, features = ["std"
 tokio-tungstenite = "0.29.0"
 socket2 = "0.6.5"
 if-addrs = "0.15.0"
+# The open-file limit the binary raises as it starts (crates/privatium/src/connections.rs),
+# through a safe call, since this workspace denies unsafe_code. Apache-2.0 WITH
+# LLVM-exception OR Apache-2.0 OR MIT, maintained by the Bytecode Alliance, 1.1.4 with no
+# RustSec advisory. Already in the graph beneath tempfile; Unix only.
+rustix = { version = "1.1.4", default-features = false }
 
 # Windows resource compilation for the binary's VS_VERSION_INFO (crates/privatium/build.rs).
 # MIT, 3.0.11 (2026-07-02), no RustSec advisory; a build dependency only, and a no-op on

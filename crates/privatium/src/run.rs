@@ -103,6 +103,9 @@ pub fn run(global: &Global, options: Options) -> Result<u8> {
         .enable_all()
         .build()?
         .block_on(async {
+            // Room for the connections the adapter allows (src/connections.rs). A limit the
+            // system refuses to raise leaves the adapter allowing fewer.
+            privatium::connections::raise_descriptor_limit();
             let listener = adapter::bind(port).await.with_context(|| {
                 format!("binding IPv4 port {port} — is another node running on that port?")
             })?;

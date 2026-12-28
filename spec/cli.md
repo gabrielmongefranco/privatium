@@ -112,6 +112,15 @@ the LAN URL beside the URL in text; on a node with no paired device it also open
 pairing window as the node starts and prints the code beneath the QR code
 (`spec/protocol.md §7.1`), and once any device is paired it does that no more.
 
+The node bounds the connections it holds open: a number for its own machine, a number for
+every other address together and a smaller one for each address, so a flood from the
+network cannot stop the node from answering the owner's own browser. It closes a connection past a bound at
+once, and closes a connection that takes more than 30 seconds to send a request, the first
+or the next. Where the platform has an open-file limit, the node raises it toward the hard
+limit as it starts, and allows fewer connections if it stays low. A connection closed for a
+bound, and a connection the listener could not accept, is one line on standard error, at
+most once a minute for each reason; `docs/security.md` gives the numbers.
+
 Discovery is mDNS and the UDP responder on port 52525, started together
 (`spec/protocol.md §6.5`), on the port the node actually bound. `--no-discovery` starts
 neither for this run and says so; the `discovery.mdns` and `discovery.udp` settings

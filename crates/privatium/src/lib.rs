@@ -2,10 +2,11 @@
 // crates/privatium/src/lib.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-03
-// Last Modified: 2026-09-05
-// Summary: The axum adapter (ADR 0003): a socket in, core::handle out. It holds no routing table, adds
+// Last Modified: 2026-12-28
+// Summary: The socket adapter (ADR 0003): a socket in, core::handle out. It holds no routing table, adds
 //          no route and rewrites no path — every request goes to `Handler::handle` unchanged,
-//          with the peer address attached so the core's auth layer can see it. A library
+//          with the peer address attached so the core's auth layer can see it. It bounds the
+//          connections it holds open and closes one that sends no request in time. A library
 //          target beside the binary so tests can reach it.
 // Notes: See README file for documentation and full license information.
 //
@@ -23,18 +24,33 @@
 // You should have received a copy of the GNU General Public License along
 // with this program. If not, see <https://www.gnu.org/licenses/>.
 
+pub mod connections;
+
 pub mod adapter {
     //! The daemon's transport. `bind` opens all interfaces (spec/cli.md §2),
     //! with the port from config and no bind flag; `serve` runs both families.
+    //!
+    //! Every connection is accepted before anything about its sender is known, so the
+    //! adapter bounds them itself ([`Limits`]): a count for this machine, one for the rest
+    //! of the network and one for each address on it, and a time limit on sending a
+    //! request. Without them anyone on the network could hold open every file the process
+    //! may open, and the node would stop answering its owner too.
 
     use std::convert::Infallible;
+    use std::io::ErrorKind;
     use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
     use std::sync::Arc;
+    use std::time::Duration;
 
-    use axum::ServiceExt as _;
-    use axum::extract::ConnectInfo;
-    use privatium_core::{Handler, Peer, Request, Response};
+    use hyper::body::Incoming;
+    use hyper::server::conn::http1;
+    use hyper::service::service_fn;
+    use hyper_util::rt::{TokioIo, TokioTimer};
+    use privatium_core::{Body, Handler, Peer, Request, Response};
     use tokio::net::TcpListener;
+
+    pub use crate::connections::Limits;
+    use crate::connections::{Held, Notices, Slots};
 
     /// Every IPv4 interface. Authorization belongs to the core (spec/protocol.md §8.4).
     pub const BIND_IP: Ipv4Addr = Ipv4Addr::UNSPECIFIED;
@@ -120,42 +136,112 @@ pub mod adapter {
         Ok(urls.into_iter().collect())
     }
 
-    /// Serve until the listener fails or the task is dropped.
+    /// Serve until the task is dropped, with the limits that fit this process's open-file
+    /// limit ([`Limits::for_this_process`]).
     ///
-    /// The whole adapter is the closure below: take the connection's remote address, hand
-    /// it to the core as a [`Peer`], call `handle`. No router — `axum::serve` is given a
-    /// plain `tower::service_fn` — so there is nowhere for a route or a rewrite to hide.
-    /// Bodies are `axum::body::Body` on both sides, which is the core's own type, so the
-    /// "body conversion" ADR 0003 allows an adapter is the identity here.
+    /// The whole adapter is [`serve_connection`]: take the connection's remote address, hand
+    /// it to the core as a [`Peer`], call `handle`. No router, so there is nowhere for a
+    /// route or a rewrite to hide. Bodies are `axum::body::Body` on both sides, which is the
+    /// core's own type, so the "body conversion" ADR 0003 allows an adapter is a wrap of
+    /// hyper's incoming body and nothing more.
     pub async fn serve(listeners: Listeners, handler: Arc<Handler>) -> std::io::Result<()> {
+        serve_with(listeners, handler, Limits::for_this_process()).await
+    }
+
+    /// [`serve`] with the given limits, which tests make small.
+    pub async fn serve_with(
+        listeners: Listeners,
+        handler: Arc<Handler>,
+        limits: Limits,
+    ) -> std::io::Result<()> {
+        let slots = Slots::new(limits);
+        let notices = Arc::new(Notices::default());
         if let Some(ipv6) = listeners.ipv6 {
             tokio::select! {
-                result = serve_one(listeners.ipv4, handler.clone()) => result,
-                result = serve_one(ipv6, handler) => result,
+                result = serve_one(listeners.ipv4, handler.clone(), slots.clone(), notices.clone()) => result,
+                result = serve_one(ipv6, handler, slots, notices) => result,
             }
         } else {
-            serve_one(listeners.ipv4, handler).await
+            serve_one(listeners.ipv4, handler, slots, notices).await
         }
     }
 
-    async fn serve_one(listener: TcpListener, handler: Arc<Handler>) -> std::io::Result<()> {
-        let service = tower::service_fn(move |mut request: Request| {
+    /// How long the listener pauses after it fails to accept a connection. A process out
+    /// of open files fails every accept at once until one closes, so retrying without a
+    /// pause would spin.
+    const ACCEPT_PAUSE: Duration = Duration::from_secs(1);
+
+    async fn serve_one(
+        listener: TcpListener,
+        handler: Arc<Handler>,
+        slots: Arc<Slots>,
+        notices: Arc<Notices>,
+    ) -> std::io::Result<()> {
+        loop {
+            let (stream, peer) = match listener.accept().await {
+                Ok(accepted) => accepted,
+                // The peer gave up before the connection was accepted; nothing is wrong here.
+                Err(error) if is_peer_error(&error) => continue,
+                Err(error) => {
+                    notices.accept_failed(&error);
+                    tokio::time::sleep(ACCEPT_PAUSE).await;
+                    continue;
+                }
+            };
+            let slot = match slots.take(peer.ip()) {
+                Ok(slot) => slot,
+                Err(refusal) => {
+                    // Dropping the stream closes it before anything is read from it.
+                    drop(stream);
+                    notices.refused(refusal, slots.limits());
+                    continue;
+                }
+            };
+            let wait = slots.limits().request_wait;
+            tokio::spawn(serve_connection(
+                Held::new(stream, slot),
+                peer,
+                Arc::clone(&handler),
+                wait,
+            ));
+        }
+    }
+
+    fn is_peer_error(error: &std::io::Error) -> bool {
+        matches!(
+            error.kind(),
+            ErrorKind::ConnectionRefused
+                | ErrorKind::ConnectionAborted
+                | ErrorKind::ConnectionReset
+        )
+    }
+
+    /// Serve one connection until it closes. hyper's timer closes a connection that takes
+    /// longer than `request_wait` to send a request's headers, the first or the next.
+    async fn serve_connection(
+        held: Held,
+        peer: SocketAddr,
+        handler: Arc<Handler>,
+        request_wait: Duration,
+    ) {
+        let service = service_fn(move |request: hyper::Request<Incoming>| {
             let handler = Arc::clone(&handler);
             async move {
-                if let Some(ConnectInfo(addr)) = request
-                    .extensions()
-                    .get::<ConnectInfo<SocketAddr>>()
-                    .copied()
-                {
-                    request.extensions_mut().insert(Peer(addr));
-                }
+                let mut request: Request = request.map(Body::new);
+                request.extensions_mut().insert(Peer(peer));
                 Ok::<Response, Infallible>(handler.handle(request).await)
             }
         });
-        axum::serve(
-            listener,
-            service.into_make_service_with_connect_info::<SocketAddr>(),
-        )
-        .await
+        let mut builder = http1::Builder::new();
+        builder
+            .timer(TokioTimer::new())
+            .header_read_timeout(request_wait);
+        // A connection that ends in an error ended on the peer's side: it closed, reset, ran
+        // out of time or sent something that is not HTTP. The core has answered every
+        // request it received, so there is nothing to report.
+        let _ = builder
+            .serve_connection(TokioIo::new(held), service)
+            .with_upgrades()
+            .await;
     }
 }

@@ -43,6 +43,21 @@ they do not remove it. Each connection that holds a place can still make the nod
 one message as large as a request, which is `api.max_body` plus 64 KiB, until its ten
 seconds end. With the default settings that is about 130 MiB in total.
 
+The node also limits how many network connections it keeps open, because each one uses
+one of the files the operating system lets a program open, and a program that runs out
+cannot accept anyone, its owner included. It allows 128 connections from its own computer,
+512 from all other devices together, and 128 from any one address on the network. A new
+connection past one of those numbers is closed at once. A connection that does not send a
+complete request within 30 seconds is closed too, and so is one that stays quiet for 30
+seconds after its answer. On Linux and macOS the node raises its own open-file limit to
+8192 when the system allows it; if the limit stays lower, the node allows fewer
+connections in the same proportions. When the node closes connections for one of these
+reasons, it says so on standard error, at most once a minute for each reason. These
+limits keep the owner's own browser and the devices already connected working while
+someone floods the node. They do not stop the flood. While it lasts, a device that is not
+yet connected may be refused, and a device that uses many addresses, as an IPv6 device
+can, counts as many devices.
+
 Pairing opens only from the node itself — the devices page, `privatium pair`, or
 `--open` on a node no device has paired with yet — and the code is shown there as four
 emoji and two words. A phone that loads the node's address gets the pairing screen; a
@@ -68,6 +83,7 @@ the device's two private keys as keys that scripts cannot read (section 2.3).
 |---|---|
 | A passive sniffer on your LAN | **Defeated for channel content.** Application requests and responses are encrypted; bootstrap documents, public assets and network metadata remain visible. |
 | Someone who finds your node on the network — a guest on your Wi-Fi | **Defeated.** No pairing, no data. Unauthenticated endpoints return an ID and nothing else. See §2.1. |
+| Someone on your network who floods the node with connections to stop it answering | **Limited, not prevented.** Your own computer and the devices already connected keep working, but a device that is not yet connected may be refused while the flood lasts. See the connection limits above. |
 | An active on-path attacker on any plain-HTTP load, including after pairing | **Wins by replacing the client.** Stored device keys are exposed. See §4. |
 | A substituted node reached by a genuine client | **Refused.** Pinned key mismatch, no override. |
 | Someone with your unlocked laptop | **Wins.** Privatium is not disk encryption. Use LUKS/FileVault/BitLocker. |
