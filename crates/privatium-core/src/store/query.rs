@@ -141,6 +141,16 @@ pub fn run(
         ));
     }
     let columns = column_types(&statement, schema);
+    // Of two columns with one name, only the later value lands in the row's JSON.
+    let lands: Vec<bool> = columns
+        .iter()
+        .enumerate()
+        .map(|(index, column)| {
+            !columns[index + 1..]
+                .iter()
+                .any(|later| later.name == column.name)
+        })
+        .collect();
     let mut rows = statement
         .query(rusqlite::params_from_iter(params))
         .map_err(|error| engine_error(&error, deadline))?;
@@ -165,7 +175,7 @@ pub fn run(
         }
         // A floor on the row's JSON, so a value too large is refused before it is copied
         // or encoded.
-        if bytes.saturating_add(raw_len(row, &columns)) > limits.bytes {
+        if bytes.saturating_add(raw_len(row, &columns, &lands)) > limits.bytes {
             return Err(too_large(limits.bytes));
         }
         let object = row_to_json(row, &columns);
@@ -214,16 +224,21 @@ fn count(n: usize, one: &str, many: &str) -> String {
 
 /// A floor on the bytes a row takes as JSON: the raw bytes of its text and blob cells,
 /// which [`cell_to_json`] never shortens. A `JSON` column is left out, because its value
-/// is parsed and written again and may come out shorter.
-fn raw_len(row: &rusqlite::Row<'_>, columns: &[ColumnType]) -> usize {
+/// is parsed and written again and may come out shorter, and so is a column whose value
+/// `lands` says a later column of the same name replaces.
+fn raw_len(row: &rusqlite::Row<'_>, columns: &[ColumnType], lands: &[bool]) -> usize {
     columns
         .iter()
+        .zip(lands)
         .enumerate()
-        .map(|(index, column)| match (column.kind, row.get_ref(index)) {
-            (Some(Kind::Json), _) => 0,
-            (_, Ok(ValueRef::Text(bytes) | ValueRef::Blob(bytes))) => bytes.len(),
-            _ => 0,
-        })
+        .map(
+            |(index, (column, lands))| match (column.kind, row.get_ref(index)) {
+                _ if !lands => 0,
+                (Some(Kind::Json), _) => 0,
+                (_, Ok(ValueRef::Text(bytes) | ValueRef::Blob(bytes))) => bytes.len(),
+                _ => 0,
+            },
+        )
         .fold(0, usize::saturating_add)
 }
 
@@ -380,5 +395,25 @@ mod tests {
         )
         .unwrap_err();
         assert!(refused.contains("api.max_body"), "{refused}");
+    }
+
+    /// Two columns with one name are one key of the row's JSON, so only the value that
+    /// lands counts toward the byte limit: this row is 810 bytes as JSON, within 1000.
+    #[test]
+    fn a_repeated_column_name_counts_once_toward_the_byte_limit() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        let rows = run(
+            &mut conn,
+            &Schema::default(),
+            Duration::from_secs(5),
+            Limits {
+                bytes: 1000,
+                ..ROOMY
+            },
+            "SELECT zeroblob(600) AS b, zeroblob(600) AS b",
+            Vec::new(),
+        )
+        .unwrap();
+        assert_eq!(serde_json::to_vec(&rows.rows).unwrap().len(), 810);
     }
 }
