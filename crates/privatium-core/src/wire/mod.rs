@@ -852,6 +852,7 @@ impl Handler {
                         facts: node_facts(&node, slug),
                         ui: ui_settings(&node),
                         csrf_token: self.csrf.token(mount),
+                        max_body: ApiSettings::read(&node).max_body,
                     }))
                 }
                 None => Plan::Done(apps::no_handler(slug, &csp, self.solo())),
@@ -1000,6 +1001,7 @@ impl Handler {
             device,
             ui: plan.ui,
             csrf_token: plan.csrf_token.clone(),
+            max_body: plan.max_body,
         };
         let host = Arc::clone(&plan.host);
         let mut frame = plan.frame;
@@ -1141,6 +1143,7 @@ impl Handler {
                 facts,
                 ui: ui_settings(&node),
                 csrf_token: self.csrf.token(&mount),
+                max_body: ApiSettings::read(&node).max_body,
             };
             (Arc::clone(host), ctx)
         };
@@ -1465,6 +1468,8 @@ struct LuaPlan {
     ui: UiSettings,
     /// The mount's token: what `csrf()` emits and the frame hands htmx.
     csrf_token: String,
+    /// `api.max_body`: the most bytes one append may write.
+    max_body: usize,
 }
 
 /// The 413 a Tier 1 request gets for a body past `http::FORM_LIMIT`.

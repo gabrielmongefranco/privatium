@@ -2,7 +2,7 @@
 // crates/privatium-core/src/lua/pv.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-03
-// Last Modified: 2026-09-26
+// Last Modified: 2026-12-28
 // Summary: The `pv` module of spec/lua-api.md §3: routing (§3.1), reading on the sandboxed connection
 //          (§3.2), writing through the node's log as appends and batches (§3.3), and the rest
 //          of §3.4. Routes and `pv.on` register while app.lua loads; reads and writes run only
@@ -23,13 +23,13 @@
 // You should have received a copy of the GNU General Public License along
 // with this program. If not, see <https://www.gnu.org/licenses/>.
 
-use std::sync::PoisonError;
+use std::sync::{Arc, PoisonError};
 
 use mlua::{Function, Lua, Table, Value};
 
 use crate::app::{Appended, Event};
 use crate::lua::convert::{
-    bind_params, json_to_lua, lua_object, lua_to_json, row_to_lua, sql_error,
+    Bound, bind_params, json_to_lua, lua_object, lua_to_json_text, row_to_lua, sql_error,
 };
 use crate::lua::dec::Dec;
 use crate::lua::{Phase, RouteSpec, VmData, sandbox};
@@ -246,8 +246,18 @@ fn is_table_name(name: &str) -> bool {
 // ---------------------------------------------------------------------------------------
 
 /// The two arities of `append` (`§3.3`): `(tbl, data)` and `(tbl, id, data)` with a `nil`
-/// id allowed in the second. Returns the id, minted when none was given.
-fn change_of(what: &str, tbl: String, second: Value, third: Option<Value>) -> mlua::Result<Event> {
+/// id allowed in the second. The id is minted when none was given.
+///
+/// `staged` is the count of bytes the batch in progress already holds. The row is refused
+/// as soon as it, with those, is more than one append may write (`api.max_body`), so a
+/// table that refers to one subtable many times is not unfolded first. Returns the event
+/// and the count of bytes its line takes.
+fn change_of(
+    lua: &Lua,
+    what: &str,
+    staged: usize,
+    (tbl, second, third): (String, Value, Option<Value>),
+) -> mlua::Result<(Event, usize)> {
     if !is_table_name(&tbl) {
         return Err(mlua::Error::runtime(format!(
             "{what}: {tbl:?} is not a table name"
@@ -268,11 +278,50 @@ fn change_of(what: &str, tbl: String, second: Value, third: Option<Value>) -> ml
         Some(id) => check_id(what, id)?,
         None => crate::new_ulid(),
     };
-    Ok(Event {
+    let (limits, max_body) = {
+        let vm = self::data(lua)?;
+        // Outside a request nothing is written; the caller says so after this.
+        let max_body = vm.ctx.as_ref().map_or_else(
+            || crate::wire::ApiSettings::default().max_body,
+            |ctx| ctx.max_body,
+        );
+        (Arc::clone(&vm.limits), max_body)
+    };
+    let envelope = line_bytes(&tbl, &id);
+    let bound = Bound {
+        limits: &limits,
+        max_bytes: max_body.saturating_sub(staged.saturating_add(envelope)),
+        too_large: too_large(what, max_body),
+    };
+    let (d, bytes) = lua_object(&data, bound)?;
+    let event = Event {
         tbl,
         id,
-        d: Some(serde_json::Value::Object(lua_object(&data)?)),
-    })
+        d: Some(serde_json::Value::Object(d)),
+    };
+    Ok((event, envelope.saturating_add(bytes)))
+}
+
+/// The fewest bytes one event's line takes in the log besides its value: the field names
+/// and punctuation of the envelope (`spec/protocol.md §4.1`), its table and its id.
+fn line_bytes(tbl: &str, id: &str) -> usize {
+    const ENVELOPE: usize = 64;
+    ENVELOPE.saturating_add(tbl.len()).saturating_add(id.len())
+}
+
+/// What `what` says when the row or the batch is more than one append may write.
+fn too_large(what: &str, max_body: usize) -> String {
+    if what.starts_with("tx.") {
+        format!(
+            "{what}: the batch is more than {max_body} bytes as JSON, the most one append \
+             holds (api.max_body); split the batch or store less in one row"
+        )
+    } else {
+        format!(
+            "{what}: the row is more than {max_body} bytes as JSON, the most one append \
+             holds (api.max_body); store less in one row"
+        )
+    }
 }
 
 fn check_id(what: &str, id: String) -> mlua::Result<String> {
@@ -284,8 +333,8 @@ fn check_id(what: &str, id: String) -> mlua::Result<String> {
     Ok(id)
 }
 
-fn append(lua: &Lua, (tbl, second, third): (String, Value, Option<Value>)) -> mlua::Result<String> {
-    let change = change_of("pv.append", tbl, second, third)?;
+fn append(lua: &Lua, args: (String, Value, Option<Value>)) -> mlua::Result<String> {
+    let (change, _) = change_of(lua, "pv.append", 0, args)?;
     {
         let data = data(lua)?;
         if data.ctx.is_none() {
@@ -334,6 +383,7 @@ fn batch(lua: &Lua, build: Function) -> mlua::Result<()> {
             return Err(mlua::Error::runtime("pv.batch does not nest"));
         }
         data.batch = Some(Vec::new());
+        data.batch_bytes = 0;
     }
     let tx: Table = lua.named_registry_value(TX_KEY)?;
     let outcome = build.call::<()>(tx);
@@ -347,13 +397,11 @@ fn batch(lua: &Lua, build: Function) -> mlua::Result<()> {
 }
 
 /// `tx.append`: staged, and the ULID is minted now so later events can reference it.
-fn tx_append(
-    lua: &Lua,
-    (tbl, second, third): (String, Value, Option<Value>),
-) -> mlua::Result<String> {
-    let change = change_of("tx.append", tbl, second, third)?;
+fn tx_append(lua: &Lua, args: (String, Value, Option<Value>)) -> mlua::Result<String> {
+    let staged = data(lua)?.batch_bytes;
+    let (change, bytes) = change_of(lua, "tx.append", staged, args)?;
     let id = change.id.clone();
-    stage(lua, change)?;
+    stage(lua, "tx.append", change, bytes)?;
     Ok(id)
 }
 
@@ -364,20 +412,30 @@ fn tx_delete(lua: &Lua, (tbl, id): (String, String)) -> mlua::Result<()> {
         )));
     }
     let id = check_id("tx.delete", id)?;
-    stage(lua, Event { tbl, id, d: None })
+    let bytes = line_bytes(&tbl, &id);
+    stage(lua, "tx.delete", Event { tbl, id, d: None }, bytes)
 }
 
-fn stage(lua: &Lua, change: Event) -> mlua::Result<()> {
+/// Add `change` to the batch in progress. `bytes` counts what its line takes in the log;
+/// a batch that is already more than one append may write is refused here, so the
+/// events staged in memory stay within `api.max_body`.
+fn stage(lua: &Lua, what: &str, change: Event, bytes: usize) -> mlua::Result<()> {
     let mut data = data_mut(lua)?;
-    match data.batch.as_mut() {
-        Some(staged) => {
-            staged.push(change);
-            Ok(())
-        }
-        None => Err(mlua::Error::runtime(
+    let max_body = data.ctx.as_ref().map(|ctx| ctx.max_body);
+    let total = data.batch_bytes.saturating_add(bytes);
+    let Some(staged) = data.batch.as_mut() else {
+        return Err(mlua::Error::runtime(
             "tx is only valid inside the function passed to pv.batch",
-        )),
+        ));
+    };
+    if let Some(max_body) = max_body
+        && total > max_body
+    {
+        return Err(mlua::Error::runtime(too_large(what, max_body)));
     }
+    staged.push(change);
+    data.batch_bytes = total;
+    Ok(())
 }
 
 /// Append `changes` through the node, apply them to the cache, then fire `pv.on('append')`
@@ -544,8 +602,20 @@ fn redirect(lua: &Lua, location: String) -> mlua::Result<Table> {
 }
 
 fn json(lua: &Lua, value: Value) -> mlua::Result<Table> {
-    let body = serde_json::to_string(&lua_to_json(&value)?)
-        .map_err(|error| mlua::Error::runtime(format!("pv.json: {error}")))?;
+    // The body is held in the VM once it is built, so the VM's memory limit is the most
+    // it could ever be. Refusing at that size keeps a table that refers to one subtable
+    // many times from being unfolded in memory the VM's limit does not count.
+    let limits = Arc::clone(&data(lua)?.limits);
+    let max_bytes = limits.max_memory_bytes();
+    let bound = Bound {
+        limits: &limits,
+        max_bytes,
+        too_large: format!(
+            "pv.json: the value is more than {max_bytes} bytes as JSON, the most one \
+             response holds (lua.max_memory_mb); send less in one response"
+        ),
+    };
+    let body = lua_to_json_text(&value, bound)?;
     let table = response(lua, "json")?;
     table.raw_set("body", body)?;
     Ok(table)

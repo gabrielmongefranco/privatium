@@ -2,7 +2,7 @@
 // crates/privatium-core/src/lua/mod.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-03
-// Last Modified: 2026-12-26
+// Last Modified: 2026-12-28
 // Summary: The Lua host (spec/lua-api.md): one pool of sandboxed VMs per Tier 1 app, every VM loading
 //          app.lua identically so the router can hold (method, pattern, index) from VM 0
 //          (§2.4); one request holds one VM on a blocking thread with a read-only connection
@@ -375,6 +375,9 @@ pub struct RequestCtx {
     /// What `csrf()` emits: the token bound to the app's mount (`spec/lua-api.md §4.1`).
     /// The issuer stays outside the VM.
     pub csrf_token: String,
+    /// `api.max_body` as it was when the run started: the most bytes one append may
+    /// write, which bounds what `pv.append` and a `pv.batch` build before they write.
+    pub max_body: usize,
 }
 
 impl fmt::Debug for RequestCtx {
@@ -410,6 +413,10 @@ pub(crate) struct VmData {
     pub ctx: Option<RequestCtx>,
     /// The events staged by the `pv.batch` in progress.
     pub batch: Option<Vec<crate::app::Event>>,
+    /// A count of the bytes those events take in the log, never more than the true size.
+    pub batch_bytes: usize,
+    /// This VM's limits, for the host functions that do long work outside the VM.
+    pub limits: Arc<Limits>,
     /// The templates this run resolves against — one snapshot for the whole run, so a
     /// reload mid-request never mixes generations on one page (R3).
     pub views: Option<Arc<ViewMap>>,
@@ -695,6 +702,8 @@ impl Host {
             routes: Vec::new(),
             ctx: None,
             batch: None,
+            batch_bytes: 0,
+            limits: Arc::clone(&limits),
             views: None,
             render_depth: 0,
             layout: None,

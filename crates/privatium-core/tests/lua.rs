@@ -2,7 +2,7 @@
 // crates/privatium-core/tests/lua.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-03
-// Last Modified: 2026-12-26
+// Last Modified: 2026-12-28
 // Summary: The Lua host against spec/lua-api.md, every test through core::handle with no listener: the
 //          sandbox of §5 and its four limits, adversarially; the stable route index of §2.4;
 //          the pv module of §3 — routing, typed reads, appends and batches, pv.dec; the
@@ -603,6 +603,94 @@ async fn test_spec_lua_5_limit_does_not_kill_node() {
     let apps_page = body_of(handler.handle(get("/settings/apps")).await).await;
     assert!(apps_page.contains("id=\"app-bad\""), "{apps_page}");
     assert_eq!(limit_audits(&handler).len(), 3);
+}
+
+/// `spec/lua-api.md §5` — "It MUST NOT take down the node": a small table that refers to
+/// one subtable many times, or to itself, is refused by `pv.json`, `pv.append` and a
+/// `pv.batch` at their size bound, before the node builds the unfolded value. A table
+/// that is shared a few times is still written out in full.
+#[tokio::test]
+async fn test_spec_lua_5_a_value_that_unfolds_past_its_size_bound_is_refused() {
+    let root = tempfile::tempdir().unwrap();
+    configure(
+        &root,
+        "[lua]\npool_size = 1\nmax_instructions = 50000000\nmax_memory_mb = 1\nmax_seconds = 20\n",
+    );
+    app(
+        &root,
+        "dag",
+        &format!(
+            r#"
+local pv = require 'privatium'
+{OK_ROUTE}
+-- Sixty-one tables in memory that unfold to 2^60 values.
+local function doubled()
+  local t = {{ 'x' }}
+  for _ = 1, 60 do t = {{ t, t }} end
+  return t
+end
+local function looped()
+  local t = {{ name = 'loop' }}
+  t.again = {{ t }}
+  return t
+end
+pv.get('/json', function() return pv.json(doubled()) end)
+pv.get('/caught', function()
+  local b = {{ pcall(pv.append, 'thing', {{ tags = doubled() }}) }}
+  local c = {{ pcall(pv.json, looped()) }}
+  local d = {{ pcall(pv.append, 'thing', looped()) }}
+  local e = {{ pcall(pv.batch, function(tx)
+    local long = string.rep('x', 16 * 1024)
+    for _ = 1, 100 do tx.append('thing', {{ name = long }}) end
+  end) }}
+  return pv.json({{
+    b = tostring(b[2]), c = tostring(c[2]), d = tostring(d[2]), e = tostring(e[2]),
+    rows = pv.query1('SELECT count(*) AS n FROM thing').n,
+  }})
+end)
+pv.get('/shared', function()
+  local leaf = {{ 1, 2 }}
+  return pv.json({{ a = leaf, b = leaf, c = {{ leaf, leaf }} }})
+end)
+"#
+        ),
+        &[("schema.sql", TYPED_DDL)],
+    );
+    // A small `api.max_body`, so the test reaches the bound of an append quickly.
+    let (mut node, report) = open(&root, false);
+    node.sys_log_mut()
+        .put(
+            privatium_core::sys::SETTING,
+            "api.max_body",
+            &serde_json::json!({ "value": "65536", "updated_at": privatium_core::log::now() }),
+        )
+        .unwrap();
+    node.refresh().unwrap();
+    let handler = Handler::new(node, report);
+    let started = std::time::Instant::now();
+    let json = handler.handle(get("/a/dag/json")).await;
+    assert_eq!(json.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let text = body_of(json).await;
+    assert!(text.contains("lua.max_memory_mb"), "{text}");
+    let caught = json_of(handler.handle(get("/a/dag/caught")).await).await;
+    assert!(started.elapsed().as_secs() < 15, "{:?}", started.elapsed());
+    let said = |key: &str| caught[key].as_str().unwrap().to_owned();
+    assert!(said("b").contains("api.max_body"), "{caught}");
+    assert!(said("b").contains("store less in one row"), "{caught}");
+    assert!(said("c").contains("contains itself"), "{caught}");
+    assert!(said("d").contains("contains itself"), "{caught}");
+    assert!(said("e").contains("split the batch"), "{caught}");
+    assert!(said("e").contains("tx.append"), "{caught}");
+    assert_eq!(caught["rows"], 0, "{caught}");
+
+    let shared = body_of(handler.handle(get("/a/dag/shared")).await).await;
+    assert_eq!(shared, r#"{"a":[1,2],"b":[1,2],"c":[[1,2],[1,2]]}"#);
+    assert_eq!(
+        handler.handle(get("/a/dag/ok")).await.status(),
+        StatusCode::OK
+    );
+    // A value past its size bound is an error the handler can catch, not a `[lua]` limit.
+    assert!(limit_audits(&handler).is_empty());
 }
 
 /// `spec/lua-api.md §5` — a global set while `app.lua` loads is the VM's baseline; a global

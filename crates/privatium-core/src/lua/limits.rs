@@ -2,7 +2,7 @@
 // crates/privatium-core/src/lua/limits.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-03
-// Last Modified: 2026-09-03
+// Last Modified: 2026-12-28
 // Summary: The per-request resource limits of spec/lua-api.md §5, all four from [lua] in config.toml:
 //          the instruction count and the wall clock in one debug hook installed before any app
 //          code runs, the memory limit in the allocator, and the same deadline handed to
@@ -76,6 +76,7 @@ impl fmt::Display for LimitKind {
 pub struct Limits {
     max_instructions: u64,
     max_seconds: u64,
+    max_memory_mb: u64,
     /// Instructions executed since `arm`, in units of [`TICK`].
     executed: AtomicU64,
     deadline: Mutex<Instant>,
@@ -89,6 +90,7 @@ impl Limits {
         Self {
             max_instructions: config.max_instructions,
             max_seconds: config.max_seconds,
+            max_memory_mb: config.max_memory_mb,
             executed: AtomicU64::new(0),
             deadline: Mutex::new(Instant::now()),
             tripped: Mutex::new(None),
@@ -133,6 +135,16 @@ impl Limits {
     #[must_use]
     pub fn max_seconds(&self) -> u64 {
         self.max_seconds
+    }
+
+    /// `lua.max_memory_mb` in bytes: the most the VM may allocate. Zero sets no limit on
+    /// the VM, so it is no limit here either.
+    #[must_use]
+    pub fn max_memory_bytes(&self) -> usize {
+        match usize::try_from(self.max_memory_mb) {
+            Ok(0) | Err(_) => usize::MAX,
+            Ok(megabytes) => megabytes.saturating_mul(1024 * 1024),
+        }
     }
 
     fn deadline(&self) -> Instant {

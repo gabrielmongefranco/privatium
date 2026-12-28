@@ -3,7 +3,7 @@ This file is part of Privatium
 spec/lua-api.md
 Author(s): Gabriel Mongefranco
 Created: 2026-08-28
-Last Modified: 2026-12-21
+Last Modified: 2026-12-28
 Summary: NORMATIVE. Tier 1 — the Lua application API and LSP template engine.
 Notes: See README file for documentation and full license information.
 
@@ -199,7 +199,9 @@ that large could never leave this node (`spec/protocol.md §4.1`, `§10.2`).
 `d`: a string as a string, an integer as an integer, a boolean as a boolean, a `pv.dec` as
 its digits in a string, and a nested table as an array when its keys are exactly `1..n`
 (an empty table is an empty array) or an object when they are all strings. A key whose
-value is `nil` is absent (`spec/data-dictionary.md §2.1`).
+value is `nil` is absent (`spec/data-dictionary.md §2.1`). A table that contains itself is
+an error. A table that `data` reaches twice is written twice, and the row is refused as
+soon as its JSON is larger than `api.max_body`, before the whole value is built (§5).
 
 **Typed writes.** When `schema.sql` declares the table, every value that names a declared
 column is checked and normalized before the append, and a value that is not its type
@@ -516,6 +518,15 @@ that runs entirely inside the interpreter's C code — a pathological `string.fi
 — is stopped at its next instruction. The memory limit is the allocator refusing: an app
 that catches that and lets go of what it held has not exceeded the limit; one that does
 not is refused again. `app.lua` loads under the same limits.
+
+**Values the host converts.** `pv.json`, `pv.append` and `tx.append` write a Lua table as
+JSON outside the VM, where a table reached twice is written twice, so a small table can
+describe a very large value. The host bounds that work. The JSON of a `pv.json` body is at
+most `lua.max_memory_mb`, the size the VM could hold. A row, and the rows a `pv.batch` has
+staged so far, are at most `api.max_body` (§3.3). A table that contains itself is an
+error. Past a size bound the call raises an ordinary Lua error that says which bound it
+was. The wall clock is checked while a value is converted, and past the deadline the
+request fails as it does for any other limit.
 
 Lua states are not thread-safe. The host maintains a pool; one request holds one VM. A
 writing handler takes its turn (§3.3) before it takes a VM.
