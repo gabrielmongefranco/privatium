@@ -477,8 +477,10 @@ of every existing snapshot of those apps against its `MANIFEST.json`, records a 
 
 `restore --from <path>` takes a backup — a `data/` folder as `spec/protocol.md §3` lays it
 out, or a data root containing one (`docs/backup-and-restore.md §1`) — and brings it into
-this node's data root, for `--app` or for every app the backup holds, before rebuilding. A
-log file is copied when this node has none of that name, or when this node's copy is a
+this node's data root, for `--app` or for every app the backup holds, before rebuilding.
+An `--app` that names no folder in the backup is refused with exit code 1, naming the apps
+the backup holds, before anything is created or locked.
+A log file is copied when this node has none of that name, or when this node's copy is a
 byte-for-byte prefix of the backup's; only the backup's whole lines are copied, so bytes
 after its last newline, a line still being written when the backup was taken, are left out
 and the report says so (`spec/protocol.md §4.1`); it is kept when identical or when this

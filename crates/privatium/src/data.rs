@@ -28,7 +28,7 @@
 use std::path::Path;
 
 use anyhow::{Context as _, Result, bail};
-use privatium_core::backup::Plan;
+use privatium_core::backup::{self, Plan};
 use privatium_core::store::snapshot;
 use privatium_core::{DataLock, Node, Restored, Tier, sys};
 
@@ -113,6 +113,19 @@ pub fn snapshot(global: &Global, app: Option<&str>, verify: bool) -> Result<u8> 
 
 pub fn restore(global: &Global, from: &Path, app: Option<&str>, dry_run: bool) -> Result<u8> {
     let paths = node::paths(global)?;
+    // A name the backup holds no folder for is refused before anything is created or
+    // locked, so a mistyped name never reads as a restore that worked.
+    if let Some(slug) = app {
+        let held = backup::apps_in(from).with_context(|| format!("reading {}", from.display()))?;
+        if !held.iter().any(|name| name == slug) {
+            bail!(
+                "--app {slug}: the backup at {} holds no app named {slug}. It holds {}. Check \
+                 the name, or leave out --app to restore every app in the backup",
+                from.display(),
+                names_in_prose(&held)
+            );
+        }
+    }
     // The root's lock, from before the plan reads a log until the rebuild is done — a
     // node that is running would otherwise append to a file this is about to grow
     // (`spec/protocol.md §3.1`, `spec/cli.md §7`).
@@ -221,6 +234,15 @@ pub fn restore(global: &Global, from: &Path, app: Option<&str>, dry_run: bool) -
     Ok(0)
 }
 
+/// `a`, `a and b`, `a, b and c`: names joined the way a sentence lists them.
+fn names_in_prose(names: &[String]) -> String {
+    match names {
+        [] => "no apps".to_owned(),
+        [only] => only.clone(),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+    }
+}
+
 fn report_tier(slug: &str, restored: &Restored, predicted: bool) {
     let verb = if predicted { "would use" } else { "used" };
     let source = match (&restored.snapshot, restored.tier) {
@@ -237,6 +259,26 @@ fn report_tier(slug: &str, restored: &Restored, predicted: bool) {
             "  tier {} skipped: {}",
             skipped.tier.as_u8(),
             skipped.reason
+        );
+    }
+}
+
+// AGENTS.md, Style: unwrap() is permitted in tests.
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+#[cfg(test)]
+mod tests {
+    use super::names_in_prose;
+
+    /// One name, two and three each read as a sentence would list them.
+    #[test]
+    fn names_are_listed_as_a_sentence_lists_them() {
+        let names =
+            |list: &[&str]| -> Vec<String> { list.iter().map(|n| (*n).to_owned()).collect() };
+        assert_eq!(names_in_prose(&names(&["hello"])), "hello");
+        assert_eq!(names_in_prose(&names(&["_sys", "hello"])), "_sys and hello");
+        assert_eq!(
+            names_in_prose(&names(&["_sys", "hello", "notes"])),
+            "_sys, hello and notes"
         );
     }
 }

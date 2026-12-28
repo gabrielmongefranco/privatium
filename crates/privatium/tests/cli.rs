@@ -1542,7 +1542,7 @@ fn test_spec_cli_7_restore_from_backup_reports_tier() {
     assert!(!body.contains("Welcome to Privatium"), "{body}");
     drop(node);
 
-    // The same backup again is all "keep"; one narrowed to an app that is not in it is nothing.
+    // The same backup again is all "keep".
     let (code, out, _) = privatium(
         root.path(),
         &[
@@ -1561,20 +1561,41 @@ fn test_spec_cli_7_restore_from_backup_reports_tier() {
         "{out}"
     );
     assert!(!out.contains("copy  "), "{out}");
-    let (code, out, _) = privatium(
-        root.path(),
-        &[
+}
+
+/// `restore --app` with a name the backup holds no folder for is refused with exit code
+/// 1, naming the app and the apps the backup does hold, and nothing is created: a
+/// mistyped name must not read as a restore that worked.
+#[test]
+fn test_cli_restore_refuses_an_app_the_backup_does_not_hold() {
+    let root = tempfile::tempdir().unwrap();
+    let backup = root.path().join("backup");
+    for slug in ["_sys", "hello"] {
+        fs::create_dir_all(backup.join("data").join(slug).join("log")).unwrap();
+    }
+    let target = root.path().join("target");
+    let target_dir = target.to_string_lossy().into_owned();
+
+    for dry_run in [false, true] {
+        let mut args = vec![
             "--data-dir",
-            &b,
+            &target_dir,
             "restore",
             "--from",
             backup.to_str().unwrap(),
             "--app",
-            "nope",
-        ],
-    );
-    assert_eq!(code, 0, "{out}");
-    assert!(out.contains("nothing for nope"), "{out}");
+            "helo",
+        ];
+        if dry_run {
+            args.push("--dry-run");
+        }
+        let (code, out, err) = privatium(root.path(), &args);
+        assert_eq!(code, 1, "{out}\n{err}");
+        assert!(err.contains("helo"), "{err}");
+        assert!(err.contains("_sys and hello"), "{err}");
+        assert!(!out.contains("nothing for"), "{out}");
+        assert!(!target.exists(), "a refused restore creates nothing");
+    }
 }
 
 /// `§7`, `spec/protocol.md §3.1` — a backup whose copy of a log has gone a different way

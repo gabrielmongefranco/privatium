@@ -207,19 +207,10 @@ impl Plan {
             conflicts: Vec::new(),
         };
 
-        let mut slugs: Vec<String> = Vec::new();
-        for entry in fs::read_dir(&data).map_err(io_at(&data))? {
-            let entry = entry.map_err(io_at(&data))?;
-            if !entry.path().is_dir() {
-                continue;
-            }
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if app.is_some_and(|wanted| wanted != name) {
-                continue;
-            }
-            slugs.push(name);
+        let mut slugs = app_folders(&data)?;
+        if let Some(wanted) = app {
+            slugs.retain(|name| name == wanted);
         }
-        slugs.sort();
 
         for slug in &slugs {
             plan.plan_logs(slug, &data.join(slug).join("log"), &paths.app_log_dir(slug))?;
@@ -372,6 +363,26 @@ impl Plan {
 }
 
 /// `from` itself when it holds `<slug>/log/` directories, else `from/data` when that does.
+/// Every app folder the backup at `from` holds, by name — `_sys` among them — read the
+/// way [`Plan::build`] reads them, so a caller can check an `--app` name before it
+/// creates or locks anything.
+pub fn apps_in(from: &Path) -> Result<Vec<String>, BackupError> {
+    app_folders(&resolve_data_dir(from)?)
+}
+
+/// The names of the folders directly inside a backup's `data/`, sorted.
+fn app_folders(data: &Path) -> Result<Vec<String>, BackupError> {
+    let mut names = Vec::new();
+    for entry in fs::read_dir(data).map_err(io_at(data))? {
+        let entry = entry.map_err(io_at(data))?;
+        if entry.path().is_dir() {
+            names.push(entry.file_name().to_string_lossy().into_owned());
+        }
+    }
+    names.sort();
+    Ok(names)
+}
+
 fn resolve_data_dir(from: &Path) -> Result<PathBuf, BackupError> {
     if holds_app_dirs(from)? {
         return Ok(from.to_path_buf());
