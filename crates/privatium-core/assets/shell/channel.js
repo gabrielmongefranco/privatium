@@ -13,6 +13,7 @@ import { bytesToHex } from './vendor/noble/hashes/utils.js';
 
 const utf8 = new TextEncoder(), text = new TextDecoder('utf-8', { fatal: true });
 const fail = () => new Error('Encrypted channel failed. Reconnect and check before submitting again.');
+const busy = () => new Error('This request was not sent, because the connection is still sending earlier data. Wait a moment and try again.');
 const fields = new Set(['id', 'kind', 'method', 'path', 'status', 'headers', 'navigation', 'handoff']);
 const reference = value => typeof value === 'string' && /^[0-7][0-9A-HJKMNP-TV-Z]{25}$/.test(value);
 
@@ -47,7 +48,10 @@ export function localUrl(path) {
   return url;
 }
 
-/** Own one session, its counters, and bounded response streams. Never retries a request. */
+/**
+ * Own one session, its counters, and bounded response streams. Never retries a request,
+ * and refuses a new one while more than 1 MiB of earlier frames waits to be sent.
+ */
 export class Transport {
   #socket; #crypto; #next = 0; #pending = new Map(); #cancelled = new Set(); #closed = false; #limit;
   /** A lower ID budget permits boundary tests; the protocol resource ceiling cannot rise. */
@@ -70,7 +74,7 @@ export class Transport {
   }
   get closed() { return this.#closed; }
   #send(head, payload) {
-    if (this.#closed || this.#socket.readyState !== 1 || this.#socket.bufferedAmount > 1048576) throw fail();
+    if (this.#closed || this.#socket.readyState !== 1) throw fail();
     this.#socket.send(this.#crypto.send.seal(encode(head, payload)));
     if (this.#crypto.send.closed) this.close();
   }
@@ -84,6 +88,9 @@ export class Transport {
   #request(head, payload, signal) {
     if (this.#next >= this.#limit) this.close();
     if (this.#closed || this.#pending.size >= 64) return Promise.reject(fail());
+    // More than 1 MiB waiting to leave the browser is a slow link, not a failed session:
+    // the new request is turned away, and the requests already under way keep going.
+    if (this.#socket.bufferedAmount > 1048576) return Promise.reject(busy());
     const id = ++this.#next;
     return new Promise((resolve, reject) => {
       const abort = () => this.#cancel(id);

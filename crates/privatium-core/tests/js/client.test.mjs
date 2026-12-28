@@ -261,6 +261,33 @@ test('test_spec_8_3_browser_streams_interleaved_responses_and_cancels', async ()
   transport.close();
 });
 
+test('test_a_request_made_while_earlier_data_is_still_being_sent_is_refused_alone', async () => {
+  const { socket, transport } = connection();
+  const upload = transport.fetch('/a/hello/api/drawing', { method: 'POST', body: 'synthetic' });
+  await tick();
+  // The upload's frame has not left the browser yet.
+  socket.bufferedAmount = 2 * 1048576;
+  await assert.rejects(transport.fetch('/a/hello/api/node'), /was not sent[^]*try again/);
+  assert.equal(transport.closed, false, 'a backlog does not end the session');
+  assert.equal(socket.readyState, 1);
+  assert.equal(socket.sent.length, 1, 'nothing is added to the backlog');
+  // The upload is still answered once its frame has gone.
+  socket.reply({ id: 1, kind: 'res', status: 204, headers: {} }); socket.reply({ id: 1, kind: 'end' });
+  assert.equal((await upload).status, 204);
+  socket.bufferedAmount = 0;
+  const abort = new AbortController();
+  const next = transport.fetch('/a/hello/api/events', { signal: abort.signal });
+  await tick();
+  assert.equal(socket.sent.at(-1).head.id, 2, 'the refused request used no request ID');
+  // Giving up on a request while data waits to be sent tells the node and keeps the session.
+  socket.bufferedAmount = 2 * 1048576;
+  abort.abort();
+  await assert.rejects(next);
+  assert.deepEqual(socket.sent.at(-1).head, { id: 2, kind: 'cancel' });
+  assert.equal(transport.closed, false);
+  transport.close();
+});
+
 test('test_spec_8_3_1_browser_handoff_is_metadata_and_resume_has_no_original_body', async () => {
   const { socket, transport } = connection();
   const promise = transport.fetch('/a/hello/name', { method: 'POST', body: 'synthetic', navigation: true }); await tick();
