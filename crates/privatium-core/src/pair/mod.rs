@@ -2,7 +2,7 @@
 // crates/privatium-core/src/pair/mod.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-05
-// Last Modified: 2026-12-06
+// Last Modified: 2026-12-28
 // Summary: The pairing window (spec/protocol.md §7.1, §7.5): one code at a time, held in memory beside
 //          its PAKE secret and never written, with its TTL, its attempt cap per code, its cap
 //          on codes per window, its per-source rate limit and the refusals each produces.
@@ -160,6 +160,51 @@ impl PairError {
     }
 }
 
+/// What became of a consumed window (`spec/protocol.md §9.2`). A window is consumed at
+/// the client's sealed message (`§7.4.2`), which for a node comes before `admit` and
+/// `joined`, so being consumed is not yet a success: the surfaces that follow a window
+/// report this instead.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Outcome {
+    /// Consumed, and what it was consumed for has not finished.
+    Pending,
+    /// A device paired and its row is written.
+    Paired,
+    /// This node admitted the other node and wrote its row.
+    Admitted,
+    /// This node joined the other node's cluster.
+    Joined,
+    /// It did not finish. The text is one sentence for the owner saying why.
+    Failed(&'static str),
+}
+
+impl Outcome {
+    /// The word `GET /api/v1/pair` answers for this outcome.
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Paired => "paired",
+            Self::Admitted => "admitted",
+            Self::Joined => "joined",
+            Self::Failed(_) => "failed",
+        }
+    }
+}
+
+/// Why an admission failed, as the owner reads it: `joined` did not arrive or did not
+/// open, so this node wrote no row for the other.
+pub(crate) const FAILED_NOT_CONFIRMED: &str =
+    "the other space did not confirm that it joined, so it was not admitted";
+/// The other side went away, or an earlier step stopped, between its sealed message and
+/// the end of the admission.
+pub(crate) const FAILED_STOPPED: &str = "the other space stopped answering";
+/// The `admit` this node was sent did not open or did not verify, so it adopted nothing.
+pub(crate) const FAILED_NOT_VERIFIED: &str =
+    "this space could not verify what the other space sent, so it joined nothing";
+/// This node could not write what the outcome needs: the row, or its own identity.
+pub(crate) const FAILED_NOT_SAVED: &str = "this space could not save the result";
+
 /// The one open pairing window (`spec/data-dictionary.md §3.3`), in memory only.
 ///
 /// The code is kept beside `w` for the length of the window because the window has to be
@@ -175,6 +220,8 @@ pub struct Pairing {
     attempts: u8,
     consumed_by: Option<String>,
     consumed_at: Option<jiff::Timestamp>,
+    /// What became of the window once it was consumed; `None` until then.
+    outcome: Option<Outcome>,
     /// How many codes this window has issued after its first; the settings page and the
     /// CLI compare it to notice a new code without comparing codes.
     generation: u32,
@@ -256,12 +303,20 @@ pub struct PairingSnapshot {
     /// (`§7.5`); absent otherwise. The code fields of such a window name no usable code.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub closed: Option<&'static str>,
-    /// The device that paired, once one has.
+    /// The device whose sealed message consumed the window, once one has. For a node
+    /// that is before its admission ends; `outcome` says how it ended.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub consumed_by: Option<String>,
     /// When it did.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub consumed_at: Option<String>,
+    /// What became of a consumed window: `"pending"`, `"paired"`, `"admitted"`,
+    /// `"joined"` or `"failed"` ([`Outcome`]). Absent until the window is consumed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<&'static str>,
+    /// Why, when `outcome` is `"failed"`: one sentence for the owner.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub failure: Option<&'static str>,
 }
 
 impl Pairing {
@@ -285,6 +340,7 @@ impl Pairing {
             attempts: 0,
             consumed_by: None,
             consumed_at: None,
+            outcome: None,
             generation: 0,
             sources: BTreeMap::new(),
             node: false,
@@ -378,6 +434,12 @@ impl Pairing {
         self.consumed_by.as_deref()
     }
 
+    /// What became of the window once it was consumed, or `None` before that.
+    #[must_use]
+    pub fn outcome(&self) -> Option<Outcome> {
+        self.outcome
+    }
+
     /// Attempts against the current code.
     #[must_use]
     pub fn attempts(&self) -> u8 {
@@ -418,6 +480,11 @@ impl Pairing {
             closed: self.spent.then_some(CLOSED_ATTEMPTS),
             consumed_by: self.consumed_by.clone(),
             consumed_at: self.consumed_at.map(crate::log::format_ts),
+            outcome: self.outcome.map(Outcome::name),
+            failure: match self.outcome {
+                Some(Outcome::Failed(why)) => Some(why),
+                _ => None,
+            },
         }
     }
 
@@ -469,11 +536,21 @@ impl Pairing {
         Ok(false)
     }
 
-    /// Record the first success: the window is consumed and no further attempt is
-    /// accepted (`§7.4` step 6).
+    /// Record the first success of the key exchange: the window is consumed and no
+    /// further attempt is accepted (`§7.4` step 6). What it was consumed for is pending
+    /// until [`settle`](Self::settle) says how it ended.
     pub(crate) fn consume(&mut self, device: &str, now: jiff::Timestamp) {
         self.consumed_by = Some(device.to_owned());
         self.consumed_at = Some(now);
+        self.outcome = Some(Outcome::Pending);
+    }
+
+    /// Record how a consumed window ended. The first answer stands: a window that is
+    /// not pending keeps what it has.
+    pub(crate) fn settle(&mut self, outcome: Outcome) {
+        if self.outcome == Some(Outcome::Pending) {
+            self.outcome = Some(outcome);
+        }
     }
 
     /// Destroy the current code. A window that has issued every code it may closes; any

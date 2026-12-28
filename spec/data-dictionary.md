@@ -232,8 +232,10 @@ was paired MUST survive.
 | `created_at` | `TIMESTAMPTZ` | |
 | `expires_at` | `TIMESTAMPTZ` | `created_at` + 120s |
 | `attempts` | `INTEGER` | Max 5 |
-| `consumed_by` | `VARCHAR` | Device ID, nullable |
+| `consumed_by` | `VARCHAR` | Device ID, nullable. Set at the client's sealed message, which for a node is before its admission ends; `outcome` says how it ended |
 | `consumed_at` | `TIMESTAMPTZ` | Nullable |
+| `outcome` | `VARCHAR` | Nullable — set when the window is consumed: `pending`, then `paired`, `admitted`, `joined` or `failed` (`spec/protocol.md §9.2`). The first outcome after `pending` stands |
+| `failure` | `VARCHAR` | Nullable — one sentence saying why, when `outcome` is `failed` |
 | `generation` | `INTEGER` | Codes issued after the first, when five attempts exhausted one (`spec/protocol.md §7.5`); a surface showing the code compares it to notice a new one. At most 2 for a window for devices and 0 for a window for a node |
 | `closed` | `VARCHAR` | Nullable — `attempts` once the window's last code was exhausted and the window closed (`spec/protocol.md §7.5`) |
 | `node` | `BOOLEAN` | Whether the window was opened for a node (`spec/protocol.md §7.1`); `false` is a window for devices |

@@ -718,6 +718,178 @@ fn test_spec_2_3_1_a_lost_joined_leaves_no_row_and_the_join_is_retried() {
     assert_eq!(audit_rows(&mut a, "node.admitted").len(), 1);
 }
 
+/// The outcome of the window `node` holds and the reason it failed, as `GET
+/// /api/v1/pair` reports them (`spec/protocol.md §9.2`).
+fn window_outcome(
+    node: &mut Node,
+    when: jiff::Timestamp,
+) -> (Option<&'static str>, Option<&'static str>) {
+    let window = node.refresh_pairing(when).unwrap().unwrap();
+    (window.outcome, window.failure)
+}
+
+/// One side of an admission stopped after both sealed messages: `node` owns the window
+/// and has consumed it, and neither `admit` nor `joined` has crossed.
+struct Midway {
+    admission: privatium_core::pair::Admission,
+    node_admits: bool,
+    decided: privatium_core::pair::join::JoinExchange,
+}
+
+/// Open a window for a node on `node` and run the exchange from `client` up to and
+/// including both sealed messages.
+fn seal(node: &mut Node, client: &mut Node, when: jiff::Timestamp) -> Midway {
+    node.pair_node_at(Duration::from_secs(120), when).unwrap();
+    let hello = node.pairing_hello(when);
+    let (mut joining, start) = client
+        .join_start_at("http://192.0.2.1:8420", code_of(node), &hello, when)
+        .unwrap();
+    let (attempt, reply) = node.pairing_begin(fresh_source(), when, &start).unwrap();
+    let confirm = joining.reply(&reply).unwrap();
+    let (sealed, node_sealed) = node.pairing_confirm(attempt, &confirm, when).unwrap();
+    let (decided, client_sealed) = joining.finish(&node_sealed, when).unwrap();
+    let (admission, node_admits) = match node.pairing_finish(sealed, &client_sealed, when).unwrap()
+    {
+        PairOutcome::Admit(admission) => (admission, true),
+        PairOutcome::Join(admission) => (admission, false),
+        PairOutcome::Device(_) => panic!("a node window pairs no device"),
+    };
+    Midway {
+        admission,
+        node_admits,
+        decided,
+    }
+}
+
+/// `spec/protocol.md §9.2` — a window for a node is consumed at the client's sealed
+/// message and reports `pending` from then until the admission ends: `admitted` once
+/// this node wrote the other's row, `joined` once this node adopted the other's
+/// cluster. A window nobody has used reports no outcome.
+#[test]
+fn test_spec_9_2_a_node_window_reports_pending_until_the_admission_ends() {
+    // The window's node admits the dialer.
+    let (root_a, root_b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let mut a = open(&root_a);
+    let mut b = open(&root_b);
+    pair_a_browser(&mut a, "b3nn8t2q");
+    let when = now();
+    a.pair_node_at(Duration::from_secs(120), when).unwrap();
+    assert_eq!(window_outcome(&mut a, when), (None, None));
+    let sealed = seal(&mut a, &mut b, when);
+    assert!(sealed.node_admits);
+    assert_eq!(
+        a.pairing().unwrap().consumed_by(),
+        Some(b.id().as_str()),
+        "consumed at the sealed message"
+    );
+    assert_eq!(window_outcome(&mut a, when), (Some("pending"), None));
+    assert!(sys_row(&a, "sys_device", b.id().as_str()).is_none());
+    let JoinStep::AwaitAdmit(mut awaiting) = sealed.decided.next(when).unwrap() else {
+        panic!("the fresh node awaits admit");
+    };
+    let (pending, admit_message) = a.pairing_admit(sealed.admission, when).unwrap();
+    assert_eq!(window_outcome(&mut a, when), (Some("pending"), None));
+    let applied = awaiting.verify(&admit_message, when).unwrap();
+    b.join_apply_at(applied, when).unwrap();
+    let message = awaiting.joined().unwrap();
+    a.pairing_admitted(pending, &message, when).unwrap();
+    assert_eq!(window_outcome(&mut a, when), (Some("admitted"), None));
+    assert!(sys_row(&a, "sys_device", b.id().as_str()).is_some());
+    let answered = serde_json::to_value(a.refresh_pairing(when).unwrap().unwrap()).unwrap();
+    assert_eq!(answered["outcome"], "admitted");
+    assert!(answered.get("failure").is_none(), "{answered}");
+
+    // The window's node is the one that joins.
+    let (root_c, root_d) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let mut c = open(&root_c);
+    let mut d = open(&root_d);
+    pair_a_browser(&mut d, "b3nn8t2q");
+    let when = now();
+    let sealed = seal(&mut c, &mut d, when);
+    assert!(!sealed.node_admits);
+    assert_eq!(window_outcome(&mut c, when), (Some("pending"), None));
+    let JoinStep::SendAdmit { bytes, pending } = sealed.decided.next(when).unwrap() else {
+        panic!("the established node sends admit");
+    };
+    let (_, message) = c.pairing_adopt(sealed.admission, &bytes, when).unwrap();
+    assert_eq!(window_outcome(&mut c, when), (Some("joined"), None));
+    assert_eq!(cluster_of(&c), cluster_of(&d));
+    let applied = pending.admitted(&message).unwrap();
+    d.join_apply_at(applied, when).unwrap();
+}
+
+/// `spec/protocol.md §9.2` — an admission that does not finish is reported as `failed`
+/// with the reason, and never as a success: a `joined` that does not arrive, a peer
+/// that leaves after its sealed message, and an `admit` this node cannot verify. A
+/// device other than the one that consumed the window changes nothing by leaving, an
+/// admission that began in an earlier window does not touch the next one, and a new
+/// window starts with no outcome.
+#[test]
+fn test_spec_9_2_a_failed_admission_is_reported_as_failed_and_never_as_a_success() {
+    let (root_a, root_b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let mut a = open(&root_a);
+    let mut b = open(&root_b);
+    pair_a_browser(&mut a, "b3nn8t2q");
+    let when = now();
+
+    // `joined` never arrives.
+    let sealed = seal(&mut a, &mut b, when);
+    let (pending, _) = a.pairing_admit(sealed.admission, when).unwrap();
+    a.pairing_admitted(pending, &[0; 32], when).unwrap_err();
+    let (outcome, failure) = window_outcome(&mut a, when);
+    assert_eq!(outcome, Some("failed"));
+    assert!(
+        failure.is_some_and(|why| why.contains("did not confirm")),
+        "{failure:?}"
+    );
+    assert!(sys_row(&a, "sys_device", b.id().as_str()).is_none());
+    let answered = serde_json::to_value(a.refresh_pairing(when).unwrap().unwrap()).unwrap();
+    assert_eq!(answered["outcome"], "failed");
+    assert_eq!(answered["failure"], failure.unwrap());
+
+    // A new window starts with no outcome; the peer leaves after its sealed message.
+    let later = when + jiff::SignedDuration::from_secs(5);
+    let sealed = seal(&mut a, &mut b, later);
+    assert_eq!(window_outcome(&mut a, later), (Some("pending"), None));
+    // Another attempt's device leaving is not this admission failing.
+    a.pairing_abandon("zzzzzzzz", source(9)).unwrap();
+    assert_eq!(window_outcome(&mut a, later), (Some("pending"), None));
+    a.pairing_abandon(b.id().as_str(), source(9)).unwrap();
+    let (outcome, failure) = window_outcome(&mut a, later);
+    assert_eq!(outcome, Some("failed"));
+    assert!(failure.is_some());
+    assert!(sys_row(&a, "sys_device", b.id().as_str()).is_none());
+    drop(sealed);
+
+    // An admission begun in a window the owner has since replaced fails without a word
+    // on the new window.
+    let later = later + jiff::SignedDuration::from_secs(5);
+    let sealed = seal(&mut a, &mut b, later);
+    let (pending, _) = a.pairing_admit(sealed.admission, later).unwrap();
+    a.close_pairing(later).unwrap();
+    a.pair_node_at(Duration::from_secs(120), later).unwrap();
+    a.pairing_admitted(pending, &[0; 32], later).unwrap_err();
+    assert_eq!(window_outcome(&mut a, later), (None, None));
+
+    // This node is the one joining, and the `admit` it is sent does not open.
+    let (root_c, root_d) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let mut c = open(&root_c);
+    let mut d = open(&root_d);
+    pair_a_browser(&mut d, "b3nn8t2q");
+    let founded_by_c = cluster_of(&c);
+    let when = now();
+    let sealed = seal(&mut c, &mut d, when);
+    c.pairing_adopt(sealed.admission, &[0; 48], when)
+        .unwrap_err();
+    let (outcome, failure) = window_outcome(&mut c, when);
+    assert_eq!(outcome, Some("failed"));
+    assert!(
+        failure.is_some_and(|why| why.contains("could not verify")),
+        "{failure:?}"
+    );
+    assert_eq!(cluster_of(&c), founded_by_c, "nothing was adopted");
+}
+
 /// `spec/data-dictionary.md §3.1b` — a joined node writes no `sys_cluster` row for the
 /// cluster it joined and audits no founding; the founder's row is the founder's.
 #[test]

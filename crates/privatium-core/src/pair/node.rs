@@ -35,7 +35,10 @@ use super::handshake::{
     self, Admitter, ClientAdmitted, Direction, EXPIRED_ELSEWHERE, Exchange, Finished, Flags,
     NodePeer, Paired, Sealed,
 };
-use super::{Joined, PairError, Pairing, PairingSnapshot};
+use super::{
+    FAILED_NOT_CONFIRMED, FAILED_NOT_SAVED, FAILED_NOT_VERIFIED, FAILED_STOPPED, Joined, Outcome,
+    PairError, Pairing, PairingSnapshot,
+};
 use crate::local::PeerHint;
 use crate::store::events::{Op, read_log};
 use crate::{Error, Node, Result, Standing, StoreError, log, new_ulid, store, sys};
@@ -371,7 +374,8 @@ impl Node {
     /// from both sides' flags, and — when this node admits — the registry consulted: an
     /// unknown key is admitted, a member whose certificate expired is re-admitted, and
     /// any other registered key is refused. The window is consumed here as for every
-    /// kind; the row waits on `joined`. Every refusal is audited as `pair.failed`.
+    /// kind and its outcome is pending (`§9.2`); the row waits on `joined`. Every
+    /// refusal is audited as `pair.failed`.
     pub fn pairing_finish(
         &mut self,
         sealed: Sealed,
@@ -509,7 +513,8 @@ impl Node {
     /// `replica = true`, both keys, the `paired_at` that was sent, `paired_via = 'lan'`,
     /// its label, no user agent — and `node.admitted` as one batch. A re-admission writes
     /// the audit row alone. A `joined` that does not arrive or does not open writes no
-    /// row and is audited as `pair.failed`.
+    /// row and is audited as `pair.failed`. Either way the window is told how the
+    /// admission ended (`§9.2`).
     pub fn pairing_admitted(
         &mut self,
         pending: AdmitPending,
@@ -524,6 +529,7 @@ impl Node {
             window,
         } = pending;
         if let Err(error) = admitter.admitted(ciphertext) {
+            self.settle_window(&window, Outcome::Failed(FAILED_NOT_CONFIRMED));
             self.audit_pair_failed(&paired.device, paired.source, "joined not received", false)?;
             return Err(error.into());
         }
@@ -534,7 +540,7 @@ impl Node {
         }))?;
         let audit_at = log::now();
         let row = node_device_row(&paired, &paired_at);
-        self.sys.batch(|batch| {
+        let written = self.sys.batch(|batch| {
             if !readmission {
                 batch.put(sys::DEVICE, &paired.device, &row)?;
             }
@@ -548,7 +554,16 @@ impl Node {
                     &detail,
                 ),
             )
-        })?;
+        });
+        self.settle_window(
+            &window,
+            if written.is_ok() {
+                Outcome::Admitted
+            } else {
+                Outcome::Failed(FAILED_NOT_SAVED)
+            },
+        );
+        written?;
         let _ = now;
         self.refresh()?;
         self.publish_facts()?;
@@ -559,14 +574,15 @@ impl Node {
     /// cluster, and seal `joined`. Adoption precedes `joined`, so the admitter never
     /// writes a row for a node that did not join. A node whose certificate expired
     /// accepts its own cluster's key and no other. A refusal is audited as
-    /// `pair.failed` and nothing on this node changes.
+    /// `pair.failed` and nothing on this node changes. The window is told how the
+    /// admission ended (`§9.2`): joined from the moment the cluster is adopted.
     pub fn pairing_adopt(
         &mut self,
         admission: Admission,
         ciphertext: &[u8],
         now: jiff::Timestamp,
     ) -> Result<(Joined, Vec<u8>)> {
-        let Admission { peer, .. } = admission;
+        let Admission { peer, window, .. } = admission;
         let paired = peer.paired.clone();
         let readmission = peer.own.expired;
         // An expired node is re-admitted into its own cluster and no other (§2.3.1),
@@ -582,6 +598,7 @@ impl Node {
         ) {
             Ok(admitted) => admitted,
             Err(error) => {
+                self.settle_window(&window, Outcome::Failed(FAILED_NOT_VERIFIED));
                 self.audit_pair_failed(
                     &paired.device,
                     paired.source,
@@ -600,7 +617,16 @@ impl Node {
             },
             readmission,
             now,
-        )?;
+        );
+        self.settle_window(
+            &window,
+            if joined.is_ok() {
+                Outcome::Joined
+            } else {
+                Outcome::Failed(FAILED_NOT_SAVED)
+            },
+        );
+        let joined = joined?;
         let bytes = joiner.joined()?;
         Ok((joined, bytes))
     }
@@ -865,14 +891,19 @@ impl Node {
 
     /// A counted attempt whose peer went away before `cA` (`§7.5`): it fails like a wrong
     /// code and writes `pair.failed`, so five silent disconnects replace the code, or
-    /// close a window on its last code, exactly as five wrong guesses do. After the window was consumed — a node that went away
-    /// between its sealed message and `joined` — the window is left as it is and the
-    /// abandonment is audited alone.
+    /// close a window on its last code, exactly as five wrong guesses do. After the
+    /// window was consumed — a node that went away between its sealed message and
+    /// `joined` — the window stays consumed, the abandonment is audited alone, and the
+    /// window's outcome becomes a failure when `device` is the node that consumed it
+    /// (`§9.2`).
     pub fn pairing_abandon(&mut self, device: &str, source: IpAddr) -> Result<()> {
         let Some(window) = self.pairing.as_mut() else {
             return Ok(());
         };
         if window.consumed_by().is_some() {
+            if window.consumed_by() == Some(device) {
+                window.settle(Outcome::Failed(FAILED_STOPPED));
+            }
             return self.audit_pair_failed(device, source, "abandoned before admission", false);
         }
         let new_code = window.record_failure()?;
@@ -913,7 +944,7 @@ impl Node {
         // handshake is in flight finds it closed however the write below fares.
         open.consume(&paired.device, now);
         let audit_at = log::now();
-        self.sys.batch(|batch| {
+        let written = self.sys.batch(|batch| {
             batch.put(sys::DEVICE, &paired.device, &row)?;
             batch.put(
                 sys::AUDIT,
@@ -925,10 +956,28 @@ impl Node {
                     &detail,
                 ),
             )
-        })?;
+        });
+        self.settle_window(
+            window,
+            if written.is_ok() {
+                Outcome::Paired
+            } else {
+                Outcome::Failed(FAILED_NOT_SAVED)
+            },
+        );
+        written?;
         self.refresh()?;
         self.publish_facts()?;
         Ok(())
+    }
+
+    /// Record how the pairing or admission that consumed the window `window` ended
+    /// (`§9.2`). An outcome for a window the owner has since closed or replaced is
+    /// dropped: the window now held is not the one it is about.
+    fn settle_window(&mut self, window: &str, outcome: Outcome) {
+        if let Some(current) = self.pairing.as_mut().filter(|held| held.id() == window) {
+            current.settle(outcome);
+        }
     }
 
     /// The `pair.failed` row of `§7.5`: the source, why, and whether the failure replaced

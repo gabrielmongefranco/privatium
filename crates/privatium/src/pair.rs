@@ -5,8 +5,9 @@
 // Last Modified: 2026-12-28
 // Summary: `privatium pair` (spec/cli.md §8): open a pairing window on the running node — for devices
 //          or, with --node, for another node — print the code both ways and the QR code,
-//          follow the window until it is consumed or closes; and `--join`, the other machine's
-//          half, which reads the code from the terminal and asks the running node to join.
+//          follow the window until what consumed it has ended or it closes; and `--join`, the
+//          other machine's half, which reads the code from the terminal and asks the running
+//          node to join.
 //          Both talk to the node over loopback (spec/protocol.md §9.2) and open no node of
 //          their own.
 // Notes: See README file for documentation and full license information.
@@ -92,10 +93,37 @@ pub fn pair(global: &Global, open: bool, timeout: u64, for_node: bool) -> Result
             return Ok(1);
         }
         if let Some(device) = current["consumed_by"].as_str() {
-            if for_node {
-                println!("privatium pair: admitted space {device} to this cluster");
-            } else {
-                println!("privatium pair: paired {device}");
+            // A consumed window says how it ended (`spec/protocol.md §9.2`). A node's
+            // window is consumed before its admission ends, so `pending` is followed
+            // further and only a finished outcome is reported as a success.
+            match current["outcome"].as_str() {
+                Some("pending") => continue,
+                Some("failed") => {
+                    let why = current["failure"]
+                        .as_str()
+                        .unwrap_or("the reason was not recorded");
+                    if for_node {
+                        eprintln!(
+                            "privatium pair: the admission of space {device} did not finish: \
+                             {why}. Run this command again to get a new code, then join again \
+                             from the other space."
+                        );
+                    } else {
+                        eprintln!(
+                            "privatium pair: pairing with {device} did not finish: {why}. Run \
+                             this command again to get a new code."
+                        );
+                    }
+                    return Ok(1);
+                }
+                Some("joined") => {
+                    println!("privatium pair: this space joined the cluster of space {device}");
+                }
+                // A node that reports no outcome, or `admitted` or `paired`.
+                _ if for_node => {
+                    println!("privatium pair: admitted space {device} to this cluster");
+                }
+                _ => println!("privatium pair: paired {device}"),
             }
             return Ok(0);
         }

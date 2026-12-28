@@ -1429,7 +1429,10 @@ fn test_spec_cli_8_pair_join_admits_this_node() {
     let pair_out = String::from_utf8_lossy(&output.stdout);
     assert_eq!(output.status.code(), Some(0), "{pair_out}");
     assert!(pair_out.contains("privatium pair --join"), "{pair_out}");
-    assert!(pair_out.contains(&b.id()), "{pair_out}");
+    assert!(
+        pair_out.contains(&format!("admitted space {}", b.id())),
+        "{pair_out}"
+    );
     assert_eq!(b.cluster_pub(), a.cluster_pub());
     let (status, page) = http(a.port, "GET", "/settings/devices", "");
     assert_eq!(status, 200);
@@ -1455,7 +1458,17 @@ fn test_spec_cli_8_pair_join_from_the_established_node_admits_the_dialed_one() {
         "{out}"
     );
     let output = pair.wait_with_output().unwrap();
-    assert_eq!(output.status.code(), Some(0));
+    let pair_out = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(output.status.code(), Some(0), "{pair_out}");
+    // The window's own node is the one that joined, and the command says so.
+    assert!(
+        pair_out.contains(&format!(
+            "this space joined the cluster of space {}",
+            established.id()
+        )),
+        "{pair_out}"
+    );
+    assert!(!pair_out.contains("admitted space"), "{pair_out}");
     assert_eq!(
         established.cluster_pub(),
         before,
@@ -1464,6 +1477,58 @@ fn test_spec_cli_8_pair_join_from_the_established_node_admits_the_dialed_one() {
     assert_eq!(fresh.cluster_pub(), before, "the dialed node joined it");
     let (_, page) = http(established.port, "GET", "/settings/devices", "");
     assert!(page.contains(&fresh.id()), "{page}");
+}
+
+/// `spec/cli.md §8`, `spec/protocol.md §9.2` — a node that sends its sealed message and
+/// then goes away has consumed the window and was not admitted: `pair --node` says the
+/// admission did not finish and what to do next, exits 1, and names no success.
+#[test]
+fn test_spec_cli_8_pair_node_reports_an_admission_that_did_not_finish() {
+    use futures_util::SinkExt as _;
+    use privatium_core::pair::Code;
+    use tokio_tungstenite::tungstenite::Message;
+    let root = tempfile::tempdir().unwrap();
+    let a = Running::start(&root, "a");
+    pair_a_browser(a.port);
+    let (pair, words) = a.open_node_window();
+    let code = Code::parse(&words.join(" ")).unwrap();
+    let joiner_root = tempfile::tempdir().unwrap();
+    let mut joiner = privatium_core::Node::open(joiner_root.path()).unwrap();
+    let joiner_id = joiner.id().as_str().to_owned();
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        let (mut socket, _) =
+            tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{}/ws/pair", a.port))
+                .await
+                .unwrap();
+        let hello = next(&mut socket, "hello").await.into_text().unwrap();
+        let now = jiff::Timestamp::now();
+        let (mut joining, start) = joiner.join_start_at(&a.url(), code, &hello, now).unwrap();
+        socket.send(Message::Text(start.into())).await.unwrap();
+        let reply = next(&mut socket, "reply").await.into_text().unwrap();
+        let confirm = joining.reply(&reply).unwrap();
+        socket.send(Message::Text(confirm.into())).await.unwrap();
+        let sealed = next(&mut socket, "sealed message").await.into_data();
+        let (_decided, finish) = joining.finish(&sealed, jiff::Timestamp::now()).unwrap();
+        socket.send(Message::Binary(finish.into())).await.unwrap();
+        // The node answers with `admit`; this side leaves without sending `joined`.
+        let _ = next(&mut socket, "admit").await;
+        drop(socket);
+    });
+    let output = pair.wait_with_output().unwrap();
+    let (out, err) = (
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+    assert_eq!(output.status.code(), Some(1), "{out}\n{err}");
+    assert!(!out.contains("admitted space"), "{out}");
+    assert!(err.contains("did not finish"), "{err}");
+    assert!(err.contains(&joiner_id), "{err}");
+    assert!(
+        err.contains("Run this command again"),
+        "the next step: {err}"
+    );
+    let (_, page) = http(a.port, "GET", "/settings/devices", "");
+    assert!(!page.contains(&joiner_id), "nothing was admitted: {page}");
 }
 
 /// `§8` — a wrong code exits 1 by name and leaves this node's identity untouched; the

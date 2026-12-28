@@ -2,7 +2,7 @@
 // crates/privatium-core/tests/devices.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-06
-// Last Modified: 2026-12-07
+// Last Modified: 2026-12-28
 // Summary: The owner's surfaces through core::handle: the pairing API of spec/protocol.md §9.2 and the
 //          manifest's pair flag, the code page with the §7.7 disclosure, the devices page with
 //          its label and revoke forms, the display-name form of §6.1, the hourly last_seen_at
@@ -37,7 +37,9 @@ use axum::http::{Method, StatusCode};
 use common::a11y::{self, Unit};
 use common::{at, audit_rows, sys_row};
 use privatium_core::http::pairing::DISCLOSURE;
+use privatium_core::pair::PairOutcome;
 use privatium_core::pair::handshake::Client;
+use privatium_core::pair::join::JoinStep;
 use privatium_core::{AppRoot, Body, Handler, Node, Peer, Request, Response, sys};
 use serde_json::{Value, json};
 
@@ -1230,6 +1232,150 @@ async fn test_spec_2_3_4_the_devices_page_revokes_a_node_as_a_node() {
     assert!(sys_row(&node, "sys_node_revocation", node_id).is_some());
     assert!(sys_row(&node, "sys_device", node_id).unwrap()["revoked_at"].is_string());
     assert_eq!(audit_rows(&node, "node.revoked").len(), 1);
+}
+
+/// Open a window for a node on the handler's node and run the exchange from `dialer` up
+/// to and including both sealed messages, which is where the window is consumed.
+fn seal_node_window(
+    h: &Handler,
+    dialer: &mut Node,
+    source: std::net::IpAddr,
+) -> (PairOutcome, privatium_core::pair::join::JoinExchange) {
+    let mut node = h.node().lock().unwrap();
+    let now = jiff::Timestamp::now();
+    node.pair_node_at(Duration::from_secs(120), now).unwrap();
+    let hello = node.pairing_hello(now);
+    let code = node.pairing().unwrap().code();
+    let (mut joining, start) = dialer
+        .join_start_at("http://192.0.2.1:8420", code, &hello, now)
+        .unwrap();
+    let (attempt, reply) = node.pairing_begin(source, now, &start).unwrap();
+    let confirm = joining.reply(&reply).unwrap();
+    let (sealed, node_sealed) = node.pairing_confirm(attempt, &confirm, now).unwrap();
+    let (decided, client_sealed) = joining.finish(&node_sealed, now).unwrap();
+    let outcome = node.pairing_finish(sealed, &client_sealed, now).unwrap();
+    (outcome, decided)
+}
+
+async fn pairing_card_of(h: &Handler) -> String {
+    body_of(
+        h.handle(owner(Method::GET, "/settings/devices/pairing"))
+            .await,
+    )
+    .await
+}
+
+/// `spec/protocol.md §9.2` — `GET /api/v1/pair` and the pairing card report an admission
+/// only once it has ended. While it is pending the card keeps following the window and
+/// names no success; a failed one says what happened and what to do next, lists nothing
+/// as admitted and offers a new window for a node; a finished one says which space
+/// joined which.
+#[tokio::test]
+async fn test_spec_9_2_the_pairing_card_reports_an_admission_only_once_it_ends() {
+    let source = |last: u8| std::net::IpAddr::V4(std::net::Ipv4Addr::new(192, 0, 2, last));
+    let (root, fresh_root) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let h = handler(&root);
+    with_device(&h, "Pixel 9", "synthetic agent");
+    let mut fresh = Node::open(fresh_root.path()).unwrap();
+    let fresh_id = fresh.id().as_str().to_owned();
+
+    // Both sealed messages have crossed and nothing else has.
+    let (outcome, _decided) = seal_node_window(&h, &mut fresh, source(31));
+    assert!(matches!(outcome, PairOutcome::Admit(_)));
+    let (_, window) = json_of(h.handle(owner(Method::GET, "/api/v1/pair")).await).await;
+    assert_eq!(window["consumed_by"], fresh_id.as_str());
+    assert_eq!(window["outcome"], "pending");
+    let card = pairing_card_of(&h).await;
+    assert!(
+        card.contains("hx-trigger=\"every 5s\""),
+        "a pending admission is still followed: {card}"
+    );
+    assert!(!card.contains("Admitted"), "{card}");
+    assert!(!card.contains("devices page"), "{card}");
+    assert!(card.contains("Finishing"), "{card}");
+    assert_clean("pairing card, admission pending", &card);
+
+    // The other space goes away before `joined`.
+    h.node()
+        .lock()
+        .unwrap()
+        .pairing_abandon(&fresh_id, source(31))
+        .unwrap();
+    let (_, window) = json_of(h.handle(owner(Method::GET, "/api/v1/pair")).await).await;
+    assert_eq!(window["outcome"], "failed");
+    assert!(window["failure"].is_string(), "{window}");
+    let card = pairing_card_of(&h).await;
+    assert!(card.contains("did not finish"), "{card}");
+    assert!(card.contains("Admit a space"), "the next step: {card}");
+    assert!(
+        card.contains("action=\"/settings/devices/admit\""),
+        "{card}"
+    );
+    assert!(!card.contains("Admitted"), "{card}");
+    assert!(!card.contains("hx-trigger"), "a failed card does not poll");
+    assert_clean("pairing card, admission failed", &card);
+    assert!(sys_row(&h.node().lock().unwrap(), "sys_device", &fresh_id).is_none());
+
+    // A new window, carried through: this space admitted the other.
+    let (outcome, decided) = seal_node_window(&h, &mut fresh, source(32));
+    let (PairOutcome::Admit(admission), JoinStep::AwaitAdmit(mut awaiting)) =
+        (outcome, decided.next(jiff::Timestamp::now()).unwrap())
+    else {
+        panic!("the established node admits the fresh one");
+    };
+    {
+        let mut node = h.node().lock().unwrap();
+        let now = jiff::Timestamp::now();
+        let (pending, admit) = node.pairing_admit(admission, now).unwrap();
+        let applied = awaiting.verify(&admit, now).unwrap();
+        fresh.join_apply_at(applied, now).unwrap();
+        let joined = awaiting.joined().unwrap();
+        node.pairing_admitted(pending, &joined, now).unwrap();
+    }
+    let (_, window) = json_of(h.handle(owner(Method::GET, "/api/v1/pair")).await).await;
+    assert_eq!(window["outcome"], "admitted");
+    let card = pairing_card_of(&h).await;
+    assert!(card.contains("Admitted"), "{card}");
+    assert!(card.contains(&fresh_id), "{card}");
+    assert!(!card.contains("hx-trigger"), "{card}");
+    assert_clean("pairing card, admitted", &card);
+
+    // The window's own space is the new one: it joined the dialer's cluster, and the
+    // card says so and does not say it admitted anyone.
+    let (new_root, established_root) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let new = handler(&new_root);
+    let mut established = Node::open(established_root.path()).unwrap();
+    established
+        .sys_log_mut()
+        .put(
+            sys::DEVICE,
+            DEVICE,
+            &device_row("Pixel 9", "synthetic agent"),
+        )
+        .unwrap();
+    established.refresh().unwrap();
+    let established_id = established.id().as_str().to_owned();
+    let (outcome, decided) = seal_node_window(&new, &mut established, source(33));
+    let (PairOutcome::Join(admission), JoinStep::SendAdmit { bytes, pending }) =
+        (outcome, decided.next(jiff::Timestamp::now()).unwrap())
+    else {
+        panic!("the fresh node joins the established one");
+    };
+    {
+        let mut node = new.node().lock().unwrap();
+        let now = jiff::Timestamp::now();
+        let (_, joined) = node.pairing_adopt(admission, &bytes, now).unwrap();
+        let applied = pending.admitted(&joined).unwrap();
+        established.join_apply_at(applied, now).unwrap();
+    }
+    let (_, window) = json_of(new.handle(owner(Method::GET, "/api/v1/pair")).await).await;
+    assert_eq!(window["outcome"], "joined");
+    let card = pairing_card_of(&new).await;
+    assert!(card.contains("This space joined the cluster of"), "{card}");
+    assert!(card.contains(&established_id), "{card}");
+    assert!(!card.contains("Admitted"), "{card}");
+    assert!(!card.contains("hx-trigger"), "{card}");
+    assert_clean("pairing card, joined", &card);
 }
 
 /// `spec/cli.md §5.1` PV401–PV407, over the join form, the *Admit a space* button and

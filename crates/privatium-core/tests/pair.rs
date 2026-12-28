@@ -2,7 +2,7 @@
 // crates/privatium-core/tests/pair.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-05
-// Last Modified: 2026-12-07
+// Last Modified: 2026-12-28
 // Summary: Pairing against spec/protocol.md §7: the code and its renderings, the SPAKE2 vectors both
 //          languages read, the six messages of /ws/pair through the node, the window's TTL,
 //          attempt cap and rate limit, the audit rows, and the device row a success writes.
@@ -422,6 +422,8 @@ fn test_spec_7_4_pairing_completes_and_writes_the_device_row() {
         after.consumed_at.as_deref(),
         Some("2026-09-05T12:00:05.000Z")
     );
+    assert_eq!(after.outcome, Some("paired"), "the row is written");
+    assert_eq!(after.failure, None);
     assert!(!node.pairing_open(later(6)));
 }
 

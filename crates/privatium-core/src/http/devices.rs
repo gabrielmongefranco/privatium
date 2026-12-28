@@ -2,7 +2,7 @@
 // crates/privatium-core/src/http/devices.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-06
-// Last Modified: 2026-12-19
+// Last Modified: 2026-12-28
 // Summary: The devices page and the code page (spec/protocol.md §7.1, §7.2, §9.2;
 //          spec/data-dictionary.md §3.2) — a window for devices or for a node — and the
 //          owner's part of the node page: the display-name cell with the pencil that edits it
@@ -257,7 +257,9 @@ fn closed_card(cx: &Context<'_>, out: &mut String, message: &str, node: bool) {
 /// close button, and the sentence `spec/protocol.md §7.7` asks for on a plain-HTTP page.
 /// While the window is open the card asks htmx to fetch the page again every five
 /// seconds and swap the card, so the seconds and a replaced code appear without a
-/// reload; once the window is consumed or closed the poll stops.
+/// reload; once the window is closed, or consumed with its outcome known, the poll
+/// stops. A consumed window is reported by its outcome (`spec/protocol.md §9.2`): a
+/// node's admission is a success only once it has ended as one.
 pub fn pairing_card(
     cx: &Context<'_>,
     window: Option<&PairingSnapshot>,
@@ -288,7 +290,11 @@ pub fn pairing_card(
     let consumed = window.consumed_by.as_deref();
     let expires: Option<jiff::Timestamp> = window.expires_at.parse().ok();
     let remaining = expires.map_or(0, |at| at.duration_since(now).as_secs().max(0));
-    let polling = consumed.is_none() && remaining > 0;
+    // A node's window is consumed before `admit` and `joined` cross, so the card keeps
+    // following it until the admission has ended one way or the other.
+    let pending = window.outcome == Some("pending");
+    let failed = window.outcome == Some("failed");
+    let polling = pending || (consumed.is_none() && remaining > 0);
     let _ = writeln!(
         out,
         "<div id=\"pv-pairing\" class=\"pv-card\"{}><h3>{} {}</h3>",
@@ -363,15 +369,56 @@ pub fn pairing_card(
     match consumed {
         Some(device) => {
             let name = device_label(cx, device)?;
-            let _ = writeln!(
-                out,
-                "<p role=\"status\">{} {}: <strong>{}</strong> (<code>{}</code>). It is on the \
-                 <a href=\"/settings/devices\">devices page</a>; this window is closed.</p>",
-                icon("check-lg"),
-                if window.node { "Admitted" } else { "Paired" },
+            let who = format!(
+                "<strong>{}</strong> (<code>{}</code>)",
                 escape(name.as_deref().unwrap_or(device)),
                 escape(device)
             );
+            match window.outcome {
+                Some("pending") => {
+                    let _ = writeln!(
+                        out,
+                        "<p role=\"status\">The code matched. Finishing with {who}; this takes \
+                         a few seconds.</p>"
+                    );
+                }
+                Some("failed") => {
+                    let _ = writeln!(
+                        out,
+                        "<p role=\"status\">{} {} with {who} did not finish: {}. {}</p>",
+                        icon("exclamation-triangle"),
+                        if window.node {
+                            "The admission"
+                        } else {
+                            "Pairing"
+                        },
+                        escape(window.failure.unwrap_or("the reason was not recorded")),
+                        if window.node {
+                            "Use <em>Admit a space</em> below for a new code, then join again \
+                             from the other space."
+                        } else {
+                            "Open pairing again for a new code."
+                        }
+                    );
+                }
+                Some("joined") => {
+                    let _ = writeln!(
+                        out,
+                        "<p role=\"status\">{} This space joined the cluster of {who}. This \
+                         window is closed.</p>",
+                        icon("check-lg")
+                    );
+                }
+                _ => {
+                    let _ = writeln!(
+                        out,
+                        "<p role=\"status\">{} {}: {who}. It is on the \
+                         <a href=\"/settings/devices\">devices page</a>; this window is closed.</p>",
+                        icon("check-lg"),
+                        if window.node { "Admitted" } else { "Paired" },
+                    );
+                }
+            }
         }
         None if remaining == 0 => {
             out.push_str(
@@ -399,13 +446,18 @@ pub fn pairing_card(
             icon("x-lg")
         );
     } else {
-        let action = "/settings/devices/pair";
+        // After a failed admission the next step is another window for a node.
+        let (action, name, label) = if failed && window.node {
+            ("/settings/devices/admit", "hdd-network", "Admit a space")
+        } else {
+            ("/settings/devices/pair", "qr-code", "Open pairing again")
+        };
         let _ = writeln!(
             out,
             "<form class=\"pv-inline\" method=\"post\" action=\"{action}\">{}\
-             <button type=\"submit\" class=\"pv-btn pv-btn-primary\">{} Open pairing again</button></form>",
+             <button type=\"submit\" class=\"pv-btn pv-btn-primary\">{} {label}</button></form>",
             cx.csrf.field(action),
-            icon("qr-code")
+            icon(name)
         );
     }
     out.push_str("</div>\n");

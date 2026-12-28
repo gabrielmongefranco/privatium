@@ -481,12 +481,18 @@ closed after too many wrong codes and exits 1; running it again opens a new wind
 running node over loopback — `POST /api/v1/pair` to open the window, `GET /api/v1/pair`
 to follow it (`spec/protocol.md §9.2`) — reports the device that paired and exits 0, or
 the expiry and exits 1; with no node running it is a runtime error saying to start one.
-`--open` opens the devices page in a browser.
+The command reports a success only from the window's `outcome`, never from
+`consumed_by` alone: while the outcome is `pending` it keeps following the window, and
+when it is `failed` it says what did not finish, why, and that running the command
+again opens a new window, and exits 1. `--open` opens the devices page in a browser.
 
 `--node` opens the window **for a node** instead of for devices (`spec/protocol.md
 §7.1`): the code is printed the same way, beside the command to run on the other
-machine, and the command reports the node that was admitted and exits 0. A window of
-the other kind already open is reported and exits 1.
+machine, and the command reports the node that was admitted and exits 0 — or, when the
+exchange decided that this node is the one that joins (`spec/protocol.md §2.3.1`), that
+this node joined the other's cluster. A node whose admission did not finish was not
+admitted, and the command says so and exits 1. A window of the other kind already open
+is reported and exits 1.
 
 `--join <url>` is the other machine's half: it prompts on the terminal for the code the
 first machine shows — the two words, or the four glyph labels — and asks the running
