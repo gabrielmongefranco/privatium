@@ -70,9 +70,11 @@ pub struct ApiSettings {
     pub sql_rate: u64,
     /// `api.max_batch` — events per append.
     pub max_batch: usize,
-    /// `api.max_body` — bytes per request.
+    /// `api.max_body` — bytes per request, and the most the rows of an `/api/sql` or
+    /// `Node::query` result may come to as JSON.
     pub max_body: usize,
-    /// `api.max_rows` — the most a query returns.
+    /// `api.max_rows` — the most a query returns: a page is clamped to it, and a larger
+    /// `/api/sql` or `Node::query` result is refused.
     pub max_rows: usize,
     /// `api.max_streams` — SSE connections per device.
     pub max_streams: usize,
@@ -812,12 +814,25 @@ impl Handler {
         };
         let sql = format!("SELECT * FROM {} LIMIT ? OFFSET ?", quote_ident(view));
         let name = view.to_owned();
+        // A page of a view is bounded by its LIMIT, which `paging` holds to api.max_rows;
+        // `spec/data-api.md §1` sets no byte limit on a page.
+        let limits = query::Limits {
+            rows: settings.max_rows,
+            bytes: usize::MAX,
+        };
         let outcome = tokio::task::spawn_blocking(move || {
             let params = vec![
                 rusqlite::types::Value::Integer(i64::try_from(limit).unwrap_or(i64::MAX)),
                 rusqlite::types::Value::Integer(i64::try_from(offset).unwrap_or(i64::MAX)),
             ];
-            let result = query::run(&mut plan.conn, &plan.schema, plan.deadline, &sql, params)?;
+            let result = query::run(
+                &mut plan.conn,
+                &plan.schema,
+                plan.deadline,
+                limits,
+                &sql,
+                params,
+            )?;
             Ok::<_, String>((result, plan.lam))
         })
         .await;
@@ -944,8 +959,20 @@ impl Handler {
                  (spec/data-api.md §1)",
             );
         }
+        // `spec/data-api.md §7`: a result past either limit is refused whole.
+        let limits = query::Limits {
+            rows: settings.max_rows,
+            bytes: settings.max_body,
+        };
         let outcome = tokio::task::spawn_blocking(move || {
-            let result = query::run(&mut plan.conn, &plan.schema, plan.deadline, &sql, params)?;
+            let result = query::run(
+                &mut plan.conn,
+                &plan.schema,
+                plan.deadline,
+                limits,
+                &sql,
+                params,
+            )?;
             Ok::<_, String>((result, plan.lam))
         })
         .await;

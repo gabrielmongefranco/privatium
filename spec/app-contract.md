@@ -576,6 +576,10 @@ would believe it was syncing.
 `api.max_body` — a batch crosses to another node whole or not at all
 (`spec/protocol.md §4.1`). Split the batch, or store less in one row.
 
+`query` refuses, returning no rows, a result of more than `api.max_rows` rows or one whose
+rows come to more than `api.max_body` bytes as JSON (`spec/data-api.md §7`). It never cuts
+a result short. Add a `LIMIT` to the statement.
+
 `start_sync` and `sync_now` are implemented; both refuse expired or revoked membership.
 `sync_now` uses the running engine, or a temporary thread and runtime if it is stopped.
 It drains all incoming ranges before returning. `refresh`, `refresh_app` and the append

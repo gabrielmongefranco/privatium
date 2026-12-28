@@ -1160,8 +1160,10 @@ impl Node {
     /// among them. The connection is read-only at the file, `query_only`, behind the
     /// authorizer that refuses every write, `PRAGMA`, `ATTACH` and extension load, has
     /// `sys` attached read-only (`spec/data-dictionary.md §4`), and runs the statement
-    /// under `lua.max_seconds`. Opened per call; a program that queries per request does
-    /// what the framework's own routes do.
+    /// under `lua.max_seconds`. A result of more than `api.max_rows` rows, or one whose
+    /// rows come to more than `api.max_body` bytes as JSON, is refused whole with
+    /// [`Error::Sql`] naming the setting (`spec/data-api.md §7`); add a `LIMIT`. Opened per
+    /// call; a program that queries per request does what the framework's own routes do.
     ///
     /// The app is brought up to date first, as a request is ([`refresh_app`](Self::refresh_app)):
     /// ranges sync received are applied, and a log another program copied into `data/`
@@ -1189,8 +1191,20 @@ impl Node {
             .map_err(refused)?;
         let mut conn = loaded.store().app_conn().map_err(boxed)?;
         let deadline = Duration::from_secs(self.config.lua.max_seconds.max(1));
-        let rows = store::query::run(&mut conn, loaded.store().schema(), deadline, sql, bound)
-            .map_err(refused)?;
+        let settings = crate::wire::ApiSettings::read(self);
+        let limits = store::query::Limits {
+            rows: settings.max_rows,
+            bytes: settings.max_body,
+        };
+        let rows = store::query::run(
+            &mut conn,
+            loaded.store().schema(),
+            deadline,
+            limits,
+            sql,
+            bound,
+        )
+        .map_err(refused)?;
         Ok(rows.rows)
     }
 

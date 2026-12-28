@@ -1505,6 +1505,85 @@ async fn test_api_sql_rate_limited() {
     assert_eq!(handler.handle(query()).await.status(), StatusCode::OK);
 }
 
+/// A recursive query that counts from 1 to its one parameter, then applies `tail`.
+fn count_to(n: u64, tail: &str) -> Request {
+    post_json(
+        "/a/meds/api/sql",
+        &json!({
+            "sql": format!(
+                "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < ?) \
+                 SELECT x, printf('%040d', x) AS padded FROM c {tail}"
+            ),
+            "params": [n],
+        }),
+    )
+}
+
+/// `spec/data-api.md §7` — `/api/sql` returns at most `api.max_rows` rows. A result with
+/// more is refused whole, with an error that names the limit and says to add a LIMIT; a
+/// result of exactly that many is answered, and so is the same query with a LIMIT.
+#[tokio::test]
+async fn test_spec_data_7_sql_refuses_a_result_past_max_rows() {
+    let root = tempfile::tempdir().unwrap();
+    let handler = with_meds(&root);
+    set_setting(&handler, "api.max_rows", "3");
+
+    let (status, body) = json_of(handler.handle(count_to(3, "")).await).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["rows"].as_array().unwrap().len(), 3);
+
+    let (status, body) = json_of(handler.handle(count_to(4, "")).await).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    let error = body["error"].as_str().unwrap();
+    assert!(error.contains("more than 3 rows"), "{error}");
+    assert!(error.contains("api.max_rows"), "{error}");
+    assert!(error.contains("LIMIT"), "{error}");
+    assert!(body.get("rows").is_none(), "nothing is cut short: {body}");
+
+    let (status, body) = json_of(handler.handle(count_to(100, "LIMIT 3")).await).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["rows"].as_array().unwrap().len(), 3);
+
+    set_setting(&handler, "api.max_rows", "1");
+    let (status, body) = json_of(handler.handle(count_to(2, "")).await).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    let error = body["error"].as_str().unwrap();
+    assert!(error.contains("more than 1 row,"), "{error}");
+}
+
+/// `spec/data-api.md §7` — `/api/sql` refuses a result whose rows come to more than
+/// `api.max_body` bytes as JSON, whether one value is too large or many small rows add
+/// up, with an error that says the result is too large and names the limit. A smaller
+/// result is answered.
+#[tokio::test]
+async fn test_spec_data_7_sql_refuses_a_result_past_max_body() {
+    let root = tempfile::tempdir().unwrap();
+    let handler = with_meds(&root);
+    set_setting(&handler, "api.max_body", "4096");
+
+    let (status, body) = json_of(handler.handle(count_to(20, "")).await).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["rows"].as_array().unwrap().len(), 20);
+
+    let (status, body) = json_of(handler.handle(count_to(200, "")).await).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    let error = body["error"].as_str().unwrap();
+    assert!(error.contains("too large"), "{error}");
+    assert!(error.contains("api.max_body"), "{error}");
+    assert!(body.get("rows").is_none(), "nothing is cut short: {body}");
+
+    let blob = post_json(
+        "/a/meds/api/sql",
+        &json!({ "sql": "SELECT zeroblob(100000) AS b" }),
+    );
+    let (status, body) = json_of(handler.handle(blob).await).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(
+        body["error"].as_str().unwrap().contains("too large"),
+        "{body}"
+    );
+}
+
 /// `spec/data-dictionary.md §4`, `docs/plans/phase-1.md §2.7` — `cache/_sys.sqlite` is
 /// attached read-only as `sys` on the app's connection: its views answer to `/api/sql`
 /// and to `pv.query`; nothing in it can be written or detached.

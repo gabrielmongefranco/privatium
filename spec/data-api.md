@@ -124,6 +124,13 @@ the answer is 403 naming the permission.
 - Rows and `columns` are typed as `/api/q` types them; `lam` likewise. Note the `sum()`
   above is a float, which is what `privatium lint` exists to catch (`PV302`):
   `decimal_sum()` is the string.
+- A result is never cut short. A result of more than `api.max_rows` rows (10000) is
+  refused (400) with an error that says the result has too many rows and to add a
+  `LIMIT`. A result whose rows come to more than `api.max_body` bytes (4 MB) as JSON is
+  refused (400) with an error that says the result is too large. Nothing of the result is
+  returned with either refusal.
+- The statement runs under the node's statement deadline (§7), which is also checked
+  between rows; a statement that runs past it is refused (400).
 - Rate limited. Default 20 requests per second per session (`api.sql_rate`); past it the
   answer is 429 with `Retry-After: 1`, and nothing is read.
 
@@ -509,11 +516,18 @@ The framework does not impose one, because what to cache is an application decis
 | Append batch size | 1000 events | `api.max_batch` |
 | Request body | 4 MB | `api.max_body` |
 | Query result rows | 10000 | `api.max_rows` |
+| Ad-hoc query result size | 4 MB of rows as JSON | `api.max_body` |
 | SSE connections | 8 per device | `api.max_streams` |
 | Statement wall clock | `[lua] max_seconds` (5 s) | `config.toml` — the same deadline a Tier 1 request's SQL runs under (`spec/lua-api.md §5`) |
 
 The `api.*` settings are `sys_setting` keys (`spec/data-dictionary.md §3.6`), read on
 every request, so a change is immediate and replicates.
+
+A page of `/api/q` or `/api/events` is clamped to `api.max_rows`. `/api/sql` and
+`Node::query` (`spec/app-contract.md §6`) never cut a result short: a result of more than
+`api.max_rows` rows, or one whose rows come to more than `api.max_body` bytes as JSON, is
+refused whole, and the error names the setting. The statement wall clock is checked
+between rows as well as while SQLite runs the statement.
 
 These protect the node from a buggy app, not from a hostile one. A hostile app you
 installed has already won at the SQL level.

@@ -347,8 +347,8 @@ data directory, tunnel credentials) live in `config.toml` and the OS keyring, no
 | `ui.date_format` | `iso` | `iso` \| `us` \| `eu` |
 | `api.sql_rate` | `20` | Ad-hoc SQL requests per second per session (`spec/data-api.md §7`) |
 | `api.max_batch` | `1000` | Events per `POST /api/events` |
-| `api.max_body` | `4194304` | Bytes per data API request |
-| `api.max_rows` | `10000` | The most a query returns; a larger `limit` is clamped |
+| `api.max_body` | `4194304` | Bytes per data API request, and the most the rows of one `/api/sql` or `Node::query` result may come to as JSON (`spec/data-api.md §7`) |
+| `api.max_rows` | `10000` | The most a query returns: a larger `limit` on `/api/q` or `/api/events` is clamped, and a larger `/api/sql` or `Node::query` result is refused |
 | `api.max_streams` | `8` | Open `/api/stream` connections per device |
 
 ### 3.7 `sys_peer` — **local store only**
