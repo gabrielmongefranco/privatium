@@ -165,10 +165,12 @@ impl Node {
                     let (after, deferred) =
                         events::read_log_deferring(loaded.log.log_dir(), app, &cutoff)
                             .map_err(boxed)?;
+                    // Only a device whose file was opened for its range can hold new
+                    // events; one refused before anything was written added none.
                     let accepted = after
                         .into_iter()
                         .filter(|event| {
-                            ranges.contains_key(&event.dev)
+                            added.contains_key(&event.dev)
                                 && !before.contains(&(event.dev.clone(), event.seq))
                         })
                         .map(|event| ((event.dev.clone(), event.seq), event))
@@ -421,4 +423,56 @@ fn added_lines(added: &BTreeMap<String, Added>) -> Result<Vec<(String, Vec<u8>)>
         );
     }
     Ok(lines)
+}
+
+// AGENTS.md, Style: unwrap() is permitted in tests. The crate-level deny reaches unit
+// tests inside src/, so each one opts out where it is declared.
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    const APP: &str = "hello";
+    const PEER: &str = "bbbbbbbb";
+
+    /// One synthetic envelope of `PEER`'s log, the first line of a batch of `batch`
+    /// lines when it is given.
+    fn line(seq: u64, batch: Option<u64>) -> Vec<u8> {
+        let batch = batch.map(|n| format!(",\"batch\":{n}")).unwrap_or_default();
+        format!(
+            "{{\"seq\":{seq},\"lam\":{seq},\"ts\":\"2026-09-01T00:00:00.000Z\",\"dev\":\"{PEER}\",\"app\":\"{APP}\"{batch},\"op\":\"put\",\"tbl\":\"profile\",\"id\":\"synthetic-{seq}\",\"d\":{{\"display_name\":\"example\"}}}}\n"
+        )
+        .into_bytes()
+    }
+
+    /// A device whose range was refused before anything was written added no events. When
+    /// another device's range has to be read with the rest of its file, the refused
+    /// device's earlier events are not applied or announced a second time.
+    #[test]
+    fn test_a_refused_range_announces_none_of_its_devices_earlier_events() {
+        let root = tempfile::tempdir().unwrap();
+        let mut node = Node::open(root.path()).unwrap();
+        node.open_app(
+            APP,
+            "CREATE TABLE profile (id TEXT PRIMARY KEY, display_name TEXT);",
+        )
+        .unwrap();
+        node.append(
+            APP,
+            crate::Event::put("profile", "own", serde_json::json!({"display_name": "x"})),
+        )
+        .unwrap();
+        let mut stream = node.subscribe(APP).unwrap();
+        let own = node.id().to_string();
+        // This node's own log is refused, and the other range is a batch that reached the
+        // disk short, which only a read of the whole file can tell.
+        let ranges = BTreeMap::from([
+            (own.clone(), line(1, None)),
+            (PEER.to_owned(), [line(1, Some(3)), line(2, None)].concat()),
+        ]);
+        let reports = node.receive_ranges(APP, &ranges).unwrap();
+        assert!(reports[&own].is_err());
+        assert_eq!(reports[PEER].as_ref().unwrap().head, 2);
+        assert!(stream.try_recv().is_err());
+    }
 }
