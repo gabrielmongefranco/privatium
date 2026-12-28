@@ -747,13 +747,14 @@ pub(crate) mod tests {
     }
 
     /// Rows past the size limit are refused too: a file that stores more than a few
-    /// megabytes is not declaring tables.
+    /// megabytes is not declaring tables. Forty rows of half a megabyte each reach the
+    /// limit in a few steps, so even a slow machine meets it long before the deadline.
     #[test]
     fn a_schema_that_stores_too_much_is_stopped() {
         let error = Schema::parse(
             "CREATE TABLE seed AS WITH RECURSIVE c(x) AS \
-             (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 200000) \
-             SELECT printf('%d', x) AS id, zeroblob(100) AS pad FROM c;",
+             (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 40) \
+             SELECT printf('%d', x) AS id, zeroblob(500000) AS pad FROM c;",
         )
         .unwrap_err()
         .to_string();

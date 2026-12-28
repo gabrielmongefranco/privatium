@@ -232,8 +232,9 @@ impl Store {
     /// **Unconditional** (`docs/plans/phase-1.md §2.5`): nothing in the existing cache is
     /// trusted or kept. The tiers decide where the rows come from, not whether the rebuild
     /// is partial, and every tier first drops what `schema.sql` no longer declares
-    /// ([`drop_undeclared`](Self::drop_undeclared)). The tombstone set and the rank table are rebuilt from the whole log on
-    /// every tier, because a snapshot never carries them (`materialize::rebuild_winners`).
+    /// ([`drop_undeclared`](Self::drop_undeclared)). The tombstone set and the rank table
+    /// are rebuilt from the whole log on every tier, because a snapshot never carries them
+    /// (`materialize::rebuild_winners`).
     ///
     /// The log is read once, here, and every tier and check works from that reading.
     pub fn restore(&mut self, cutoff: &str) -> Result<Restored, StoreError> {

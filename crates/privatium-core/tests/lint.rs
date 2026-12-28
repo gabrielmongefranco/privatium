@@ -193,7 +193,7 @@ fn test_spec_4_1_pv111_reports_a_script_or_stylesheet_in_a_view_of_a_swap_app() 
 }
 
 /// `spec/app-contract.md §4.5`: a `DEFAULT` is reported as a warning that names the
-/// column, on the line of its table, because the framework never applies one.
+/// column, on the line that declares it, because the framework never applies one.
 #[test]
 fn test_pv112_names_the_column_with_a_default_as_a_warning() {
     let findings = lint_corpus("fail", RuleId::PV112);
