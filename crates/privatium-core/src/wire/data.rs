@@ -450,24 +450,36 @@ struct Head {
 /// of a batch that reached the disk short (`§4.1`), in `§4.5` order — `(lam, ts, dev,
 /// seq)` — which is the order a client resuming from `after=` needs. Reading only;
 /// nothing is re-serialized (`spec/protocol.md §4.2`).
-fn read_lines(log_dir: &std::path::Path, app: &str) -> Vec<RawLine> {
+///
+/// A folder, a segment or a line the node cannot read is an error, so a caller never
+/// answers from part of the history. What the tables leave out is left out here too
+/// (`store::events`): a line that is not JSON, and a segment's unfinished last line.
+fn read_lines(log_dir: &std::path::Path, app: &str) -> Result<Vec<RawLine>, Error> {
     let horizon: Option<jiff::Timestamp> = crate::store::cutoff_now().parse().ok();
-    let Ok(reader) = Reader::open(log_dir) else {
-        return Vec::new();
-    };
+    let reader = Reader::open(log_dir)?;
     let mut lines = Vec::new();
     for segment in reader.segments() {
-        let Ok(segment_lines) = segment.lines() else {
-            continue;
+        let segment_lines = match segment.lines() {
+            Ok(segment_lines) => segment_lines,
+            // Listed a moment ago and gone now, which only a restore does; the tables
+            // read such a segment as empty too.
+            Err(Error::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => {
+                continue;
+            }
+            Err(error) => return Err(error),
         };
-        let parsed: Vec<(Head, Vec<u8>)> = segment_lines
-            .filter_map(Result::ok)
-            .filter_map(|line| {
-                serde_json::from_slice::<Head>(line.raw())
-                    .ok()
-                    .map(|head| (head, line.raw().to_vec()))
-            })
-            .collect();
+        let mut parsed: Vec<(Head, Vec<u8>)> = Vec::new();
+        for line in segment_lines {
+            let line = match line {
+                // An append or a copy still being written, from this node or another:
+                // the reads here hold no lock, so this node's own may be mid-write.
+                Err(Error::PartialLine { .. }) => break,
+                other => other?,
+            };
+            if let Ok(head) = serde_json::from_slice::<Head>(line.raw()) {
+                parsed.push((head, line.raw().to_vec()));
+            }
+        }
         let heads: Vec<batch::Head<'_>> = parsed
             .iter()
             .map(|(head, _)| batch::Head {
@@ -505,7 +517,19 @@ fn read_lines(log_dir: &std::path::Path, app: &str) -> Vec<RawLine> {
         }
     }
     lines.sort_by(|a, b| a.rank().cmp(&b.rank()));
-    lines
+    Ok(lines)
+}
+
+/// The answer when the log cannot be read. The cause, which names a file, goes to
+/// standard error for the owner; the client reads what happened and what to try.
+fn unreadable_log(slug: &str, error: &Error) -> Response {
+    eprintln!("privatium: {slug}: could not read the log: {error}");
+    refuse(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "500 Internal Server Error: the node could not read this app's saved records from \
+         disk. Try again. If it keeps failing, the owner can find the file it could not read \
+         in the node's output.",
+    )
 }
 
 /// `§2`'s `base`: the rank (`spec/protocol.md §4.5`) of a row's winning event as the
@@ -958,19 +982,22 @@ impl Handler {
             };
             app.log().log_dir().to_path_buf()
         };
-        let (slug, tbl, id) = (slug.to_owned(), tbl.to_owned(), id.to_owned());
+        let (mounted, tbl, id) = (slug.to_owned(), tbl.to_owned(), id.to_owned());
         let winner = tokio::task::spawn_blocking(move || {
-            read_lines(&log_dir, &slug)
-                .into_iter()
-                .filter(|line| line.tbl == tbl && line.id == id)
-                .next_back()
+            read_lines(&log_dir, &mounted).map(|lines| {
+                lines
+                    .into_iter()
+                    .filter(|line| line.tbl == tbl && line.id == id)
+                    .next_back()
+            })
         })
         .await;
         match winner {
-            Ok(Some(line)) if line.put => {
+            Ok(Ok(Some(line))) if line.put => {
                 headers::with_body(StatusCode::OK, headers::JSON, line.line)
             }
-            Ok(_) => not_found("no such row, or its winning event is a tombstone"),
+            Ok(Ok(_)) => not_found("no such row, or its winning event is a tombstone"),
+            Ok(Err(error)) => unreadable_log(slug, &error),
             Err(join) => refuse(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 format!("500 Internal Server Error: {join}"),
@@ -1009,10 +1036,10 @@ impl Handler {
         };
         let tbl = query.get("tbl").cloned();
         let id = query.get("id").cloned();
-        let slug = slug.to_owned();
+        let mounted = slug.to_owned();
         let body = tokio::task::spawn_blocking(move || {
             let mut out = Vec::new();
-            for line in read_lines(&log_dir, &slug)
+            for line in read_lines(&log_dir, &mounted)?
                 .into_iter()
                 .filter(|line| line.lam > after)
                 .filter(|line| tbl.as_deref().is_none_or(|tbl| line.tbl == tbl))
@@ -1023,11 +1050,12 @@ impl Handler {
                 out.extend_from_slice(&line.line);
                 out.push(b'\n');
             }
-            out
+            Ok::<_, Error>(out)
         })
         .await;
         match body {
-            Ok(body) => headers::with_body(StatusCode::OK, headers::NDJSON, body),
+            Ok(Ok(body)) => headers::with_body(StatusCode::OK, headers::NDJSON, body),
+            Ok(Err(error)) => unreadable_log(slug, &error),
             Err(join) => refuse(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 format!("500 Internal Server Error: {join}"),
@@ -1192,7 +1220,15 @@ impl Handler {
                     {
                         continue;
                     }
-                    let lines = lines.get_or_insert_with(|| read_lines(app.log().log_dir(), slug));
+                    // A log that cannot be read refuses the replay; judged against
+                    // part of the history, a change could pass for a fresh write.
+                    let lines = match &mut lines {
+                        Some(lines) => lines,
+                        None => match read_lines(app.log().log_dir(), slug) {
+                            Ok(read) => lines.insert(read),
+                            Err(error) => return unreadable_log(slug, &error),
+                        },
+                    };
                     let unseen: Vec<&RawLine> = lines
                         .iter()
                         .filter(|line| line.tbl == *tbl && line.id == *id)
@@ -1386,11 +1422,14 @@ impl Handler {
         };
         let receiver = app.stream().subscribe();
         let backlog: Vec<Bytes> = match after {
-            Some(after) => read_lines(app.log().log_dir(), slug)
-                .into_iter()
-                .filter(|line| line.lam > after)
-                .map(|line| Bytes::from(line.line))
-                .collect(),
+            Some(after) => match read_lines(app.log().log_dir(), slug) {
+                Ok(lines) => lines
+                    .into_iter()
+                    .filter(|line| line.lam > after)
+                    .map(|line| Bytes::from(line.line))
+                    .collect(),
+                Err(error) => return unreadable_log(slug, &error),
+            },
             None => Vec::new(),
         };
         let resume_from = after.unwrap_or_else(|| app.log().lam());
@@ -1636,5 +1675,41 @@ mod tests {
         ] {
             assert!(parse_event(3, &bad).is_err(), "{bad}");
         }
+    }
+
+    fn line(seq: u64, lam: u64, dev: &str, id: &str) -> String {
+        format!(
+            "{{\"seq\":{seq},\"lam\":{lam},\"ts\":\"2026-01-01T00:00:00.000Z\",\"dev\":\"{dev}\",\
+             \"app\":\"sketch\",\"op\":\"put\",\"tbl\":\"stroke\",\"id\":\"{id}\",\"d\":{{}}}}\n"
+        )
+    }
+
+    /// A torn tail in any device's segment is a line not yet finished, left out as the
+    /// tables leave it out, and a line that is not JSON is skipped as they skip it.
+    #[test]
+    fn reading_lines_stops_at_an_unfinished_line_and_skips_one_that_is_not_json() {
+        let dir = tempfile::tempdir().unwrap();
+        let own = format!("{}not json\n{{\"seq\":2,\"lam", line(1, 1, "aaaaaaaa", "a"));
+        std::fs::write(dir.path().join("aaaaaaaa.jsonl"), own).unwrap();
+        let other = format!("{}{{\"seq\":2", line(1, 2, "bbbbbbbb", "b"));
+        std::fs::write(dir.path().join("bbbbbbbb.jsonl"), other).unwrap();
+
+        let lines = read_lines(dir.path(), "sketch").unwrap();
+        let ids: Vec<&str> = lines.iter().map(|line| line.id.as_str()).collect();
+        assert_eq!(ids, ["a", "b"]);
+        assert!(
+            read_lines(&dir.path().join("absent"), "sketch")
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    /// A log folder the node cannot list is an error, never an empty history.
+    #[test]
+    fn reading_lines_from_a_folder_that_cannot_be_listed_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let not_a_folder = dir.path().join("log");
+        std::fs::write(&not_a_folder, line(1, 1, "aaaaaaaa", "a")).unwrap();
+        assert!(read_lines(&not_a_folder, "sketch").is_err());
     }
 }

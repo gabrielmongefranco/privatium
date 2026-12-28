@@ -1201,6 +1201,123 @@ async fn test_api_events_ndjson_byte_identical_and_row() {
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
 }
 
+/// A log file the node can no longer read fails the request: `/api/events`, `/api/row`,
+/// a stream's backlog and a replay's check each answer 500 with a message that names no
+/// file, rather than answering from part of the history. The replay appends nothing.
+#[cfg(unix)]
+#[tokio::test]
+async fn test_api_an_unreadable_log_file_fails_the_request() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let root = tempfile::tempdir().unwrap();
+    let handler = handler(&root);
+    let x = ulid();
+    let post = |body: Value| post_json("/a/sketch/api/events", &body);
+    let (status, _) = json_of(
+        handler
+            .handle(post(json!({ "events": [stroke(Some(&x))] })))
+            .await,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = json_of(
+        handler
+            .handle(post(json!({ "events": [stroke(Some(&x))] })))
+            .await,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let path = log_path(&handler, "sketch");
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+    if fs::File::open(&path).is_ok() {
+        // A user who can read a file with no permissions, such as root, cannot run this.
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        return;
+    }
+    let file_name = path.file_name().unwrap().to_str().unwrap().to_owned();
+    let refused = |status: StatusCode, body: &Value, what: &str| {
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{what}: {body}");
+        let error = body["error"].as_str().unwrap_or_default();
+        assert!(
+            !error.contains(&file_name),
+            "{what} names the file: {error}"
+        );
+        assert!(!error.contains("jsonl"), "{what} names the file: {error}");
+    };
+
+    let (status, body) = json_of(handler.handle(get("/a/sketch/api/events")).await).await;
+    refused(status, &body, "/api/events");
+    let (status, body) = json_of(
+        handler
+            .handle(get(&format!("/a/sketch/api/row/stroke/{x}")))
+            .await,
+    )
+    .await;
+    refused(status, &body, "/api/row");
+    let (status, body) = json_of(handler.handle(get("/a/sketch/api/stream?after=0")).await).await;
+    refused(status, &body, "/api/stream");
+    // The row moved after mark 1, so the replay is judged against the log, which it
+    // cannot read; it must not be taken as a fresh write.
+    let mut changed = stroke(Some(&x));
+    changed["d"]["width"] = json!(9);
+    let (status, body) = json_of(
+        handler
+            .handle(post(json!({ "events": [changed], "since": 1 })))
+            .await,
+    )
+    .await;
+    refused(status, &body, "a replay");
+
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+    assert_eq!(raw_lines(&handler, "sketch").len(), 2, "nothing appended");
+    let response = handler.handle(get("/a/sketch/api/events")).await;
+    assert_eq!(response.status(), StatusCode::OK);
+}
+
+/// Another device's segment that ends in the middle of a line, such as a file copy still
+/// in progress, is read up to its last whole line: the whole lines are served and the
+/// unfinished one is left out, as the tables leave it out.
+#[tokio::test]
+async fn test_api_another_devices_unfinished_line_is_left_out() {
+    let root = tempfile::tempdir().unwrap();
+    let handler = handler(&root);
+    let x = ulid();
+    let (status, _) = json_of(
+        handler
+            .handle(post_json(
+                "/a/sketch/api/events",
+                &json!({ "events": [stroke(Some(&x))] }),
+            ))
+            .await,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let own = log_path(&handler, "sketch");
+    let whole = fs::read_to_string(&own).unwrap();
+    let y = ulid();
+    let ts = ts_offset_secs(0);
+    fs::write(
+        own.with_file_name("zq7m2k9x.jsonl"),
+        format!(
+            "{{\"seq\":1,\"lam\":5,\"ts\":\"{ts}\",\"dev\":\"zq7m2k9x\",\"app\":\"sketch\",\"op\":\"put\",\"tbl\":\"stroke\",\"id\":\"{y}\",\"d\":{{}}}}\n{{\"seq\":2,\"lam\":6,\"ts\""
+        ),
+    )
+    .unwrap();
+
+    let response = handler.handle(get("/a/sketch/api/events")).await;
+    let status = response.status();
+    let body = body_of(response).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let served: Vec<&str> = body.lines().collect();
+    assert_eq!(served.len(), 2, "{body}");
+    assert_eq!(format!("{}\n", served[0]), whole);
+    assert!(served[1].contains(&y), "{body}");
+    let response = handler
+        .handle(get(&format!("/a/sketch/api/row/stroke/{y}")))
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+}
+
 /// `spec/protocol.md §4.1`, `spec/data-api.md §1`, `§2` — a batch the API appended is
 /// one batch of the log, its first line carrying the count; and a batch that reached the
 /// disk short — the node crashed between the write and the disk, then restarted — is
