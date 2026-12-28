@@ -459,7 +459,20 @@ pub fn parse_time(text: &str) -> Option<jiff::civil::Time> {
         None => return None,
     };
     let second: u32 = match parts.next() {
-        Some(s) => s.trim().split('.').next()?.parse().ok()?,
+        Some(s) => {
+            let s = s.trim();
+            // Fractional seconds are dropped, but only digits count as them.
+            let whole = match s.split_once('.') {
+                None => s,
+                Some((whole, fraction))
+                    if !fraction.is_empty() && fraction.bytes().all(|b| b.is_ascii_digit()) =>
+                {
+                    whole
+                }
+                Some(_) => return None,
+            };
+            whole.parse().ok()?
+        }
         None => 0,
     };
     if parts.next().is_some() {
@@ -608,7 +621,23 @@ mod tests {
         assert_eq!(t("12:30 am"), "00:30:00");
         assert_eq!(t("12 pm"), "12:00:00");
         assert_eq!(t("9am"), "09:00:00");
-        for bad in ["", "25:00", "14", "13 pm", "1:2:3:4", "noon"] {
+        assert_eq!(
+            t("14:03:11.412"),
+            "14:03:11",
+            "fractional seconds are dropped"
+        );
+        for bad in [
+            "",
+            "25:00",
+            "14",
+            "13 pm",
+            "1:2:3:4",
+            "noon",
+            "14:03:11.not-a-time",
+            "14:03:11.",
+            "14:03:11.5x",
+            "14:03:11.5.6",
+        ] {
             assert_eq!(t(bad), "none", "{bad}");
         }
     }
