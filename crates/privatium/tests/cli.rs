@@ -1499,13 +1499,10 @@ fn test_spec_cli_7_restore_from_backup_reports_tier() {
             .join(format!("{dev}.jsonl"))
             .exists()
     );
-    // The dry run was node B's first start, so its first-start question waits
-    // (spec/app-contract.md §9).
+    assert!(out.contains("hello: would use tier"), "{out}");
+    // A dry run opens no node, so node B does not exist yet.
+    assert!(!Path::new(&b).exists(), "a dry run creates nothing");
     let state = Path::new(&b).join("local").join("state.jsonl");
-    assert!(
-        fs::read_to_string(&state).unwrap().contains("\"welcome\""),
-        "a first start asks"
-    );
 
     // The real thing: hello's cache comes from the snapshot, tier 1.
     let (code, out, err) = privatium(
@@ -1596,6 +1593,80 @@ fn test_cli_restore_refuses_an_app_the_backup_does_not_hold() {
         assert!(!out.contains("nothing for"), "{out}");
         assert!(!target.exists(), "a refused restore creates nothing");
     }
+}
+
+/// Every file and folder under `dir`, relative to it: a folder as `None`, a file as its
+/// bytes and modification time, so two readings differ when anything under it changed.
+fn tree(
+    dir: &Path,
+) -> std::collections::BTreeMap<PathBuf, Option<(Vec<u8>, std::time::SystemTime)>> {
+    let mut found = std::collections::BTreeMap::new();
+    let mut pending = vec![dir.to_path_buf()];
+    while let Some(next) = pending.pop() {
+        for entry in fs::read_dir(&next).unwrap() {
+            let path = entry.unwrap().path();
+            let relative = path.strip_prefix(dir).unwrap().to_path_buf();
+            if path.is_dir() {
+                found.insert(relative, None);
+                pending.push(path);
+            } else {
+                let modified = fs::metadata(&path).unwrap().modified().unwrap();
+                found.insert(relative, Some((fs::read(&path).unwrap(), modified)));
+            }
+        }
+    }
+    found
+}
+
+/// `§7` — `restore --dry-run` changes nothing in the data root: on a folder that does not
+/// exist it creates none, so no identity and no log appear, and on an existing node every
+/// file and folder is as it was. It still prints the plan and each app's predicted tier.
+#[test]
+fn test_spec_cli_7_dry_run_leaves_the_data_root_unchanged() {
+    let root = tempfile::tempdir().unwrap();
+    let source = root.path().join("source").to_string_lossy().into_owned();
+    let (code, _, err) = privatium(root.path(), &["--data-dir", &source, "snapshot"]);
+    assert_eq!(code, 0, "{err}");
+    let backup = root.path().join("backup");
+    copy_dir(&Path::new(&source).join("data"), &backup.join("data"));
+    let dry_run = |target: &str| {
+        privatium(
+            root.path(),
+            &[
+                "--data-dir",
+                target,
+                "restore",
+                "--from",
+                backup.to_str().unwrap(),
+                "--dry-run",
+            ],
+        )
+    };
+
+    // A folder that does not exist yet stays that way.
+    let fresh = root.path().join("fresh");
+    let (code, out, err) = dry_run(fresh.to_str().unwrap());
+    assert_eq!(code, 0, "{out}\n{err}");
+    assert!(out.contains("copy  hello/log/"), "{out}");
+    assert!(out.contains("dry run: nothing copied"), "{out}");
+    assert!(out.contains("_sys: would use tier 3 (replay)"), "{out}");
+    assert!(out.contains("hello: would use tier 3 (replay)"), "{out}");
+    assert!(!fresh.exists(), "a dry run created {}", fresh.display());
+
+    // An existing node is left exactly as it was.
+    let existing = root.path().join("existing").to_string_lossy().into_owned();
+    let (code, _, err) = privatium(root.path(), &["--data-dir", &existing, "snapshot"]);
+    assert_eq!(code, 0, "{err}");
+    let before = tree(Path::new(&existing));
+    let (code, out, err) = dry_run(&existing);
+    assert_eq!(code, 0, "{out}\n{err}");
+    assert!(out.contains("dry run: nothing copied"), "{out}");
+    assert!(out.contains("_sys: would use tier 1 (sqlite)"), "{out}");
+    assert_eq!(
+        tree(Path::new(&existing)),
+        before,
+        "a dry run changed the data root"
+    );
 }
 
 /// `§7`, `spec/protocol.md §3.1` — a backup whose copy of a log has gone a different way

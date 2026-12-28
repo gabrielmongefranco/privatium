@@ -276,6 +276,26 @@ impl Store {
         // there is no way to tell a cache the owner deleted from one that was always here.
         let fresh = !path.is_file();
         let conn = Connection::open(&path).map_err(StoreError::Sql)?;
+        Self::over(paths, slug, schema, conn, fresh)
+    }
+
+    /// A store whose tables are an in-memory database, over this app's log and snapshots
+    /// where they are. Opening it creates and writes nothing under the data root, which
+    /// is what [`predict_restore`] needs on a root no node has open.
+    fn detached(paths: &Paths, slug: &str, schema: Schema) -> Result<Self, StoreError> {
+        let conn = Connection::open_in_memory().map_err(StoreError::Sql)?;
+        Self::over(paths, slug, schema, conn, true)
+    }
+
+    /// The framework's connection, set up, and the store around it.
+    fn over(
+        paths: &Paths,
+        slug: &str,
+        schema: Schema,
+        conn: Connection,
+        fresh: bool,
+    ) -> Result<Self, StoreError> {
+        let path = paths.app_cache_db(slug);
         conn.busy_timeout(BUSY).map_err(StoreError::Sql)?;
         decimal::register(&conn).map_err(StoreError::Sql)?;
         // A view may read `$name` (`params`); on the framework's own connection every
@@ -1211,6 +1231,15 @@ impl Store {
 pub fn cutoff_from(now: jiff::Timestamp) -> String {
     let horizon = now + jiff::SignedDuration::from_hours(MAX_FUTURE_HOURS);
     crate::log::format_ts(horizon)
+}
+
+/// Which tier [`Store::restore`] would use for `slug` as its log and snapshots stand —
+/// the prediction `spec/cli.md §7` gives `--dry-run` — for a caller with no node open.
+///
+/// The tables are an in-memory database and the tiers are only checked, never loaded, so
+/// the data root is read and nothing in it is created or written, not even the root.
+pub fn predict_restore(paths: &Paths, slug: &str, schema: Schema) -> Result<Restored, StoreError> {
+    Store::detached(paths, slug, schema)?.restore_dry_run(&cutoff_now())
 }
 
 /// `§4.4`'s horizon relative to this node's clock, now.

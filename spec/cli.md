@@ -500,7 +500,10 @@ refused rather than raced. Then each app's cache is rebuilt by `§5.3`'s three t
 is not rebuilt. An app whose folder is here but that does not load keeps its data too;
 `restore` names it with the reason and exits non-zero. `--dry-run` prints what would be
 copied and, for each app, the tier the rebuild would use *as the node stands* — a
-prediction over the logs and snapshots already present, since nothing is copied.
+prediction over the logs and snapshots already present, since nothing is copied. It
+opens no node and changes nothing in the data root: a root that does not exist yet is
+not created, so no identity and no log appear. While a node has the root open, a dry
+run is refused as `restore` is.
 
 Neither is required for normal operation — snapshots are written automatically and restore
 is ordinarily "copy the folder back" (`docs/backup-and-restore.md`).

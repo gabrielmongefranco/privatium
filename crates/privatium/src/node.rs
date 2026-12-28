@@ -109,7 +109,13 @@ pub fn apps_dir_is_empty(paths: &Paths) -> bool {
 /// Every root in one call, or "folder missing" is wrong (`Node::load_apps`).
 #[must_use]
 pub fn roots(node: &Node) -> Vec<AppRoot> {
-    let mut roots = vec![AppRoot::local(node.paths().apps_dir())];
+    roots_of(node.paths())
+}
+
+/// [`roots`] for a data root no node has open, such as the one `restore --dry-run` reads.
+#[must_use]
+pub fn roots_of(paths: &Paths) -> Vec<AppRoot> {
+    let mut roots = vec![AppRoot::local(paths.apps_dir())];
     if let Some(checkout) = checkout_apps() {
         roots.push(AppRoot::bundled(checkout));
     }

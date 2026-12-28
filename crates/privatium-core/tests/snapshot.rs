@@ -630,6 +630,41 @@ fn test_spec_5_3_tier1_loads_and_finishes_in_two_commits() {
     assert_eq!(fixture.cell("profile", "a", "display_name"), "Amended");
 }
 
+/// `spec/cli.md §7` — the prediction `restore --dry-run` prints with no node open agrees
+/// with the store's own, and on a data folder that does not exist it predicts the full
+/// replay and creates nothing.
+#[test]
+fn test_spec_cli_7_prediction_without_a_node_agrees_and_creates_nothing() {
+    let fixture = Fixture::open(HELLO_DDL);
+    seed_hello(&fixture);
+    let snapshot = fixture.snapshot(jiff::Timestamp::now());
+    tail_hello(&fixture);
+    flip_byte(&snapshot.dir.join("profile.sqlite"));
+
+    let own = fixture.store.restore_dry_run(&store::cutoff_now()).unwrap();
+    let schema = Schema::parse(HELLO_DDL).unwrap();
+    let predicted = store::predict_restore(fixture.node.paths(), APP, schema.clone()).unwrap();
+    assert_eq!(predicted, own);
+    assert_eq!(predicted.tier, Tier::Csv, "{predicted:?}");
+
+    let missing = fixture.root.path().join("not-yet");
+    let paths = privatium_core::Paths::rooted(&missing);
+    let predicted = store::predict_restore(&paths, APP, schema).unwrap();
+    assert_eq!(predicted.tier, Tier::Replay, "{predicted:?}");
+    assert!(
+        predicted
+            .skipped
+            .iter()
+            .all(|skipped| skipped.reason == SkipReason::NoSnapshot),
+        "{predicted:?}"
+    );
+    assert!(
+        !missing.exists(),
+        "a prediction created {}",
+        missing.display()
+    );
+}
+
 /// `§5.3` tier 2 — the SQLite file with a real byte flipped fails its SHA-256 and CSV
 /// plus `schema.sql` plus the tail takes over, with the same result.
 #[test]

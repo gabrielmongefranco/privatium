@@ -36,10 +36,10 @@ use axum::body::Bytes;
 use serde::Serialize;
 use tokio::sync::broadcast;
 
-use crate::config::Mode;
+use crate::config::{Mode, Paths};
 use crate::log::{self, AppLog, Durability};
 use crate::lua::Host;
-use crate::store::{self, Schema, Store, StoreError};
+use crate::store::{self, Restored, Schema, Store, StoreError};
 use crate::{
     Error, Node, Result, audit_recovery, audit_replaced, audit_restore, boxed, io_at, new_ulid,
     note_health, sys,
@@ -746,6 +746,60 @@ fn discover(root: &AppRoot) -> Result<Vec<Candidate>> {
     }
     candidates.sort_by(|a, b| a.folder.cmp(&b.folder));
     Ok(candidates)
+}
+
+/// An app folder's `schema.sql`: absent or blank is the empty schema, since a schema is
+/// optional (`spec/app-contract.md §4.5`). The error is the reason the folder is refused.
+fn read_schema(dir: &Path) -> std::result::Result<Schema, String> {
+    match folder::read_to_string(dir, &dir.join(SCHEMA_FILE)) {
+        Ok(sql) if sql.trim().is_empty() => Ok(Schema::empty()),
+        Ok(sql) => Schema::parse(&sql).map_err(|error| error.to_string()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Schema::empty()),
+        Err(error) => Err(format!("{SCHEMA_FILE}: {error}")),
+    }
+}
+
+/// What a restore would do for one app as the data root stands, read with no node open
+/// (`spec/cli.md §7`, `--dry-run`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Prediction {
+    /// The tier the rebuild would use.
+    Tier(Restored),
+    /// No root holds a folder for the app, so its data would stay in place unbuilt.
+    NoFolder,
+    /// The app's folder would be refused as it loads, for this reason.
+    Refused(String),
+}
+
+/// [`Prediction`] for `slug`, from the first of `roots` with a folder of that name, which
+/// is the folder [`Node::load_apps`] would load.
+///
+/// Nothing is opened for writing. Only the folder's `app.toml` is looked for and its
+/// `schema.sql` read, so an app that a later load step would refuse is still predicted.
+pub fn predict_restore(paths: &Paths, roots: &[AppRoot], slug: &str) -> Result<Prediction> {
+    let schema = if slug == sys::SLUG {
+        Schema::parse(store::SYS_DDL).map_err(boxed)?
+    } else {
+        // A folder whose name starts with `_` is never an app (`discover`).
+        let folder = roots
+            .iter()
+            .map(|root| root.dir.join(slug))
+            .find(|dir| dir.is_dir())
+            .filter(|_| !slug.starts_with('_'));
+        let Some(dir) = folder else {
+            return Ok(Prediction::NoFolder);
+        };
+        if !dir.join(MANIFEST_FILE).is_file() {
+            return Ok(Prediction::Refused(format!("{MANIFEST_FILE}: not found")));
+        }
+        match read_schema(&dir) {
+            Ok(schema) => schema,
+            Err(reason) => return Ok(Prediction::Refused(reason)),
+        }
+    };
+    store::predict_restore(paths, slug, schema)
+        .map(Prediction::Tier)
+        .map_err(boxed)
 }
 
 /// Everything `§8` learns about an app before it touches the log.
@@ -1893,19 +1947,8 @@ impl Node {
             .check_files(&candidate.dir)
             .map_err(|error| refused_with(Stage::Validate, error.to_string()))?;
 
-        let schema = match folder::read_to_string(&candidate.dir, &candidate.dir.join(SCHEMA_FILE))
-        {
-            Ok(sql) if sql.trim().is_empty() => Schema::empty(),
-            Ok(sql) => Schema::parse(&sql)
-                .map_err(|error| refused_with(Stage::Schema, error.to_string()))?,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Schema::empty(),
-            Err(error) => {
-                return Err(refused_with(
-                    Stage::Schema,
-                    format!("{SCHEMA_FILE}: {error}"),
-                ));
-            }
-        };
+        let schema =
+            read_schema(&candidate.dir).map_err(|reason| refused_with(Stage::Schema, reason))?;
 
         let slug = &manifest.app.slug;
         let mount = match (manifest.app.tier, self.config.node.mode) {

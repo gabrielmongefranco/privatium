@@ -8,7 +8,7 @@
 //          --verify recomputes every existing snapshot's checksums and writes nothing. Restore
 //          brings a backed-up data/ folder in (core::backup), then rebuilds each app's cache
 //          by the three tiers and says which one it used; --dry-run prints the plan and the
-//          prediction instead.
+//          prediction instead, read without opening a node, so it changes nothing.
 // Notes: See README file for documentation and full license information.
 //
 // Copyright © 2026 Gabriel Mongefranco
@@ -28,9 +28,10 @@
 use std::path::Path;
 
 use anyhow::{Context as _, Result, bail};
+use privatium_core::app::{Prediction, predict_restore};
 use privatium_core::backup::{self, Plan};
 use privatium_core::store::snapshot;
-use privatium_core::{DataLock, Node, Restored, Tier, sys};
+use privatium_core::{DataLock, Node, Paths, Restored, Tier, sys};
 
 use crate::cli::Global;
 use crate::node;
@@ -126,56 +127,23 @@ pub fn restore(global: &Global, from: &Path, app: Option<&str>, dry_run: bool) -
             );
         }
     }
+    if dry_run {
+        return predict(&paths, from, app);
+    }
     // The root's lock, from before the plan reads a log until the rebuild is done — a
     // node that is running would otherwise append to a file this is about to grow
     // (`spec/protocol.md §3.1`, `spec/cli.md §7`).
     paths.create_tree().context("creating the data directory")?;
     let lock = DataLock::acquire(paths.clone()).context("locking the data directory")?;
-    let plan =
-        Plan::build(from, &paths, app).with_context(|| format!("reading {}", from.display()))?;
-    println!("restore from {}:", plan.from.display());
-    for copy in &plan.copies {
-        let unfinished = if copy.unfinished {
-            "; the backup's last line is unfinished and is left out"
-        } else {
-            ""
-        };
-        println!(
-            "  copy  {}/{} ({}{unfinished})",
-            copy.slug,
-            copy.what,
-            copy.reason.as_str()
-        );
-    }
-    for skip in &plan.skipped {
-        println!("  keep  {}/{} ({})", skip.slug, skip.what, skip.reason);
-    }
-    for conflict in &plan.conflicts {
-        println!("  DIVERGED  {}/{}", conflict.slug, conflict.what);
-    }
-    if plan.copies.is_empty() && plan.skipped.is_empty() && plan.conflicts.is_empty() {
-        println!("  nothing for {}", app.unwrap_or("any app"));
-    }
-
-    if !plan.is_applicable() {
-        // The error names the count and the first file; nothing was written.
-        plan.apply()?;
-    }
-
-    if dry_run {
-        println!("dry run: nothing copied. The tiers as the node stands now:");
-    } else {
-        plan.apply().context("copying the backup in")?;
-    }
+    let plan = read_plan(from, &paths, app)?;
+    plan.apply().context("copying the backup in")?;
 
     // The rebuild. The node opens after the copy, so the logs it scans are the merged
     // ones — holding the same lock, so nothing else opened them in between.
     let (mut node, report) = node::open_loaded_holding(global, lock)?;
     // A node that holds a restored backup is not a first computer, so it never offers to
     // add example records on its own (spec/app-contract.md §9).
-    if !dry_run {
-        node.dismiss_welcome()?;
-    }
+    node.dismiss_welcome()?;
     let mut unexpected = false;
     let mut not_loaded = 0usize;
     let mut slugs = plan.slugs();
@@ -200,12 +168,8 @@ pub fn restore(global: &Global, from: &Path, app: Option<&str>, dry_run: bool) -
             }
             continue;
         }
-        let restored = if dry_run {
-            node.restore_dry_run(slug)?
-        } else {
-            node.restore(slug)?
-        };
-        report_tier(slug, &restored, dry_run);
+        let restored = node.restore(slug)?;
+        report_tier(slug, &restored, false);
         unexpected |= restored.unexpected();
     }
     node.flush()?;
@@ -217,7 +181,7 @@ pub fn restore(global: &Global, from: &Path, app: Option<&str>, dry_run: bool) -
         );
     }
     // A restore whose data no app can use yet has not finished, so it does not succeed.
-    if not_loaded > 0 && !dry_run {
+    if not_loaded > 0 {
         let what = if not_loaded == 1 {
             "1 app did not load. Its data is in place".to_owned()
         } else {
@@ -228,10 +192,85 @@ pub fn restore(global: &Global, from: &Path, app: Option<&str>, dry_run: bool) -
              is built when the app loads."
         );
     }
-    if unexpected || (not_loaded > 0 && !dry_run) {
+    if unexpected || not_loaded > 0 {
         return Ok(1);
     }
     Ok(0)
+}
+
+/// `restore --dry-run`: the plan, then the tier each app's rebuild would use as the data
+/// root stands, all read without opening a node. Nothing in the root is created or
+/// written, not even the root itself (`spec/cli.md §7`).
+fn predict(paths: &Paths, from: &Path, app: Option<&str>) -> Result<u8> {
+    // The lock only when the root already has its file, so a running node refuses a dry
+    // run as it refuses a restore, and a root that has none is not created to hold one.
+    let _lock = if paths.local_lock().is_file() {
+        Some(DataLock::acquire(paths.clone()).context("locking the data directory")?)
+    } else {
+        None
+    };
+    let plan = read_plan(from, paths, app)?;
+    println!("dry run: nothing copied. The tiers as the node stands now:");
+    let roots = node::roots_of(paths);
+    let mut unexpected = false;
+    for slug in &plan.slugs() {
+        match predict_restore(paths, &roots, slug)? {
+            Prediction::Tier(restored) => {
+                report_tier(slug, &restored, true);
+                unexpected |= restored.unexpected();
+            }
+            Prediction::NoFolder => {
+                println!("{slug}: data in place; no app folder, so its cache would not be built")
+            }
+            Prediction::Refused(reason) => println!(
+                "{slug}: data in place; its app folder would not load ({reason}), so its \
+                 cache would not be built"
+            ),
+        }
+    }
+
+    if unexpected {
+        eprintln!(
+            "privatium: a snapshot that would apply cannot be read, so the full replay would \
+             be used (spec/cli.md §7, spec/protocol.md §5.3)"
+        );
+        return Ok(1);
+    }
+    Ok(0)
+}
+
+/// Read the backup against `paths`, print the plan, and refuse it when a log has diverged.
+fn read_plan(from: &Path, paths: &Paths, app: Option<&str>) -> Result<Plan> {
+    let plan =
+        Plan::build(from, paths, app).with_context(|| format!("reading {}", from.display()))?;
+    println!("restore from {}:", plan.from.display());
+    for copy in &plan.copies {
+        let unfinished = if copy.unfinished {
+            "; the backup's last line is unfinished and is left out"
+        } else {
+            ""
+        };
+        println!(
+            "  copy  {}/{} ({}{unfinished})",
+            copy.slug,
+            copy.what,
+            copy.reason.as_str()
+        );
+    }
+    for skip in &plan.skipped {
+        println!("  keep  {}/{} ({})", skip.slug, skip.what, skip.reason);
+    }
+    for conflict in &plan.conflicts {
+        println!("  DIVERGED  {}/{}", conflict.slug, conflict.what);
+    }
+    if plan.copies.is_empty() && plan.skipped.is_empty() && plan.conflicts.is_empty() {
+        println!("  nothing for {}", app.unwrap_or("any app"));
+    }
+    if !plan.is_applicable() {
+        // The error names the count and the first file; nothing was written.
+        plan.apply()?;
+    }
+    Ok(plan)
 }
 
 /// `a`, `a and b`, `a, b and c`: names joined the way a sentence lists them.
