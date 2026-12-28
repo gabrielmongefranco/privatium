@@ -141,6 +141,9 @@ pub struct Identity {
     certificate: Certificate,
     renewed: bool,
     founded: bool,
+    /// Whether `node.cert` was missing beside a cluster key this start did not create;
+    /// the certificate held meanwhile is written by [`settle_certificate`](Self::settle_certificate).
+    certificate_missing: bool,
 }
 
 impl Identity {
@@ -157,7 +160,10 @@ impl Identity {
     /// done (`spec/protocol.md §2.3`), writes keys and public files on first use, and
     /// renews a valid certificate with fewer than ninety days left. Refuses malformed
     /// keys, invalid certificates and filesystem failures; an expired certificate is
-    /// kept, since re-admission needs a running node (`§2.3.1`).
+    /// kept, since re-admission needs a running node (`§2.3.1`). A `node.cert` missing
+    /// beside a cluster key this start did not create is issued in memory and written by
+    /// [`settle_certificate`](Self::settle_certificate), which `Node::open` calls once it
+    /// has read the certificate this node recorded, so deleting the file renews nothing.
     pub fn load_or_create_at(dir: &Path, now: jiff::Timestamp) -> Result<Self> {
         complete_adoption(dir)?;
         let key_path = dir.join("node.key");
@@ -211,6 +217,7 @@ impl Identity {
             Err(error) => return Err(io_at(&cluster_public_path)(error)),
         }
         let path = dir.join("node.cert");
+        let mut certificate_missing = false;
         let (certificate, renewed, write) = match read_bounded(&path, MAX_CERT_BYTES) {
             Ok(bytes) => {
                 let old = Certificate::from_json(&bytes)?;
@@ -237,11 +244,16 @@ impl Identity {
                     (old, false, false)
                 }
             }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => (
-                Certificate::issue(&cluster, &signing.verifying_key(), now)?,
-                false,
-                true,
-            ),
+            // Written now only for a cluster this start founded. Otherwise the node may
+            // have recorded a certificate, expired or not, that it must keep (§2.3.1).
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                certificate_missing = !founded;
+                (
+                    Certificate::issue(&cluster, &signing.verifying_key(), now)?,
+                    false,
+                    founded,
+                )
+            }
             Err(error) => return Err(io_at(&path)(error)),
         };
         if write {
@@ -255,7 +267,43 @@ impl Identity {
             certificate,
             renewed,
             founded,
+            certificate_missing,
         })
+    }
+
+    /// Write the `node.cert` that load found missing (`spec/protocol.md §2.3.1`):
+    /// `recorded`, the certificate this node's own `sys_node` row holds, when it verifies
+    /// for this node under this cluster's key at `now`, expired or not; otherwise the one
+    /// issued at load, as for a first start that stopped before writing the file. Does
+    /// nothing when the file was not missing. An unusable record cannot be told from no
+    /// record, which is acceptable because whoever can change both files can read the
+    /// cluster key and sign any certificate.
+    pub(crate) fn settle_certificate(
+        &mut self,
+        dir: &Path,
+        recorded: Option<Certificate>,
+        now: jiff::Timestamp,
+    ) -> Result<()> {
+        if !self.certificate_missing {
+            return Ok(());
+        }
+        if let Some(recorded) = recorded.filter(|cert| {
+            matches!(
+                cert.verify(&self.cluster.verifying_key(), now),
+                Ok(()) | Err(CertificateError::Expired)
+            ) && cert.node_id == self.id.as_str()
+                && cert.node_pub == STANDARD.encode(self.signing.verifying_key().as_bytes())
+        }) {
+            self.certificate = recorded;
+        }
+        write_certificate(dir, &self.certificate)?;
+        self.certificate_missing = false;
+        Ok(())
+    }
+
+    /// Whether `node.cert` was missing at load and has not been written since.
+    pub(crate) fn certificate_missing(&self) -> bool {
+        self.certificate_missing
     }
 
     /// Whether this start generated the cluster key — the one case a node founds a
@@ -300,6 +348,7 @@ impl Identity {
         write_certificate(dir, &certificate)?;
         self.certificate = certificate;
         self.renewed = true;
+        self.certificate_missing = false;
         Ok(())
     }
 
@@ -355,6 +404,7 @@ impl Identity {
         self.certificate = certificate;
         self.renewed = false;
         self.founded = false;
+        self.certificate_missing = false;
         Ok(())
     }
 

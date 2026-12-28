@@ -1586,6 +1586,45 @@ fn test_spec_2_3_1_an_expired_node_with_another_active_member_still_needs_readmi
     assert_eq!(audit_rows(&mut node, "cert.expired").len(), 1);
 }
 
+/// `§2.3.1` — deleting `node.cert` renews nothing: the node puts back the certificate its
+/// own `sys_node` row records, so an expired node with another active member is still
+/// expired after a restart, and an unexpired one keeps the certificate it had.
+#[test]
+fn test_spec_2_3_1_a_deleted_certificate_is_restored_from_the_record_and_never_renewed() {
+    let root = tempfile::tempdir().unwrap();
+    let mut node = open(&root);
+    let path = node.paths().identity_dir().join("node.cert");
+    let valid = node.identity().certificate().clone();
+    drop(node);
+    fs::remove_file(&path).unwrap();
+    let node = open(&root);
+    assert_eq!(node.identity().certificate(), &valid);
+    assert_eq!(
+        serde_json::from_slice::<privatium_core::identity::Certificate>(&fs::read(&path).unwrap())
+            .unwrap(),
+        valid
+    );
+    drop(node);
+
+    let mut node = open(&root);
+    add_member(&mut node, "c4mm9t3r", now() + days(100));
+    drop(node);
+    expire_certificate(&root, now(), 1);
+    let node = open(&root);
+    assert_eq!(node.standing(now()).unwrap(), Standing::Expired);
+    let expired = node.identity().certificate().clone();
+    drop(node);
+    fs::remove_file(&path).unwrap();
+    let node = open(&root);
+    assert_eq!(node.standing(now()).unwrap(), Standing::Expired);
+    assert_eq!(node.identity().certificate(), &expired);
+    assert_eq!(
+        serde_json::from_slice::<privatium_core::identity::Certificate>(&fs::read(&path).unwrap())
+            .unwrap(),
+        expired
+    );
+}
+
 // ---------------------------------------------------------------------------------------
 // §2.3.4 — revocation of a node
 // ---------------------------------------------------------------------------------------

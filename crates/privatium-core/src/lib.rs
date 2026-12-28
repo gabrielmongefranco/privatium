@@ -636,7 +636,7 @@ impl Node {
     fn open_locked(paths: Paths, lock: DataLock) -> Result<Self> {
         // 1. The tree, the keypair, and the Node ID derived from it.
         paths.create_tree()?;
-        let identity = Identity::load_or_create(&paths.identity_dir())?;
+        let mut identity = Identity::load_or_create(&paths.identity_dir())?;
         let config = Config::load(paths.config_file())?;
 
         // 2. Node-local state. A cache, and nothing below may depend on it for correctness:
@@ -652,6 +652,7 @@ impl Node {
         // Reconcile public identity facts from the log, including roots created before
         // cluster identity existed (spec/protocol.md §2.3). Caches carry no authority.
         let first_run = sys.seq() == 0;
+        restore_missing_certificate(&sys, &mut identity, &paths.identity_dir())?;
         bootstrap_sys(&mut sys, &identity)?;
 
         // 5. Anything step 3 found that the owner is entitled to hear about. After the
@@ -723,14 +724,14 @@ impl Node {
         };
         // A node with no other active member renews its own expired certificate at start,
         // since no member exists that could re-admit it (spec/protocol.md §2.3.1). It reads
-        // the tables, so it runs once they exist. An unexpired one renewed with the keys.
+        // the tables, so it runs once they exist. A certificate due for renewal is one put
+        // back from the node's record; any other unexpired one was renewed with the keys.
         let now = jiff::Timestamp::now();
-        if node.identity.is_expired(now) {
-            match node.renew_certificate_if_due(now) {
-                Ok(renewed) => node.renewed_alone = renewed,
-                Err(Error::Certificate(identity::CertificateError::Expired)) => {}
-                Err(error) => return Err(error),
-            }
+        let expired = node.identity.is_expired(now);
+        match node.renew_certificate_if_due(now) {
+            Ok(renewed) => node.renewed_alone = expired && renewed,
+            Err(Error::Certificate(identity::CertificateError::Expired)) => {}
+            Err(error) => return Err(error),
         }
         // An expired or revoked node says so once, in the audit table the owner reads
         // (spec/protocol.md §2.3.1, §2.3.4) — after the tables exist, since the check
@@ -1576,6 +1577,37 @@ fn note_health(sys_store: &Store, app_store: &Store, app: &str) -> Result<()> {
 
 /// Append changed public identity facts as one batch, preserving owner-set and unknown
 /// row fields. Original lines remain untouched (spec/protocol.md §4.2, §4.5).
+/// Write a `node.cert` that load found missing beside an existing cluster key
+/// (`spec/protocol.md §2.3.1`), putting back the certificate this node's own `sys_node`
+/// row records for its current cluster, expired or not, so deleting the file renews
+/// nothing. Before `bootstrap_sys`, which would otherwise record the certificate issued
+/// at load in that row. Nothing happens when the file was there.
+fn restore_missing_certificate(
+    sys_log: &AppLog,
+    identity: &mut Identity,
+    dir: &Path,
+) -> Result<()> {
+    use store::events::{Op, read_log, winners};
+
+    if !identity.certificate_missing() {
+        return Ok(());
+    }
+    let events = read_log(sys_log.log_dir(), sys::SLUG, &store::cutoff_now()).map_err(boxed)?;
+    let winners = winners(&events);
+    let recorded = winners
+        .get(&(sys::NODE, identity.id().as_str()))
+        .filter(|event| event.op == Op::Put)
+        .and_then(|event| event.d.as_deref())
+        .and_then(|d| serde_json::from_str::<serde_json::Value>(d).ok())
+        .filter(|row| {
+            row.get("cluster_id").and_then(serde_json::Value::as_str)
+                == Some(identity.cluster_id().as_str())
+        })
+        .and_then(|row| row.get("cert")?.as_str().map(str::to_owned))
+        .and_then(|cert| crate::identity::Certificate::from_base64(&cert).ok());
+    identity.settle_certificate(dir, recorded, jiff::Timestamp::now())
+}
+
 fn bootstrap_sys(sys_log: &mut AppLog, identity: &Identity) -> Result<()> {
     use base64::Engine as _;
     use serde_json::value::{RawValue, to_raw_value};

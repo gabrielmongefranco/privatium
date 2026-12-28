@@ -189,6 +189,10 @@ the daily check, because no member exists that could re-admit it. Another node's
 an active member while its `cluster_id` is this node's cluster, its `cert_expires_at` is
 later than now, its `sys_device` row is not revoked and `sys_node_revocation` does not
 name it. A node whose own ID is in `sys_node_revocation` never renews this way (§2.3.4).
+Deleting `node.cert` renews nothing either: a node that finds it missing beside a cluster
+key it did not create at this start MUST put back the certificate its own `sys_node` row
+records for its current cluster, expired or not, and issues a new one only when there is
+no such record, as after a first start that stopped before writing the file.
 
 **The expired state.** A node whose own certificate has expired still starts, for its
 owner alone: it answers loopback and in-process callers as the owner (§8.4), presents no
