@@ -10,10 +10,11 @@
  *           it never imports pv.js itself: an app's import and this one would be two
  *           instances otherwise. For an app with swap navigation it holds the scope rule,
  *           swaps the next page's main region into the frame, and moves focus to the new
- *           heading. It skips an out-of-band swap that would change nothing, so a poll
- *           leaves focus and status regions alone. Loaded as a module from every framed
- *           page; a document an app owns loads it with the inserted chrome. See main
- *           README.md for full license information.
+ *           heading. It skips an out-of-band swap into an element marked
+ *           `data-pv-quiet` that would change nothing, so a poll leaves focus and status
+ *           regions alone. Loaded as a module from every framed page; a document an
+ *           app owns loads it with the inserted chrome. See main README.md for full
+ *           license information.
  */
 
 /** The slot's text when the node cannot be reached. Technical detail never goes here. */
@@ -258,27 +259,30 @@ export function installNavigation(doc = globalThis.document, win = globalThis) {
 /**
  * Whether an out-of-band swap would put back what `target` already shows. `fragment` is
  * what htmx is about to swap in: the replacement element itself when it carries the
- * target's id, or else the target's new content. The node renders the same state as the
- * same markup, so equal markup means nothing changed. `doc` makes the comparison box.
+ * target's id, compared with its attributes, or else the target's new content. The node
+ * renders the same state as the same markup, so equal markup means nothing changed.
+ * `doc` makes the comparison box.
  */
 export function unchanged(target, fragment, doc = globalThis.document) {
   const box = doc.createElement('div');
   box.append(fragment.cloneNode(true));
   const only = box.childElementCount === 1 ? box.firstElementChild : null;
-  if (only && target.id && only.id === target.id) return only.innerHTML === target.innerHTML;
+  if (only && target.id && only.id === target.id) return only.outerHTML === target.outerHTML;
   return box.innerHTML === target.innerHTML;
 }
 
 /**
- * Skip every out-of-band swap that would change nothing. A poll that also updates other
- * parts of the page, such as the pairing card's status and buttons, then leaves a
- * focused button in place, and writes a status region only when its words change, so a
- * screen reader announces each change once. `doc` is the document; a test passes its own.
+ * Skip an out-of-band swap into an element marked `data-pv-quiet` when it would change
+ * nothing. The pairing card marks its status and its buttons, so its poll leaves a
+ * focused button in place and writes the status region only when its words change, and
+ * a screen reader announces each change once. An unmarked element, such as an app's own
+ * swap target, is always swapped, because putting back the same markup can still clear
+ * what a person typed. `doc` is the document; a test passes its own.
  */
 export function installQuietSwaps(doc = globalThis.document) {
   doc.addEventListener('htmx:oobBeforeSwap', event => {
     const detail = event.detail;
-    if (!detail?.target || !detail.fragment) return;
+    if (!detail?.target?.hasAttribute?.('data-pv-quiet') || !detail.fragment) return;
     if (unchanged(detail.target, detail.fragment, doc)) detail.shouldSwap = false;
   });
 }

@@ -419,6 +419,14 @@ async fn test_the_pairing_poll_replaces_neither_the_button_nor_the_status_region
         );
         assert_ne!(inside.attr("role"), Some("status"), "{page}");
     }
+    // The steps that refer to the code go with it, so a poll that finds the window
+    // closed removes them as well as the code.
+    assert!(
+        polled
+            .visible_text()
+            .contains("type the two words shown here"),
+        "{page}"
+    );
     let statuses: Vec<_> = card
         .descendants()
         .into_iter()
@@ -426,8 +434,12 @@ async fn test_the_pairing_poll_replaces_neither_the_button_nor_the_status_region
         .collect();
     assert_eq!(statuses.len(), 1, "{page}");
     assert_eq!(statuses[0].attr("id"), Some("pv-pairing-status"));
-    let action = by_id(by_id(card, "pv-pairing-actions"), "pv-pairing-action");
+    let actions = by_id(card, "pv-pairing-actions");
+    let action = by_id(actions, "pv-pairing-action");
     assert!(action.visible_text().contains("Close pairing"), "{page}");
+    // Only these two regions are left alone by a poll that would not change them.
+    assert!(statuses[0].attr("data-pv-quiet").is_some(), "{page}");
+    assert!(actions.attr("data-pv-quiet").is_some(), "{page}");
 
     // The card a poll finds once the window has closed carries the same two targets, so
     // the status words change in place and focus moves to the button that takes over.
@@ -441,7 +453,10 @@ async fn test_the_pairing_poll_replaces_neither_the_button_nor_the_status_region
     let parsed = a11y::parse(&closed);
     let status = by_id(&parsed, "pv-pairing-status");
     assert_eq!(status.attr("role"), Some("status"));
-    let action = by_id(by_id(&parsed, "pv-pairing-actions"), "pv-pairing-action");
+    assert!(status.attr("data-pv-quiet").is_some(), "{closed}");
+    let actions = by_id(&parsed, "pv-pairing-actions");
+    assert!(actions.attr("data-pv-quiet").is_some(), "{closed}");
+    let action = by_id(actions, "pv-pairing-action");
     assert!(action.visible_text().contains("Open pairing"), "{closed}");
     assert!(
         !closed.contains("hx-trigger"),

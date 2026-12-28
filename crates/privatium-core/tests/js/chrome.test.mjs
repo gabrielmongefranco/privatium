@@ -5,7 +5,8 @@
 //           `node --test`: the footer's status slot is written once per connection change
 //           and never on load, the outbox count is reported as it changes, pv.status()
 //           and the pv:status event write task wording, a page without the slot is left
-//           alone, and an out-of-band swap that changes nothing is skipped.
+//           alone, and an out-of-band swap into a marked region that changes nothing is
+//           skipped while every other swap goes ahead.
 //           See main README.md for full license information.
 
 import { test } from 'node:test';
@@ -112,18 +113,43 @@ test('test_a_poll_leaves_unchanged_controls_and_status_words_in_place', async ()
   const { installQuietSwaps } = await import('../../assets/shell/chrome.js?quiet');
   const doc = swapDocument();
   installQuietSwaps(doc);
-  // The status region's words, swapped into it: the same words are not written again.
-  const status = { id: 'pv-pairing-status', innerHTML: 'Waiting for a device.' };
-  assert.equal(oobSwap(doc, status, { html: 'Waiting for a device.' }), false);
-  assert.equal(oobSwap(doc, status, { html: 'Paired: <strong>Phone</strong>.' }), true);
+  const quiet = { hasAttribute: name => name === 'data-pv-quiet' };
+  // The status region, which htmx hands over whole for an inner swap: the same words are
+  // not written again.
+  const region = text => `<p id="pv-pairing-status" role="status" data-pv-quiet>${text}</p>`;
+  const waiting = 'Waiting for a device.', paired = 'Paired: <strong>Phone</strong>.';
+  const status = { id: 'pv-pairing-status', innerHTML: waiting, outerHTML: region(waiting), ...quiet };
+  const as = text => ({ html: region(text), element: { id: 'pv-pairing-status', innerHTML: text, outerHTML: region(text) } });
+  assert.equal(oobSwap(doc, status, as(waiting)), false);
+  assert.equal(oobSwap(doc, status, as(paired)), true);
   // The actions, swapped whole: the same button stays, so focus on it stays too.
+  const wrap = inner => `<div id="pv-pairing-actions" data-pv-quiet>${inner}</div>`;
   const close = '<form><button id="pv-pairing-action">Close pairing</button></form>';
-  const actions = { id: 'pv-pairing-actions', innerHTML: close };
-  const same = { html: `<div id="pv-pairing-actions">${close}</div>`,
-    element: { id: 'pv-pairing-actions', innerHTML: close } };
+  const actions = { id: 'pv-pairing-actions', innerHTML: close, outerHTML: wrap(close), ...quiet };
+  const same = { html: wrap(close), element: { id: 'pv-pairing-actions', innerHTML: close, outerHTML: wrap(close) } };
   assert.equal(oobSwap(doc, actions, same), false);
   const reopen = '<form><button id="pv-pairing-action">Open pairing again</button></form>';
-  const changed = { html: `<div id="pv-pairing-actions">${reopen}</div>`,
-    element: { id: 'pv-pairing-actions', innerHTML: reopen } };
+  const changed = { html: wrap(reopen), element: { id: 'pv-pairing-actions', innerHTML: reopen, outerHTML: wrap(reopen) } };
   assert.equal(oobSwap(doc, actions, changed), true);
+});
+
+test('test_a_quiet_swap_skips_only_marked_regions_and_swaps_any_change_to_them', async () => {
+  const { installQuietSwaps } = await import('../../assets/shell/chrome.js?marked');
+  const doc = swapDocument();
+  installQuietSwaps(doc);
+  const marked = name => ({ hasAttribute: attribute => attribute === 'data-pv-quiet' && name !== undefined });
+  // An app's own out-of-band swap is never skipped, even when it would put back the same
+  // markup: an app may swap a form back in to clear what a person typed.
+  const form = '<input name="item">';
+  const appForm = { id: 'add-item', innerHTML: form, outerHTML: `<form id="add-item">${form}</form>`, ...marked() };
+  assert.equal(oobSwap(doc, appForm, { html: `<form id="add-item">${form}</form>`,
+    element: { id: 'add-item', innerHTML: form, outerHTML: `<form id="add-item">${form}</form>` } }), true);
+  // A marked region whose own attributes change is swapped, although its content is the same.
+  const words = 'Saved.';
+  const banner = { id: 'pv-banner', innerHTML: words, ...marked('quiet'),
+    outerHTML: `<p id="pv-banner" class="pv-hidden" data-pv-quiet>${words}</p>` };
+  assert.equal(oobSwap(doc, banner, { html: `<p id="pv-banner" data-pv-quiet>${words}</p>`,
+    element: { id: 'pv-banner', innerHTML: words, outerHTML: `<p id="pv-banner" data-pv-quiet>${words}</p>` } }), true);
+  assert.equal(oobSwap(doc, banner, { html: banner.outerHTML,
+    element: { id: 'pv-banner', innerHTML: words, outerHTML: banner.outerHTML } }), false);
 });
