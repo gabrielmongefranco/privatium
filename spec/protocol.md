@@ -1009,6 +1009,10 @@ client → sealed {"x25519":"<base64>","label":"Pixel 9","ua":"<user agent, or a
   `user_agent`, `label` — then marks the code consumed and closes the window. A device
   key already in `sys_device`, active or revoked, is refused with 4403: a key is never
   registered twice, and a device that lost its pairing generates a new one (§7.6).
+- Once the row is written the node closes the socket with code 1000. That close is the
+  client's only sign that it is paired, because a refusal can still follow its sealed
+  message. The reference client stores its pairing (§7.6) only on code 1000 and keeps
+  nothing of an attempt that ends any other way.
 
 The code, either rendering of it, and `w` appear in no message. An implementation MUST
 be able to show that from a transcript.
