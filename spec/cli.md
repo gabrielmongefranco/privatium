@@ -230,7 +230,12 @@ extracts into `<data-dir>/apps/<slug>/`.
 
 The archive may be flat (`app.toml` at the root) or wrapped in a single top-level folder
 (`<slug>/app.toml`). It must contain a valid `app.toml` specifying an allowed slug
-(`spec/app-contract.md §3`).
+(`spec/app-contract.md §3`). The manifest is checked as solo mode checks it, whatever
+`[node] mode` says, because `--solo` can start the node in solo mode for one run (§2). So
+an app that declares `permissions.cross_origin_isolated`, which is refused at load in host
+mode (`spec/app-contract.md §5.4`), is installed. Before asking for confirmation the
+command says that the app opens only in solo mode and gives the `privatium --solo <slug>`
+command that opens it.
 
 The command reads only a zip file whose files are stored without compression. Most tools
 compress the zip files they make. For a compressed zip file the command writes nothing and

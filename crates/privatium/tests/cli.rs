@@ -957,6 +957,53 @@ tier = "web"
     assert_eq!(walk(root.path()), before, "a file was written");
 }
 
+/// `§4.1`, `spec/app-contract.md §5.4` — an app that declares `cross_origin_isolated` is
+/// installed, because a node can run it in solo mode, and the command says before it asks
+/// that the app opens only in solo mode and how to start the node that way.
+#[test]
+fn test_spec_cli_4_1_install_accepts_an_app_for_solo_mode_and_says_so() {
+    let manifest = r#"[app]
+slug = "solo-game"
+title = "Solo Game"
+version = "0.1.0"
+api = 1
+tier = "web"
+
+[permissions]
+cross_origin_isolated = true
+"#;
+    let root = tempfile::tempdir().unwrap();
+    let dir = data_dir(&root);
+    let zip_bytes = privatium_core::zip::stored(&[
+        ("app.toml".to_owned(), manifest.as_bytes()),
+        ("web/index.html".to_owned(), b"<h1>Game</h1>".as_slice()),
+    ])
+    .unwrap();
+    let zip_path = root.path().join("solo-game.zip");
+    fs::write(&zip_path, zip_bytes).unwrap();
+
+    let (code, out, err) = privatium(
+        root.path(),
+        &[
+            "--data-dir",
+            &dir,
+            "install",
+            zip_path.to_str().unwrap(),
+            "--yes",
+        ],
+    );
+    assert_eq!(code, 0, "{out}{err}");
+    assert!(err.contains("opens only in solo mode"), "{err}");
+    assert!(err.contains("privatium --solo solo-game"), "{err}");
+    assert!(
+        Path::new(&dir)
+            .join("apps")
+            .join("solo-game")
+            .join("app.toml")
+            .is_file()
+    );
+}
+
 /// `§4.1`, `spec/app-contract.md §5.4` — the privacy warnings describe the `app.toml` that
 /// is installed. An archive with a second entry for `app.toml`, which would replace the
 /// one the warnings were read from, is refused and nothing is written.

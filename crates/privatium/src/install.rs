@@ -73,9 +73,13 @@ pub fn install(global: &Global, zip_path: &Path, yes: bool) -> Result<u8> {
     let manifest = Manifest::parse(manifest_text).context("parsing app.toml")?;
     let slug = &manifest.app.slug;
 
+    // Checked as solo mode checks it. `cross_origin_isolated` is refused only at load in
+    // host mode (`spec/app-contract.md §5.4`), and a node runs in solo mode from its
+    // configuration or from `--solo` for one run, so it is no reason to refuse here.
     manifest
-        .validate(slug, Mode::Host)
+        .validate(slug, Mode::Solo)
         .map_err(|e| anyhow::anyhow!("invalid manifest: {e}"))?;
+    let solo_only = manifest.permissions.cross_origin_isolated;
 
     // ### Check the destination ###
     let paths = node::paths(global)?;
@@ -181,6 +185,15 @@ pub fn install(global: &Global, zip_path: &Path, yes: bool) -> Result<u8> {
         }
     }
 
+    // The owner learns before answering that the app does not open in host mode, and
+    // how to open it.
+    if solo_only {
+        eprintln!(
+            "\nThis app opens only in solo mode, in which Privatium runs this one app. To \
+             open it, start Privatium with `privatium --solo {slug}`."
+        );
+    }
+
     // Confirmation prompt (skipped if --yes)
     if !yes {
         eprint!("\nInstall {slug:?}? [y/N] ");
@@ -227,8 +240,13 @@ pub fn install(global: &Global, zip_path: &Path, yes: bool) -> Result<u8> {
             target.display()
         )
     })?;
+    let start = if solo_only {
+        format!("privatium --solo {slug}")
+    } else {
+        format!("privatium dev --app {slug}")
+    };
     eprintln!(
-        "privatium install: {slug} installed to {} - `privatium dev --app {slug}` runs it",
+        "privatium install: {slug} installed to {} - `{start}` runs it",
         target.display()
     );
     Ok(0)
@@ -610,6 +628,66 @@ tier = "{tier}"
         ] {
             assert_eq!(shown(plain), plain);
         }
+    }
+
+    /// `cross_origin_isolated` is allowed in solo mode and refused at load in host mode,
+    /// and a node runs in solo mode from its configuration or from `--solo` for one run.
+    /// So the command installs such an app whatever the configuration says.
+    #[test]
+    fn install_accepts_an_app_that_runs_only_in_solo_mode() {
+        let dir = TempDir::new().unwrap();
+        let global = Global {
+            data_dir: Some(dir.path().to_path_buf()),
+            config: None,
+            verbose: false,
+        };
+        let manifest = format!(
+            "{}\n[permissions]\ncross_origin_isolated = true\n",
+            sample_manifest("solo-game", "web")
+        );
+        let zip_bytes = zip::stored(&[
+            ("app.toml".to_string(), manifest.as_bytes()),
+            ("web/index.html".to_string(), b"<h1>Game</h1>".as_slice()),
+        ])
+        .unwrap();
+        let zip_path = dir.path().join("solo-game.zip");
+        fs::write(&zip_path, zip_bytes).unwrap();
+
+        assert_eq!(install(&global, &zip_path, true).unwrap(), 0);
+        let app_dir = dir.path().join("apps").join("solo-game");
+        assert_eq!(
+            fs::read_to_string(app_dir.join("app.toml")).unwrap(),
+            manifest
+        );
+        assert!(app_dir.join("web").join("index.html").is_file());
+    }
+
+    /// Every other rule for the manifest still applies: a `remote` entry that is not an
+    /// origin is refused, and nothing is written.
+    #[test]
+    fn install_still_refuses_a_manifest_that_breaks_another_rule() {
+        let dir = TempDir::new().unwrap();
+        let global = Global {
+            data_dir: Some(dir.path().to_path_buf()),
+            config: None,
+            verbose: false,
+        };
+        let manifest = format!(
+            "{}\n[permissions]\ncross_origin_isolated = true\nremote = [\"https://cdn.example/x; script-src *\"]\n",
+            sample_manifest("solo-game", "web")
+        );
+        let zip_bytes = zip::stored(&[
+            ("app.toml".to_string(), manifest.as_bytes()),
+            ("web/index.html".to_string(), b"<h1>Game</h1>".as_slice()),
+        ])
+        .unwrap();
+        let zip_path = dir.path().join("solo-game.zip");
+        fs::write(&zip_path, zip_bytes).unwrap();
+
+        let err = install(&global, &zip_path, true).unwrap_err().to_string();
+        assert!(err.contains("invalid manifest"), "{err}");
+        assert!(err.contains("not an origin"), "{err}");
+        assert!(!dir.path().join("apps").join("solo-game").exists());
     }
 
     #[test]
