@@ -293,8 +293,8 @@ so guard against loops. While 16 dispatches are in progress one inside the other
 `pv.append`, `pv.delete` or `pv.batch` from a handler is refused with an ordinary Lua
 error and writes nothing, so a loop fails its request and never the node (§5). It also
 fires for accepted events arriving from other devices, in a VM checked out by the drain
-that landed them, with `pv.device()` the origin device. It never runs in a request's own VM or under the
-node lock. Short batches and rejected future events do not fire it.
+that landed them, with `pv.device()` the origin device. It never runs in a request's own
+VM or under the node lock. Short batches and rejected future events do not fire it.
 
 Routes and `pv.on` register only while `app.lua` loads; `pv.query`, `pv.append`,
 `pv.node`, `pv.setting` and their kin run only inside a request or append callback. Calling either at the
