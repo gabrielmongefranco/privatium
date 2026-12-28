@@ -3,7 +3,7 @@ This file is part of Privatium
 README.md
 Author(s): Gabriel Mongefranco
 Created: 2026-08-31
-Last Modified: 2026-12-19
+Last Modified: 2026-12-28
 Summary: Overview, quick start and examples for Privatium. The documentation index lives in
          docs/README.md.
 Notes: See README file for documentation and full license information.
@@ -79,8 +79,10 @@ You can run Privatium on Windows, macOS, or Linux. Lua and SQLite are included.
    ./privatium new myapp
    ```
 
-   Refresh the launcher and **myapp** is there. Edit the files in the folder it printed,
-   then refresh again; there is nothing to restart. To keep an app in a git repository
+   Privatium finds a new app when it starts. In the first terminal, stop it with Ctrl-C
+   and run `./privatium` again, then refresh the launcher: **myapp** is there. Edit the
+   files in the folder `new` printed, then refresh again; a change to an app that is
+   already listed needs no restart. To keep an app in a git repository
    of its own, with the assistant guides and a pinned framework version, see
    [your app in its own repository](docs/app-repository.md).
 
