@@ -1,7 +1,7 @@
 /*
  * Project:  Privatium™  |  File: crates/privatium-core/assets/shell/pv.js
  * Authors:  Gabriel Mongefranco (@gabrielmongefranco)
- * Created:  2026-09-03  |  Modified: 2026-10-04
+ * Created:  2026-09-03  |  Modified: 2026-12-28
  * Summary:  The data API helper of spec/data-api.md §5, served at /static/pv.js. Uses the
  *           encrypted channel when present. Queued writes carry their high-water mark,
  *           observed row ranks, app and node; the node judges replay against the log
@@ -136,16 +136,23 @@ adopt();
 // The POST body: the events, and the node and the app they are for when known (§2).
 function body(events, node, app) { const b = { events }; if (node) b.node = node; if (app) b.app = app; return b; }
 function refuse(message) { const err = new Error(message); err.status = 409; throw err; }
+// Answers to an entry's own POST that keep it waiting (§6): 403 and 404 say the device is
+// not allowed or the app is not loaded right now, and 408 and 429 ask for a later try.
+const KEPT = new Set([403, 404, 408, 429]);
+// Only a 4xx that judges the entry itself drops it; anything else ends the replay.
+function refused(e) { return !(e instanceof PvOffline) && e.status >= 400 && e.status < 500 && !KEPT.has(e.status); }
 let flushing = null;
 function flush() {
   if (flushing) return flushing;
   const run = (async () => {
     adopt();
-    let learned = false;
+    if (!queue.length) return;
+    // Who serves this origin now, not at load. Without an answer no entry can be judged,
+    // whatever the reason, so every entry waits for the next replay.
+    try { await learn(); } catch { return; }
     while (queue.length) {
       const entry = queue[0];
       try {
-        if (!learned) { await learn(); learned = true; }   // who serves this origin now, not at load
         if (!entry.app) refuse('queued before the app at this mount was known; not replayed');
         if (entry.app !== state.app) refuse('queued for app ' + entry.app + '; this origin now serves ' + state.app);
         if (entry.node && entry.node !== state.nodeId) refuse('queued for node ' + entry.node + '; this origin now serves ' + state.nodeId);
@@ -154,8 +161,8 @@ function flush() {
         const out = await (await call('POST', 'events', { ...body(entry.events, entry.node, entry.app), since: entry.lam })).json();
         noteLam(out.lam); wrote(entry.events, out);
       } catch (e) {
-        // Unreachable, or the node's trouble rather than the entry's: keep it for next time.
-        if (e instanceof PvOffline || e.status >= 500 || e.status === 429 || e.status === 408) break;
+        // Unreachable, or not the entry's fault: keep it, and the ones behind it, for next time.
+        if (!refused(e)) break;
         emit('rejected', { id: entry.id, events: entry.events, error: e });   // refused: nothing to retry
       }
       forget(entry); queue.shift(); notifyOutbox();

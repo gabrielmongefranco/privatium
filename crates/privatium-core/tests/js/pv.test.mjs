@@ -1,10 +1,11 @@
 // Project:  Privatium™  |  File: crates/privatium-core/tests/js/pv.test.mjs
 // Authors:  Gabriel Mongefranco (@gabrielmongefranco)
-// Created:  2026-09-05  |  Modified: 2026-10-04
+// Created:  2026-09-05  |  Modified: 2026-12-28
 // Summary:  pv.js against spec/data-api.md §5 and §6 and spec/protocol.md §10.6, under
 //           `node --test`: the outbox queues while the node is unreachable and replays in
 //           order when it is back; an empty replay leaves the helper able to replay later;
-//           the node's own trouble keeps an entry and a refusal drops it; an append during
+//           the node's own trouble keeps an entry and a refusal drops it, while a 403 or 404
+//           and a replay that cannot ask /api/node keep every entry; an append during
 //           a replay is not lost; no storage is still a queue; a replay carries its mark
 //           and each row's rank for the node to judge, and a landed or conflicting answer
 //           is honoured; an entry queued for another app or another node is refused; two
@@ -136,6 +137,54 @@ test('spec/data-api.md §6: a 5xx or 429 keeps the entry; a 4xx drops it and rep
   assert.equal(rejected.length, 2);
   assert.equal(rejected[0].error.status, 409);
   assert.equal(rejected[0].events[0].id, '01K4B0000000000000000000A1');
+});
+
+test('spec/data-api.md §6: a replay that cannot ask /api/node keeps every entry and sends none', async () => {
+  const p = await page({ respond: downNode(), online: false });
+  const rejected = [];
+  p.pv.on('rejected', e => rejected.push(e));
+  for (const n of [1, 2, 3]) await p.pv.put('stroke', '01K4B0000000000000000000A' + n, { n });
+  const up = upNode();
+  // The app is not loaded, as after an update that failed or while its folder is copied.
+  for (const status of [404, 403, 500]) {
+    p.respond((m, path, body) => (path.endsWith('/api/node') ? { status, json: { error: String(status) } } : up(m, path, body)));
+    p.fire('online');
+    await p.pv.flush();
+    assert.equal(stored(p.store).length, 3, status + ': every entry kept');
+    assert.equal(p.pv.waiting, 3, status + ': every entry still waiting');
+    assert.equal(rejected.length, 0, status + ': nothing reported as refused');
+    assert.equal(posts(p.requests).length, 0, status + ': nothing sent');
+  }
+  p.respond(up);
+  await p.pv.flush();
+  assert.deepEqual(posts(p.requests).map(r => r.body.events[0].id),
+    ['01K4B0000000000000000000A1', '01K4B0000000000000000000A2', '01K4B0000000000000000000A3']);
+  assert.equal(stored(p.store).length, 0);
+});
+
+test('spec/data-api.md §6: a 403, 404 or 408 to an entry\'s own POST keeps it waiting; another 4xx drops it', async () => {
+  const p = await page({ respond: downNode(), online: false });
+  const rejected = [];
+  p.pv.on('rejected', e => rejected.push(e));
+  await p.pv.put('stroke', '01K4B0000000000000000000A1', { n: 1 });
+  await p.pv.put('stroke', '01K4B0000000000000000000A2', { n: 2 });
+  const up = upNode();
+  const answering = status => (m, path, body) =>
+    (m === 'POST' && path.endsWith('/api/events') ? { status, json: { error: String(status) } } : up(m, path, body));
+  for (const status of [404, 403, 408]) {
+    const before = posts(p.requests).length;
+    p.respond(answering(status));
+    if (status === 404) p.fire('online');
+    await p.pv.flush();
+    assert.equal(posts(p.requests).length - before, 1, status + ': the replay ends at the first entry');
+    assert.equal(stored(p.store).length, 2, status + ': kept');
+    assert.equal(p.pv.waiting, 2, status + ': still waiting');
+    assert.equal(rejected.length, 0, status + ': not reported as refused');
+  }
+  p.respond(answering(400));
+  await p.pv.flush();
+  assert.equal(stored(p.store).length, 0, '400: dropped');
+  assert.deepEqual(rejected.map(r => r.error.status), [400, 400]);
 });
 
 test('spec/data-api.md §6: an append during a replay is queued behind it, not lost', async () => {
