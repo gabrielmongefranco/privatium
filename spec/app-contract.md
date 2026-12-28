@@ -286,7 +286,8 @@ underscore, holds only ASCII letters, digits and underscores after that, and is 
 64 characters long, such as `fill` or `copay_amount`. A `schema.sql` that declares any
 other name is refused at load, with a message that names it. A table name becomes a file
 name in a snapshot (`spec/protocol.md §5.1`), so a name that holds a path separator or
-`..` would otherwise point outside the app's own data.
+`..` would otherwise point outside the app's own data. A table, view or index name that
+starts with `pv_` is the framework's and is refused too (`spec/data-dictionary.md §5`).
 
 Changing `schema.sql` rematerializes from the logs. Safe at any time, loses nothing; new
 columns are NULL for old events. A table, view or index that the file no longer declares

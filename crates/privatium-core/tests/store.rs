@@ -1326,6 +1326,59 @@ fn test_spec_app_contract_4_5_a_name_that_is_not_a_plain_identifier_is_refused_a
     assert_eq!(plain.tables[0].columns[1].name, "order");
 }
 
+/// `spec/data-dictionary.md §5` — a name that starts with `pv_`, in any letter case, is
+/// the framework's: a table, view or index an app declares with one is refused when the
+/// schema is read, and the refusal names it.
+///
+/// The framework keeps its own tables, such as `pv_tombstone` and `pv_rank`, in each
+/// app's cache. An app table of one of those names would be replaced by the framework's
+/// on every rebuild, and its rows would quietly disappear from the cache.
+#[test]
+fn test_spec_data_dictionary_5_a_name_starting_pv_is_refused_at_load() {
+    for (schema, kind, name) in [
+        (
+            "CREATE TABLE pv_rank (id VARCHAR PRIMARY KEY, label VARCHAR);",
+            "table",
+            "pv_rank",
+        ),
+        (
+            "CREATE TABLE PV_Tombstone (id VARCHAR PRIMARY KEY);",
+            "table",
+            "PV_Tombstone",
+        ),
+        (
+            "CREATE TABLE note (id VARCHAR PRIMARY KEY, body VARCHAR);
+             CREATE VIEW Pv_notes AS SELECT id, body FROM note;",
+            "view",
+            "Pv_notes",
+        ),
+        (
+            "CREATE TABLE note (id VARCHAR PRIMARY KEY, body VARCHAR);
+             CREATE INDEX pV_note_body ON note (body);",
+            "index",
+            "pV_note_body",
+        ),
+    ] {
+        let error = Schema::parse(schema).unwrap_err().to_string();
+        assert!(
+            error.contains(&format!("{kind} name `{name}`")),
+            "{schema}: {error}"
+        );
+        assert!(error.contains("pv_"), "{schema}: {error}");
+        assert!(error.contains("Rename it"), "{schema}: {error}");
+    }
+
+    // `pv` alone, `pvx_` and a `pv_` that is not at the start are ordinary names.
+    let plain = Schema::parse(
+        "CREATE TABLE pv (id VARCHAR PRIMARY KEY, pv_note VARCHAR);
+         CREATE TABLE pvx_item (id VARCHAR PRIMARY KEY);
+         CREATE VIEW v_pv_items AS SELECT id FROM pvx_item;",
+    )
+    .unwrap();
+    assert_eq!(plain.tables.len(), 2);
+    assert_eq!(plain.views[0].name, "v_pv_items");
+}
+
 /// `spec/protocol.md §4.6` with `spec/data-api.md §2` — a `del` in an app with no
 /// `schema.sql` is still a tombstone, and `is_tombstoned` reports it.
 ///

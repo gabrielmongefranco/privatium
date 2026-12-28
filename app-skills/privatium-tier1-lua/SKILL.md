@@ -251,6 +251,8 @@ text.
 
 Leave `DEFAULT` out of a column: the framework never applies one, so set the value in the
 handler that writes the row (`PV112`). A `REFERENCES` clause is accepted and not enforced.
+Names that start with `pv_` belong to the framework, so an app that declares one does not
+load.
 
 Changing `schema.sql` rematerializes from the logs. This is safe at any time and loses
 nothing; new columns are simply NULL for old events.

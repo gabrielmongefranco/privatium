@@ -37,6 +37,11 @@ pub const ID_COLUMN: &str = "id";
 /// The longest table or column name, in characters (`spec/app-contract.md §4.5`).
 pub const MAX_NAME_LEN: usize = 64;
 
+/// The start of every name the framework gives its own tables and views in an app's cache,
+/// such as `pv_tombstone` and `pv_rank` (`spec/data-dictionary.md §5`). Compared without
+/// regard to letter case, as SQLite compares names.
+pub const RESERVED_PREFIX: &str = "pv_";
+
 /// Whether `name` is a plain identifier (`spec/app-contract.md §4.5`): an ASCII letter or
 /// an underscore, then ASCII letters, digits or underscores, [`MAX_NAME_LEN`] at most.
 ///
@@ -53,15 +58,21 @@ pub fn is_plain_name(name: &str) -> bool {
         && bytes.all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
 }
 
-/// The refusal for a name [`is_plain_name`] does not accept: a table's own name, or the
-/// name of a column in `table`.
-fn refuse_name(name: &str, table: Option<&str>) -> StoreError {
-    // A hostile name may be long or hold control characters; show a short, escaped form.
+/// A name as a message shows it. A hostile name may be long or hold control characters,
+/// so this is a short, escaped form.
+fn shown(name: &str) -> String {
     const SHOWN: usize = 80;
     let mut shown: String = name.escape_debug().take(SHOWN).collect();
     if name.escape_debug().count() > SHOWN {
         shown.push_str("...");
     }
+    shown
+}
+
+/// The refusal for a name [`is_plain_name`] does not accept: a table's own name, or the
+/// name of a column in `table`.
+fn refuse_name(name: &str, table: Option<&str>) -> StoreError {
+    let shown = shown(name);
     let which = match table {
         Some(table) => format!("column name `{shown}` in table `{table}`"),
         None => format!("table name `{shown}`"),
@@ -270,6 +281,7 @@ impl Schema {
         )
         .map_err(StoreError::Sql)?;
 
+        refuse_reserved(&conn)?;
         let tables = read_tables(&conn)?;
         refuse_unique(&conn, &tables)?;
         let mut schema = Self {
@@ -346,6 +358,40 @@ fn read_tables(conn: &Connection) -> Result<Vec<Table>, StoreError> {
         tables.push(Table { name, columns });
     }
     Ok(tables)
+}
+
+/// `spec/data-dictionary.md §5`: no table, view or index of an app's may start with
+/// [`RESERVED_PREFIX`]. The framework drops and recreates its own tables of such names on
+/// every rebuild, so an app's table of one of them would lose its rows to the framework's.
+fn refuse_reserved(conn: &Connection) -> Result<(), StoreError> {
+    let mut statement = conn
+        .prepare(
+            "SELECT type, name FROM sqlite_master \
+             WHERE type IN ('table', 'view', 'index') AND sql IS NOT NULL ORDER BY name",
+        )
+        .map_err(StoreError::Sql)?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })
+        .map_err(StoreError::Sql)?;
+    for row in rows {
+        let (kind, name) = row.map_err(StoreError::Sql)?;
+        let reserved = name
+            .get(..RESERVED_PREFIX.len())
+            .is_some_and(|start| start.eq_ignore_ascii_case(RESERVED_PREFIX));
+        if reserved {
+            return Err(StoreError::Schema {
+                problem: format!(
+                    "the {kind} name `{}` is not allowed. Names that start with \
+                     `{RESERVED_PREFIX}` belong to the framework's own tables \
+                     (spec/data-dictionary.md §5). Rename it in schema.sql.",
+                    shown(&name)
+                ),
+            });
+        }
+    }
+    Ok(())
 }
 
 fn read_names(conn: &Connection, kind: &str) -> Result<Vec<String>, StoreError> {

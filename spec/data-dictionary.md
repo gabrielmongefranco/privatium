@@ -3,7 +3,7 @@ This file is part of Privatium
 spec/data-dictionary.md
 Author(s): Gabriel Mongefranco
 Created: 2026-08-28
-Last Modified: 2026-12-23
+Last Modified: 2026-12-28
 Summary: NORMATIVE. System tables, app index, type mappings, and field definitions.
 Notes: See README file for documentation and full license information.
 
@@ -532,6 +532,7 @@ Normative for both system and app tables.
 |---|---|
 | Table names singular, `snake_case` | `fill`, not `fills` |
 | System tables prefixed `sys_` | `sys_device` |
+| Names starting `pv_` belong to the framework | `pv_tombstone` |
 | Views prefixed `v_` | `v_upcoming_refill` |
 | Primary key is always `id` | |
 | Foreign keys are `<table>_id` | `device_id` |
@@ -539,6 +540,11 @@ Normative for both system and app tables.
 | Booleans read as assertions, no `is_` prefix | `enabled`, not `is_enabled` |
 | Money columns end `_amount`, currency in a sibling `_currency` | `copay_amount` |
 | No column named `date`, `time`, `order`, `group`, `user` | reserved words |
+
+The framework keeps tables of its own in each app's cache, such as `pv_tombstone` and
+`pv_rank`, and creates them again on every rebuild. A `schema.sql` that declares a table,
+view or index whose name starts with `pv_`, in any letter case, MUST be refused at load,
+with a message that names it.
 
 ---
 
