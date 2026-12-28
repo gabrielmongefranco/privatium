@@ -315,10 +315,10 @@ impl Node {
 
     /// Verify the device's `cA` at `now` and, when it verifies, produce the node's sealed
     /// message (`§7.4.2`) — for a node client with this node's signature and flags. Every
-    /// refusal is audited as `pair.failed` before it is returned: a wrong code, naming
-    /// whether it was the fifth and a new code was issued; a code the window replaced
-    /// since `pA`; a window that was consumed or expired since; and a confirmation that
-    /// cannot be read. None of them seals anything.
+    /// refusal is audited as `pair.failed` before it is returned: a wrong code, or a
+    /// confirmation that cannot be read, naming whether it was the fifth and a new code
+    /// was issued; a code the window replaced since `pA`; and a window that was
+    /// consumed, expired, closed or replaced since. None of them seals anything.
     pub fn pairing_confirm(
         &mut self,
         exchange: Exchange,

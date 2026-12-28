@@ -979,7 +979,8 @@ client → sealed {"x25519":"<base64>","label":"Pixel 9","ua":"<user agent, or a
 - The client verifies `cB` before sending `cA`; a `cB` that does not verify is the
   wrong code, and the client says so and closes without sending `cA`. The node verifies
   `cA` before it sends anything sealed; a `cA` that does not verify is audited as a
-  failure and closed with 4401.
+  failure and closed with 4401, and one that cannot be read is a failure in the same
+  way, closed with 4400. Either can be the fifth failure that replaces the code (§7.5).
 - An attempt (§7.5) is counted when the node accepts a `pA`, before it answers: the
   answer already tells the client whether its code matched, so a client that never sends
   `cA` has still spent a guess. A code whose five attempts are spent is replaced before

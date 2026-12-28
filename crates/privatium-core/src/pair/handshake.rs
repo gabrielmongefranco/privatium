@@ -566,12 +566,13 @@ impl Exchange {
     /// read: a code the window has replaced since `pA` is [`PairError::Exhausted`], and a
     /// window another device has consumed, that has expired, or that is not the window
     /// the attempt was counted against is [`PairError::Closed`] — neither seals anything
-    /// (`spec/protocol.md §7.4.2`). A confirmation that does
-    /// not verify is the wrong code: the failure is recorded on the window and
-    /// [`PairError::WrongCode`] returned. On success the node's sealed message is
-    /// returned as the bytes to send, and the state moves on to the device's sealed
-    /// message. For a node client, `flags` is this node's own state and the message
-    /// carries it beside the node's signature over the transcript; a browser gets neither.
+    /// (`spec/protocol.md §7.4.2`). A confirmation that does not verify is the wrong
+    /// code: the failure is recorded on the window and [`PairError::WrongCode`] returned.
+    /// One that cannot be read is recorded the same way and is [`PairError::Format`]
+    /// (`§7.5`). On success the node's sealed message is returned as the bytes to send,
+    /// and the state moves on to the device's sealed message. For a node client, `flags`
+    /// is this node's own state and the message carries it beside the node's signature
+    /// over the transcript; a browser gets neither.
     pub fn confirm(
         self,
         identity: &Identity,
@@ -589,8 +590,15 @@ impl Exchange {
         if !pairing.is_open(now) {
             return Err(PairError::Closed);
         }
-        let confirm: ClientConfirm = parse(text)?;
-        let ca = decode32(&confirm.ca)?;
+        // A confirmation that cannot be read spends the attempt as a wrong one does
+        // (§7.5), so a fifth replaces the code now rather than at the next `pA`.
+        let ca = match parse::<ClientConfirm>(text).and_then(|confirm| decode32(&confirm.ca)) {
+            Ok(ca) => ca,
+            Err(error) => {
+                pairing.record_failure()?;
+                return Err(error);
+            }
+        };
         if !self.shared.verify(&ca) {
             pairing.record_failure()?;
             return Err(PairError::WrongCode);

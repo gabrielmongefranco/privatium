@@ -1397,6 +1397,63 @@ fn test_spec_7_5_an_attempt_begun_before_a_rotation_cannot_finish_after_it() {
     run(&mut node, current, source(20), later(20)).unwrap();
 }
 
+/// `spec/protocol.md §7.5` — a `cA` that cannot be read is a failed attempt like a wrong
+/// one: the fifth replaces the code at once, and on a window's last code it closes the
+/// window and writes `pair.expired`, without waiting for another `pA` to notice.
+#[test]
+fn test_spec_7_5_a_malformed_confirmation_is_a_failed_attempt() {
+    const MALFORMED: [&str; 5] = [
+        "",
+        "{}",
+        "[1]",
+        r#"{"cA":"not base64"}"#,
+        r#"{"cA":"AAAA"}"#,
+    ];
+    let malformed_attempts = |node: &mut Node, kind: &str, first: u8| {
+        let code = code_of(node);
+        for (n, text) in MALFORMED.into_iter().enumerate() {
+            let when = later(i64::from(first) + n as i64);
+            let (_, start) = Client::start(&node.pairing_hello(when), code, kind).unwrap();
+            let (exchange, _) = node
+                .pairing_begin(source(first + n as u8), when, &start)
+                .unwrap();
+            let refused = node.pairing_confirm(exchange, text, when).unwrap_err();
+            assert!(
+                matches!(refused, Error::Pair(PairError::Format)),
+                "{text}: {refused}"
+            );
+        }
+    };
+
+    // A window for devices goes on with a new code.
+    let root = tempfile::tempdir().unwrap();
+    let mut node = open(&root);
+    node.pair_at(Duration::from_secs(120), now()).unwrap();
+    let first = code_of(&node);
+    malformed_attempts(&mut node, "browser", 1);
+    let window = node.refresh_pairing(later(6)).unwrap().unwrap();
+    assert_eq!((window.attempts, window.generation), (0, 1));
+    assert_ne!(code_of(&node), first, "the code was replaced");
+    let failed = audit_rows(&mut node, "pair.failed");
+    assert_eq!(failed.len(), MALFORMED.len(), "one row per attempt");
+    let detail = last_failure(&mut node);
+    assert_eq!(detail["reason"], "invalid confirmation message");
+    assert_eq!(detail["new_code"], true);
+
+    // A window for a node, which has one code, closes.
+    let root = tempfile::tempdir().unwrap();
+    let mut node = open(&root);
+    let opened = node.pair_node_at(Duration::from_secs(120), now()).unwrap();
+    malformed_attempts(&mut node, "node", 1);
+    assert!(!node.pairing_open(later(6)));
+    let window = node.refresh_pairing(later(6)).unwrap().unwrap();
+    assert_eq!(window.closed, Some("attempts"));
+    let closed = audit_rows(&mut node, "pair.expired");
+    assert_eq!(closed.len(), 1);
+    assert_eq!(closed[0]["subject"], opened.id);
+    assert_eq!(last_failure(&mut node)["new_code"], false);
+}
+
 /// `spec/protocol.md §7.4` step 6, `§7.4.2` — a window is consumed by its first success
 /// and closes at its expiry; an attempt still in flight at either moment cannot finish.
 /// At `cA` it is refused with 4404 before anything is sealed; after `cA`, at the sealed
