@@ -56,6 +56,11 @@ its `cluster.key`, `cluster.pub` and `node.cert` with that cluster's, in one swa
 crash cannot leave half done; its `node.key` never changes. Ordinary data backups never
 include either private key.
 
+**A damaged key file.** If `node.key` or `cluster.key` is cut short or empty, Privatium
+does not start, and its message names the file. Privatium never replaces a key file by
+itself, because that would give this computer a new identity. Copy the file back from
+your backup of `identity/`, then start Privatium again.
+
 **An expired certificate.** A node off for more than 180 days starts anyway, for you
 alone: it serves this computer, answers no phone and no other node, and says so on its
 Space settings page and when it starts. The way back is to re-admit it to its own

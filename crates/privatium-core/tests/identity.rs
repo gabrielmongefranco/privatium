@@ -2,7 +2,7 @@
 // crates/privatium-core/tests/identity.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-01
-// Last Modified: 2026-09-05
+// Last Modified: 2026-12-28
 // Summary: Node and cluster identities, certificate validation and renewal, secret exclusion, and
 //          identity selection after restore (spec/protocol.md §2).
 // Notes: See README file for documentation and full license information.
@@ -813,6 +813,59 @@ fn test_a_malformed_key_is_an_error_not_a_new_identity() {
 
     assert!(message.contains("node.key"), "{message}");
     assert!(message.contains("found 9 bytes"), "{message}");
+}
+
+/// A key file that holds no bytes, such as a copy that was cut short, is refused with a
+/// message that says what the owner can do. The node never replaces the file on its own:
+/// a key it cannot read may still be the owner's only copy.
+#[test]
+fn test_an_empty_key_file_says_what_the_owner_can_do() {
+    let root = tempfile::tempdir().unwrap();
+    let identity = root.path().join("identity");
+    fs::create_dir_all(&identity).unwrap();
+    fs::write(identity.join("node.key"), b"").unwrap();
+
+    for _ in 0..2 {
+        let message = Node::open(root.path()).unwrap_err().to_string();
+        assert!(message.contains("node.key"), "{message}");
+        assert!(message.contains("found 0 bytes"), "{message}");
+        assert!(message.contains("backup"), "{message}");
+        assert!(message.contains("`identity` folder"), "{message}");
+        assert!(message.contains("start Privatium again"), "{message}");
+    }
+    assert_eq!(fs::read(identity.join("node.key")).unwrap(), b"");
+
+    // The cluster key is read by the same rule.
+    let root = tempfile::tempdir().unwrap();
+    let identity = Node::open(root.path()).unwrap().paths().identity_dir();
+    fs::write(identity.join("cluster.key"), b"").unwrap();
+    let message = Node::open(root.path()).unwrap_err().to_string();
+    assert!(message.contains("cluster.key"), "{message}");
+    assert!(message.contains("found 0 bytes"), "{message}");
+    assert!(message.contains("`identity` folder"), "{message}");
+}
+
+/// A private key is written under a temporary name and takes its own name only when it
+/// is whole. What an interrupted write left under the temporary name is removed by the
+/// next start, which makes its keys as a first start does.
+#[test]
+fn test_a_key_write_that_was_interrupted_does_not_stop_the_next_start() {
+    let root = tempfile::tempdir().unwrap();
+    let identity = root.path().join("identity");
+    fs::create_dir_all(&identity).unwrap();
+    fs::write(identity.join("node.key.tmp"), b"").unwrap();
+    fs::write(identity.join("cluster.key.tmp"), b"half").unwrap();
+
+    let node = Node::open(root.path()).unwrap();
+
+    assert_eq!(fs::read(node.paths().node_key()).unwrap().len(), 32);
+    assert_eq!(fs::read(identity.join("cluster.key")).unwrap().len(), 32);
+    assert!(!identity.join("node.key.tmp").exists());
+    assert!(!identity.join("cluster.key.tmp").exists());
+
+    let id = node.id().clone();
+    drop(node);
+    assert_eq!(Node::open(root.path()).unwrap().id(), &id);
 }
 
 /// Two different keys give two different IDs. Trivially true unless the derivation

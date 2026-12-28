@@ -2,7 +2,7 @@
 // crates/privatium-core/src/identity.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-01
-// Last Modified: 2026-09-07
+// Last Modified: 2026-12-28
 // Summary: Node and cluster keys, canonical membership certificates, startup renewal, and
 //          purpose-separated CSRF and X25519 derivations (spec/protocol.md §2, §8).
 // Notes: See README file for documentation and full license information.
@@ -781,16 +781,32 @@ fn load_signing_key(path: &Path) -> Result<SigningKey> {
     Ok(signing)
 }
 
-/// Write `identity/node.key` with mode `0600` (`spec/protocol.md §2.1`).
+/// Write a private key such as `identity/node.key` with mode `0600`
+/// (`spec/protocol.md §2.1`). The caller has checked that no key exists at `path`, and the
+/// root's lock keeps any other process from creating one meanwhile.
+///
+/// The bytes go to `<name>.tmp` first and are flushed before the rename gives them the
+/// key's name, so a power cut leaves either no key or a whole one, never an empty file
+/// that every later start would refuse. A temporary file an earlier write left behind is
+/// removed first; it never held a key that was used.
 ///
 /// The mode is set in the `open` call rather than by a `set_permissions` afterwards: the
 /// two-step version leaves a window in which the key exists and is world-readable.
-/// `create_new` means this can never overwrite an existing key.
+/// `create_new` refuses to open through a link planted at the temporary name.
 ///
 /// Windows has no mode. The file inherits the ACL of its parent, which under
 /// `%LOCALAPPDATA%` is already restricted to the owning user; there is no cross-platform
 /// equivalent to set, and inventing one would be worse than relying on that.
 fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(".tmp");
+    let temp = path.with_file_name(name);
+    match fs::remove_file(&temp) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(io_at(&temp)(error)),
+    }
+
     let mut options = fs::OpenOptions::new();
     options.write(true).create_new(true);
 
@@ -800,9 +816,12 @@ fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
         options.mode(0o600);
     }
 
-    let mut file = options.open(path).map_err(io_at(path))?;
-    file.write_all(bytes).map_err(io_at(path))?;
-    file.sync_all().map_err(io_at(path))?;
+    let mut file = options.open(&temp).map_err(io_at(&temp))?;
+    file.write_all(bytes).map_err(io_at(&temp))?;
+    file.sync_all().map_err(io_at(&temp))?;
+    // Windows cannot rename a file that is still open.
+    drop(file);
+    fs::rename(&temp, path).map_err(io_at(path))?;
     // The key's *name* has to survive a power cut too, or a first run that flushed the
     // bytes can come back without a key and mint a second identity.
     if let Some(dir) = path.parent() {

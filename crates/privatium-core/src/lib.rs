@@ -241,8 +241,13 @@ pub enum Error {
         problem: String,
     },
 
-    /// `identity/node.key` is not an Ed25519 private key.
-    #[error("{path}: expected a 32-byte Ed25519 private key, found {found} bytes")]
+    /// `identity/node.key` or `identity/cluster.key` is not an Ed25519 private key. The
+    /// file is left as it is: a key the node cannot read may still be the only copy.
+    #[error(
+        "{path}: expected a 32-byte Ed25519 private key, found {found} bytes. Privatium has not \
+         changed the file. Copy it back from your backup of the `identity` folder, then start \
+         Privatium again"
+    )]
     KeyLength {
         /// The key file.
         path: PathBuf,
