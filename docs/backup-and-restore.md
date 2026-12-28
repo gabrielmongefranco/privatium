@@ -181,6 +181,22 @@ there stops the restore before anything is written (`spec/cli.md §7`). Stop the
 first — a data folder is one process's at a time, and `restore` refuses to run while a
 node has it open.
 
+### After a restore, check the Devices page
+
+Your list of paired devices is kept in `data/`. So is the fact that you revoked one.
+When you restore onto a new computer, or into an empty data folder, the list comes back
+as it was when the backup was made. A device or space that you revoked after that day is
+in the list again, and this computer treats it as paired again.
+
+After such a restore:
+
+1. Start Privatium and open the **Devices** page. It lists only the devices and spaces
+   that are not revoked.
+2. Find each one that you had revoked since the backup was made, and choose **Revoke**
+   for it again.
+3. Revoke any device you do not know. A phone or browser that you revoke by mistake can
+   be paired again.
+
 ### From a partial backup
 
 The system reads in three tiers, and tells you which one it used:
