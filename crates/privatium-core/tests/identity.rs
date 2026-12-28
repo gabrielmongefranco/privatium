@@ -868,6 +868,50 @@ fn test_a_key_write_that_was_interrupted_does_not_stop_the_next_start() {
     assert_eq!(Node::open(root.path()).unwrap().id(), &id);
 }
 
+/// A key file is read no further than one byte past a key's length, so a wrong file
+/// copied into `identity/` is refused without being loaded whole. A pipe that stays open
+/// stands in for a file too large to read: a reader that waits for its end never returns.
+#[cfg(unix)]
+#[test]
+fn test_a_key_file_is_read_no_further_than_one_byte_past_a_key() {
+    use std::io::Write as _;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let root = tempfile::tempdir().unwrap();
+    let identity = root.path().join("identity");
+    fs::create_dir_all(&identity).unwrap();
+    let key = identity.join("node.key");
+    let made = std::process::Command::new("mkfifo")
+        .arg(&key)
+        .status()
+        .unwrap();
+    assert!(made.success(), "mkfifo failed");
+    let (stop, stopped) = mpsc::channel::<()>();
+    let writer = {
+        let key = key.clone();
+        std::thread::spawn(move || {
+            let mut pipe = fs::OpenOptions::new().write(true).open(&key).unwrap();
+            pipe.write_all(&[7; 64]).unwrap();
+            // Held open until the test ends, so the pipe has no end to read up to.
+            let _ = stopped.recv();
+        })
+    };
+    let (done, outcome) = mpsc::channel();
+    std::thread::spawn(move || {
+        let loaded = Identity::load_or_create_at(&identity, instant()).map(|_| ());
+        let _ = done.send(loaded.map_err(|error| error.to_string()));
+    });
+    let outcome = outcome.recv_timeout(Duration::from_secs(10));
+    drop(stop);
+    writer.join().unwrap();
+    let message = outcome
+        .expect("the key read did not stop one byte past a key")
+        .unwrap_err();
+    assert!(message.contains("node.key"), "{message}");
+    assert!(message.contains("expected a 32-byte"), "{message}");
+}
+
 /// Two different keys give two different IDs. Trivially true unless the derivation
 /// ignores its input, which is exactly the bug a fixed-fixture test cannot catch.
 #[test]

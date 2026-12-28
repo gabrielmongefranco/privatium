@@ -672,8 +672,12 @@ fn complete_adoption(dir: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Read at most `limit + 1` bytes of `path`, one more than any valid content, so an
+/// oversized file shows as too long without being loaded whole.
 fn read_bounded(path: &Path, limit: u64) -> std::io::Result<Vec<u8>> {
-    let mut bytes = Vec::new();
+    // Sized for the bound, so reading a private key never reallocates and leaves no
+    // unwiped copy of it behind.
+    let mut bytes = Vec::with_capacity(usize::try_from(limit.saturating_add(1)).unwrap_or(0));
     fs::File::open(path)?
         .take(limit + 1)
         .read_to_end(&mut bytes)?;
@@ -761,10 +765,15 @@ impl fmt::Debug for Identity {
 ///
 /// `SigningKey` zeroizes itself on drop; these buffers are ours, so they are wiped here.
 fn load_signing_key(path: &Path) -> Result<SigningKey> {
-    let mut raw = fs::read(path).map_err(io_at(path))?;
+    // Bounded, so a wrong file copied into `identity/` is refused without being read whole.
+    let mut raw = read_bounded(path, KEY_LEN as u64).map_err(io_at(path))?;
 
     if raw.len() != KEY_LEN {
-        let found = raw.len();
+        // The read stops one byte past a key, so the message takes the length on disk.
+        let found = fs::metadata(path)
+            .ok()
+            .and_then(|metadata| usize::try_from(metadata.len()).ok())
+            .map_or(raw.len(), |length| length.max(raw.len()));
         raw.zeroize();
         return Err(Error::KeyLength {
             path: path.to_path_buf(),
