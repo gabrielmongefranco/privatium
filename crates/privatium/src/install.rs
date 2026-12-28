@@ -225,7 +225,8 @@ pub fn install(global: &Global, zip_path: &Path, yes: bool) -> Result<u8> {
     // folder by one rename once every file is there. Its name starts with `_`, so the
     // loader never reads it as an app, and a failure removes it, so no partly written app
     // is left to load or to block the next try.
-    create_private_dir_all(&apps_dir).with_context(|| format!("creating {}", apps_dir.display()))?;
+    create_private_dir_all(&apps_dir)
+        .with_context(|| format!("creating {}", apps_dir.display()))?;
     let staging = apps_dir.join(format!("_install-{slug}-{}", std::process::id()));
     match fs::create_dir(&staging) {
         Ok(()) => {}

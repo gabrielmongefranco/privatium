@@ -408,10 +408,10 @@ impl Config {
         };
         if !is_allowed_port(self.node.port) {
             return Err(invalid(format!(
-                    "[node] port = {} is not allowed. Use a port from {MIN_PORT} to {}, such \
+                "[node] port = {} is not allowed. Use a port from {MIN_PORT} to {}, such \
                      as {DEFAULT_PORT}.",
-                    self.node.port,
-                    u16::MAX
+                self.node.port,
+                u16::MAX
             )));
         }
         if self.node.mode == Mode::Solo && self.node.app.is_none() {

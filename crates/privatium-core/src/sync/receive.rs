@@ -390,7 +390,8 @@ fn held_before(
             };
             segments.push((segment.path().to_path_buf(), len));
         }
-        for event in events::read_log_upto(&segments, app, cutoff).map_err(boxed)? {
+        let (events, _) = events::read_log_upto(&segments, app, cutoff).map_err(boxed)?;
+        for event in events {
             held.insert((event.dev, event.seq));
         }
     }

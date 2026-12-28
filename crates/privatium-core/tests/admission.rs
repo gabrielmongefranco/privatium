@@ -1280,7 +1280,8 @@ fn test_spec_2_3_1_an_expired_node_is_readmitted_with_its_own_key_and_no_new_row
 }
 
 /// Two nodes, each established in a cluster of its own with one paired browser; the
-/// second one's certificate has expired. Returns both, reopened.
+/// second one's certificate has expired, and its cluster holds another active member, so
+/// it waits for re-admission rather than renewing alone. Returns both, reopened.
 fn an_established_node_and_an_expired_one_of_another_cluster(
     root_a: &tempfile::TempDir,
     root_b: &tempfile::TempDir,
@@ -1289,6 +1290,7 @@ fn an_established_node_and_an_expired_one_of_another_cluster(
     pair_a_browser(&mut a, "b3nn8t2q");
     let mut b = open(root_b);
     pair_a_browser(&mut b, "c4mm9t3r");
+    add_member(&mut b, "d5pp7t4s", now() + days(100));
     drop(b);
     expire_certificate(root_b, now(), 1);
     let b = open(root_b);

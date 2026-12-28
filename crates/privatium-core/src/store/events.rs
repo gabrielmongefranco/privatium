@@ -646,7 +646,9 @@ mod tests {
         let text = [line(1, one, None, "a"), line(2, one, None, "b")].concat();
         fs::write(&path, &text).unwrap();
         let total = text.len() as u64;
-        let read = |segments: &[(PathBuf, u64)]| read_log_upto(segments, "hello", CUTOFF);
+        let read = |segments: &[(PathBuf, u64)]| {
+            read_log_upto(segments, "hello", CUTOFF).map(|(events, _)| events)
+        };
 
         let gone = dir.path().join("bbbbbbbb.jsonl");
         let error = read(&[(path.clone(), total), (gone.clone(), 40)])
