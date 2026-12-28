@@ -40,6 +40,10 @@ pub struct Receiver {
     head: u64,
     torn: Vec<u8>,
     offset: u64,
+    // Where the whole lines after the head envelope sit, in file order: path, start and
+    // end. None of them has a `seq`, and the origin sends them again with its next
+    // envelope, so a range that starts with them must not write them a second time.
+    held: Vec<(PathBuf, u64, u64)>,
     durability: Durability,
     line_limit: usize,
     poisoned: bool,
@@ -78,6 +82,7 @@ impl Receiver {
         let mut head = 0;
         let mut torn = Vec::new();
         let mut offset = 0;
+        let mut held = Vec::new();
         for segment in segments.iter().rev() {
             let tail = inspect_tail(segment.path(), line_limit)?;
             if segment.path() == path {
@@ -86,11 +91,15 @@ impl Receiver {
             } else if !tail.torn.is_empty() {
                 return Err(invalid("an earlier segment has an incomplete line"));
             }
+            if tail.after_seq < tail.complete {
+                held.push((segment.path().to_path_buf(), tail.after_seq, tail.complete));
+            }
             if let Some(seq) = tail.seq {
                 head = seq;
                 break;
             }
         }
+        held.reverse();
         Ok(Self {
             path,
             app: app.into(),
@@ -98,6 +107,7 @@ impl Receiver {
             head,
             torn,
             offset,
+            held,
             durability,
             line_limit,
             poisoned: false,
@@ -119,6 +129,9 @@ impl Receiver {
     /// Validate the entire newline-terminated range, then append and flush it once.
     /// Empty input is a no-op. A rejected range changes neither bytes nor head. An I/O
     /// failure poisons this receiver; reopen it to inspect whatever prefix landed.
+    ///
+    /// A range starts with the lines without a `seq` that follow the head envelope.
+    /// Those this copy already holds, byte for byte, are not written again.
     pub fn append(&mut self, bytes: &[u8]) -> Result<u64> {
         if bytes.is_empty() {
             return Ok(self.head);
@@ -126,45 +139,104 @@ impl Receiver {
         if !self.torn.is_empty() {
             return Err(invalid("complete the foreign line before appending"));
         }
-        let head = self.validate(bytes)?;
-        self.commit(bytes)?;
-        self.head = head;
-        self.offset += bytes.len() as u64;
-        Ok(head)
+        let checked = self.validate(bytes)?;
+        let skip = self.held_prefix(bytes)?;
+        if skip < bytes.len() {
+            self.commit(&bytes[skip..])?;
+            self.advance(checked, skip, bytes.len());
+        }
+        Ok(self.head)
     }
 
     /// Complete a torn tail from the origin's full line and any following lines. The
     /// stored bytes must be a strict prefix; only its missing suffix is written. A
     /// mismatch or invalid range leaves the existing prefix untouched.
+    ///
+    /// The full line is looked for after the lines without a `seq` that this copy
+    /// already holds whole, because the origin's range starts with those.
     pub fn complete_torn(&mut self, bytes: &[u8]) -> Result<u64> {
-        if self.torn.is_empty() || bytes.len() <= self.torn.len() || !bytes.starts_with(&self.torn)
-        {
+        let skip = self.held_prefix(bytes)?;
+        let rest = &bytes[skip..];
+        if self.torn.is_empty() || rest.len() <= self.torn.len() || !rest.starts_with(&self.torn) {
             return Err(Error::ForeignDiverged {
                 path: self.path.clone(),
                 offset: self.offset,
             });
         }
-        let head = self.validate(bytes)?;
-        self.commit(&bytes[self.torn.len()..])?;
-        self.offset += bytes.len() as u64;
-        self.head = head;
+        let checked = self.validate(bytes)?;
+        self.commit(&rest[self.torn.len()..])?;
+        self.advance(checked, skip, bytes.len());
         self.torn.clear();
-        Ok(head)
+        Ok(self.head)
     }
 
-    fn validate(&self, bytes: &[u8]) -> Result<u64> {
+    /// How many leading bytes of `bytes` this copy already holds as whole lines after
+    /// its head envelope: all of those lines, or none when the range does not start
+    /// with exactly them.
+    fn held_prefix(&self, bytes: &[u8]) -> Result<usize> {
+        let total: u64 = self.held.iter().map(|(_, from, to)| to - from).sum();
+        let Ok(total) = usize::try_from(total) else {
+            return Ok(0);
+        };
+        if total > bytes.len() {
+            return Ok(0);
+        }
+        let mut at = 0;
+        for (path, from, to) in &self.held {
+            let Ok(len) = usize::try_from(to - from) else {
+                return Ok(0);
+            };
+            let mut stored = vec![0; len];
+            let mut file = File::open(path).map_err(io_at(path))?;
+            file.seek(SeekFrom::Start(*from)).map_err(io_at(path))?;
+            file.read_exact(&mut stored).map_err(io_at(path))?;
+            if bytes[at..at + len] != stored {
+                return Ok(0);
+            }
+            at += len;
+        }
+        Ok(total)
+    }
+
+    /// Record a written range: `bytes[skip..]` now ends the file, starting where the
+    /// complete lines ended before.
+    fn advance(&mut self, checked: Checked, skip: usize, len: usize) {
+        let start = self.offset;
+        let end = start + (len - skip) as u64;
+        match checked.after_seq {
+            Some(after_seq) => {
+                self.held.clear();
+                if after_seq < len {
+                    let from = start + after_seq.saturating_sub(skip) as u64;
+                    self.held.push((self.path.clone(), from, end));
+                }
+            }
+            // No envelope arrived, so every line written joins those after the head.
+            None => self.held.push((self.path.clone(), start, end)),
+        }
+        self.head = checked.head;
+        self.offset = end;
+    }
+
+    fn validate(&self, bytes: &[u8]) -> Result<Checked> {
         if bytes.last() != Some(&b'\n') {
             return Err(invalid("range ends inside a line"));
         }
-        let mut head = self.head;
+        let mut checked = Checked {
+            head: self.head,
+            after_seq: None,
+        };
+        let mut at = 0;
         for line in bytes.split_inclusive(|b| *b == b'\n') {
             if line.len() > self.line_limit {
                 return Err(Error::ForeignLineTooLong {
                     limit: self.line_limit,
                 });
             }
+            at += line.len();
             if let Some(seq) = envelope_seq(line, &self.app, &self.dev)? {
-                let expected = head
+                let expected = checked
+                    .head
                     .checked_add(1)
                     .ok_or_else(|| invalid("sequence exhausted"))?;
                 if seq != expected {
@@ -175,10 +247,11 @@ impl Receiver {
                         found: seq,
                     });
                 }
-                head = seq;
+                checked.head = seq;
+                checked.after_seq = Some(at);
             }
         }
-        Ok(head)
+        Ok(checked)
     }
 
     fn commit(&mut self, bytes: &[u8]) -> Result<()> {
@@ -280,10 +353,21 @@ pub(crate) fn envelope_seq(line: &[u8], app: &str, dev: &str) -> Result<Option<u
     Ok(Some(seq))
 }
 
+/// What a validated range does to the stream it is written to.
+struct Checked {
+    /// The head once the range is written.
+    head: u64,
+    /// The offset in the range just past its last envelope line, when it has one.
+    after_seq: Option<usize>,
+}
+
 pub(crate) struct Tail {
     pub(crate) seq: Option<u64>,
     pub(crate) torn: Vec<u8>,
     pub(crate) complete: u64,
+    /// Where the whole lines after the last envelope start: `complete` when there are
+    /// none, and 0 when the file holds no envelope.
+    pub(crate) after_seq: u64,
 }
 
 // Backwards block reads keep head discovery proportional to the last envelope, even
@@ -297,6 +381,8 @@ pub(crate) fn inspect_tail(path: &Path, limit: usize) -> Result<Tail> {
     let mut file = File::open(path).map_err(io_at(path))?;
     let mut pos = file.metadata().map_err(io_at(path))?.len();
     let mut complete = pos;
+    // Just past the newline that ends the whole line now being gathered.
+    let mut line_end = pos;
     let mut reversed = Vec::new();
     let mut torn = None;
     let mut block = [0u8; 4096];
@@ -317,8 +403,10 @@ pub(crate) fn inspect_tail(path: &Path, limit: usize) -> Result<Tail> {
                         seq: Some(seq),
                         torn: torn.unwrap_or_default(),
                         complete,
+                        after_seq: line_end,
                     });
                 }
+                line_end = pos + index as u64 + 1;
                 reversed.clear();
             } else {
                 reversed.push(*byte);
@@ -330,11 +418,15 @@ pub(crate) fn inspect_tail(path: &Path, limit: usize) -> Result<Tail> {
     }
     reversed.reverse();
     match torn {
-        Some(torn) => Ok(Tail {
-            seq: tail_seq(&reversed),
-            torn,
-            complete,
-        }),
+        Some(torn) => {
+            let seq = tail_seq(&reversed);
+            Ok(Tail {
+                seq,
+                torn,
+                complete,
+                after_seq: if seq.is_some() { line_end } else { 0 },
+            })
+        }
         // No newline anywhere: the whole file is one unfinished line, so it is the torn
         // tail and no sequence is complete. A head taken from it would be counted twice
         // when the origin sends that line whole.
@@ -342,6 +434,7 @@ pub(crate) fn inspect_tail(path: &Path, limit: usize) -> Result<Tail> {
             seq: None,
             torn: reversed,
             complete: 0,
+            after_seq: 0,
         }),
     }
 }

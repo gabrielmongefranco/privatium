@@ -1539,6 +1539,11 @@ travel inside the encrypted channel of §8.3, using its existing frames.
   prefix of the full line received from the origin. Append only the missing suffix.
   Otherwise refuse without writing and report the segment and offset to the owner;
   never truncate or expose an internal path to a channel client.
+- A range starts with the lines without a `seq` that follow the receiver's head
+  envelope. A write that stopped part-way can leave some of them whole in the copy.
+  The receiver writes only the part of the range it does not already hold byte for
+  byte, and looks for a torn line's full form after those lines, so its copy stays the
+  origin's bytes.
 - `pull` with `after=0` begins at the first envelope. A data page consists of the
   envelope lines with `seq` in `(after, pv-next]`, plus every line without a `seq`
   before or between them in file order. `pv-head` is the origin head at the frozen read

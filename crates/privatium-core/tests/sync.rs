@@ -2,7 +2,7 @@
 // crates/privatium-core/tests/sync.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-07
-// Last Modified: 2026-12-22
+// Last Modified: 2026-12-28
 // Summary: Foreign log integrity, causal ordering, synchronization, and the rank-aware apply with
 //          more than one writer, in spec/protocol.md §10.2, §4.3, §4.5 and §4.6.
 // Notes: See README file for documentation and full license information.
@@ -621,6 +621,81 @@ fn test_spec_10_2_a_torn_foreign_segment_is_completed_by_its_suffix_never_trunca
     torn.complete_torn(&first).unwrap();
     assert_eq!(fs::read(path(&node)).unwrap(), first);
     assert_eq!(torn.head(), 1);
+}
+
+/// A copy of the origin's log that holds `stored`, in a data root of its own.
+fn copy_holding(stored: &[u8]) -> (tempfile::TempDir, Node) {
+    let root = tempfile::tempdir().unwrap();
+    let node = Node::open(root.path()).unwrap();
+    fs::create_dir_all(node.paths().app_log_dir(APP)).unwrap();
+    fs::write(path(&node), stored).unwrap();
+    (root, node)
+}
+
+/// `spec/protocol.md §10.2`: a range for a copy at head 1 starts with every line without
+/// a `seq` that the origin holds before event 2. A write that stopped part-way leaves
+/// some of those lines whole in the copy, and the same range arrives again on the next
+/// pass. The copy must end as the origin's bytes: nothing written twice, and a line cut
+/// short completed by its missing part.
+#[test]
+fn test_spec_10_2_a_range_cut_short_after_a_line_without_seq_is_completed_not_repeated() {
+    let filler = b"not an envelope\n".to_vec();
+    let range = [filler.clone(), event(2)].concat();
+    let whole = [event(1), filler.clone(), event(2)].concat();
+    let cut = event(2).len() / 2;
+
+    // The write stopped inside event 2.
+    let stored = [event(1), filler.clone(), event(2)[..cut].to_vec()].concat();
+    let (_root, node) = copy_holding(&stored);
+    let mut torn = receiver(&node);
+    assert_eq!(torn.head(), 1);
+    assert_eq!(torn.torn_tail(), &event(2)[..cut]);
+    assert_eq!(torn.complete_torn(&range).unwrap(), 2);
+    assert_eq!(fs::read(path(&node)).unwrap(), whole);
+    assert_eq!(receiver(&node).head(), 2);
+
+    // The write stopped right after the line without a `seq`.
+    let (_root, node) = copy_holding(&[event(1), filler.clone()].concat());
+    let mut level = receiver(&node);
+    assert_eq!(level.append(&range).unwrap(), 2);
+    assert_eq!(fs::read(path(&node)).unwrap(), whole);
+
+    // A line the same receiver wrote at the end of one range is not written again when
+    // the next range starts with it.
+    let early = [event(3), filler.clone()].concat();
+    assert_eq!(level.append(&early).unwrap(), 3);
+    assert_eq!(
+        level.append(&[filler.clone(), event(4)].concat()).unwrap(),
+        4
+    );
+    assert_eq!(
+        fs::read(path(&node)).unwrap(),
+        [whole.clone(), event(3), filler.clone(), event(4)].concat()
+    );
+
+    // An origin that holds the same line twice is still copied as it is.
+    let (_root, node) = copy_holding(&[event(1), filler.clone()].concat());
+    let twice = [filler.clone(), filler.clone(), event(2)].concat();
+    assert_eq!(receiver(&node).append(&twice).unwrap(), 2);
+    assert_eq!(
+        fs::read(path(&node)).unwrap(),
+        [event(1), twice.clone()].concat()
+    );
+
+    // A stored line the origin does not send still stops the completion, and nothing
+    // is written.
+    let stored = [
+        event(1),
+        b"another line\n".to_vec(),
+        event(2)[..cut].to_vec(),
+    ]
+    .concat();
+    let (_root, node) = copy_holding(&stored);
+    assert!(matches!(
+        receiver(&node).complete_torn(&range),
+        Err(Error::ForeignDiverged { .. })
+    ));
+    assert_eq!(fs::read(path(&node)).unwrap(), stored);
 }
 
 // ---------------------------------------------------------------------------------------
