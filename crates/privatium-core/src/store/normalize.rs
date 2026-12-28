@@ -106,25 +106,40 @@ fn normalize_value(column: &Column, value: &Value, order: DateOrder) -> Result<V
     }
 }
 
-/// `BIGINT`: a JSON integer or a string of digits, as the digits (`§2.1`).
+/// `BIGINT`: a JSON integer or a string of digits, as the digits (`§2.1`). Signed 64-bit,
+/// as SQLite stores it and the cache reads it back; a whole number past that range would
+/// reach the log and then show as NULL, so it is refused.
 fn integer(value: &Value) -> Result<String, String> {
     const NOT_AN_INTEGER: &str =
         "the value is not an integer; a BIGINT column holds a whole number";
+    let out_of_range = || {
+        format!(
+            "the value is outside the range a BIGINT column holds, {} to {}",
+            i64::MIN,
+            i64::MAX
+        )
+    };
     match value {
         Value::Number(n) => {
             if let Some(i) = n.as_i64() {
                 return Ok(i.to_string());
             }
-            if let Some(u) = n.as_u64() {
-                return Ok(u.to_string());
+            if n.is_u64() {
+                return Err(out_of_range());
             }
             Err(NOT_AN_INTEGER.to_owned())
         }
-        Value::String(text) => text
-            .trim()
-            .parse::<i64>()
-            .map(|i| i.to_string())
-            .map_err(|_| NOT_AN_INTEGER.to_owned()),
+        Value::String(text) => {
+            let text = text.trim();
+            if let Ok(i) = text.parse::<i64>() {
+                return Ok(i.to_string());
+            }
+            let digits = text.strip_prefix(['-', '+']).unwrap_or(text);
+            if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(out_of_range());
+            }
+            Err(NOT_AN_INTEGER.to_owned())
+        }
         _ => Err(NOT_AN_INTEGER.to_owned()),
     }
 }
@@ -692,6 +707,49 @@ mod tests {
             let refused = write("9".repeat(digits)).unwrap_err();
             assert_eq!(refused.column, "amount");
             assert!(refused.problem.contains("too long"), "{}", refused.problem);
+        }
+    }
+
+    /// A BIGINT is a signed 64-bit integer, which is what SQLite stores and what the cache
+    /// reads back. A whole number past that range is refused in either spelling, rather
+    /// than written to the log and shown as NULL.
+    #[test]
+    fn a_bigint_outside_the_signed_64_bit_range_is_refused() {
+        use serde_json::json;
+
+        let table = Table {
+            name: "thing".to_owned(),
+            columns: vec![column("big", "BIGINT")],
+        };
+        let write = |value: Value| {
+            let mut d = Map::new();
+            d.insert("big".to_owned(), value);
+            normalize_row(&table, &mut d, DateOrder::MonthFirst).map(|()| d["big"].clone())
+        };
+        for (value, expected) in [
+            (json!(i64::MAX), "9223372036854775807"),
+            (json!("9223372036854775807"), "9223372036854775807"),
+            (json!(i64::MIN), "-9223372036854775808"),
+            (json!(" -9223372036854775808 "), "-9223372036854775808"),
+        ] {
+            assert_eq!(write(value.clone()).unwrap(), expected, "{value}");
+        }
+        for value in [
+            json!(9_223_372_036_854_775_808_u64),
+            json!(18_000_000_000_000_000_000_u64),
+            json!("18000000000000000000"),
+            json!("-9223372036854775809"),
+            json!("123456789012345678901234567890"),
+        ] {
+            let refused = write(value.clone()).unwrap_err();
+            assert_eq!(refused.column, "big");
+            assert!(
+                refused
+                    .problem
+                    .contains("-9223372036854775808 to 9223372036854775807"),
+                "{value}: {}",
+                refused.problem
+            );
         }
     }
 
