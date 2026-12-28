@@ -313,12 +313,17 @@ fn test_an_empty_or_schemaless_app_snapshots_cleanly() {
 /// embedder may build one (`Store::open_with`), because `Schema::parse` refuses any name
 /// that is not a plain identifier.
 fn fixture_with_table_named(root: tempfile::TempDir, name: &str) -> Fixture {
+    fixture_with_schema(root, |schema| schema.tables[0].name = name.to_owned())
+}
+
+/// A store over [`ONE_TABLE_DDL`]'s schema after `edit` has changed it by hand.
+fn fixture_with_schema(root: tempfile::TempDir, edit: impl FnOnce(&mut Schema)) -> Fixture {
     let node = Node::open(root.path()).unwrap();
     let dev = node.id().as_str().to_owned();
     let state = State::load(&node.paths().local_state()).unwrap();
     let (_log, _) = AppLog::open(node.paths(), APP, node.id(), Durability::Os, &state).unwrap();
     let mut schema = Schema::parse(ONE_TABLE_DDL).unwrap();
-    schema.tables[0].name = name.to_owned();
+    edit(&mut schema);
     let store = Store::open_with(node.paths(), APP, schema).unwrap();
     Fixture {
         root,
@@ -368,6 +373,51 @@ fn test_spec_5_1_a_table_name_that_is_not_one_path_component_is_never_written() 
             "{case}: a snapshot was started"
         );
     }
+}
+
+/// A snapshot that stops part-way removes the folder it was writing. Nothing else would:
+/// the listing and the pruner both pass over a `.part` name, and the next attempt
+/// usually writes under a different id, so each failure would keep its bytes for good.
+#[test]
+fn test_a_snapshot_that_fails_leaves_no_part_folder() {
+    // Two columns of one name: the table's own SQLite file cannot be created.
+    let fixture = fixture_with_schema(tempfile::tempdir().unwrap(), |schema| {
+        let twin = schema.tables[0].columns[0].clone();
+        schema.tables[0].columns.push(twin);
+    });
+    let dev = fixture.dev.clone();
+    fixture.append(&event(1, 1, TS, &dev, "t", "a", Some(r#"{"v":"x"}"#)));
+
+    fixture
+        .store
+        .snapshot(fixture.node.id(), at("2026-08-30T03:00:00Z"))
+        .unwrap_err();
+    assert_eq!(
+        files_in(&fixture.snap_dir()),
+        BTreeSet::new(),
+        "the failed snapshot left its files behind"
+    );
+}
+
+/// A `.part` folder left by a process that was stopped mid-write is removed by the next
+/// snapshot, whatever id it carries. A folder the writer could not have made is left.
+#[test]
+fn test_the_next_snapshot_removes_a_part_folder_left_behind() {
+    let fixture = Fixture::open(HELLO_DDL);
+    seed_hello(&fixture);
+    let snap = fixture.snap_dir();
+    let leftover = snap.join(format!("2026-W01-{}-9000.part", fixture.dev));
+    fs::create_dir_all(&leftover).unwrap();
+    fs::write(leftover.join("profile.csv"), "id,display_name\n").unwrap();
+    let not_ours = snap.join("notes.part");
+    fs::create_dir_all(&not_ours).unwrap();
+
+    let snapshot = fixture.snapshot(at("2026-08-30T03:00:00Z"));
+    assert!(!leftover.exists(), "the leftover folder is still there");
+    assert_eq!(
+        files_in(&snap),
+        BTreeSet::from([snapshot.id.to_string(), "notes.part".to_owned()])
+    );
 }
 
 /// `spec/protocol.md §5.1` — a manifest is a file anyone can edit, so a table name in it

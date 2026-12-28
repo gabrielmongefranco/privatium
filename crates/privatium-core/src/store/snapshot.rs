@@ -651,8 +651,9 @@ impl SnapshotJob {
     /// (`spec/protocol.md §5.1`, `§5.2`).
     ///
     /// Into `<id>.part` first — every file synced, the manifest last, the directory
-    /// flushed — then one rename, so a crash leaves a directory [`list`] ignores rather
-    /// than a snapshot whose manifest names files that never made it. An existing
+    /// flushed — then one rename, so a crash leaves a directory [`list`] ignores and the
+    /// next write removes, rather than a snapshot whose manifest names files that never
+    /// made it. A write that fails removes the directory itself. An existing
     /// directory with the same id is replaced: the id names a log state, and a second
     /// snapshot of the same state — after a `schema.sql` change, say — is the one that
     /// should survive.
@@ -676,9 +677,10 @@ impl SnapshotJob {
         let hi_seq = events::hi_seq(&events);
         let id = SnapshotId::new(self.now, &self.dev, hi_lam);
         let winners = winners(&events);
+        remove_stale_parts(&self.snap_dir)?;
         let part = self.snap_dir.join(format!("{id}{PART_SUFFIX}"));
-        remove_if_present(&part)?;
         fs::create_dir_all(&part).map_err(SnapshotError::io(&part))?;
+        let mut unfinished = Unfinished::new(&part);
 
         let mut tables = Vec::with_capacity(self.schema.tables.len());
         for table in &self.schema.tables {
@@ -745,6 +747,7 @@ impl SnapshotJob {
         let dir = self.snap_dir.join(id.to_string());
         remove_if_present(&dir)?;
         fs::rename(&part, &dir).map_err(SnapshotError::io(&dir))?;
+        unfinished.finished();
         crate::durable::sync_dir(&self.snap_dir).map_err(SnapshotError::io(&self.snap_dir))?;
 
         Ok(Snapshot {
@@ -843,6 +846,66 @@ fn engine_string(conn: &Connection) -> Result<String, StoreError> {
         .query_row("SELECT sqlite_version()", [], |row| row.get(0))
         .map_err(StoreError::Sql)?;
     Ok(format!("sqlite {version}"))
+}
+
+/// The `<id>.part` folder of a write in progress, removed when this is dropped unless
+/// the write reached its rename.
+///
+/// A write that stops part-way would otherwise keep every byte it wrote: [`list`] and
+/// [`prune`] pass over a `.part` name, and the next attempt usually has another id. On
+/// a disk too full for one snapshot each attempt would then use up the space the owner
+/// had just freed.
+struct Unfinished {
+    part: Option<PathBuf>,
+}
+
+impl Unfinished {
+    fn new(part: &Path) -> Self {
+        Self {
+            part: Some(part.to_path_buf()),
+        }
+    }
+
+    /// The folder was renamed to its final name; there is nothing left to remove.
+    fn finished(&mut self) {
+        self.part = None;
+    }
+}
+
+impl Drop for Unfinished {
+    fn drop(&mut self) {
+        if let Some(part) = self.part.take() {
+            // The error that stopped the write is the one the caller reports. A folder
+            // that cannot be removed now is removed by the next write.
+            let _ = fs::remove_dir_all(part);
+        }
+    }
+}
+
+/// Remove every `<id>.part` folder in `snap_dir`: what a write that was stopped before
+/// it could clean up, by a crash or a power cut, left behind.
+///
+/// One job at a time writes an app's snapshots, so no such folder is in use when a
+/// write begins. A name that is not a snapshot id before the suffix is not something
+/// the writer made, and is left alone.
+fn remove_stale_parts(snap_dir: &Path) -> Result<(), SnapshotError> {
+    let entries = match fs::read_dir(snap_dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(SnapshotError::io(snap_dir)(error)),
+    };
+    for entry in entries {
+        let entry = entry.map_err(SnapshotError::io(snap_dir))?;
+        let name = entry.file_name();
+        let is_part = name
+            .to_str()
+            .and_then(|name| name.strip_suffix(PART_SUFFIX))
+            .is_some_and(|id| id.parse::<SnapshotId>().is_ok());
+        if is_part && entry.path().is_dir() {
+            remove_if_present(&entry.path())?;
+        }
+    }
+    Ok(())
 }
 
 fn remove_if_present(dir: &Path) -> Result<(), SnapshotError> {
