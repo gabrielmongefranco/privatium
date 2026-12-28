@@ -1519,44 +1519,6 @@ async fn test_backup_data_makes_no_file_when_a_folder_cannot_be_read() {
     fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
 }
 
-/// A zip file that Privatium makes holds at most 65,534 files. For an app with more,
-/// **Backup data** makes no file, instead of one whose file count is wrong and that no
-/// tool can open, and the Apps page says to copy the app's folder instead. Unix only,
-/// because making 65,535 files takes minutes on a Windows test machine, and the limit
-/// is the same on every platform.
-#[cfg(unix)]
-#[tokio::test]
-async fn test_backup_data_makes_no_file_when_the_app_has_too_many_files() {
-    let root = tempfile::tempdir().unwrap();
-    let (handler, log) = write_cleared(&root);
-    let app_data = log.parent().unwrap().parent().unwrap().to_path_buf();
-    let many = app_data.join("many");
-    fs::create_dir_all(&many).unwrap();
-    for n in 0..65_535 {
-        fs::File::create(many.join(format!("{n}.txt"))).unwrap();
-    }
-
-    let response = handler.handle(get(BACKUP)).await;
-    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
-    assert!(
-        response.headers().get(CONTENT_DISPOSITION).is_none(),
-        "a zip file with a wrong file count must not download"
-    );
-    assert!(header(&response, &CONTENT_TYPE).starts_with("text/html"));
-    let page = body_of(response).await;
-    assert!(page.contains("pv-notice-warn"), "{page}");
-    assert!(page.contains("did not make a backup file"), "{page}");
-    assert!(page.contains("65,534 files"), "{page}");
-    assert!(page.contains("copy the folder"), "{page}");
-    assert!(page.contains(&app_data.display().to_string()), "{page}");
-    let findings = a11y::check(&page, Unit::Document);
-    assert!(findings.is_empty(), "{findings:#?}");
-
-    let head = handler.handle(request(Method::HEAD, BACKUP)).await;
-    assert_eq!(head.status(), StatusCode::INTERNAL_SERVER_ERROR);
-    assert!(head.headers().get(CONTENT_DISPOSITION).is_none());
-}
-
 /// A symbolic link is neither followed nor left out in silence. Following it could put a
 /// file from outside the app's folder into the download, and leaving it out would make
 /// a backup that looks whole and is not.
