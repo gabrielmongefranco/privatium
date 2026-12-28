@@ -3,7 +3,7 @@ This file is part of Privatium
 docs/backup-and-restore.md
 Author(s): Gabriel Mongefranco
 Created: 2026-08-28
-Last Modified: 2026-12-26
+Last Modified: 2026-12-28
 Summary: The backup and restore procedure, written to be usable by a non-technical owner.
 Notes: See README file for documentation and full license information.
 
@@ -179,10 +179,33 @@ alert. That message means "I rebuilt from scratch," not "something is broken."
 
 A backup you have never restored is a rumour.
 
-1. Copy `data/` to a second computer or a second folder.
-2. Start Privatium pointed at the copy (`--data-dir`).
-3. Confirm your information is there.
-4. Delete the test copy.
+`--data-dir` names the folder that holds `data/`, not the `data` folder itself. So the
+test needs a folder of its own, with your copy inside it.
+
+1. Make a new, empty folder for the test, on a second computer or on this one. These
+   steps call it `privatium-test`. Keep it outside your real Privatium folder.
+2. Copy your backed-up `data` folder into it, so that `privatium-test/data` exists. If
+   you use apps other than the examples, copy your `apps` folder in beside it. Do not
+   copy `identity/` into the test folder. The test would then run under your real
+   computer's name, which section 2 warns against.
+3. Start Privatium on the test folder:
+
+   ```sh
+   privatium --data-dir privatium-test --port 8421 --no-discovery
+   ```
+
+   With `--port 8421`, the test can run while your real Privatium runs on this computer.
+   With `--no-discovery`, the test does not announce itself on your network.
+4. Open the address it prints after `local browser at`, and confirm your information is
+   there.
+5. Stop the test with Ctrl-C, then delete `privatium-test`.
+
+The test folder has none of your keys, so the test makes new ones. Its **Devices** page
+lists your real computer as a second space. That is expected.
+
+If the page asks whether this is your first Privatium computer and your records are
+missing, the test is not reading your copy. Do not choose an answer. Stop the test and
+check that `privatium-test` holds a folder named `data`.
 
 Ten minutes, once. Put a reminder in whatever you use for reminders.
 
