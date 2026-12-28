@@ -232,6 +232,10 @@ The archive may be flat (`app.toml` at the root) or wrapped in a single top-leve
 (`<slug>/app.toml`). It must contain a valid `app.toml` specifying an allowed slug
 (`spec/app-contract.md §3`).
 
+The command reads only a zip file whose files are stored without compression. Most tools
+compress the zip files they make. For a compressed zip file the command writes nothing and
+tells the owner to unzip the file and move the app's folder into `<data-dir>/apps/`.
+
 Before unpacking anything:
 - Refuses the archive when the name of any entry is not a plain relative path. Each part
   between `/` characters must be non-empty, must not be `.` or `..`, must not contain `:`

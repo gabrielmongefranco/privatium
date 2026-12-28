@@ -904,6 +904,54 @@ tier = "web"
     assert!(Path::new(&dir).join("apps/cool-app/app.toml").is_file());
 }
 
+/// `§4.1` — a compressed zip file, which is what most tools make, cannot be read. The
+/// command writes nothing and tells the owner the other way to install the app: unzip the
+/// file and move the app's folder into the `apps` folder, which the message names.
+#[test]
+fn test_spec_cli_4_1_install_tells_the_owner_what_to_do_with_a_compressed_zip() {
+    let manifest = r#"[app]
+slug = "cool-app"
+title = "Cool App"
+version = "0.1.0"
+api = 1
+tier = "web"
+"#;
+    let root = tempfile::tempdir().unwrap();
+    let dir = data_dir(&root);
+    let mut zip_bytes = privatium_core::zip::stored(&[
+        ("cool-app/app.toml".to_owned(), manifest.as_bytes()),
+        (
+            "cool-app/web/index.html".to_owned(),
+            b"<h1>Cool</h1>".as_slice(),
+        ),
+    ]);
+    // The method field of the first local file header: 8 is deflate.
+    zip_bytes[8] = 8;
+    let zip_path = root.path().join("cool-app.zip");
+    fs::write(&zip_path, zip_bytes).unwrap();
+    let before = walk(root.path());
+
+    let (code, out, err) = privatium(
+        root.path(),
+        &[
+            "--data-dir",
+            &dir,
+            "install",
+            zip_path.to_str().unwrap(),
+            "--yes",
+        ],
+    );
+    assert_ne!(code, 0, "{out}{err}");
+    assert!(out.is_empty(), "{out}");
+    assert!(err.contains("is compressed"), "{err}");
+    assert!(err.contains("Nothing was installed"), "{err}");
+    assert!(err.contains("unzip the file"), "{err}");
+    let apps = Path::new(&dir).join("apps");
+    assert!(err.contains(&apps.display().to_string()), "{err}");
+    assert!(!err.contains("method"), "{err}");
+    assert_eq!(walk(root.path()), before, "a file was written");
+}
+
 /// `§4.1`, `spec/app-contract.md §5.4` — the privacy warnings describe the `app.toml` that
 /// is installed. An archive with a second entry for `app.toml`, which would replace the
 /// one the warnings were read from, is refused and nothing is written.

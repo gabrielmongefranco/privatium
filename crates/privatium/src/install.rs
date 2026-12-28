@@ -48,7 +48,21 @@ use crate::node;
 pub fn install(global: &Global, zip_path: &Path, yes: bool) -> Result<u8> {
     // ### Read the zip ###
     let bytes = fs::read(zip_path).with_context(|| format!("reading {}", zip_path.display()))?;
-    let all = zip::entries(&bytes).map_err(|e| anyhow::anyhow!("{e}"))?;
+    let all = match zip::entries(&bytes) {
+        Ok(all) => all,
+        // Most tools compress the zip files they make, so this is the refusal an owner
+        // is most likely to meet. The message gives the way that works for any zip file:
+        // an app is a folder inside `apps/`.
+        Err(zip::ZipError::Compressed { .. }) => bail!(
+            "install: {} is compressed, and this command can only read a zip file that is \
+             not compressed. Nothing was installed. To install the app, unzip the file with \
+             your computer's own tool, and move the app's folder, the one that holds \
+             `app.toml`, into {}. Then start Privatium again.",
+            zip_path.display(),
+            node::paths(global)?.apps_dir().display()
+        ),
+        Err(e) => return Err(anyhow::anyhow!("{e}")),
+    };
 
     // ### Locate app.toml and determine strip prefix ###
     let (app_toml_bytes, strip) = locate_manifest(&all)?;

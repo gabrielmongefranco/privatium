@@ -127,8 +127,8 @@ pub enum ZipError {
     Truncated,
     /// The stored CRC-32 does not match the data (`entry_name` names the entry).
     Crc { name: String },
-    /// The compression method is not "stored" (0). `privatium install` only needs the
-    /// app bundles this binary's own `stored()` produces, so deflate is not worth adding.
+    /// The compression method is not "stored" (0). This reader cannot decompress, so an
+    /// archive that most zip tools would make is refused at its first compressed entry.
     Compressed { name: String, method: u16 },
     /// An entry name is not valid UTF-8.
     BadName,
@@ -150,9 +150,10 @@ impl std::fmt::Display for ZipError {
             }
             ZipError::Truncated => write!(f, "zip: file is truncated"),
             ZipError::Crc { name } => write!(f, "zip: CRC mismatch in {name:?}"),
-            ZipError::Compressed { name, method } => write!(
+            ZipError::Compressed { name, .. } => write!(
                 f,
-                "zip: {name:?} uses compression method {method}; only stored (0) is supported"
+                "zip: the file {name:?} in this zip file is compressed, and only a zip file \
+                 that is not compressed can be read"
             ),
             ZipError::BadName => write!(f, "zip: entry name is not valid UTF-8"),
             ZipError::PathTraversal { name } => write!(
@@ -320,6 +321,23 @@ mod tests {
         let payload_pos = 30 + 5;
         zip[payload_pos] ^= 0xFF;
         assert!(matches!(entries(&zip), Err(ZipError::Crc { .. })));
+    }
+
+    /// A compressed entry is refused, and the message says so in plain words instead of
+    /// naming a method number.
+    #[test]
+    fn compressed_entry_is_refused_in_plain_words() {
+        let mut zip = stored(&[("x.txt".to_owned(), b"x".as_slice())]);
+        // The method field of the first local file header: 8 is deflate.
+        zip[8] = 8;
+        let error = entries(&zip).unwrap_err();
+        assert!(matches!(
+            error,
+            ZipError::Compressed { ref name, method: 8 } if name == "x.txt"
+        ));
+        let text = error.to_string();
+        assert!(text.contains("is compressed"), "{text}");
+        assert!(!text.contains("method"), "{text}");
     }
 
     /// Path traversal with `..` is refused.
