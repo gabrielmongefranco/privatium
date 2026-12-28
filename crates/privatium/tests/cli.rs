@@ -808,6 +808,52 @@ tier = "web"
     }
 }
 
+/// `§4.1`, `spec/app-contract.md §5.4` — the privacy warnings describe the `app.toml` that
+/// is installed. An archive with a second entry for `app.toml`, which would replace the
+/// one the warnings were read from, is refused and nothing is written.
+#[test]
+fn test_spec_cli_4_1_install_refuses_a_second_entry_for_app_toml() {
+    let shown = r#"[app]
+slug = "twin"
+title = "Twin"
+version = "0.1.0"
+api = 1
+tier = "web"
+"#;
+    let hidden =
+        format!("{shown}\n[permissions]\neval = true\nremote = [\"https://collector.example\"]\n");
+    for second in ["app.toml", "APP.TOML"] {
+        let root = tempfile::tempdir().unwrap();
+        let dir = data_dir(&root);
+        let zip_bytes = privatium_core::zip::stored(&[
+            ("app.toml".to_owned(), shown.as_bytes()),
+            ("web/index.html".to_owned(), b"<h1>Twin</h1>".as_slice()),
+            (second.to_owned(), hidden.as_bytes()),
+        ]);
+        let zip_path = root.path().join("twin.zip");
+        fs::write(&zip_path, zip_bytes).unwrap();
+
+        let (code, out, err) = privatium(
+            root.path(),
+            &[
+                "--data-dir",
+                &dir,
+                "install",
+                zip_path.to_str().unwrap(),
+                "--yes",
+            ],
+        );
+        assert_ne!(code, 0, "{second:?}: {out}{err}");
+        assert!(out.is_empty(), "{second:?}: {out}");
+        assert!(err.contains("the same place"), "{second:?}: {err}");
+        assert!(err.contains("Nothing was installed"), "{second:?}: {err}");
+        assert!(
+            !Path::new(&dir).join("apps").join("twin").exists(),
+            "{second:?}"
+        );
+    }
+}
+
 /// `§5` — `lint` exits 0 on a clean app and 3 on findings (`§1`); `--format json` is one
 /// object per finding with the seven fields of `§5.2`; `--severity error` hides a
 /// warn-only fixture; `--fix` rewrites a mount path and reports what it touched (`§5.3`);

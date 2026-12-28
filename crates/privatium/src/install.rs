@@ -25,6 +25,7 @@
 // You should have received a copy of the GNU General Public License along
 // with this program. If not, see <https://www.gnu.org/licenses/>.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, Write as _};
 use std::path::{Component, Path, PathBuf};
@@ -86,6 +87,20 @@ pub fn install(global: &Global, zip_path: &Path, yes: bool) -> Result<u8> {
 
     if files.is_empty() {
         bail!("install: zip contains no files to extract");
+    }
+
+    // Two entries that reach one file would leave the later one on disk, although the
+    // warnings below come from the first `app.toml`. Names are compared without regard
+    // to letter case, because Windows and macOS file systems compare them that way.
+    let mut spelled: BTreeMap<String, &str> = BTreeMap::new();
+    for (rel, _, _) in &files {
+        if let Some(first) = spelled.insert(rel.to_lowercase(), rel) {
+            bail!(
+                "install: this zip file holds two files that would be written to the same \
+                 place, {first:?} and {rel:?}. Nothing was installed. Ask the app's author \
+                 for a corrected zip file."
+            );
+        }
     }
 
     // Check that the required file for the tier exists
@@ -177,13 +192,25 @@ pub fn install(global: &Global, zip_path: &Path, yes: bool) -> Result<u8> {
         }
     }
     fs::create_dir_all(&target).with_context(|| format!("creating {}", target.display()))?;
-    for (_, on_disk, data) in &files {
-        if let Some(parent) = on_disk.parent() {
-            fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+    let write_all = || -> Result<()> {
+        for (_, on_disk, data) in &files {
+            if let Some(parent) = on_disk.parent() {
+                fs::create_dir_all(parent)
+                    .with_context(|| format!("creating {}", parent.display()))?;
+            }
+            write_new(on_disk, data)?;
+            println!("{}", relative(on_disk, &apps_dir));
         }
-        fs::write(on_disk, data).with_context(|| format!("writing {}", on_disk.display()))?;
-        println!("{}", relative(on_disk, &apps_dir));
-    }
+        Ok(())
+    };
+    // A failure here leaves the files written so far, and the owner is told how to start
+    // again, because the command refuses a folder that already exists.
+    write_all().with_context(|| {
+        format!(
+            "the app was only partly installed. Delete the folder {} before you try again",
+            target.display()
+        )
+    })?;
     eprintln!(
         "privatium install: {slug} installed to {} - `privatium dev --app {slug}` runs it",
         target.display()
@@ -281,6 +308,32 @@ fn destination(target: &Path, rel: &str) -> Result<PathBuf> {
         return Err(refused());
     }
     Ok(on_disk)
+}
+
+/// Write `data` to `on_disk`, which must not exist yet.
+///
+/// The file system refuses the write when the name reaches a file that is already there
+/// under its own rules for comparing names: letter case, Unicode forms, or the short
+/// names Windows keeps. So no entry replaces a file an earlier entry wrote, including
+/// the `app.toml` whose warnings the owner read (`spec/app-contract.md §5.4`).
+fn write_new(on_disk: &Path, data: &[u8]) -> Result<()> {
+    let opened = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(on_disk);
+    let mut file = match opened {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => bail!(
+            "{}: a file with this name is already there, and `privatium install` never \
+             overwrites a file",
+            on_disk.display()
+        ),
+        Err(error) => {
+            return Err(error).with_context(|| format!("writing {}", on_disk.display()));
+        }
+    };
+    file.write_all(data)
+        .with_context(|| format!("writing {}", on_disk.display()))
 }
 
 fn relative(path: &Path, base: &Path) -> String {
@@ -413,6 +466,79 @@ tier = "{tier}"
         // Second install of same app is refused
         let err = install(&global, &zip_path, true).unwrap_err();
         assert!(err.to_string().contains("already exists"));
+    }
+
+    /// The manifest the warnings come from is the first `app.toml`. A later entry for the
+    /// same file, spelled the same or with other letter case, would be the one left on
+    /// disk, so the archive is refused and nothing is written.
+    #[test]
+    fn install_refuses_two_entries_that_name_one_file() {
+        let shown = sample_manifest("twin", "web");
+        let hidden = format!("{shown}\n[permissions]\neval = true\n");
+        for second in ["app.toml", "APP.TOML", "App.Toml"] {
+            let dir = TempDir::new().unwrap();
+            let global = Global {
+                data_dir: Some(dir.path().to_path_buf()),
+                config: None,
+                verbose: false,
+            };
+            let zip_bytes = zip::stored(&[
+                ("app.toml".to_string(), shown.as_bytes()),
+                ("web/index.html".to_string(), b"<h1>Twin</h1>".as_slice()),
+                (second.to_string(), hidden.as_bytes()),
+            ]);
+            let zip_path = dir.path().join("twin.zip");
+            fs::write(&zip_path, zip_bytes).unwrap();
+
+            let err = install(&global, &zip_path, true).unwrap_err().to_string();
+            assert!(err.contains("the same place"), "{second:?}: {err}");
+            assert!(err.contains("Nothing was installed"), "{second:?}: {err}");
+            assert!(!dir.path().join("apps").join("twin").exists(), "{second:?}");
+        }
+    }
+
+    /// Two files in one folder whose names differ only in letter case are one file on
+    /// Windows and macOS, so they are refused on every platform, wrapped or flat.
+    #[test]
+    fn install_refuses_names_that_differ_only_in_letter_case() {
+        let dir = TempDir::new().unwrap();
+        let global = Global {
+            data_dir: Some(dir.path().to_path_buf()),
+            config: None,
+            verbose: false,
+        };
+        let manifest = sample_manifest("twin", "web");
+        let zip_bytes = zip::stored(&[
+            ("twin/app.toml".to_string(), manifest.as_bytes()),
+            (
+                "twin/web/index.html".to_string(),
+                b"<h1>One</h1>".as_slice(),
+            ),
+            (
+                "twin/Web/INDEX.html".to_string(),
+                b"<h1>Two</h1>".as_slice(),
+            ),
+        ]);
+        let zip_path = dir.path().join("twin.zip");
+        fs::write(&zip_path, zip_bytes).unwrap();
+
+        let err = install(&global, &zip_path, true).unwrap_err().to_string();
+        assert!(err.contains("web/index.html"), "{err}");
+        assert!(err.contains("Web/INDEX.html"), "{err}");
+        assert!(!dir.path().join("apps").join("twin").exists());
+    }
+
+    /// A file is only ever created new. A second write to a place that already holds a
+    /// file fails and leaves the first file as it was, under whatever rule the file
+    /// system uses to compare names.
+    #[test]
+    fn write_new_never_replaces_a_file() {
+        let dir = TempDir::new().unwrap();
+        let on_disk = dir.path().join("app.toml");
+        write_new(&on_disk, b"first").unwrap();
+        let err = write_new(&on_disk, b"second").unwrap_err().to_string();
+        assert!(err.contains("never overwrites"), "{err}");
+        assert_eq!(fs::read(&on_disk).unwrap(), b"first");
     }
 
     #[test]

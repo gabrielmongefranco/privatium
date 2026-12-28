@@ -238,8 +238,11 @@ Before unpacking anything:
   `\` or a NUL, and must not end with a dot or a space. A name with a drive letter or a
   network share, which Windows would write outside the app's folder, is refused by this
   rule on every platform.
+- Refuses the archive when two entries name the same file, compared without regard to
+  letter case. The warnings below describe the first `app.toml`, so no later entry may
+  take its place.
 - Refuses if `<data-dir>/apps/<slug>/` or any target file already exists (`install` never
-  overwrites).
+  overwrites). Each file is created new, so a write that would replace a file fails.
 - Displays the app's title, slug, and destination folder, alongside the list of files to
   be written.
 - Displays the security warning (`spec/app-contract.md §9`) and any privacy warnings for
