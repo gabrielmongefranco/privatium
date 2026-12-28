@@ -742,7 +742,7 @@ mod tests {
         let html = "<!doctype html><!-- note --><p class='a b' id=\"c\">Text é<br/>\
                     <script>if (a < b) {}</script><input value=x disabled></p></div>";
         for (end, _) in html.char_indices() {
-            parse(&html[..end]);
+            assert_eq!(parse(&html[..end]).name, "#document");
         }
     }
 
