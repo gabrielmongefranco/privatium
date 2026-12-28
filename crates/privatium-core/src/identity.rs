@@ -170,8 +170,8 @@ impl Identity {
 
     /// Load or found an identity in `dir`, evaluating certificate validity at `now`.
     /// The caller must exclusively own the directory. Completes a swap a crash left half
-    /// done (`spec/protocol.md §2.3`), writes keys and public files on first use, and
-    /// renews a valid certificate with fewer than ninety days left. Refuses malformed
+    /// done (`spec/protocol.md §2.3`), writes keys and public files on first use, writes
+    /// `node.pub` again when it does not match `node.key`, and renews a valid certificate with fewer than ninety days left. Refuses malformed
     /// keys, invalid certificates and filesystem failures; an expired certificate is
     /// kept, since re-admission needs a running node (`§2.3.1`). A `node.cert` missing
     /// beside a cluster key this start did not create is issued in memory and written by
@@ -189,11 +189,18 @@ impl Identity {
             (signing, true)
         };
 
-        // A new key also replaces a `node.pub` left from the key before it, as when the
-        // owner deletes `node.key` to give a node a new key (spec/protocol.md §2.3.5).
+        // `node.pub` is derived from the key, and a program that checks which node answers
+        // on a port reads it instead of the key. A copy that does not match, such as one
+        // left behind when `node.key` alone was replaced, as when the owner deletes it to
+        // give a node a new key (spec/protocol.md §2.3.5), is written again from the key.
         let public_path = dir.join("node.pub");
-        if generated || !public_path.exists() {
-            let public = signing.verifying_key();
+        let public = signing.verifying_key();
+        let stale = match read_bounded(&public_path, KEY_LEN as u64) {
+            Ok(bytes) => bytes != public.as_bytes(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+            Err(error) => return Err(io_at(&public_path)(error)),
+        };
+        if generated || stale {
             fs::write(&public_path, public.as_bytes()).map_err(io_at(&public_path))?;
         }
 

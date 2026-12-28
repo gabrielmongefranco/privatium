@@ -769,6 +769,30 @@ fn node_id_from_the_public_key_file_matches_the_node() {
     assert_eq!(NodeId::of_public_key_bytes(b""), None);
 }
 
+/// `identity/node.pub` is derived from `node.key`, and a program that checks which node
+/// answers reads it. A copy that no longer matches the key, such as one left behind when
+/// only `node.key` was replaced, is written again from the key when the node opens.
+#[test]
+fn a_public_key_file_that_does_not_match_the_key_is_written_again() {
+    let root = tempfile::tempdir().unwrap();
+    let node = Node::open(root.path()).unwrap();
+    let id = node.id().clone();
+    let path = node.paths().node_pub();
+    let own = fs::read(&path).unwrap();
+    drop(node);
+
+    let other = tempfile::tempdir().unwrap();
+    let stranger = Node::open(other.path()).unwrap();
+    let stale = fs::read(stranger.paths().node_pub()).unwrap();
+    assert_ne!(stale, own);
+    fs::write(&path, &stale).unwrap();
+
+    let node = Node::open(root.path()).unwrap();
+    assert_eq!(node.id(), &id, "the key decides the Node ID");
+    assert_eq!(fs::read(&path).unwrap(), own);
+    assert_eq!(NodeId::of_public_key_bytes(&own).as_ref(), Some(&id));
+}
+
 /// The alphabet is Crockford's, which excludes `i`, `l`, `o`, and `u`, and the ID is
 /// exactly 8 characters — 40 bits at 5 bits each, with no padding.
 #[test]
