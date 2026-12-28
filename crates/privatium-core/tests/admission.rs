@@ -1592,7 +1592,7 @@ fn test_spec_2_3_1_an_expired_node_with_another_active_member_still_needs_readmi
 #[test]
 fn test_spec_2_3_1_a_deleted_certificate_is_restored_from_the_record_and_never_renewed() {
     let root = tempfile::tempdir().unwrap();
-    let mut node = open(&root);
+    let node = open(&root);
     let path = node.paths().identity_dir().join("node.cert");
     let valid = node.identity().certificate().clone();
     drop(node);
