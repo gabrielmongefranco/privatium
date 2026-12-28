@@ -2,7 +2,7 @@
 // crates/privatium-core/src/sync/mod.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-07
-// Last Modified: 2026-12-27
+// Last Modified: 2026-12-28
 // Summary: Node synchronization and durable foreign-log reception, as defined in spec/protocol.md
 //          §10.2. Derived caches follow the source logs.
 // Notes: See README file for documentation and full license information.
@@ -714,6 +714,14 @@ pub(crate) enum Item {
         control: Control,
         done: oneshot::Sender<std::result::Result<(), &'static str>>,
     },
+    /// A request for one log's length-frozen source. The node answers it between its
+    /// own writes, so the source never ends inside a batch still being written.
+    Source {
+        app: String,
+        dev: String,
+        limit: usize,
+        done: oneshot::Sender<std::result::Result<source::Source, &'static str>>,
+    },
 }
 
 pub(crate) enum Control {
@@ -1086,6 +1094,7 @@ impl Node {
         );
         let mut grouped: BTreeMap<String, BTreeMap<String, Vec<Pending>>> = BTreeMap::new();
         let mut controls = Vec::new();
+        let mut sources = Vec::new();
         for item in items {
             match item {
                 Item::Page {
@@ -1099,7 +1108,18 @@ impl Node {
                     entry.push((peer, bytes, done));
                 }
                 Item::Control { control, done } => controls.push((control, done)),
+                Item::Source {
+                    app,
+                    dev,
+                    limit,
+                    done,
+                } => sources.push((app, dev, limit, done)),
             }
+        }
+        for (app, dev, limit, done) in sources {
+            let opened = source::Source::open(&self.paths, &app, &dev, limit)
+                .map_err(|_| "local log source could not be opened");
+            let _ = done.send(opened);
         }
         let mut groups = Vec::new();
         if let Some(system) = grouped.remove(sys::SLUG) {

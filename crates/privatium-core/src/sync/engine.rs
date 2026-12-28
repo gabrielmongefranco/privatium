@@ -277,6 +277,24 @@ impl Engine {
             .map_err(|_| "node stopped before durably receiving the range")?
     }
 
+    /// One log frozen at its complete-line boundary by the node, between its writes.
+    /// This thread does not hold the node lock, and a read of its own could stop inside
+    /// a batch the writer has only partly written, which a peer would then audit as a
+    /// batch a crash left short (`spec/protocol.md §4.1`, `§10.2`).
+    async fn source(&self, app: &str, dev: &str) -> Outcome<source::Source> {
+        let (done, answer) = oneshot::channel();
+        self.enqueue(Item::Source {
+            app: app.into(),
+            dev: dev.into(),
+            limit: self.limit(),
+            done,
+        })
+        .await?;
+        answer
+            .await
+            .map_err(|_| "node stopped before reading the local log")?
+    }
+
     async fn pass(&mut self) -> SyncReport {
         let peers: Vec<_> = self.peers.borrow().peers.values().cloned().collect();
         let mut report = SyncReport::default();
@@ -563,8 +581,13 @@ impl Engine {
                 }
             }
         } else if ours > theirs {
-            let source = source::Source::open(&self.facts.paths, app, dev, self.limit())
-                .map_err(|_| Refused::Log("local log source could not be opened"))?;
+            let source = self.source(app, dev).await.map_err(|reason| {
+                if self.inbox.is_closed() {
+                    Refused::Fault(reason)
+                } else {
+                    Refused::Log(reason)
+                }
+            })?;
             let mut after = theirs;
             for index in 0..PAGE_LIMIT {
                 self.authorized(peer)?;
@@ -858,34 +881,54 @@ mod tests {
         )
     }
 
-    /// A peer that completes the pinned handshake, lists `apps` apps, and answers each
-    /// app's heads after `delay`, inside the exchange limit. Returns its entry and the
-    /// task serving it.
-    async fn slow_peer(
-        identity: crate::Identity,
-        device_x25519: String,
-        apps: usize,
-        delay: Duration,
-    ) -> (PeerEntry, tokio::task::JoinHandle<()>) {
+    /// How a fake peer answers one request: after how long, and with what body.
+    type Answer = Box<dyn Fn(&str, &[u8]) -> (Duration, Vec<u8>) + Send>;
+
+    /// An engine rooted at `root` whose one peer completes the pinned handshake and then
+    /// answers every request with status 200 as `answer` says. Returns the engine, the
+    /// queue its records and pages land on, and what must stay alive while it runs.
+    async fn engine_with_peer(
+        root: &std::path::Path,
+        answer: Answer,
+    ) -> (
+        Engine,
+        mpsc::Receiver<Item>,
+        (
+            watch::Sender<PeerTable>,
+            watch::Sender<u64>,
+            tokio::task::JoinHandle<()>,
+            tempfile::TempDir,
+        ),
+    ) {
         use crate::session::handshake::{DevicePins, Handshake};
+        use base64::Engine as _;
+        let peer_root = tempfile::tempdir().unwrap();
+        let identity = crate::Identity::load_or_create(peer_root.path()).unwrap();
+        let secret = x25519_dalek::StaticSecret::from([9; 32]);
+        let device = base64::engine::general_purpose::STANDARD
+            .encode(x25519_dalek::PublicKey::from(&secret).as_bytes());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let entry = PeerEntry {
             id: identity.id().to_string(),
             x25519: x25519_dalek::PublicKey::from(&identity.x25519_static()).to_bytes(),
             url: Some(format!("http://{}", listener.local_addr().unwrap())),
         };
-        let listed: BTreeMap<String, BTreeMap<String, u64>> = (0..apps)
-            .map(|n| (format!("slow-{n}"), BTreeMap::new()))
-            .collect();
-        let listed = serde_json::to_vec(&listed).unwrap();
-        let task = tokio::spawn(async move {
+        let facts = SyncFacts {
+            paths: crate::Paths::rooted(root),
+            id: "aaaaaaaa".into(),
+            cluster_id: "synthetic".into(),
+            cluster: identity.cluster_public(),
+            secret,
+            discovery: None,
+        };
+        let server = tokio::spawn(async move {
             while let Ok((tcp, _)) = listener.accept().await {
                 let mut socket = tokio_tungstenite::accept_async(tcp).await.unwrap();
                 let Some(Ok(Message::Text(hello))) = socket.next().await else {
                     continue;
                 };
                 let pins = DevicePins {
-                    x25519: Some(device_x25519.clone()),
+                    x25519: Some(device.clone()),
                     revoked: false,
                     signed_by: None,
                 };
@@ -897,15 +940,11 @@ mod tests {
                 let mut session = pending.confirm(&confirm).unwrap();
                 while let Some(Ok(Message::Binary(bytes))) = socket.next().await {
                     let request = Frame::decode(&session.receive.open(&bytes).unwrap()).unwrap();
-                    let path = request.path.unwrap_or_default();
-                    let body = if path == "/api/v1/sync/heads" {
-                        listed.clone()
-                    } else if path.starts_with("/api/v1/sync/heads?") {
-                        tokio::time::sleep(delay).await;
-                        b"{}".to_vec()
-                    } else {
-                        Vec::new()
-                    };
+                    let (delay, body) = answer(
+                        request.path.as_deref().unwrap_or_default(),
+                        &request.payload,
+                    );
+                    tokio::time::sleep(delay).await;
                     let mut head = Frame::new(request.id, Kind::Res);
                     head.status = Some(200);
                     head.headers = Some(BTreeMap::new());
@@ -920,7 +959,19 @@ mod tests {
                 }
             }
         });
-        (entry, task)
+        let (peers, peer_rx) = watch::channel(PeerTable {
+            max_body: 1024 * 1024,
+            peers: BTreeMap::from([(entry.id.clone(), entry)]),
+            until: Some(jiff::Timestamp::now() + jiff::SignedDuration::from_hours(24)),
+        });
+        let (append, append_rx) = watch::channel(0);
+        let (inbox, items) = mpsc::channel(8);
+        let (events, _) = watch::channel(0);
+        (
+            Engine::new(facts, peer_rx, append_rx, inbox, events),
+            items,
+            (peers, append, server, peer_root),
+        )
     }
 
     /// A peer that answers every request inside the exchange limit, but slowly enough
@@ -929,32 +980,23 @@ mod tests {
     /// other reasons to sync are not held up.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn test_a_slow_peer_cannot_hold_a_pass_past_its_time_limit() {
-        use base64::Engine as _;
         let root = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(root.path().join("data")).unwrap();
-        let peer_root = tempfile::tempdir().unwrap();
-        let identity = crate::Identity::load_or_create(peer_root.path()).unwrap();
-        let secret = x25519_dalek::StaticSecret::from([9; 32]);
-        let device = base64::engine::general_purpose::STANDARD
-            .encode(x25519_dalek::PublicKey::from(&secret).as_bytes());
-        let cluster = identity.cluster_public();
-        let (entry, server) = slow_peer(identity, device, 1000, Duration::from_millis(200)).await;
-        let facts = SyncFacts {
-            paths: crate::Paths::rooted(root.path()),
-            id: "aaaaaaaa".into(),
-            cluster_id: "synthetic".into(),
-            cluster,
-            secret,
-            discovery: None,
-        };
-        let (_peers, peer_rx) = watch::channel(PeerTable {
-            max_body: 1024 * 1024,
-            peers: BTreeMap::from([(entry.id.clone(), entry)]),
-            until: Some(jiff::Timestamp::now() + jiff::SignedDuration::from_hours(24)),
+        // A thousand apps whose heads each take a fifth of a second to arrive.
+        let listed: BTreeMap<String, BTreeMap<String, u64>> = (0..1000)
+            .map(|n| (format!("slow-{n}"), BTreeMap::new()))
+            .collect();
+        let listed = serde_json::to_vec(&listed).unwrap();
+        let answer: Answer = Box::new(move |path, _| {
+            if path == "/api/v1/sync/heads" {
+                (Duration::ZERO, listed.clone())
+            } else if path.starts_with("/api/v1/sync/heads?") {
+                (Duration::from_millis(200), b"{}".to_vec())
+            } else {
+                (Duration::ZERO, Vec::new())
+            }
         });
-        let (_append, append_rx) = watch::channel(0);
-        let (inbox, mut items) = mpsc::channel(8);
-        let (events, _) = watch::channel(0);
+        let (mut engine, mut items, alive) = engine_with_peer(root.path(), answer).await;
         // The node's side of the queue: every record the engine asks for is accepted.
         let node = tokio::spawn(async move {
             while let Some(item) = items.recv().await {
@@ -963,7 +1005,6 @@ mod tests {
                 }
             }
         });
-        let mut engine = Engine::new(facts, peer_rx, append_rx, inbox, events);
         engine.peer_limit = Duration::from_secs(1);
         let report = tokio::time::timeout(Duration::from_secs(30), engine.pass())
             .await
@@ -975,7 +1016,97 @@ mod tests {
             ["peer took too long to finish its part of the pass"],
             "{report:?}"
         );
-        server.abort();
+        alive.2.abort();
+        node.abort();
+    }
+
+    /// One synthetic envelope of this engine's own `hello` log, the first line of a batch
+    /// of `batch` lines when it is given.
+    fn own_line(seq: u64, batch: Option<u64>) -> String {
+        let batch = batch.map(|n| format!(",\"batch\":{n}")).unwrap_or_default();
+        format!(
+            "{{\"seq\":{seq},\"lam\":{seq},\"ts\":\"2026-01-01T00:00:00.000Z\",\"dev\":\"aaaaaaaa\",\"app\":\"hello\"{batch},\"op\":\"put\",\"tbl\":\"item\",\"id\":\"row-{seq}\",\"d\":{{}}}}\n"
+        )
+    }
+
+    /// `spec/protocol.md §4.1`, `§10.2`: a push reads this node's log as the node holds
+    /// it between writes. A batch the writer has only partly written when the pass
+    /// starts is sent whole once the write ends, never short, so the peer does not take
+    /// it for a batch a crash left short.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_spec_10_2_a_push_never_sends_a_batch_the_writer_is_still_writing() {
+        let root = tempfile::tempdir().unwrap();
+        for app in ["_sys", "hello"] {
+            std::fs::create_dir_all(root.path().join(format!("data/{app}/log"))).unwrap();
+        }
+        let log = root.path().join("data/hello/log/aaaaaaaa.jsonl");
+        let first = [own_line(1, Some(4)), own_line(2, None)].concat();
+        let rest = [own_line(3, None), own_line(4, None)].concat();
+        // The writer has written half of the batch when the pass starts.
+        std::fs::write(&log, &first).unwrap();
+        let pushed = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let record = pushed.clone();
+        let answer: Answer = Box::new(move |path, body| {
+            if path == "/api/v1/sync/heads" {
+                return (Duration::ZERO, br#"{"hello":{}}"#.to_vec());
+            }
+            if path.starts_with("/api/v1/sync/heads?") {
+                return (Duration::ZERO, b"{}".to_vec());
+            }
+            if path.starts_with("/api/v1/sync/push?") {
+                record.lock().unwrap().extend_from_slice(body);
+                let head = body
+                    .split(|b| *b == b'\n')
+                    .filter(|l| !l.is_empty())
+                    .count();
+                return (Duration::ZERO, format!("{{\"head\":{head}}}").into_bytes());
+            }
+            (Duration::ZERO, Vec::new())
+        });
+        let (mut engine, mut items, alive) = engine_with_peer(root.path(), answer).await;
+        // The node's side of the queue. The writer still holds the node lock, so the
+        // node reads the log for the engine only once the batch is written whole.
+        let paths = crate::Paths::rooted(root.path());
+        let (held, written) = (first.clone(), rest.clone());
+        let node = tokio::spawn(async move {
+            while let Some(item) = items.recv().await {
+                match item {
+                    Item::Control { done, .. } => {
+                        let _ = done.send(Ok(()));
+                    }
+                    Item::Source {
+                        app,
+                        dev,
+                        limit,
+                        done,
+                    } => {
+                        if std::fs::metadata(&log).unwrap().len()
+                            < (held.len() + written.len()) as u64
+                        {
+                            let mut file =
+                                std::fs::OpenOptions::new().append(true).open(&log).unwrap();
+                            std::io::Write::write_all(&mut file, written.as_bytes()).unwrap();
+                        }
+                        let _ = done.send(
+                            source::Source::open(&paths, &app, &dev, limit)
+                                .map_err(|_| "local log source could not be opened"),
+                        );
+                    }
+                    Item::Page { done, .. } => {
+                        let _ = done.send(Err("no page is expected"));
+                    }
+                }
+            }
+        });
+        let report = tokio::time::timeout(Duration::from_secs(30), engine.pass())
+            .await
+            .unwrap();
+        assert_eq!(report.peers[0].pushed_lines, 4, "{report:?}");
+        assert_eq!(
+            *pushed.lock().unwrap(),
+            [first.as_bytes(), rest.as_bytes()].concat()
+        );
+        alive.2.abort();
         node.abort();
     }
 

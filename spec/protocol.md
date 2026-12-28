@@ -1569,7 +1569,9 @@ travel inside the encrypted channel of §8.3, using its existing frames.
 - A client MUST refuse a non-progressing page (`pv-next <= after`), an inconsistent
   head, heads JSON beyond 1 MiB, or more than 1024 pages for an app/device in a pass.
   Repeat pulls until `pv-next == pv-head`. Reads freeze the complete-line boundary of
-  each segment, so concurrent appends do not extend an in-flight response.
+  each segment, so concurrent appends do not extend an in-flight response. The node
+  freezes it between its own writes, for a page it pushes as for one it serves, so a
+  page never ends inside a batch that is still being written.
 - The reference node gives one peer at most five minutes of a pass, so a peer that
   answers slowly cannot hold up the others. A peer that has not finished by then is
   refused, and the pass does not complete. The ranges already received are kept, and
