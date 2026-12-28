@@ -219,6 +219,33 @@ pub enum Error {
         source: std::io::Error,
     },
 
+    /// **Backup data** could not read a file or a folder under the app's folder in
+    /// `data/`. A zip without it would look whole, so none is made.
+    #[error(
+        "Privatium could not read {path}, so it did not make a backup file. The system's \
+         reason: {source}. Check that the file is on this computer and that no other program \
+         has it open, and then choose Backup data again."
+    )]
+    BackupUnreadable {
+        /// The file or folder that could not be read.
+        path: PathBuf,
+        /// What the OS said.
+        source: std::io::Error,
+    },
+
+    /// **Backup data** found something under the app's folder in `data/` that is neither
+    /// a file nor a folder, such as a symbolic link. It is not followed, because it may
+    /// lead outside the folder, and it is not left out, so no zip is made.
+    #[error(
+        "Privatium found {path}, which is neither a file nor a folder, so it did not make a \
+         backup file. It may be a link to another place. Move it out of the app's data \
+         folder, and then choose Backup data again."
+    )]
+    BackupNotAFile {
+        /// The entry that was found.
+        path: PathBuf,
+    },
+
     /// `config.toml` did not parse.
     #[error("{path}: {source}")]
     Config {

@@ -1657,34 +1657,55 @@ impl Node {
         })
     }
 
-    /// Return a zip file of the app's `data/` folder.
+    /// Return a zip file of the app's `data/` folder: every file under it, at its path
+    /// below that folder.
+    ///
+    /// The zip is whole or it is not made. A file or a folder that cannot be read is
+    /// [`Error::BackupUnreadable`], and an entry that is neither, such as a symbolic
+    /// link, is [`Error::BackupNotAFile`]; each names the path. An app that has no folder
+    /// in `data/` yet has nothing to save, and its zip is empty.
     pub fn backup_app_zip(&self, slug: &str) -> Result<Vec<u8>> {
         let _ = self.apps.get(slug).ok_or_else(|| Error::AppNotLoaded {
             slug: slug.to_owned(),
         })?;
         let data_dir = self.paths.data_dir().join(slug);
         let mut entries = Vec::new();
-        fn collect(dir: &std::path::Path, prefix: &str, entries: &mut Vec<(String, Vec<u8>)>) {
-            if let Ok(rd) = std::fs::read_dir(dir) {
-                for entry in rd.flatten() {
-                    let path = entry.path();
-                    let name = entry.file_name().to_string_lossy().into_owned();
-                    let entry_path = if prefix.is_empty() {
-                        name.clone()
-                    } else {
-                        format!("{}/{}", prefix, name)
-                    };
-                    if entry.file_type().is_ok_and(|t| t.is_file()) {
-                        if let Ok(bytes) = std::fs::read(&path) {
-                            entries.push((entry_path, bytes));
-                        }
-                    } else if entry.file_type().is_ok_and(|t| t.is_dir()) {
-                        collect(&path, &entry_path, entries);
-                    }
+        fn collect(
+            dir: &std::path::Path,
+            prefix: &str,
+            entries: &mut Vec<(String, Vec<u8>)>,
+        ) -> Result<()> {
+            let unreadable = |path: &std::path::Path| {
+                let path = path.to_path_buf();
+                move |source| Error::BackupUnreadable { path, source }
+            };
+            for entry in std::fs::read_dir(dir).map_err(unreadable(dir))? {
+                let entry = entry.map_err(unreadable(dir))?;
+                let path = entry.path();
+                let name = entry.file_name().to_string_lossy().into_owned();
+                let entry_path = if prefix.is_empty() {
+                    name
+                } else {
+                    format!("{prefix}/{name}")
+                };
+                // The type is the entry's own, so a link is seen as a link and is never
+                // followed out of the app's folder.
+                let kind = entry.file_type().map_err(unreadable(&path))?;
+                if kind.is_file() {
+                    let bytes = std::fs::read(&path).map_err(unreadable(&path))?;
+                    entries.push((entry_path, bytes));
+                } else if kind.is_dir() {
+                    collect(&path, &entry_path, entries)?;
+                } else {
+                    return Err(Error::BackupNotAFile { path });
                 }
             }
+            Ok(())
         }
-        collect(&data_dir, "", &mut entries);
+        match std::fs::symlink_metadata(&data_dir) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            _ => collect(&data_dir, "", &mut entries)?,
+        }
         let refs: Vec<(String, &[u8])> = entries
             .iter()
             .map(|(k, v)| (k.clone(), v.as_slice()))

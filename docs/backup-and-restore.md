@@ -132,6 +132,10 @@ The **Apps** tab of **Space settings** has a **Backup data** button for each app
 downloads a file named `<app>-backup.zip`. The file holds that app's folder from `data/`:
 its history files and its snapshots.
 
+The file is complete, or it is not made. If Privatium cannot read one of the app's files,
+or finds a link where it expects a file, nothing downloads. The **Apps** tab then shows a
+warning that names the file and says what to do.
+
 Keep this file as carefully as the records in it:
 
 - The file has no password and no encryption. Anyone who opens it can read every record,

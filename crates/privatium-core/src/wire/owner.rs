@@ -651,13 +651,29 @@ impl Handler {
             return headers::method_not_allowed("GET, HEAD");
         }
         let head = request.method() == Method::HEAD;
-        let node = self.lock();
-        let response = match node.backup_app_zip(slug) {
+        let slug = slug.to_owned();
+        let response = self
+            .blocking(move |handler| handler.backup_download(&slug))
+            .await;
+        if head {
+            headers::strip_body(response)
+        } else {
+            response
+        }
+    }
+
+    /// The zip of an app's data as a download, or, when the zip could not be made whole,
+    /// the Apps page with a warning that says why and what to do. A partial zip is never
+    /// sent, because the owner could not tell it from a whole one. Reads the app's files
+    /// and takes the node lock, so it runs on a blocking thread.
+    fn backup_download(&self, slug: &str) -> Response {
+        // The lock is released at the end of this statement; the notice takes it again.
+        let made = self.lock().backup_app_zip(slug);
+        match made {
             Ok(bytes) => {
                 let mut response = headers::with_body(StatusCode::OK, headers::ZIP, bytes);
                 if let Ok(value) = axum::http::HeaderValue::from_str(&format!(
-                    "attachment; filename=\"{}-backup.zip\"",
-                    slug
+                    "attachment; filename=\"{slug}-backup.zip\""
                 )) {
                     response
                         .headers_mut()
@@ -665,12 +681,14 @@ impl Handler {
                 }
                 response
             }
+            Err(error @ (Error::BackupUnreadable { .. } | Error::BackupNotAFile { .. })) => self
+                .settings_notice(
+                    SettingsPage::Apps,
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    NoticeKind::Warn,
+                    error.to_string(),
+                ),
             Err(error) => self.failure(&error),
-        };
-        if head {
-            headers::strip_body(response)
-        } else {
-            response
         }
     }
 

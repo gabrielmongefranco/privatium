@@ -40,8 +40,8 @@ use std::pin::Pin;
 
 use axum::body::{HttpBody as _, to_bytes};
 use axum::http::header::{
-    CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, ETAG, HOST, IF_NONE_MATCH, LOCATION,
-    REFERRER_POLICY, X_CONTENT_TYPE_OPTIONS,
+    CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_SECURITY_POLICY, CONTENT_TYPE, ETAG, HOST,
+    IF_NONE_MATCH, LOCATION, REFERRER_POLICY, X_CONTENT_TYPE_OPTIONS,
 };
 use axum::http::{Method, StatusCode};
 use common::a11y::{self, Unit};
@@ -1299,6 +1299,188 @@ async fn test_settings_clear_data_refuses_a_missing_csrf_token() {
             .status(),
         StatusCode::NOT_FOUND
     );
+}
+
+// ---------------------------------------------------------------------------------------
+// Backup data
+// ---------------------------------------------------------------------------------------
+
+/// The download for the app `write_cleared` makes.
+const BACKUP: &str = "/settings/apps/cleared/backup.zip";
+
+/// Every file under `dir`, keyed by its path below `dir` with `/` between the parts.
+fn files_below(dir: &std::path::Path) -> std::collections::BTreeMap<String, Vec<u8>> {
+    fn walk(
+        dir: &std::path::Path,
+        prefix: &str,
+        out: &mut std::collections::BTreeMap<String, Vec<u8>>,
+    ) {
+        for entry in fs::read_dir(dir).unwrap() {
+            let entry = entry.unwrap();
+            let name = format!("{prefix}{}", entry.file_name().to_string_lossy());
+            if entry.file_type().unwrap().is_dir() {
+                walk(&entry.path(), &format!("{name}/"), out);
+            } else {
+                out.insert(name, fs::read(entry.path()).unwrap());
+            }
+        }
+    }
+    let mut out = std::collections::BTreeMap::new();
+    walk(dir, "", &mut out);
+    out
+}
+
+/// What **Backup data** must answer when it could not make a complete file: the Apps
+/// page with a warning that names `path` and says no file was made, and nothing that a
+/// browser would save as a download.
+async fn assert_no_backup_was_made(handler: &Handler, path: &std::path::Path) {
+    let response = handler.handle(get(BACKUP)).await;
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(
+        response.headers().get(CONTENT_DISPOSITION).is_none(),
+        "an incomplete backup must not download"
+    );
+    assert!(header(&response, &CONTENT_TYPE).starts_with("text/html"));
+    let page = body_of(response).await;
+    assert!(page.contains("pv-notice-warn"), "{page}");
+    assert!(page.contains(&path.display().to_string()), "{page}");
+    assert!(page.contains("did not make a backup file"), "{page}");
+    assert!(page.contains("choose Backup data again"), "{page}");
+    assert!(page.contains(BACKUP), "the Apps page: {page}");
+    let findings = a11y::check(&page, Unit::Document);
+    assert!(findings.is_empty(), "{findings:#?}");
+
+    let head = handler.handle(request(Method::HEAD, BACKUP)).await;
+    assert_eq!(head.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(head.headers().get(CONTENT_DISPOSITION).is_none());
+}
+
+/// **Backup data** downloads a zip that holds every file under the app's folder in
+/// `data/`, byte for byte, at the path it has there.
+#[tokio::test]
+async fn test_backup_data_holds_every_file_of_the_app() {
+    let root = tempfile::tempdir().unwrap();
+    let (handler, log) = write_cleared(&root);
+    let app_data = log.parent().unwrap().parent().unwrap().to_path_buf();
+    fs::create_dir_all(app_data.join("snap").join("deep")).unwrap();
+    fs::write(app_data.join("snap").join("deep").join("extra.txt"), "kept").unwrap();
+
+    let response = handler.handle(get(BACKUP)).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(header(&response, &CONTENT_TYPE), "application/zip");
+    assert_eq!(
+        header(&response, &CONTENT_DISPOSITION),
+        "attachment; filename=\"cleared-backup.zip\""
+    );
+    let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    let zipped: std::collections::BTreeMap<String, Vec<u8>> = privatium_core::zip::entries(&bytes)
+        .unwrap()
+        .into_iter()
+        .collect();
+    let on_disk = files_below(&app_data);
+    assert!(
+        on_disk.contains_key("snap/deep/extra.txt"),
+        "{:?}",
+        on_disk.keys()
+    );
+    assert!(on_disk.keys().any(|name| name.starts_with("log/")));
+    assert_eq!(zipped, on_disk);
+}
+
+/// A file that cannot be read is not left out of the zip in silence: no file downloads,
+/// and the page names the file and says what to do.
+#[cfg(unix)]
+#[tokio::test]
+async fn test_backup_data_makes_no_file_when_a_file_cannot_be_read() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let root = tempfile::tempdir().unwrap();
+    let (handler, log) = write_cleared(&root);
+    let app_data = log.parent().unwrap().parent().unwrap().to_path_buf();
+    fs::create_dir_all(app_data.join("snap")).unwrap();
+    let locked = app_data.join("snap").join("keep-me.txt");
+    fs::write(&locked, "kept").unwrap();
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+    if fs::read(&locked).is_ok() {
+        eprintln!("skipped: this user reads a file whatever its mode says");
+        return;
+    }
+
+    assert_no_backup_was_made(&handler, &locked).await;
+
+    // Once the file can be read again, the same button makes the whole backup.
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o600)).unwrap();
+    let response = handler.handle(get(BACKUP)).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    let zipped = privatium_core::zip::entries(&bytes).unwrap();
+    assert!(
+        zipped
+            .iter()
+            .any(|(name, data)| name == "snap/keep-me.txt" && data == b"kept"),
+        "{:?}",
+        zipped.iter().map(|(name, _)| name).collect::<Vec<_>>()
+    );
+}
+
+/// A folder that cannot be listed stops the backup in the same way as a file that
+/// cannot be read.
+#[cfg(unix)]
+#[tokio::test]
+async fn test_backup_data_makes_no_file_when_a_folder_cannot_be_read() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let root = tempfile::tempdir().unwrap();
+    let (handler, log) = write_cleared(&root);
+    let app_data = log.parent().unwrap().parent().unwrap().to_path_buf();
+    let locked = app_data.join("snap").join("closed");
+    fs::create_dir_all(&locked).unwrap();
+    fs::write(locked.join("inside.txt"), "kept").unwrap();
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+    if fs::read_dir(&locked).is_ok() {
+        eprintln!("skipped: this user lists a folder whatever its mode says");
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
+        return;
+    }
+
+    assert_no_backup_was_made(&handler, &locked).await;
+
+    // The temporary folder can only be removed once this one can be listed again.
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+/// A symbolic link is neither followed nor left out in silence. Following it could put a
+/// file from outside the app's folder into the download, and leaving it out would make
+/// a backup that looks whole and is not.
+#[cfg(unix)]
+#[tokio::test]
+async fn test_backup_data_refuses_a_link_instead_of_following_or_skipping_it() {
+    let root = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let (handler, log) = write_cleared(&root);
+    let app_data = log.parent().unwrap().parent().unwrap().to_path_buf();
+    fs::create_dir_all(app_data.join("snap")).unwrap();
+    let target = outside.path().join("elsewhere.txt");
+    fs::write(&target, "outside-the-app-folder").unwrap();
+    let link = app_data.join("snap").join("link.txt");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+
+    assert_no_backup_was_made(&handler, &link).await;
+    let page = body_of(handler.handle(get(BACKUP)).await).await;
+    assert!(page.contains("neither a file nor a folder"), "{page}");
+    assert!(!page.contains("outside-the-app-folder"), "{page}");
+}
+
+/// An app this node does not have gets the not-found page, as before, and no download.
+#[tokio::test]
+async fn test_backup_data_answers_an_unknown_app_with_not_found() {
+    let root = tempfile::tempdir().unwrap();
+    let (handler, _log) = write_cleared(&root);
+    let response = handler
+        .handle(get("/settings/apps/nowhere/backup.zip"))
+        .await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    assert!(response.headers().get(CONTENT_DISPOSITION).is_none());
 }
 
 // ---------------------------------------------------------------------------------------
