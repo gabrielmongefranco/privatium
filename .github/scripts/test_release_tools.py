@@ -1,18 +1,19 @@
 # Project:  Privatium™  |  File: .github/scripts/test_release_tools.py
 # Authors:  Gabriel Mongefranco (@gabrielmongefranco)
-# Created:  2026-09-05  |  Modified: 2026-12-26
+# Created:  2026-09-05  |  Modified: 2026-12-28
 # Summary:  Verify release archive layout and the exact-commit CI prerequisite, including
 #           the wait for a run still in progress and the refusal of a one-platform run.
 #           See main README.md for full license information.
 
+import re
 import tempfile
 import unittest
 import zipfile
 import tarfile
 from pathlib import Path
 
-from release_tools import (ASSETS, EXAMPLE_APPS, RELEASE_CI_JOBS, PendingCI, package, package_portable,
-                           require_ci, wait_for_ci)
+from release_tools import (ASSETS, EXAMPLE_APPS, PORTABLE_README, RELEASE_CI_JOBS, PendingCI, package,
+                           package_portable, require_ci, wait_for_ci)
 
 
 def every_platform_passed(run_id):
@@ -42,6 +43,19 @@ class ReleaseTests(unittest.TestCase):
             self.assertIn("privatium-windows-portable.zip", ASSETS)
             self.assertEqual(len(set(ASSETS)), len(ASSETS), "no name twice")
             self.assertTrue(all(name.startswith("privatium") for name in ASSETS), "the download pattern")
+
+    def test_portable_zip_packages_every_example_app_the_binary_carries(self):
+        """A first run writes no example into an apps folder that already holds one, so an
+        example the portable zip leaves out never reaches its owner."""
+        examples = Path(__file__).resolve().parents[2] / "crates" / "privatium-core" / "src" / "app" / "examples.rs"
+        declared = re.search(r"pub const SLUGS: \[&str; \d+\] = \[([^\]]*)\];", examples.read_text(encoding="utf-8"))
+        self.assertIsNotNone(declared, "the SLUGS list in app/examples.rs")
+        self.assertEqual(EXAMPLE_APPS, tuple(re.findall(r'"([^"]+)"', declared.group(1))))
+
+    def test_portable_readme_counts_the_example_apps_the_zip_holds(self):
+        count = {3: "three", 4: "four", 5: "five", 6: "six"}[len(EXAMPLE_APPS)]
+        self.assertIn(f"{count} examples to start with", PORTABLE_README)
+
     def test_portable_zip_holds_the_binary_the_readme_and_the_example_apps(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

@@ -3,7 +3,7 @@ This file is part of Privatium
 docs/deployment.md
 Author(s): Gabriel Mongefranco
 Created: 2026-08-28
-Last Modified: 2026-12-26
+Last Modified: 2026-12-28
 Summary: Topologies, the always-on node, and per-OS firewall behaviour.
 Notes: See README file for documentation and full license information.
 
@@ -218,12 +218,12 @@ containing folder inside the archive.
 |---|---|---|
 | macOS | `privatium-mac.zip` | `privatium` |
 | Windows | `privatium-windows.zip` | `privatium.exe` |
-| Windows, portable | `privatium-windows-portable.zip` | `privatium.exe`, a `README.txt`, and a `privatium-data` folder holding the three example apps, so everything stays in one folder (`spec/cli.md §1`) |
+| Windows, portable | `privatium-windows-portable.zip` | `privatium.exe`, a `README.txt`, and a `privatium-data` folder holding the four example apps, so everything stays in one folder (`spec/cli.md §1`) |
 | Linux | `privatium-linux.tar.gz` | `privatium` |
 
 These are native builds on GitHub's `macos-latest`, `windows-latest` and
 `ubuntu-latest` runners, respectively. The shorter names do not imply universal
-architecture support. The binary includes Lua, SQLite and the three example apps, which
+architecture support. The binary includes Lua, SQLite and the four example apps, which
 it writes into an empty `apps/` folder on its first run; the portable zip carries them
 as files beside the program instead. Installers, AppImage, Flatpak and signed or
 notarized packages are not built yet.

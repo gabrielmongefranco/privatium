@@ -1,10 +1,10 @@
 # Project:  Privatium™  |  File: .github/workflows/ci.yml
 # Authors:  Gabriel Mongefranco (@gabrielmongefranco)
-# Created:  2026-08-31  |  Modified: 2026-12-26
+# Created:  2026-08-31  |  Modified: 2026-12-28
 # Summary:  The gate: formatting, Clippy, the test suite, the conformance items by name, the
 #           embedded example, the fresh-clone check, the header check, the browser tests,
-#           the generated skill references, the lint corpus, a release build and its
-#           packaging — on Linux, macOS and Windows, because one binary has to run on all
+#           the generated skill references, the lint corpus and the release packaging
+#           tests — on Linux, macOS and Windows, because one binary has to run on all
 #           three and an engine compiled from source that fails on one of them is found
 #           here, not by an owner. A pull request runs Linux alone and a merge to main runs
 #           all three, so nothing reaches a release untested on a platform while the two
@@ -127,7 +127,15 @@ jobs:
       # corpus itself is exercised by the test step above.
       - name: Reference apps lint clean
         shell: bash
-        run: cargo run -p privatium --locked -- --data-dir "$RUNNER_TEMP/lint-node" lint apps/hello apps/animals apps/sketch
+        run: cargo run -p privatium --locked -- --data-dir "$RUNNER_TEMP/lint-node" lint apps/hello apps/animals apps/sketch apps/pantry
+
+      # The portable zip has to hold every example app the binary carries, and its
+      # README.txt has to say what an owner may do with the folder. The tests read no
+      # platform-specific path, so one platform is enough.
+      - name: Release packaging tests
+        if: matrix.os == 'ubuntu-latest'
+        shell: bash
+        run: python3 -m unittest discover -s .github/scripts -p "test_*.py"
 
   # A second opinion from current stable, so a compiler change that will break the build
   # lands as one failing job rather than as a surprise the next time the MSRV moves.

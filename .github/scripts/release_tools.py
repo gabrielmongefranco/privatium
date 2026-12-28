@@ -1,6 +1,6 @@
 # Project:  Privatium™  |  File: .github/scripts/release_tools.py
 # Authors:  Gabriel Mongefranco (@gabrielmongefranco)
-# Created:  2026-09-05  |  Modified: 2026-12-26
+# Created:  2026-09-05  |  Modified: 2026-12-28
 # Summary:  Package a single executable — and for Windows a portable zip holding the
 #           privatium-data folder with the example apps — name every archive a release
 #           carries, and require successful CI on every platform for a release commit,
@@ -27,8 +27,10 @@ RELEASE_CI_EVENTS = ("push", "workflow_dispatch")
 RELEASE_CI_JOBS = tuple(f"check ({runner})" for runner in ("ubuntu-latest", "macos-latest", "windows-latest"))
 
 # The example apps of apps/README.md, the folders a portable zip carries under
-# privatium-data/apps/ so its launcher is never empty (spec/cli.md §1, §2).
-EXAMPLE_APPS = ("hello", "animals", "sketch")
+# privatium-data/apps/ so its launcher is never empty (spec/cli.md §1, §2). The same
+# list, in the same order, as SLUGS in crates/privatium-core/src/app/examples.rs: a first
+# run writes no example beside these, so one left out here never reaches a portable owner.
+EXAMPLE_APPS = ("hello", "animals", "sketch", "pantry")
 
 # One single-binary archive per platform, keyed as GitHub names the runner's operating
 # system, and the executable each holds.
@@ -49,7 +51,7 @@ Keep privatium.exe and the privatium-data folder together: while that folder sit
 beside the program, everything Privatium knows lives in it and nothing is written
 anywhere else on this computer (spec/cli.md section 1).
 
-  privatium-data\\apps      the apps; three examples to start with
+  privatium-data\\apps      the apps; four examples to start with
   privatium-data\\data      your information, as plain text files
   privatium-data\\identity  this node's keys; keep private
 

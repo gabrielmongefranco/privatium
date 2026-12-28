@@ -87,7 +87,9 @@ You can run Privatium on Windows, macOS, or Linux. Lua and SQLite are included.
    [your app in its own repository](docs/app-repository.md).
 
 The example apps are ordinary folders in the same place, so you can edit them, copy them
-or delete them; `./privatium new --examples` brings them back. See
+or delete them. To get one back after you delete it, name it twice, as in
+`./privatium new pantry --from pantry`. `./privatium new --examples` writes all four at
+once, and only when none of their folders is left. See
 [backup and restore](docs/backup-and-restore.md) for saving your data and
 [command-line options](spec/cli.md) for the rest of the commands.
 
