@@ -152,8 +152,10 @@ from joining, and once it has joined, the restored data and the cluster's are on
 It rebuilds everything — database, snapshots, views — from the text files. Depending on
 history size this takes seconds.
 
-`privatium restore --from <the backup>` does steps 3 and 5 in one go and tells you which
-of the three tiers below it read from. Add `--dry-run` to see what it would copy first.
+`privatium restore --from <the backup>` does step 3 for you and rebuilds the database
+from the copied files. It tells you which of the three tiers below it read from. It
+does not start Privatium, so do step 5 yourself when it finishes. Add `--dry-run` to see
+what it would copy first.
 It never overwrites a log file at all: a file you lack is copied in whole, a file you
 hold the start of grows by the rest, and one it cannot reconcile with what is already
 there stops the restore before anything is written (`spec/cli.md §7`). Stop the node
@@ -172,8 +174,9 @@ The system reads in three tiers, and tells you which one it used:
 | Only some log files | Those devices' history is restored; the others are missing. Partial, honest, no crash. |
 | One log file, opened in a text editor | You can still read your data with your eyes. |
 
-If the node starts in tier 3 it says so on the home screen and writes a `restore.tier3`
-alert. That message means "I rebuilt from scratch," not "something is broken."
+When Privatium has to rebuild an app from its text files alone, which is tier 3, it
+writes a `restore.tier3` alert. You find the alert on the **Space settings** page, under
+**Alerts**. It means "I rebuilt from scratch," not "something is broken."
 
 ## 4. Verify your backup — do this once
 
