@@ -2,7 +2,7 @@
 // crates/privatium-core/src/backup.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-04
-// Last Modified: 2026-09-05
+// Last Modified: 2026-12-28
 // Summary: `privatium restore --from <path>` (spec/cli.md §7): bringing a backed-up data/ folder into
 //          this node's data root before the three-tier rebuild runs. A plan first, then an
 //          apply, so `--dry-run` and the real thing read the same decisions. Log files are the
@@ -29,6 +29,7 @@
 
 use std::collections::BTreeSet;
 use std::fs;
+use std::io::{Read as _, Seek as _, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use thiserror::Error;
@@ -78,6 +79,10 @@ fn io_at(path: &Path) -> impl FnOnce(std::io::Error) -> BackupError {
         source,
     }
 }
+
+/// How many bytes of a log are compared or copied at a time. Logs only grow, so a
+/// restore reads them in pieces of this size rather than whole.
+const CHUNK: usize = 64 * 1024;
 
 /// Why a file is copied.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -238,43 +243,29 @@ impl Plan {
             let source = from.join(&name);
             let target = to.join(&name);
             let what = format!("log/{name}");
-            if !target.exists() {
-                self.copies.push(Copy {
+            let mut file = fs::File::open(&source).map_err(io_at(&source))?;
+            let compared = compare(&mut file, &source, &target)?;
+            let copy = |reason| Copy {
+                slug: slug.to_owned(),
+                what: what.clone(),
+                from: source.clone(),
+                to: target.clone(),
+                reason,
+            };
+            let skip = |reason: &str| Skip {
+                slug: slug.to_owned(),
+                what: what.clone(),
+                reason: reason.to_owned(),
+            };
+            match compared.standing {
+                Standing::Absent => self.copies.push(copy(Reason::Absent)),
+                Standing::BackupAhead => self.copies.push(copy(Reason::BackupAhead)),
+                Standing::Identical => self.skipped.push(skip("identical")),
+                Standing::OursAhead => self.skipped.push(skip("this node is ahead")),
+                Standing::Diverged => self.conflicts.push(Conflict {
                     slug: slug.to_owned(),
                     what,
-                    from: source,
-                    to: target,
-                    reason: Reason::Absent,
-                });
-                continue;
-            }
-            let theirs = fs::read(&source).map_err(io_at(&source))?;
-            let ours = fs::read(&target).map_err(io_at(&target))?;
-            if theirs == ours {
-                self.skipped.push(Skip {
-                    slug: slug.to_owned(),
-                    what,
-                    reason: "identical".to_owned(),
-                });
-            } else if theirs.starts_with(&ours) {
-                self.copies.push(Copy {
-                    slug: slug.to_owned(),
-                    what,
-                    from: source,
-                    to: target,
-                    reason: Reason::BackupAhead,
-                });
-            } else if ours.starts_with(&theirs) {
-                self.skipped.push(Skip {
-                    slug: slug.to_owned(),
-                    what,
-                    reason: "this node is ahead".to_owned(),
-                });
-            } else {
-                self.conflicts.push(Conflict {
-                    slug: slug.to_owned(),
-                    what,
-                });
+                }),
             }
         }
         Ok(())
@@ -369,6 +360,122 @@ fn list_files(dir: &Path, keep: impl Fn(&str) -> bool) -> Result<Vec<String>, Ba
     Ok(names)
 }
 
+/// How a log in the backup stands against this node's copy of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Standing {
+    /// This node has no file of that name.
+    Absent,
+    /// Both hold the same bytes.
+    Identical,
+    /// This node's copy is a strict byte prefix of the backup's.
+    BackupAhead,
+    /// The backup's copy is a strict byte prefix of this node's.
+    OursAhead,
+    /// Neither is a prefix of the other.
+    Diverged,
+}
+
+/// What [`compare`] found, with the lengths it was judged on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Compared {
+    standing: Standing,
+    /// The backup's copy, in bytes.
+    theirs: u64,
+    /// This node's copy, in bytes; 0 when it is absent.
+    ours: u64,
+}
+
+/// Compare the backup's copy of a log, open as `source`, with the file at `target`,
+/// reading [`CHUNK`] bytes of each at a time.
+fn compare(
+    source: &mut fs::File,
+    source_path: &Path,
+    target: &Path,
+) -> Result<Compared, BackupError> {
+    let theirs = source.metadata().map_err(io_at(source_path))?.len();
+    let mut ours_file = match fs::File::open(target) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(Compared {
+                standing: Standing::Absent,
+                theirs,
+                ours: 0,
+            });
+        }
+        Err(error) => return Err(io_at(target)(error)),
+    };
+    let ours = ours_file.metadata().map_err(io_at(target))?.len();
+    let common = theirs.min(ours);
+    let same = common_prefix(source, source_path, &mut ours_file, target, common)?;
+    let standing = if same < common {
+        Standing::Diverged
+    } else if theirs == ours {
+        Standing::Identical
+    } else if theirs > ours {
+        Standing::BackupAhead
+    } else {
+        Standing::OursAhead
+    };
+    Ok(Compared {
+        standing,
+        theirs,
+        ours,
+    })
+}
+
+/// How many of the first `len` bytes of `a` and `b` agree before the first that differs,
+/// read from the start of each, [`CHUNK`] bytes at a time.
+fn common_prefix(
+    a: &mut fs::File,
+    a_path: &Path,
+    b: &mut fs::File,
+    b_path: &Path,
+    len: u64,
+) -> Result<u64, BackupError> {
+    a.seek(SeekFrom::Start(0)).map_err(io_at(a_path))?;
+    b.seek(SeekFrom::Start(0)).map_err(io_at(b_path))?;
+    let mut left = vec![0u8; CHUNK];
+    let mut right = vec![0u8; CHUNK];
+    let mut done = 0u64;
+    while done < len {
+        let size = usize::try_from(len - done).map_or(CHUNK, |rest| rest.min(CHUNK));
+        a.read_exact(&mut left[..size]).map_err(io_at(a_path))?;
+        b.read_exact(&mut right[..size]).map_err(io_at(b_path))?;
+        if let Some(at) = left[..size]
+            .iter()
+            .zip(&right[..size])
+            .position(|(x, y)| x != y)
+        {
+            return Ok(done + at as u64);
+        }
+        done += size as u64;
+    }
+    Ok(done)
+}
+
+/// Copy bytes `start..end` of `source` to the end of `target`.
+fn copy_range(
+    source: &mut fs::File,
+    source_path: &Path,
+    start: u64,
+    end: u64,
+    target: &mut fs::File,
+    target_path: &Path,
+) -> Result<(), BackupError> {
+    source
+        .seek(SeekFrom::Start(start))
+        .map_err(io_at(source_path))?;
+    let wanted = end.saturating_sub(start);
+    let copied = std::io::copy(&mut source.take(wanted), target).map_err(io_at(target_path))?;
+    if copied != wanted {
+        return Err(io_at(source_path)(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "the file became shorter while it was being copied",
+        )));
+    }
+    Ok(())
+}
+
 /// Bring one log file in, against the disk as it stands now.
 ///
 /// A device's log is one writer's and only ever grows (`spec/protocol.md §3.1`), so
@@ -378,33 +485,40 @@ fn list_files(dir: &Path, keep: impl Fn(&str) -> bool) -> Result<Vec<String>, Ba
 /// synced, and a crash mid-way leaves at worst a partial last line the next start
 /// reports; identical, or this node ahead, so nothing; anything else, refused. A file
 /// that moved since the plan therefore gets the same answer the plan would have given it.
+/// The backup's file is read through one handle, so the bytes compared are the bytes
+/// copied even if a file syncer renames a new version into the backup meanwhile.
 fn copy_log(from: &Path, to: &Path, slug: &str, what: &str) -> Result<(), BackupError> {
-    let theirs = fs::read(from).map_err(io_at(from))?;
+    let mut source = fs::File::open(from).map_err(io_at(from))?;
     let dir = to.parent().unwrap_or(to);
     fs::create_dir_all(dir).map_err(io_at(dir))?;
-    let ours = match fs::read(to) {
-        Ok(bytes) => Some(bytes),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-        Err(error) => return Err(io_at(to)(error)),
-    };
-    match ours {
-        None => {
+    let compared = compare(&mut source, from, to)?;
+    match compared.standing {
+        Standing::Absent => {
             let part = to.with_extension("jsonl.part");
-            crate::durable::write_synced(&part, &theirs).map_err(io_at(&part))?;
+            let mut file = fs::File::create(&part).map_err(io_at(&part))?;
+            copy_range(&mut source, from, 0, compared.theirs, &mut file, &part)?;
+            file.sync_all().map_err(io_at(&part))?;
+            drop(file);
             fs::rename(&part, to).map_err(io_at(to))?;
             crate::durable::sync_dir(dir).map_err(io_at(dir))?;
         }
-        Some(ours) if ours == theirs || ours.starts_with(&theirs) => {}
-        Some(ours) if theirs.starts_with(&ours) => {
-            use std::io::Write as _;
+        Standing::Identical | Standing::OursAhead => {}
+        Standing::BackupAhead => {
             let mut file = fs::OpenOptions::new()
                 .append(true)
                 .open(to)
                 .map_err(io_at(to))?;
-            file.write_all(&theirs[ours.len()..]).map_err(io_at(to))?;
+            copy_range(
+                &mut source,
+                from,
+                compared.ours,
+                compared.theirs,
+                &mut file,
+                to,
+            )?;
             file.sync_all().map_err(io_at(to))?;
         }
-        Some(_) => {
+        Standing::Diverged => {
             return Err(BackupError::Diverged {
                 count: 1,
                 first: format!("{slug}/{what}"),
@@ -414,10 +528,10 @@ fn copy_log(from: &Path, to: &Path, slug: &str, what: &str) -> Result<(), Backup
     Ok(())
 }
 
-/// Copy a snapshot directory: its files, one level, which is all `§5.1` has — into a
-/// `.part` beside the destination, every file synced, then one rename, so a crash leaves
-/// a directory `snapshot::list` ignores rather than a snapshot with files missing. A
-/// destination that appeared since the plan is left as it is.
+/// Copy a snapshot directory: its files, one level, which is all `§5.1` has, each copied
+/// in pieces — into a `.part` beside the destination, every file synced, then one
+/// rename, so a crash leaves a directory `snapshot::list` ignores rather than a snapshot
+/// with files missing. A destination that appeared since the plan is left as it is.
 fn copy_dir(from: &Path, to: &Path) -> Result<(), BackupError> {
     if to.exists() {
         return Ok(());
@@ -431,11 +545,14 @@ fn copy_dir(from: &Path, to: &Path) -> Result<(), BackupError> {
         let entry = entry.map_err(io_at(from))?;
         let path = entry.path();
         if path.is_file() {
-            let bytes = fs::read(&path).map_err(io_at(&path))?;
+            let mut source = fs::File::open(&path).map_err(io_at(&path))?;
             let target = part.join(entry.file_name());
-            crate::durable::write_synced(&target, &bytes).map_err(io_at(&target))?;
+            let mut file = fs::File::create(&target).map_err(io_at(&target))?;
+            std::io::copy(&mut source, &mut file).map_err(io_at(&target))?;
+            file.sync_all().map_err(io_at(&target))?;
         }
     }
+    crate::durable::sync_dir(&part).map_err(io_at(&part))?;
     fs::rename(&part, to).map_err(io_at(to))?;
     if let Some(parent) = to.parent() {
         crate::durable::sync_dir(parent).map_err(io_at(parent))?;
@@ -583,6 +700,68 @@ mod tests {
             fs::read_to_string(ours.join("ddd.jsonl")).unwrap(),
             "1\nX\n"
         );
+    }
+
+    /// Logs longer than one read are compared and grown correctly across the reads: a
+    /// difference past the first piece is a divergence, and a suffix that spans several
+    /// pieces is appended whole.
+    #[test]
+    fn logs_longer_than_one_read_are_compared_and_grown_across_reads() {
+        let backup = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let paths = Paths::rooted(root.path());
+        let data = backup.path().join("data");
+        let line = |n: usize| format!("{{\"seq\":{n},\"pad\":\"{}\"}}\n", "x".repeat(97));
+        let full: String = (1..=4000).map(line).collect();
+        assert!(full.len() > 5 * CHUNK);
+        let cut = |bytes: usize| full[..bytes].to_owned();
+        write(&data.join("hello/log/aaa.jsonl"), &full);
+        write(&data.join("hello/log/bbb.jsonl"), &full);
+        write(&data.join("hello/log/ccc.jsonl"), &cut(2 * CHUNK + 17));
+        write(&data.join("hello/log/ddd.jsonl"), &full);
+        let ours = paths.app_log_dir("hello");
+        // aaa: this node holds a prefix that ends inside the second piece.
+        write(&ours.join("aaa.jsonl"), &cut(CHUNK + 5));
+        // bbb: identical. ccc: this node is ahead.
+        write(&ours.join("bbb.jsonl"), &full);
+        write(&ours.join("ccc.jsonl"), &full);
+        // ddd: one byte differs in the fourth piece.
+        let mut changed = full.clone().into_bytes();
+        changed[3 * CHUNK + 9] = b'y';
+        fs::write(ours.join("ddd.jsonl"), &changed).unwrap();
+
+        let plan = Plan::build(&data, &paths, None).unwrap();
+        let copies: Vec<(&str, Reason)> = plan
+            .copies
+            .iter()
+            .map(|c| (c.what.as_str(), c.reason))
+            .collect();
+        assert_eq!(copies, [("log/aaa.jsonl", Reason::BackupAhead)]);
+        let skipped: Vec<(&str, &str)> = plan
+            .skipped
+            .iter()
+            .map(|s| (s.what.as_str(), s.reason.as_str()))
+            .collect();
+        assert_eq!(
+            skipped,
+            [
+                ("log/bbb.jsonl", "identical"),
+                ("log/ccc.jsonl", "this node is ahead")
+            ]
+        );
+        assert_eq!(plan.conflicts.len(), 1);
+        assert_eq!(plan.conflicts[0].what, "log/ddd.jsonl");
+
+        fs::remove_file(data.join("hello/log/ddd.jsonl")).unwrap();
+        let plan = Plan::build(&data, &paths, None).unwrap();
+        plan.apply().unwrap();
+        assert_eq!(fs::read_to_string(ours.join("aaa.jsonl")).unwrap(), full);
+        assert_eq!(fs::read_to_string(ours.join("ccc.jsonl")).unwrap(), full);
+
+        // A log this node lacks is copied whole.
+        write(&data.join("hello/log/eee.jsonl"), &full);
+        Plan::build(&data, &paths, None).unwrap().apply().unwrap();
+        assert_eq!(fs::read_to_string(ours.join("eee.jsonl")).unwrap(), full);
     }
 
     #[test]
