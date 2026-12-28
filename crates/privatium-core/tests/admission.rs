@@ -1520,7 +1520,10 @@ fn test_spec_2_3_1_an_expired_node_with_no_other_active_member_renews_its_own_ce
         .put(
             sys::NODE,
             "g8rr3y7w",
-            &json!({ "cluster_id": "zzzzzzzz", "cert_expires_at": privatium_core::log::format_ts(later + days(30)) }),
+            &json!({
+                "cluster_id": "zzzzzzzz",
+                "cert_expires_at": privatium_core::log::format_ts(later + days(30)),
+            }),
         )
         .unwrap();
     node.refresh().unwrap();

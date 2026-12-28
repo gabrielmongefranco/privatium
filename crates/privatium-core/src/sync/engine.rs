@@ -691,7 +691,7 @@ impl Client {
         let (crypto, confirm) = handshake
             .finish(&hello, jiff::Timestamp::now())
             .map_err(|error| match error {
-                // spec/protocol.md §2.3.2: said as a clock problem, which it is.
+                // Dated too far ahead means the clocks differ (spec/protocol.md §2.3.2).
                 crate::session::SessionError::Clock => {
                     "peer certificate is dated more than a day ahead; the two computers disagree about the date and time"
                 }

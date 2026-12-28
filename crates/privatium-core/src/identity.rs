@@ -141,8 +141,8 @@ pub struct Identity {
     certificate: Certificate,
     renewed: bool,
     founded: bool,
-    /// Whether `node.cert` was missing beside a cluster key this start did not create;
-    /// the certificate held meanwhile is written by [`settle_certificate`](Self::settle_certificate).
+    /// Whether `node.cert` was missing beside a cluster key this start did not create.
+    /// [`settle_certificate`](Self::settle_certificate) writes the one held meanwhile.
     certificate_missing: bool,
 }
 

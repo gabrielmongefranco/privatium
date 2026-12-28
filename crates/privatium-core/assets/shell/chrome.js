@@ -278,7 +278,8 @@ export function unchanged(target, fragment, doc = globalThis.document) {
 export function installQuietSwaps(doc = globalThis.document) {
   doc.addEventListener('htmx:oobBeforeSwap', event => {
     const detail = event.detail;
-    if (detail?.target && detail.fragment && unchanged(detail.target, detail.fragment, doc)) detail.shouldSwap = false;
+    if (!detail?.target || !detail.fragment) return;
+    if (unchanged(detail.target, detail.fragment, doc)) detail.shouldSwap = false;
   });
 }
 
