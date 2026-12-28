@@ -2,7 +2,7 @@
 // crates/privatium-core/src/app/mod.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-02
-// Last Modified: 2026-12-27
+// Last Modified: 2026-12-28
 // Summary: The app loader — the lifecycle of spec/app-contract.md §8 up to and including mount.
 //          Discovers app folders, refuses per app and loudly (§3.1), keeps sys_app as events
 //          (§3.4), and owns each app's log, store and — for Tier 1 — its Lua host. The node's
@@ -878,7 +878,7 @@ impl Node {
         let app = self.apps.get(slug).ok_or_else(|| Error::AppNotLoaded {
             slug: slug.to_owned(),
         })?;
-        if app.log.seq() == 0 && app.log.heads().is_empty() {
+        if app.log.holds_no_event() {
             return Ok(Vec::new());
         }
         let events = app.store.read_log(&store::cutoff_now()).map_err(boxed)?;
@@ -895,7 +895,7 @@ impl Node {
         let app = self.apps.get(slug).ok_or_else(|| Error::AppNotLoaded {
             slug: slug.to_owned(),
         })?;
-        if app.log.seq() == 0 && app.log.heads().is_empty() {
+        if app.log.holds_no_event() {
             return Ok(RecordSummary {
                 records: 0,
                 last_changed: None,
@@ -984,11 +984,7 @@ impl Node {
     /// what each log keeps in memory.
     #[must_use]
     pub fn welcome_asked(&self) -> bool {
-        self.state.welcome_pending()
-            && self
-                .apps
-                .values()
-                .all(|app| app.log.seq() == 0 && app.log.heads().is_empty())
+        self.state.welcome_pending() && self.apps.values().all(|app| app.log.holds_no_event())
     }
 
     /// Record the owner's answer to the first-start question (`spec/app-contract.md §9`).

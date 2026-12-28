@@ -2,7 +2,7 @@
 // crates/privatium-core/src/lib.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-08-31
-// Last Modified: 2026-12-27
+// Last Modified: 2026-12-28
 // Summary: Crate root. The error type, the engine linkage probe, `Node::open` and the bootstrap order
 //          it follows, the sink that turns what a log scan found into sys_audit rows
 //          (spec/protocol.md §4.4), and the node-level API of spec/app-contract.md §6 —
@@ -283,6 +283,20 @@ pub enum Error {
         path: PathBuf,
         /// What failed.
         reason: String,
+    },
+
+    /// This node's own log already holds the highest `seq` there is, so no further event
+    /// can take a number that was not issued before (`spec/protocol.md §4.1`). Only a line
+    /// with a wrong `seq` gets a log here: counting one event a millisecond would take
+    /// longer than any disk lasts.
+    #[error(
+        "{path}: the log for the app \"{app}\" has used the highest event number there is, so nothing more can be written to it. A line with a wrong `seq` in that file is the usual cause. The node never changes a log file, so it cannot repair this. What the app already holds stays readable"
+    )]
+    SeqExhausted {
+        /// The log file.
+        path: PathBuf,
+        /// The app the log belongs to.
+        app: String,
     },
 
     /// This node's own log file is no longer the one it has been appending to: another

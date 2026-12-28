@@ -2,7 +2,7 @@
 // crates/privatium-core/src/log/writer.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-01
-// Last Modified: 2026-12-27
+// Last Modified: 2026-12-28
 // Summary: The single writer of one data/<slug>/log/<dev>.jsonl (AGENTS.md 2). Appends puts,
 //          tombstones, and all-or-nothing batches, with `seq` gapless per spec/protocol.md
 //          §4.1 and the clock read here rather than taken from a caller.
@@ -360,7 +360,7 @@ impl Writer {
         d: &D,
     ) -> Result<u64> {
         let ts = now();
-        let seq = self.seq + 1;
+        let seq = next_seq(self.seq, &self.path, &self.app)?;
         // The counter is ticked on a copy and taken only once the line is on disk, as a
         // batch does: a line that did not land consumed no `lam`.
         let mut staged = *lam;
@@ -389,7 +389,7 @@ impl Writer {
     /// irrecoverably is to destroy `data/`.
     pub fn del(&mut self, lam: &mut Lamport, tbl: &str, id: &str) -> Result<u64> {
         let ts = now();
-        let seq = self.seq + 1;
+        let seq = next_seq(self.seq, &self.path, &self.app)?;
         let mut staged = *lam;
         let line = serialize::<()>(
             seq,
@@ -435,6 +435,7 @@ impl Writer {
     {
         let (seq, staged, lines) = {
             let mut batch = Batch {
+                path: &self.path,
                 app: &self.app,
                 dev: &self.dev,
                 ts: now(),
@@ -642,6 +643,7 @@ impl Writer {
 /// there are (`§4.1`).
 #[derive(Debug)]
 pub struct Batch<'a> {
+    path: &'a Path,
     app: &'a str,
     dev: &'a str,
     ts: String,
@@ -666,18 +668,16 @@ impl Batch<'_> {
     /// Stage one `put`.
     pub fn put<D: Serialize>(&mut self, tbl: &str, id: &str, d: &D) -> Result<()> {
         let d = serde_json::to_string(d)?;
-        self.stage(Op::Put, tbl, id, Some(d));
-        Ok(())
+        self.stage(Op::Put, tbl, id, Some(d))
     }
 
     /// Stage one tombstone.
     pub fn del(&mut self, tbl: &str, id: &str) -> Result<()> {
-        self.stage(Op::Del, tbl, id, None);
-        Ok(())
+        self.stage(Op::Del, tbl, id, None)
     }
 
-    fn stage(&mut self, op: Op, tbl: &str, id: &str, d: Option<String>) {
-        self.seq += 1;
+    fn stage(&mut self, op: Op, tbl: &str, id: &str, d: Option<String>) -> Result<()> {
+        self.seq = next_seq(self.seq, self.path, self.app)?;
         self.staged.push(Staged {
             seq: self.seq,
             lam: self.lam.tick(),
@@ -686,6 +686,7 @@ impl Batch<'_> {
             id: id.to_owned(),
             d,
         });
+        Ok(())
     }
 
     /// The instant every event in this batch carries.
@@ -776,6 +777,15 @@ fn sync_parent(path: &Path, durability: Durability) -> Result<()> {
         crate::durable::sync_dir(dir).map_err(io_at(dir))?;
     }
     Ok(())
+}
+
+/// The `seq` after `seq`, or [`Error::SeqExhausted`] at the highest there is: wrapping to
+/// a lower number would issue one a second time (`§4.1`).
+fn next_seq(seq: u64, path: &Path, app: &str) -> Result<u64> {
+    seq.checked_add(1).ok_or_else(|| Error::SeqExhausted {
+        path: path.to_path_buf(),
+        app: app.to_owned(),
+    })
 }
 
 /// `§4.1`: `dev` MUST equal the log filename and `app` MUST equal the containing directory.
