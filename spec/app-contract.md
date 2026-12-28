@@ -298,7 +298,10 @@ again brings its rows back.
 Nothing in it writes a row, drops or alters an object, opens a transaction or sets a
 pragma — rows arrive by append, and the linter refuses the rest (`spec/cli.md §5.1`,
 `PV107`), judging each statement by the actions the engine reports for it rather than by
-its first word.
+its first word. The node reads the file by running it in a throwaway database, and stops
+it there when its statements run for more than 2 seconds, build a value longer than
+1,000,000 bytes or store more than 10 MB. The app is then refused at load, with a message
+that says which limit the file reached.
 
 A declared `CREATE INDEX` is honoured: the cache recreates every index the file declares
 whenever it rebuilds a table, so a query planned against `schema.sql` runs against the

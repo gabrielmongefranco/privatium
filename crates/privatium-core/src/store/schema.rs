@@ -26,7 +26,10 @@
 
 use std::fmt::Write as _;
 
-use rusqlite::Connection;
+use std::time::{Duration, Instant};
+
+use rusqlite::limits::Limit;
+use rusqlite::{Connection, ErrorCode};
 use sha2::{Digest, Sha256};
 
 use crate::store::{StoreError, decimal, params, sandbox};
@@ -36,6 +39,20 @@ pub const ID_COLUMN: &str = "id";
 
 /// The longest table or column name, in characters (`spec/app-contract.md §4.5`).
 pub const MAX_NAME_LEN: usize = 64;
+
+/// How long the statements of a `schema.sql` may run. Declarations take milliseconds;
+/// only a statement that computes rows comes near this.
+pub const DDL_DEADLINE: Duration = Duration::from_secs(2);
+
+/// The longest string or blob a `schema.sql` may build while it runs, in bytes.
+const DDL_MAX_LENGTH: i32 = 1_000_000;
+
+/// The most pages its throwaway database may hold while it runs: 10 MB at SQLite's
+/// default page size of 4096 bytes. Empty tables, views and indexes take a few pages each.
+const DDL_MAX_PAGES: i64 = 2_560;
+
+/// How many virtual machine steps SQLite runs between two checks of the deadline.
+const DDL_PROGRESS_STEPS: i32 = 1_000;
 
 /// The start of every name the framework gives its own tables and views in an app's cache,
 /// such as `pv_tombstone` and `pv_rank` (`spec/data-dictionary.md §5`). Compared without
@@ -258,28 +275,15 @@ impl Schema {
     /// nothing in the file can reach the filesystem or the real cache.
     pub fn parse(sql: &str) -> Result<Self, StoreError> {
         let mut conn = Connection::open_in_memory().map_err(StoreError::Sql)?;
-        // `spec/app-contract.md §4.5` accepts a `REFERENCES` clause and does not enforce
-        // it; the bundled SQLite would otherwise enforce it by default.
-        conn.execute_batch("PRAGMA foreign_keys = OFF;")
-            .map_err(StoreError::Sql)?;
         decimal::register(&conn).map_err(StoreError::Sql)?;
         params::register(&conn).map_err(StoreError::Sql)?;
-        conn.authorizer(Some(sandbox::authorize_ddl))
-            .map_err(StoreError::Sql)?;
 
         // SQLite refuses a `$name` inside a view; the framework's `pv_param('name')` is
-        // what runs in its place (`spec/data-api.md §1`, `params`).
+        // what runs in its place (`spec/data-api.md §1`, `params`). The introspection
+        // below uses `pragma_table_info`, which the authorizer would refuse as a PRAGMA,
+        // and `run_ddl` has already taken it off.
         let ddl = params::rewrite(sql);
-        conn.execute_batch(&ddl)
-            .map_err(|source| StoreError::Schema {
-                problem: first_line(&source.to_string()),
-            })?;
-        // The file has run; the introspection below uses `pragma_table_info`, which the
-        // authorizer would refuse as a PRAGMA, and needs no sandbox of its own.
-        conn.authorizer::<fn(rusqlite::hooks::AuthContext<'_>) -> rusqlite::hooks::Authorization>(
-            None,
-        )
-        .map_err(StoreError::Sql)?;
+        run_ddl(&mut conn, &ddl)?;
 
         refuse_reserved(&conn)?;
         let tables = read_tables(&conn)?;
@@ -358,6 +362,75 @@ fn read_tables(conn: &Connection) -> Result<Vec<Table>, StoreError> {
         tables.push(Table { name, columns });
     }
     Ok(tables)
+}
+
+/// Run the statements of a `schema.sql` on `conn`, a new in-memory database, the way both
+/// the parser and the constraint check before an append run them, and take the authorizer
+/// and the limits off again afterward.
+///
+/// The statements run under [`sandbox::authorize_ddl`], with foreign keys off, because
+/// `spec/app-contract.md §4.5` accepts a `REFERENCES` clause and does not enforce it and
+/// the bundled SQLite enforces one by default. They also run within [`DDL_DEADLINE`],
+/// [`DDL_MAX_LENGTH`] and [`DDL_MAX_PAGES`], so a statement that computes rows without end,
+/// such as a recursive query in a `CREATE TABLE ... AS SELECT`, is stopped with a message
+/// that names the cause instead of holding the app loader or the linter and taking memory.
+pub(crate) fn run_ddl(conn: &mut Connection, ddl: &str) -> Result<(), StoreError> {
+    conn.execute_batch("PRAGMA foreign_keys = OFF;")
+        .map_err(StoreError::Sql)?;
+    let pages: i64 = conn
+        .pragma_query_value(None, "max_page_count", |row| row.get(0))
+        .map_err(StoreError::Sql)?;
+    conn.pragma_update(None, "max_page_count", DDL_MAX_PAGES)
+        .map_err(StoreError::Sql)?;
+    let length = conn
+        .set_limit(Limit::SQLITE_LIMIT_LENGTH, DDL_MAX_LENGTH)
+        .map_err(StoreError::Sql)?;
+    let started = Instant::now();
+    conn.progress_handler(
+        DDL_PROGRESS_STEPS,
+        Some(move || started.elapsed() > DDL_DEADLINE),
+    )
+    .map_err(StoreError::Sql)?;
+    conn.authorizer(Some(sandbox::authorize_ddl))
+        .map_err(StoreError::Sql)?;
+
+    let ran = conn.execute_batch(ddl);
+
+    conn.authorizer::<fn(rusqlite::hooks::AuthContext<'_>) -> rusqlite::hooks::Authorization>(None)
+        .map_err(StoreError::Sql)?;
+    conn.progress_handler(0, None::<fn() -> bool>)
+        .map_err(StoreError::Sql)?;
+    conn.set_limit(Limit::SQLITE_LIMIT_LENGTH, length)
+        .map_err(StoreError::Sql)?;
+    conn.pragma_update(None, "max_page_count", pages)
+        .map_err(StoreError::Sql)?;
+    ran.map_err(|source| StoreError::Schema {
+        problem: ddl_problem(&source),
+    })
+}
+
+/// What a person reads when the statements of a `schema.sql` fail: the engine's own first
+/// line, or, when one of [`run_ddl`]'s limits stopped them, which limit and what to remove.
+fn ddl_problem(error: &rusqlite::Error) -> String {
+    let what = match error.sqlite_error_code() {
+        Some(ErrorCode::OperationInterrupted) => format!(
+            "running it took more than {} seconds",
+            DDL_DEADLINE.as_secs()
+        ),
+        Some(ErrorCode::TooBig) => {
+            format!("it builds a value longer than {DDL_MAX_LENGTH} bytes")
+        }
+        Some(ErrorCode::DiskFull) => format!(
+            "it stores more than {} MB of data",
+            DDL_MAX_PAGES * 4_096 / 1_000_000
+        ),
+        _ => return first_line(&error.to_string()),
+    };
+    format!(
+        "{what}, so it was stopped. A schema.sql only declares tables, views and indexes. \
+         Remove any statement that builds rows, such as CREATE TABLE ... AS SELECT or \
+         INSERT, and load the app again."
+    )
 }
 
 /// `spec/data-dictionary.md §5`: no table, view or index of an app's may start with
@@ -526,7 +599,7 @@ pub(crate) fn first_line(message: &str) -> String {
 // tests inside src/, so each one opts out where it is declared.
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// The whole point of introspecting rather than matching text: a schema written the
@@ -638,6 +711,54 @@ mod tests {
                 "{sql}: {error}"
             );
         }
+    }
+
+    /// A query that never ends, written as an infinite count so that it holds no rows.
+    pub(crate) const SPIN: &str = "CREATE TABLE spin AS SELECT 'x' AS id, count(*) AS n FROM \
+         (WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c) SELECT x FROM c);";
+
+    /// A `schema.sql` that never finishes is stopped at the deadline with a message that
+    /// says what to remove, so neither the app loader nor the linter waits for it forever.
+    #[test]
+    fn a_schema_that_never_finishes_is_stopped_at_the_deadline() {
+        let started = std::time::Instant::now();
+        let error = Schema::parse(SPIN).unwrap_err().to_string();
+        assert!(
+            started.elapsed() < DDL_DEADLINE * 5,
+            "{:?}",
+            started.elapsed()
+        );
+        assert!(error.contains("more than 2 seconds"), "{error}");
+        assert!(error.contains("CREATE TABLE ... AS SELECT"), "{error}");
+    }
+
+    /// A value longer than the length limit is refused while the file runs, before it can
+    /// take memory the node needs.
+    #[test]
+    fn a_schema_that_builds_a_huge_value_is_stopped() {
+        let error = Schema::parse(
+            "CREATE TABLE big AS WITH RECURSIVE c(x, n) AS \
+             (SELECT 'ab', 0 UNION ALL SELECT x || x, n + 1 FROM c WHERE n < 22) \
+             SELECT max(x) AS id FROM c;",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("longer than"), "{error}");
+    }
+
+    /// Rows past the size limit are refused too: a file that stores more than a few
+    /// megabytes is not declaring tables.
+    #[test]
+    fn a_schema_that_stores_too_much_is_stopped() {
+        let error = Schema::parse(
+            "CREATE TABLE seed AS WITH RECURSIVE c(x) AS \
+             (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 200000) \
+             SELECT printf('%d', x) AS id, zeroblob(100) AS pad FROM c;",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("more than"), "{error}");
+        assert!(error.contains("MB"), "{error}");
     }
 
     /// `spec/app-contract.md §4.5` — the file is optional, and its absence is ordinary.

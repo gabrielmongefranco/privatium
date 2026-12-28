@@ -1,6 +1,6 @@
 # Project:  Privatium™  |  File: crates/privatium-core/Cargo.toml
 # Authors:  Gabriel Mongefranco (@gabrielmongefranco)
-# Created:  2026-08-31  |  Modified: 2026-09-26
+# Created:  2026-08-31  |  Modified: 2026-12-28
 # Summary:  The library. One core crate per ADR 0002 — the server, the shells, and (later)
 #           uniffi all consume this and nothing else.
 #           See main README.md for full license information.
@@ -26,13 +26,15 @@ repository.workspace   = true
 # feature is off) and refused by name in the sandbox authorizer besides. `functions`,
 # `window` and `collation` are the framework's exact-decimal SQL surface
 # (spec/data-dictionary.md §2.1, `store::decimal`); `hooks` is the authorizer that makes
-# an app's connection read-only (spec/app-contract.md §7, `store::sandbox`).
+# an app's connection read-only (spec/app-contract.md §7, `store::sandbox`), and its
+# progress handler stops a `schema.sql` that runs too long. `limits` caps the length of a
+# value that file can build while it runs (`store::schema`).
 #
 # `column_metadata` compiles the amalgamation with SQLITE_ENABLE_COLUMN_METADATA, so
 # a result column reports the table and column it originates in — through views too —
 # which is how pv.query finds a column's declared type (spec/lua-api.md §3.2): the cache
 # declares storage types, and DECIMAL or BIGINT lives only in the schema.
-rusqlite  = { workspace = true, features = ["bundled", "functions", "window", "collation", "hooks", "column_metadata"] }
+rusqlite  = { workspace = true, features = ["bundled", "functions", "window", "collation", "hooks", "limits", "column_metadata"] }
 mlua      = { workspace = true, features = ["lua54", "vendored", "send"] }
 # The linter reads app.lua, lib/*.lua and every template's Lua as an AST rather than as
 # text, so a rule never has to guess at syntax with a regex. `lua54` is the dialect the
