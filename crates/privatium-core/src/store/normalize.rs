@@ -2,7 +2,7 @@
 // crates/privatium-core/src/store/normalize.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-03
-// Last Modified: 2026-09-03
+// Last Modified: 2026-12-28
 // Summary: Typed writes (spec/data-dictionary.md §2.1, spec/lua-api.md §3.3): the values of a `d` about
 //          to be appended, checked and normalized against the column each names — BIGINT and
 //          DECIMAL as digit strings at the declared scale, BOOLEAN as true/false, and DATE,
@@ -58,7 +58,10 @@ impl DateOrder {
 pub struct Refused {
     /// The column.
     pub column: String,
-    /// What was wrong, naming the value and the spellings that would have worked.
+    /// What was wrong, naming the type the column expects and the spellings that would
+    /// have worked. Never the value itself: it may be a name or a phone number typed into
+    /// the wrong field, and this text reaches standard error and the error page
+    /// (`skills/project-preferences/SKILL.md`, Security expectations).
     pub problem: String,
 }
 
@@ -104,6 +107,8 @@ fn normalize_value(column: &Column, value: &Value, order: DateOrder) -> Result<V
 
 /// `BIGINT`: a JSON integer or a string of digits, as the digits (`§2.1`).
 fn integer(value: &Value) -> Result<String, String> {
+    const NOT_AN_INTEGER: &str =
+        "the value is not an integer; a BIGINT column holds a whole number";
     match value {
         Value::Number(n) => {
             if let Some(i) = n.as_i64() {
@@ -112,16 +117,14 @@ fn integer(value: &Value) -> Result<String, String> {
             if let Some(u) = n.as_u64() {
                 return Ok(u.to_string());
             }
-            Err(format!("{n} is not an integer; a BIGINT is a whole number"))
+            Err(NOT_AN_INTEGER.to_owned())
         }
         Value::String(text) => text
             .trim()
             .parse::<i64>()
             .map(|i| i.to_string())
-            .map_err(|_| format!("{text:?} is not an integer; a BIGINT is a whole number")),
-        other => Err(format!(
-            "{other} is not an integer; a BIGINT is a whole number"
-        )),
+            .map_err(|_| NOT_AN_INTEGER.to_owned()),
+        _ => Err(NOT_AN_INTEGER.to_owned()),
     }
 }
 
@@ -136,17 +139,29 @@ fn decimal(value: &Value, scale: u8) -> Result<String, String> {
         // `12.5`; a computed float that is not exact arrives with its noise and is refused
         // below for having too many places, which is the right answer for it.
         Value::Number(n) => n.to_string(),
-        other => return Err(format!("{other} is not a decimal")),
+        _ => return Err(NOT_A_DECIMAL.to_owned()),
     };
-    let parsed = Decimal::parse(&text)
-        .ok_or_else(|| format!("{text:?} is not a decimal ([-]digits[.digits])"))?;
+    let parsed = Decimal::parse(&text).ok_or_else(|| NOT_A_DECIMAL.to_owned())?;
     let scaled = parsed.with_scale(scale);
     if scaled.compare(parsed) != std::cmp::Ordering::Equal {
         return Err(format!(
-            "{text:?} has more than {scale} decimal place(s), which this column cannot hold"
+            "the value has more than {}, which this column cannot hold",
+            count(usize::from(scale), "decimal place", "decimal places")
         ));
     }
     Ok(scaled.to_string())
+}
+
+const NOT_A_DECIMAL: &str = "the value is not a decimal; write digits, with a minus sign or a \
+                             decimal point if needed, such as -12.50";
+
+/// `n` and the noun that goes with it: `1 decimal place`, `2 decimal places`.
+fn count(n: usize, one: &str, many: &str) -> String {
+    if n == 1 {
+        format!("{n} {one}")
+    } else {
+        format!("{n} {many}")
+    }
 }
 
 /// `BOOLEAN`: `true`/`false`, the words people type, or `1`/`0`.
@@ -156,16 +171,18 @@ fn boolean(value: &Value) -> Result<bool, String> {
         Value::Number(n) => match n.as_i64() {
             Some(1) => Ok(true),
             Some(0) => Ok(false),
-            _ => Err(format!("{n} is not a boolean; write true or false")),
+            _ => Err(NOT_A_BOOLEAN.to_owned()),
         },
         Value::String(text) => match text.trim().to_ascii_lowercase().as_str() {
             "true" | "1" | "yes" | "on" | "y" => Ok(true),
             "false" | "0" | "no" | "off" | "n" | "" => Ok(false),
-            _ => Err(format!("{text:?} is not a boolean; write true or false")),
+            _ => Err(NOT_A_BOOLEAN.to_owned()),
         },
-        other => Err(format!("{other} is not a boolean; write true or false")),
+        _ => Err(NOT_A_BOOLEAN.to_owned()),
     }
 }
+
+const NOT_A_BOOLEAN: &str = "the value is not a boolean; write true or false";
 
 /// `DATE`: any of the spellings [`parse_date`] accepts, as `YYYY-MM-DD`.
 fn date(value: &Value, order: DateOrder) -> Result<String, String> {
@@ -178,20 +195,20 @@ fn date(value: &Value, order: DateOrder) -> Result<String, String> {
         _ => None,
     };
     parsed.map(|d| d.to_string()).ok_or_else(|| {
-        format!("{value} is not a date; write 2026-09-03, 3/9/2026, 3 September 2026 or 09-SEP-26")
+        "the value is not a date; write 2026-09-03, 3/9/2026, 3 September 2026 or 09-SEP-26"
+            .to_owned()
     })
 }
 
 /// `TIME`: `HH:MM`, `HH:MM:SS`, or a 12-hour clock with am/pm, as `HH:MM:SS`.
 fn time(value: &Value) -> Result<String, String> {
+    const NOT_A_TIME: &str = "the value is not a time; write 14:03, 14:03:11 or 2:03 pm";
     let Value::String(text) = value else {
-        return Err(format!(
-            "{value} is not a time; write 14:03, 14:03:11 or 2:03 pm"
-        ));
+        return Err(NOT_A_TIME.to_owned());
     };
     parse_time(text)
         .map(|t| format!("{:02}:{:02}:{:02}", t.hour(), t.minute(), t.second()))
-        .ok_or_else(|| format!("{text:?} is not a time; write 14:03, 14:03:11 or 2:03 pm"))
+        .ok_or_else(|| NOT_A_TIME.to_owned())
 }
 
 /// `TIMESTAMPTZ`: RFC 3339 with `Z` or an offset, a date and time without a zone (read as
@@ -204,10 +221,8 @@ fn timestamp(value: &Value, order: DateOrder) -> Result<String, String> {
         _ => None,
     };
     parsed.map(crate::log::format_ts).ok_or_else(|| {
-        format!(
-            "{value} is not a timestamp; write 2026-09-03T14:03:11Z, 2026-09-03 14:03, \
-                 or a date"
-        )
+        "the value is not a timestamp; write 2026-09-03T14:03:11Z, 2026-09-03 14:03, or a date"
+            .to_owned()
     })
 }
 
@@ -640,5 +655,63 @@ mod tests {
         d.insert("amount".to_owned(), serde_json::json!("12.300"));
         normalize_row(&table, &mut d, DateOrder::MonthFirst).unwrap();
         assert_eq!(d["amount"], "12.30");
+    }
+
+    /// A refused value may be a name or a phone number typed into the wrong field, and the
+    /// message reaches standard error and the error page. It names the table, the column
+    /// and the type, and never repeats the value.
+    #[test]
+    fn a_refusal_names_the_column_and_type_but_never_the_value() {
+        use serde_json::json;
+
+        let table = Table {
+            name: "fill".to_owned(),
+            columns: vec![
+                column("amount", "DECIMAL(18,2)"),
+                column("big", "BIGINT"),
+                column("ok", "BOOLEAN"),
+                column("filled_on", "DATE"),
+                column("seen_at", "TIMESTAMPTZ"),
+                column("at_time", "TIME"),
+            ],
+        };
+        let typed = "Synthetic Name 555-0100";
+        let nested = json!({ "note": "Synthetic Name 555-0100" });
+        for (key, value, needle, expected) in [
+            ("amount", json!(typed), "Synthetic", "decimal"),
+            ("amount", nested.clone(), "Synthetic", "decimal"),
+            ("amount", json!("5550100.123"), "5550100", "decimal place"),
+            ("big", json!(typed), "Synthetic", "not an integer"),
+            ("big", json!(5_550_100.5), "5550100", "not an integer"),
+            ("big", nested.clone(), "Synthetic", "not an integer"),
+            ("ok", json!(typed), "Synthetic", "true or false"),
+            ("ok", json!(5_550_100), "5550100", "true or false"),
+            ("ok", nested.clone(), "Synthetic", "true or false"),
+            ("filled_on", json!(typed), "Synthetic", "not a date"),
+            ("filled_on", json!(5_550_100), "5550100", "not a date"),
+            ("seen_at", json!(typed), "Synthetic", "not a timestamp"),
+            ("seen_at", json!(5_550_100), "5550100", "not a timestamp"),
+            ("at_time", json!(typed), "Synthetic", "not a time"),
+            ("at_time", json!(5_550_100), "5550100", "not a time"),
+        ] {
+            let mut d = Map::new();
+            d.insert(key.to_owned(), value.clone());
+            let refused = normalize_row(&table, &mut d, DateOrder::MonthFirst).unwrap_err();
+            assert!(
+                refused.problem.contains(expected),
+                "{key} {value}: {}",
+                refused.problem
+            );
+            let shown = crate::Error::Value {
+                app: "probe".to_owned(),
+                tbl: table.name.clone(),
+                index: 0,
+                column: refused.column,
+                problem: refused.problem,
+            }
+            .to_string();
+            assert!(shown.contains(&format!("fill.{key}")), "{shown}");
+            assert!(!shown.contains(needle), "{key} {value}: {shown}");
+        }
     }
 }
