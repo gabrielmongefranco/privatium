@@ -133,15 +133,16 @@ export class Transport {
   /**
    * The `max_body` that `path`, an `/api/node`, names, asked once per session, or null
    * when it names none: a framework page in host mode has no `/api/node`, and the node
-   * then decides alone. A request that fails is not remembered, so a later one asks again.
+   * then decides alone. Only a successful answer is remembered, so after a failed request
+   * or an error answer, such as an app that is not loaded yet, a later request asks again.
    */
   async #bodyLimit(path) {
     if (this.#bodyLimits.has(path)) return this.#bodyLimits.get(path);
-    let limit = null;
+    let limit;
     try {
       const response = await this.#request({ kind: 'req', method: 'GET', path, headers: { accept: 'application/json' } }, new Uint8Array());
-      if (response.ok) limit = (await response.json())?.max_body;
-      else await response.body?.cancel();
+      if (!response.ok) { await response.body?.cancel(); return null; }
+      limit = (await response.json())?.max_body;
     } catch { return null; }
     limit = Number.isSafeInteger(limit) && limit >= 0 ? limit : null;
     this.#bodyLimits.set(path, limit);

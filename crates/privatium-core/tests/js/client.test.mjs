@@ -357,6 +357,27 @@ test('test_a_small_body_is_sent_at_once_and_a_large_one_without_a_known_limit_is
   transport.close();
 });
 
+test('test_a_limit_the_node_did_not_give_is_asked_for_again_by_the_next_large_request', async () => {
+  const { socket, transport } = connection();
+  // The node could not answer /api/node this time; the body goes as it is and the node decides.
+  const first = transport.fetch('/a/hello/api/events', { method: 'POST', body: new Uint8Array(70000) });
+  await tick();
+  answerJson(socket, 1, { error: '503 Service Unavailable' }, 503);
+  await tick();
+  assert.equal(socket.sent.at(-1).head.path, '/a/hello/api/events');
+  socket.reply({ id: 2, kind: 'res', status: 204, headers: {} }); socket.reply({ id: 2, kind: 'end' });
+  assert.equal((await first).status, 204);
+  // That answer named no limit, so the next large request asks again and is refused here.
+  const second = transport.fetch('/a/hello/api/events', { method: 'POST', body: new Uint8Array(70000) });
+  await tick();
+  assert.deepEqual([socket.sent.at(-1).head.method, socket.sent.at(-1).head.path], ['GET', '/a/hello/api/node']);
+  answerJson(socket, 3, { id: 'k7m2q9xf', app: 'hello', max_body: 1000 });
+  assert.equal((await second).status, 413);
+  assert.equal(socket.sent.length, 3, 'the second body never left the browser');
+  assert.equal(transport.closed, false);
+  transport.close();
+});
+
 test('test_spec_8_3_1_browser_handoff_is_metadata_and_resume_has_no_original_body', async () => {
   const { socket, transport } = connection();
   const promise = transport.fetch('/a/hello/name', { method: 'POST', body: 'synthetic', navigation: true }); await tick();
