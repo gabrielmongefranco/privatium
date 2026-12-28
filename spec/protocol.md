@@ -1616,6 +1616,9 @@ rebuilds it in memory from local hints and discovery at start:
 `kind` is one of `lan-mdns`, `lan-udp`, `lan-ip`, `pkarr`, `dns`, `ddns`, `tunnel`,
 `vpn`, `p2p`, `relay`, `static`, in that order. The reference node bounds the list to
 64 candidates per peer; only LAN discovery and remembered URLs are implemented.
+Discovery answers are not authenticated, so a full list makes room for a new address
+by dropping the one offered longest ago among those that never answered. An address
+that never answered and was not offered again for six hours is dropped too.
 
 Requirements:
 
