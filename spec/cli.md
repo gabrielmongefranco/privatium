@@ -110,10 +110,12 @@ Starts the node, mounts every enabled app, begins discovery (`spec/protocol.md �
 prints the LAN URL — the address of the interface the default route uses; every other
 interface under `--verbose`. The node binds every interface on `[node] port`, and there
 is no flag to choose one; a loopback request stays the owner's own, with no pairing
-(`spec/protocol.md §8.4`). `--open` opens a browser on the node and prints a QR code of
-the LAN URL beside the URL in text; on a node with no paired device it also opens one
-pairing window as the node starts and prints the code beneath the QR code
-(`spec/protocol.md §7.1`), and once any device is paired it does that no more.
+(`spec/protocol.md §8.4`). A port below 1024 is refused (`spec/protocol.md §6.6`): on
+`--port` it is a usage error, and in `config.toml` it stops the start and names the file.
+Port 0 asks the operating system for a free port. `--open` opens a browser on the node
+and prints a QR code of the LAN URL beside the URL in text; on a node with no paired
+device it also opens one pairing window as the node starts and prints the code beneath
+the QR code (`spec/protocol.md §7.1`), and once any device is paired it does that no more.
 
 The node bounds the connections it holds open: a number for its own machine, a number for
 every other address together and a smaller one for each address, so a flood from the

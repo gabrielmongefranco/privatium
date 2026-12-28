@@ -2069,6 +2069,61 @@ fn test_spec_cli_1_portable_folder_beside_the_binary_is_the_data_root() {
     assert!(body.contains("named on the command line"), "{body}");
 }
 
+/// `spec/protocol.md §6.6` — the HTTP port MUST be 1024 or higher. A lower `--port` is a
+/// usage error that creates nothing, and a lower `[node] port` stops the start and names
+/// the file. Both say which ports are allowed, and neither blames another program.
+#[test]
+fn test_spec_6_6_a_port_below_1024_is_refused() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = data_dir(&root);
+    for port in ["1", "80", "1023"] {
+        let (code, _, err) = privatium(
+            root.path(),
+            &["--data-dir", &dir, "--port", port, "--no-discovery"],
+        );
+        assert_eq!(code, 2, "{port}: {err}");
+        assert!(
+            err.contains(&format!("--port {port}")) && err.contains("1024 to 65535"),
+            "{port}: {err}"
+        );
+        assert!(!err.contains("already in use"), "{port}: {err}");
+    }
+    assert!(!Path::new(&dir).exists(), "a refused flag creates no data");
+
+    fs::create_dir_all(&dir).unwrap();
+    let config = Path::new(&dir).join("config.toml");
+    fs::write(&config, "[node]\nport = 80\n").unwrap();
+    let (code, _, err) = privatium(root.path(), &["--data-dir", &dir, "--no-discovery"]);
+    assert_eq!(code, 1, "{err}");
+    assert!(
+        err.contains("config.toml") && err.contains("port = 80"),
+        "{err}"
+    );
+    assert!(err.contains("1024 to 65535"), "{err}");
+    assert!(!err.contains("already in use"), "{err}");
+}
+
+/// A port another program holds is reported as in use, with what to do about it.
+#[test]
+fn test_cli_a_port_in_use_says_so_and_what_to_do() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = data_dir(&root);
+    let holder = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
+    let port = holder.local_addr().unwrap().port().to_string();
+
+    let (code, _, err) = privatium(
+        root.path(),
+        &["--data-dir", &dir, "--port", &port, "--no-discovery"],
+    );
+    assert_eq!(code, 1, "{err}");
+    assert!(
+        err.contains(&format!("port {port} is already in use")),
+        "{err}"
+    );
+    assert!(err.contains("--port"), "{err}");
+    drop(holder);
+}
+
 /// A `privatium-data` folder made after the platform directory was used starts a new,
 /// empty space, so the start names the platform directory and the owner can find the
 /// earlier records there. Linux is the one platform where a test can choose the platform

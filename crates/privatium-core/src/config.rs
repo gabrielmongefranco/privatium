@@ -33,6 +33,19 @@ use crate::{Error, Result, io_at};
 /// `spec/cli.md §2`. Ports below 1024 are never used (`AGENTS.md` 8).
 pub const DEFAULT_PORT: u16 = 8420;
 
+/// The lowest HTTP port a node listens on (`spec/protocol.md §6.6`). Most systems keep
+/// the ports below it for programs with administrator rights.
+pub const MIN_PORT: u16 = 1024;
+
+/// Whether `port` may be named as the node's HTTP port: [`MIN_PORT`] or higher, or 0.
+///
+/// Port 0 is not a port to listen on. It asks the operating system to choose a free
+/// port, and the ranges systems choose from are all above [`MIN_PORT`].
+#[must_use]
+pub fn is_allowed_port(port: u16) -> bool {
+    port == 0 || port >= MIN_PORT
+}
+
 /// The XDG directory name, which is also the crate name, the binary name, and the mDNS
 /// service type (`docs/naming.md`).
 const DIR_NAME: &str = "privatium";
@@ -352,7 +365,9 @@ impl Config {
         Ok(config)
     }
 
-    /// Solo mode without an app, and a `[lua]` limit outside its range.
+    /// What this file can get wrong on its own: solo mode with no app named, an HTTP
+    /// port below the lowest one allowed (`spec/protocol.md §6.6`), and a `[lua]` limit
+    /// outside its range.
     ///
     /// Whether the named app exists, whether its slug is well formed, and whether it is a
     /// reserved slug (`spec/protocol.md §1.1`) are all questions for the app loader, which
@@ -362,6 +377,14 @@ impl Config {
             path: path.to_path_buf(),
             problem,
         };
+        if !is_allowed_port(self.node.port) {
+            return Err(invalid(format!(
+                    "[node] port = {} is not allowed. Use a port from {MIN_PORT} to {}, such \
+                     as {DEFAULT_PORT}.",
+                    self.node.port,
+                    u16::MAX
+            )));
+        }
         if self.node.mode == Mode::Solo && self.node.app.is_none() {
             return Err(invalid(
                 "[node] mode = \"solo\" requires [node] app = \"<slug>\"".into(),
@@ -381,6 +404,7 @@ pub struct NodeConfig {
     /// The single app, in solo mode.
     pub app: Option<String>,
     /// HTTP port. `spec/cli.md §2` defaults it to 8420; `--port` overrides for one run.
+    /// 1024 or higher (`spec/protocol.md §6.6`), or 0 for a port the system chooses.
     pub port: u16,
 }
 
@@ -679,5 +703,31 @@ mod tests {
         assert_eq!(unknown.source(), RootSource::Portable);
         assert_eq!(unknown.unused_platform_root(), None);
         assert_eq!(Paths::rooted("/tmp/root").unused_platform_root(), None);
+    }
+
+    /// `spec/protocol.md §6.6` — the HTTP port MUST be 1024 or higher. A `config.toml`
+    /// that names a lower one does not load, and the error names the file, the value and
+    /// the ports that are allowed. Port 0 is not a port to listen on: it asks the
+    /// operating system to choose one.
+    #[test]
+    fn test_spec_6_6_config_refuses_an_http_port_below_1024() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        for port in [1u16, 80, 1023] {
+            std::fs::write(&path, format!("[node]\nport = {port}\n")).unwrap();
+            let error = Config::load(&path).unwrap_err();
+            assert!(matches!(error, Error::ConfigInvalid { .. }), "{error:?}");
+            let text = error.to_string();
+            assert!(text.contains("config.toml"), "{text}");
+            assert!(text.contains(&format!("port = {port}")), "{text}");
+            assert!(text.contains("1024 to 65535"), "{text}");
+        }
+        for port in [0u16, 1024, 8420, 65535] {
+            std::fs::write(&path, format!("[node]\nport = {port}\n")).unwrap();
+            assert_eq!(Config::load(&path).unwrap().node.port, port);
+        }
+        assert!(!is_allowed_port(1023));
+        assert!(is_allowed_port(MIN_PORT));
+        assert!(is_allowed_port(0));
     }
 }

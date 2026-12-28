@@ -106,8 +106,9 @@ pub fn run(global: &Global, options: Options) -> Result<u8> {
             // Room for the connections the adapter allows (src/connections.rs). A limit the
             // system refuses to raise leaves the adapter allowing fewer.
             privatium::connections::raise_descriptor_limit();
-            let listener = adapter::bind(port).await.with_context(|| {
-                format!("binding IPv4 port {port} — is another node running on that port?")
+            let listener = adapter::bind(port).await.map_err(|error| {
+                let said = bind_failure(port, error.kind());
+                anyhow::Error::new(error).context(said)
             })?;
             let addr = listener.local_addr()?;
             print!("{}", adapter::announce(addr));
@@ -292,6 +293,24 @@ fn write_examples_on_first_run(global: &Global) -> Result<()> {
         written.len()
     );
     Ok(())
+}
+
+/// What to say when the node cannot listen on `port`, by the kind of refusal: a port
+/// another program holds and a port the system will not give this program need different
+/// actions, so each names its own.
+fn bind_failure(port: u16, kind: std::io::ErrorKind) -> String {
+    match kind {
+        std::io::ErrorKind::AddrInUse => format!(
+            "port {port} is already in use, perhaps by another Privatium that is running. \
+             Stop that program, or start this one on a different port with --port"
+        ),
+        std::io::ErrorKind::PermissionDenied => format!(
+            "this computer did not let Privatium listen on port {port}. Start it on a \
+             different port with --port, or allow Privatium in the firewall or security \
+             program that refused it"
+        ),
+        _ => format!("Privatium could not listen on port {port}"),
+    }
 }
 
 /// Settle the bound port into this run's configuration, then start discovery
@@ -498,5 +517,33 @@ fn maintain_once(handler: &Arc<Handler>, slugs: &[String], verbose: bool) {
     }
     if let Err(error) = lock().flush() {
         eprintln!("privatium: could not write local/state.jsonl: {error}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::ErrorKind;
+
+    use super::bind_failure;
+
+    /// A port the system would not give this program is not blamed on another program,
+    /// and a port another program holds is. Both say what the owner can do.
+    #[test]
+    fn a_refused_port_and_a_port_in_use_get_different_advice() {
+        let in_use = bind_failure(8420, ErrorKind::AddrInUse);
+        assert!(in_use.contains("port 8420 is already in use"), "{in_use}");
+        assert!(in_use.contains("--port"), "{in_use}");
+
+        let refused = bind_failure(8420, ErrorKind::PermissionDenied);
+        assert!(
+            refused.contains("did not let Privatium listen on port 8420"),
+            "{refused}"
+        );
+        assert!(!refused.contains("in use"), "{refused}");
+        assert!(refused.contains("--port"), "{refused}");
+
+        let other = bind_failure(8420, ErrorKind::Other);
+        assert!(other.contains("port 8420"), "{other}");
+        assert!(!other.contains("in use"), "{other}");
     }
 }
