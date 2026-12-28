@@ -2,7 +2,7 @@
 // crates/privatium-core/src/wire/owner.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-06
-// Last Modified: 2026-12-27
+// Last Modified: 2026-12-28
 // Summary: What only the owner may do (spec/protocol.md §9.2, §7.1, §2.3.1): open and close a pairing
 //          window — for devices or for a node — over /api/v1/pair and from the devices page,
 //          join another node's cluster over /api/v1/join and from the node page, name the
@@ -393,13 +393,24 @@ impl Handler {
             ),
             OwnerAction::Join => {
                 // The socket work runs here with the lock released (§2.3.1); the code is
-                // parsed by shape first so a typo never dials anything.
+                // parsed by shape first so a typo never dials anything. An address typed
+                // without a scheme is read as `http://`.
+                let typed = field("url");
                 let outcome = match Code::parse(&field("code")) {
-                    Ok(code) => self.run_join(field("url").trim(), code).await,
-                    Err(error) => Err(Error::InvalidText {
-                        field: "code",
-                        problem: error.to_string(),
-                    }),
+                    Ok(code) => {
+                        self.run_join(&join::typed_url(&typed), code)
+                            .await
+                            .map_err(|error| {
+                                (
+                                    failure_status(&error),
+                                    devices::JoinFailure::new(&typed, &error),
+                                )
+                            })
+                    }
+                    Err(error) => Err((
+                        StatusCode::BAD_REQUEST,
+                        devices::JoinFailure::code(&typed, &error),
+                    )),
                 };
                 match outcome {
                     Ok(joined) => {
@@ -431,7 +442,11 @@ impl Handler {
                             })
                             .await;
                     }
-                    Err(error) => (SettingsPage::Node, Err(error)),
+                    Err((status, failure)) => {
+                        return self
+                            .blocking(move |handler| handler.join_failed(status, &failure))
+                            .await;
+                    }
                 }
             }
             OwnerAction::PairClose => (
@@ -490,13 +505,7 @@ impl Handler {
                 response
             }
             Err(error) => {
-                let status = match &error {
-                    Error::InvalidText { .. } | Error::OwnDevice => StatusCode::BAD_REQUEST,
-                    Error::DeviceUnknown { .. } => StatusCode::NOT_FOUND,
-                    Error::Pair(_) | Error::Join { .. } => StatusCode::BAD_REQUEST,
-                    Error::CertificateExpired | Error::NodeRevoked => StatusCode::CONFLICT,
-                    _ => StatusCode::INTERNAL_SERVER_ERROR,
-                };
+                let status = failure_status(&error);
                 let text = error.to_string();
                 self.blocking(move |handler| {
                     handler.settings_notice(page, status, NoticeKind::Warn, text)
@@ -665,6 +674,26 @@ impl Handler {
         }
     }
 
+    /// The node page after a join from its form failed, under `status`, with the address
+    /// kept and the error beside the field it is about. Takes the node lock and reads
+    /// `_sys`, so it runs on a blocking thread.
+    fn join_failed(&self, status: StatusCode, failure: &devices::JoinFailure) -> Response {
+        let mut node = self.lock();
+        if let Err(error) = node.refresh() {
+            return self.failure(&error);
+        }
+        let cx = Context {
+            node: &node,
+            report: &self.report,
+            csrf: &self.csrf,
+            owner: true,
+        };
+        match shell::node_page_after_join(&cx, failure) {
+            Ok(html) => headers::html(status, html),
+            Err(error) => self.failure(&error),
+        }
+    }
+
     /// A settings page with a notice at the top, under `status` — how a refused form
     /// answers so the owner reads why on the page they were on. Takes the node lock and
     /// reads `_sys`, so it runs on a blocking thread.
@@ -690,6 +719,17 @@ impl Handler {
             Ok(html) => headers::html(status, html),
             Err(error) => self.failure(&error),
         }
+    }
+}
+
+/// The status a refused owner form post answers with.
+fn failure_status(error: &Error) -> StatusCode {
+    match error {
+        Error::InvalidText { .. } | Error::OwnDevice => StatusCode::BAD_REQUEST,
+        Error::DeviceUnknown { .. } => StatusCode::NOT_FOUND,
+        Error::Pair(_) | Error::Join { .. } => StatusCode::BAD_REQUEST,
+        Error::CertificateExpired | Error::NodeRevoked => StatusCode::CONFLICT,
+        _ => StatusCode::INTERNAL_SERVER_ERROR,
     }
 }
 

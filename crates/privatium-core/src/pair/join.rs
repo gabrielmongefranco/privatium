@@ -49,6 +49,14 @@ const EXCHANGE_TIMEOUT: Duration = Duration::from_secs(45);
 /// Frames on `/ws/pair` are a few kilobytes; the other node caps them the same way.
 const MAX_FRAME: usize = 8192;
 
+/// Why a join failed when nothing answered at the address, or the connection was refused.
+pub(crate) const UNREACHABLE: &str =
+    "could not reach that address; check that it is right and that Privatium is running there";
+
+/// Why a join failed when the address answered, but not with a pairing socket.
+pub(crate) const NOT_PRIVATIUM: &str =
+    "that address answered, but not as Privatium; check the address and the port number";
+
 /// What a node's side of a join needs once the socket is open, gathered under the lock
 /// by [`Node::join_start`] so nothing on the socket holds it. `Debug` prints no key.
 pub struct JoinClient {
@@ -154,6 +162,19 @@ pub trait JoinNode {
         outcome: JoinOutcome,
         now: jiff::Timestamp,
     ) -> impl Future<Output = Result<Joined>> + Send;
+}
+
+/// The address an owner typed into the join form, read as `http://` when it names no
+/// scheme, such as `192.0.2.5:8420`. Whatever results still goes through
+/// [`join_target`], which refuses anything but `http://host[:port]`.
+#[must_use]
+pub fn typed_url(text: &str) -> String {
+    let text = text.trim();
+    if text.is_empty() || text.contains("://") {
+        text.to_owned()
+    } else {
+        format!("http://{text}")
+    }
 }
 
 /// `http://host[:port]`, and nothing else, as the URL of a node to join; the socket
@@ -629,10 +650,8 @@ pub(crate) async fn join_over_socket(
         tokio_tungstenite::connect_async_with_config(target, Some(config), false),
     )
     .await
-    .map_err(|_| {
-        refuse("no answer from the other node; is it running and reachable at that URL?".to_owned())
-    })?
-    .map_err(|error| refuse(format!("could not open the pairing socket: {error}")))?;
+    .map_err(|_| refuse(UNREACHABLE.to_owned()))?
+    .map_err(|error| refuse(connect_problem(&error).to_owned()))?;
     let (mut socket, _) = connected;
     // The time limit covers each wait on the socket and no step of `node`. A step that
     // has started always finishes, on a blocking thread when the node shares a runtime,
@@ -666,6 +685,16 @@ pub(crate) async fn join_over_socket(
     };
     let _ = tokio::time::timeout_at(deadline, socket.close(None)).await;
     Ok(joined)
+}
+
+/// Why the socket did not open, in words that say what to check. The library's own text
+/// names operating system errors and HTTP internals, which tell an owner nothing.
+fn connect_problem(error: &tokio_tungstenite::tungstenite::Error) -> &'static str {
+    use tokio_tungstenite::tungstenite::Error as Socket;
+    match error {
+        Socket::Io(_) | Socket::Url(_) => UNREACHABLE,
+        _ => NOT_PRIVATIUM,
+    }
 }
 
 /// `wait`, given up at `deadline` with the refusal a caller reads when the other node
@@ -772,6 +801,22 @@ impl crate::identity::Identity {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_typed_address_without_a_scheme_is_read_as_http() {
+        assert_eq!(typed_url(" 192.0.2.5:8420 "), "http://192.0.2.5:8420");
+        assert_eq!(typed_url("desk.local"), "http://desk.local");
+        assert_eq!(typed_url("http://192.0.2.5:8420"), "http://192.0.2.5:8420");
+        // Another scheme is kept, so join_target refuses it by name.
+        assert_eq!(typed_url("https://192.0.2.5"), "https://192.0.2.5");
+        assert!(join_target(&typed_url("https://192.0.2.5")).is_err());
+        assert_eq!(typed_url("   "), "");
+        assert!(join_target(&typed_url("")).is_err());
+        assert_eq!(
+            join_target(&typed_url("192.0.2.5:8420")).ok().as_deref(),
+            Some("ws://192.0.2.5:8420/ws/pair")
+        );
+    }
 
     #[test]
     fn a_join_url_is_a_host_and_a_port_and_nothing_else() {

@@ -2,7 +2,7 @@
 // crates/privatium-core/src/http/shell.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-03
-// Last Modified: 2026-12-26
+// Last Modified: 2026-12-28
 // Summary: The framework's own pages — launcher, settings, errors — and the frame a Tier 1 view
 //          renders inside, as server-rendered HTML with HTMX and inlined Bootstrap Icons
 //          (docs/architecture.md §2.5, docs/icons.md). The frame is the standard chrome of
@@ -694,7 +694,7 @@ fn write_notice(body: &mut String, notice: &Notice) {
 pub fn settings(cx: &Context<'_>, page: SettingsPage, notice: Option<&Notice>) -> Result<String> {
     let mut body = String::new();
     match page {
-        SettingsPage::Node => node_page(cx, &mut body)?,
+        SettingsPage::Node => node_page(cx, &mut body, None)?,
         SettingsPage::Apps => apps_page(cx, &mut body)?,
         SettingsPage::Data => data_page(cx, &mut body),
         SettingsPage::Devices => crate::http::devices::page(cx, &mut body)?,
@@ -734,7 +734,33 @@ pub fn settings_frame(
     node_layout(cx, title, Active::Settings, solo, &body)
 }
 
-fn node_page(cx: &Context<'_>, body: &mut String) -> Result<()> {
+/// The node page after a join from its form failed: a notice at the top that points to
+/// the form, and the form with the address kept and the error beside its field.
+pub fn node_page_after_join(
+    cx: &Context<'_>,
+    failure: &crate::http::devices::JoinFailure,
+) -> Result<String> {
+    let mut body = String::new();
+    node_page(cx, &mut body, Some(failure))?;
+    let notice = Notice {
+        kind: NoticeKind::Warn,
+        text: "This space did not join a cluster. The Join a cluster form below says why."
+            .to_owned(),
+    };
+    settings_frame(
+        cx,
+        SettingsPage::Node,
+        SettingsPage::Node.title(),
+        Some(&notice),
+        &body,
+    )
+}
+
+fn node_page(
+    cx: &Context<'_>,
+    body: &mut String,
+    join: Option<&crate::http::devices::JoinFailure>,
+) -> Result<()> {
     let node = cx.node;
     let config = &node.config().node;
     let row = query(
@@ -790,7 +816,7 @@ fn node_page(cx: &Context<'_>, body: &mut String) -> Result<()> {
     );
     crate::http::devices::listening_rows(cx, body);
     body.push_str("</dl></div>\n");
-    crate::http::devices::node_section(cx, body);
+    crate::http::devices::node_section(cx, body, join);
 
     // §3.10: alerts MUST surface in the UI, not only in the log.
     let alerts = query(

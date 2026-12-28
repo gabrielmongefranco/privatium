@@ -34,8 +34,9 @@ use crate::http::pairing::DISCLOSURE;
 use crate::http::shell::{Context, code, dl, query};
 use crate::icons::{escape, icon};
 use crate::identity::NodeId;
-use crate::pair::{Pairing, PairingSnapshot, qr};
-use crate::{Result, sys};
+use crate::pair::join::{self, NOT_PRIVATIUM, UNREACHABLE};
+use crate::pair::{CodeError, PairError, Pairing, PairingSnapshot, qr};
+use crate::{Error, Result, sys};
 
 /// One active device as the page lists it.
 struct DeviceRow {
@@ -552,11 +553,12 @@ pub fn display_name_cell(cx: &Context<'_>, stored: Option<&str>) -> String {
 /// `§2.3.4`), the join form (`§2.3.1`), and the nodes discovered on this network as the
 /// cluster's peers and as strangers, keyed by ID (`§6.1`, `Node::peers`,
 /// `Node::strangers`). The display name is edited in its own cell above
-/// (`display_name_cell`).
-pub fn node_section(cx: &Context<'_>, body: &mut String) {
+/// (`display_name_cell`). `join` is a join from the form that just failed, which the
+/// form shows again.
+pub fn node_section(cx: &Context<'_>, body: &mut String, join: Option<&JoinFailure>) {
     standing_section(cx, body);
     if cx.owner {
-        join_form(cx, body);
+        join_form(cx, body, join);
     }
     let running = cx.node.discovery_status().is_some();
     body.push_str("<h3>Your other spaces on this network</h3>\n");
@@ -648,16 +650,133 @@ fn standing_section(cx: &Context<'_>, body: &mut String) {
     body.push_str("</dl>\n");
 }
 
+/// The field of the join form an error is about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum JoinField {
+    Address,
+    Code,
+    /// The join was refused for a reason neither field can fix.
+    Neither,
+}
+
+/// A join from the form that did not happen, as the form shows it again: the address as
+/// the owner typed it, and the error beside the field it is about. The code is never
+/// kept, so it appears in no page.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JoinFailure {
+    address: String,
+    field: JoinField,
+    message: String,
+}
+
+impl JoinFailure {
+    /// The join of the address `typed` ended with `error`.
+    pub(crate) fn new(typed: &str, error: &Error) -> Self {
+        let (field, message) = match error {
+            Error::Pair(PairError::WrongCode) => (
+                JoinField::Code,
+                "That code did not match. Check the code on the other space and enter it again."
+                    .to_owned(),
+            ),
+            Error::Join { problem, .. } if problem == UNREACHABLE => (
+                JoinField::Address,
+                "Could not reach that address. Check that it is right and that Privatium is \
+                 running there."
+                    .to_owned(),
+            ),
+            Error::Join { problem, .. } if problem == NOT_PRIVATIUM => (
+                JoinField::Address,
+                "That address answered, but not as Privatium. Check the address and the port \
+                 number."
+                    .to_owned(),
+            ),
+            other => (JoinField::Neither, other.to_string()),
+        };
+        Self::checked(typed, field, message)
+    }
+
+    /// The code typed with the address `typed` could not be read, so nothing was dialed.
+    pub(crate) fn code(typed: &str, error: &CodeError) -> Self {
+        let message = match error {
+            CodeError::Empty => {
+                "Enter the code the other space shows: the two words, or the four emoji labels."
+            }
+            CodeError::Unrecognized => {
+                "That code was not recognized. Enter the two words, or the four emoji labels, \
+                 that the other space shows."
+            }
+        };
+        Self::checked(typed, JoinField::Code, message.to_owned())
+    }
+
+    /// An address that is not one is the error, whatever else went wrong, because it is
+    /// the first field and the join could not have started from it.
+    fn checked(typed: &str, field: JoinField, message: String) -> Self {
+        let address = typed.trim().to_owned();
+        if join::join_target(&join::typed_url(&address)).is_err() {
+            return Self {
+                address,
+                field: JoinField::Address,
+                message: "Enter the address exactly as the other space shows it, such as \
+                          http://192.0.2.5:8420."
+                    .to_owned(),
+            };
+        }
+        Self {
+            address,
+            field,
+            message,
+        }
+    }
+}
+
+/// The attributes of a join field an error is about: marked invalid, tied to the error,
+/// and given the focus. A field with no error gets none.
+fn join_field_attributes(id: &str, invalid: bool) -> String {
+    if invalid {
+        format!(" aria-invalid=\"true\" aria-describedby=\"{id}-error\" autofocus")
+    } else {
+        String::new()
+    }
+}
+
+/// The error paragraph for the join field `id`, or nothing.
+fn join_error(id: &str, failure: Option<&JoinFailure>) -> String {
+    failure.map_or_else(String::new, |failure| {
+        format!(
+            "<p id=\"{id}-error\" class=\"pv-error\" role=\"alert\">{} {}</p>",
+            icon("exclamation-triangle"),
+            escape(&failure.message)
+        )
+    })
+}
+
 /// The form that joins another space's cluster (`spec/protocol.md §2.3.1`,
 /// `spec/cli.md §8`): the address the other space printed and the code it shows. Its
 /// `id` is where the launcher's "I already use Privatium on another computer" answer
-/// leads (`spec/app-contract.md §9`).
-fn join_form(cx: &Context<'_>, body: &mut String) {
+/// leads (`spec/app-contract.md §9`). After a failed join it keeps the address, puts the
+/// error beside the field it is about, and gives that field the focus.
+fn join_form(cx: &Context<'_>, body: &mut String, failure: Option<&JoinFailure>) {
     let action = "/settings/join";
+    let about = |field: JoinField| failure.filter(|f| f.field == field);
+    let (on_address, on_code) = (about(JoinField::Address), about(JoinField::Code));
+    // A refusal neither field can fix is said at the top of the form, which takes the
+    // focus so the owner hears it before the fields.
+    let general = about(JoinField::Neither).map_or_else(String::new, |failure| {
+        format!(
+            "<p id=\"join-error\" class=\"pv-error\" role=\"alert\" tabindex=\"-1\" \
+             autofocus>{} {}</p>",
+            icon("exclamation-triangle"),
+            escape(&failure.message)
+        )
+    });
+    let typed = failure.map_or_else(String::new, |failure| {
+        format!(" value=\"{}\"", escape(&failure.address))
+    });
     let _ = writeln!(
         body,
-        "<form id=\"join\" method=\"post\" action=\"{action}\" class=\"pv-join-form\">{}\
-         <h4>Join a cluster</h4>\
+        "<form id=\"join\" method=\"post\" action=\"{action}\" class=\"pv-join-form\">{token}\
+         <h4>Join a cluster</h4>{general}\
          <p class=\"pv-help\">On the other space, open its devices page and choose \
          <em>Admit a space</em>, or run <code>privatium pair --node</code>. Enter the address \
          it shows and the code — the two words, or the four emoji labels. Whichever space is \
@@ -665,13 +784,18 @@ fn join_form(cx: &Context<'_>, body: &mut String) {
          devices as the other.</p>\
          <label for=\"join-url\">Address of the other space</label>\
          <input id=\"join-url\" name=\"url\" inputmode=\"url\" autocomplete=\"off\" \
-         placeholder=\"http://192.0.2.5:8420\" maxlength=\"255\">\
+         placeholder=\"http://192.0.2.5:8420\" maxlength=\"255\"{typed}{url_attributes}>\
+         {url_error}\
          <label for=\"join-code\">Code shown there</label>\
          <input id=\"join-code\" name=\"code\" autocomplete=\"off\" autocapitalize=\"none\" \
-         spellcheck=\"false\" maxlength=\"120\">\
-         <button type=\"submit\" class=\"pv-btn pv-btn-primary\">{} Join</button></form>",
-        cx.csrf.field(action),
-        icon("hdd-network")
+         spellcheck=\"false\" maxlength=\"120\"{code_attributes}>{code_error}\
+         <button type=\"submit\" class=\"pv-btn pv-btn-primary\">{icon} Join</button></form>",
+        token = cx.csrf.field(action),
+        url_attributes = join_field_attributes("join-url", on_address.is_some()),
+        url_error = join_error("join-url", on_address),
+        code_attributes = join_field_attributes("join-code", on_code.is_some()),
+        code_error = join_error("join-code", on_code),
+        icon = icon("hdd-network")
     );
 }
 

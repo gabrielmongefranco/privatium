@@ -125,7 +125,8 @@ would otherwise sync into your real ones, and opens the page with the join form.
    words — and the address to use, and waits up to two minutes.
 2. On the other, run `privatium pair --join http://<that address>` and type the code
    when asked, or open **Settings › Space › Join a cluster** and enter the address and
-   the code there.
+   the code there. The form accepts the address with or without `http://`, and if the
+   join fails it keeps the address and says which field to fix.
 
 Which machine joins which is decided by the exchange, not by which command you ran: a
 machine that has paired nothing and admitted nobody joins the other's cluster and gives

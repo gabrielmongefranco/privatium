@@ -1420,3 +1420,119 @@ async fn test_spec_cli_5_pv4xx_join_form_admit_button_and_node_page() {
     assert!(code_page.contains("id=\"pv-pairing\""), "{code_page}");
     assert!(code_page.contains("hx-trigger=\"every 5s\""), "{code_page}");
 }
+
+/// Every byte outside `A-Za-z0-9` percent-encoded, as a browser sends a form field.
+fn form_field(text: &str) -> String {
+    text.bytes()
+        .map(|b| {
+            if b.is_ascii_alphanumeric() {
+                (b as char).to_string()
+            } else {
+                format!("%{b:02X}")
+            }
+        })
+        .collect()
+}
+
+/// Post the join form with `url` and `code` typed, and answer the status and the page.
+async fn post_join(h: &Handler, url: &str, code: &str) -> (StatusCode, String) {
+    let fields = format!("url={}&code={}", form_field(url), form_field(code));
+    let response = h.handle(form(h, "/settings/join", &fields)).await;
+    (response.status(), body_of(response).await)
+}
+
+/// One field of the join form as a page renders it: whether it is marked invalid,
+/// whether it takes the focus, and the text of the error its `aria-describedby` names.
+fn join_field(page: &str, id: &str) -> (bool, bool, Option<String>) {
+    let root = a11y::parse(page);
+    let all = root.descendants();
+    let field = all
+        .iter()
+        .find(|e| e.attr("id") == Some(id))
+        .unwrap_or_else(|| panic!("no #{id}: {page}"));
+    let error = field.attr("aria-describedby").and_then(|ids| {
+        ids.split_whitespace()
+            .filter(|named| named.ends_with("-error"))
+            .find_map(|named| all.iter().find(|e| e.attr("id") == Some(named)))
+            .map(|e| e.all_text())
+    });
+    (
+        field.attr("aria-invalid") == Some("true"),
+        field.attr("autofocus").is_some(),
+        error,
+    )
+}
+
+/// The join form after a failed join (`spec/protocol.md §2.3.1`) keeps the address the
+/// owner typed and never shows the code again. The error sits beside the field it is
+/// about, tied to it with `aria-describedby` and `aria-invalid`, and that field takes the
+/// focus. An address typed without `http://` is read as one, an address nothing answers
+/// at says what to check, and markup typed into the address comes back as text.
+#[tokio::test]
+async fn test_settings_join_form_keeps_the_address_and_ties_the_error_to_its_field() {
+    let root = tempfile::tempdir().unwrap();
+    let h = handler(&root);
+
+    // A bare address is accepted, so the code that is not one is the error.
+    let (status, page) = post_join(&h, "192.0.2.5:8420", "nonsense words").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(page.contains("value=\"192.0.2.5:8420\""), "{page}");
+    assert!(
+        !page.contains("nonsense"),
+        "the code is never sent back: {page}"
+    );
+    let (invalid, focused, error) = join_field(&page, "join-code");
+    assert!(invalid && focused, "{page}");
+    assert!(
+        error
+            .as_deref()
+            .is_some_and(|e| e.contains("not recognized")),
+        "{error:?}"
+    );
+    assert_eq!(join_field(&page, "join-url"), (false, false, None));
+    assert!(page.contains("did not join"), "{page}");
+    assert_clean("node page after a refused code", &page);
+
+    // An address that is not one is the error, and the code is not echoed.
+    let (status, page) = post_join(&h, "https://192.0.2.5:8420", "abyss acid").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(page.contains("value=\"https://192.0.2.5:8420\""), "{page}");
+    assert!(!page.contains("abyss acid"), "{page}");
+    let (invalid, focused, error) = join_field(&page, "join-url");
+    assert!(invalid && focused, "{page}");
+    assert!(
+        error
+            .as_deref()
+            .is_some_and(|e| e.contains("http://192.0.2.5:8420")),
+        "{error:?}"
+    );
+    assert_eq!(join_field(&page, "join-code"), (false, false, None));
+    assert_clean("node page after a refused address", &page);
+
+    // Nothing answers at the address: the owner is told what to check.
+    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = closed.local_addr().unwrap().port();
+    drop(closed);
+    let typed = format!("127.0.0.1:{port}");
+    let (status, page) = post_join(&h, &typed, "abyss acid").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(page.contains(&format!("value=\"{typed}\"")), "{page}");
+    let (invalid, focused, error) = join_field(&page, "join-url");
+    assert!(invalid && focused, "{page}");
+    let error = error.unwrap_or_default();
+    assert!(error.contains("Could not reach that address"), "{error}");
+    assert!(!error.contains("os error"), "{error}");
+    assert_clean("node page after an unreachable address", &page);
+
+    // Markup typed into the address is escaped where it is kept.
+    let (_, page) = post_join(&h, "\"><b>x</b>", "abyss acid").await;
+    assert!(!page.contains("\"><b>x"), "{page}");
+    assert!(page.contains("&quot;&gt;&lt;b&gt;x"), "{page}");
+    assert_clean("node page after markup in the address", &page);
+
+    // A page with no failure marks nothing.
+    let page = body_of(h.handle(owner(Method::GET, "/settings")).await).await;
+    assert_eq!(join_field(&page, "join-url"), (false, false, None));
+    assert_eq!(join_field(&page, "join-code"), (false, false, None));
+    assert!(h.node().lock().unwrap().is_disposable().unwrap());
+}
