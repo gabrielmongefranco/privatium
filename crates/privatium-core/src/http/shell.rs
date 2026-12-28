@@ -1132,7 +1132,9 @@ fn app_type(tier: Option<&str>) -> String {
 /// A page of its own instead of a browser confirm box, so it works without scripts and
 /// says what clearing does before the owner agrees: how many records go, that paired
 /// devices and spaces lose them too, and that the history files keep the old records
-/// (`spec/protocol.md §4.6`). The owner types the app's title to confirm. `error` is
+/// (`spec/protocol.md §4.6`). The backup it offers is a copy to read: restoring it here
+/// keeps the newer log, which holds the deletions, so it cannot undo clearing on this
+/// node (`spec/cli.md §7`). The owner types the app's title to confirm. `error` is
 /// tied to the field with `aria-describedby` and `aria-invalid`.
 pub fn clear_page(cx: &Context<'_>, slug: &str, error: Option<&str>) -> Result<String> {
     let app = cx
@@ -1204,7 +1206,9 @@ pub fn clear_page(cx: &Context<'_>, slug: &str, error: Option<&str>) -> Result<S
         "<p class=\"pv-help\">The old records stay in the history files in this space's data \
          folder until you delete that folder. Anyone who can read the folder can still read \
          them.</p>\
-         <p>Save a copy first if you might want the records later.</p>\
+         <p>If you might want these records later, choose <strong>Backup data</strong> first. \
+         You can read the saved copy, or open it in a separate data folder. It cannot undo \
+         <strong>Clear data</strong> on this computer.</p>\
          <div class=\"pv-actions\">{}</div>{}",
         backup_link(slug),
         backup_note(slug)

@@ -1130,6 +1130,12 @@ async fn test_settings_clear_data_needs_the_typed_app_name() {
     assert!(!page.contains("aria-invalid"), "{page}");
     assert!(page.contains("/settings/apps/cleared/backup.zip"), "{page}");
     assert!(page.contains("stay in the history files"), "{page}");
+    // The backup is a copy to read, and the page says it cannot undo clearing here.
+    assert!(
+        page.contains("It cannot undo <strong>Clear data</strong> on this computer."),
+        "{page}"
+    );
+    assert!(!page.contains("Save a copy first"), "{page}");
     assert!(page.contains(&format!("action=\"{CLEAR}\"")), "{page}");
     assert!(page.contains("name=\"_csrf\""), "{page}");
     // Reading the page deletes nothing.
