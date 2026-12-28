@@ -1657,6 +1657,15 @@ impl Node {
         })
     }
 
+    /// Whether [`Node::backup_app_zip`] has something to zip for `slug`: the app is
+    /// loaded, or it is an app's name and `data/<slug>/` exists. The second case is an
+    /// app that failed to load, whose files are all still there.
+    pub(crate) fn can_back_up(&self, slug: &str) -> bool {
+        manifest::is_valid_slug(slug)
+            && !manifest::is_reserved(slug)
+            && (self.apps.contains_key(slug) || self.paths.data_dir().join(slug).is_dir())
+    }
+
     /// Return a zip file of the app's `data/` folder: every file under it, at its path
     /// below that folder.
     ///
@@ -1666,10 +1675,17 @@ impl Node {
     /// or more bytes than a zip file without Zip64 records holds is
     /// [`Error::BackupTooLarge`]. An app that has no folder in `data/` yet has nothing to
     /// save, and its zip is empty.
+    ///
+    /// The zip is built from the files alone, so it is also made for an app that failed
+    /// to load, which is when a copy matters most. [`Error::AppNotLoaded`] is the answer
+    /// for a name that is not an app's, and for an app that is not loaded and has no
+    /// `data/` folder.
     pub fn backup_app_zip(&self, slug: &str) -> Result<Vec<u8>> {
-        let _ = self.apps.get(slug).ok_or_else(|| Error::AppNotLoaded {
-            slug: slug.to_owned(),
-        })?;
+        if !self.can_back_up(slug) {
+            return Err(Error::AppNotLoaded {
+                slug: slug.to_owned(),
+            });
+        }
         let data_dir = self.paths.data_dir().join(slug);
         let mut entries = Vec::new();
         fn collect(

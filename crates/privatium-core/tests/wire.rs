@@ -1231,6 +1231,70 @@ async fn test_settings_backup_data_is_described_by_a_plain_text_warning() {
     }
 }
 
+/// An app that did not load still has its files, and that is when the owner most needs a
+/// copy. **Backup data** is offered for it and downloads the same history file. An app
+/// with no data folder has nothing to save, so it has no button and its address is 404.
+#[tokio::test]
+async fn test_settings_backup_data_saves_an_app_that_did_not_load() {
+    let root = tempfile::tempdir().unwrap();
+    let (first, log) = write_cleared(&root);
+    let history = fs::read(&log).unwrap();
+    let apps = first.node().lock().unwrap().paths().apps_dir();
+    drop(first);
+
+    // The manifest no longer parses, so the app is listed but not loaded. A second folder
+    // that never loaded has a row on the page and no data.
+    fs::write(apps.join("cleared").join("app.toml"), "not toml at all [").unwrap();
+    write_app(&apps, "nodata", Some("not toml at all ["), &[]);
+    let handler = handler(&root);
+    assert!(handler.node().lock().unwrap().app("cleared").is_none());
+
+    let page = body_of(handler.handle(get("/settings/apps")).await).await;
+    let findings = a11y::check(&page, Unit::Document);
+    assert!(findings.is_empty(), "{findings:#?}");
+    assert!(page.contains("Not loaded at startup"), "{page}");
+    assert!(
+        page.contains("href=\"/settings/apps/cleared/backup.zip\""),
+        "{page}"
+    );
+    assert!(page.contains("id=\"backup-note-cleared\""), "{page}");
+    assert!(page.contains("id=\"app-nodata\""), "{page}");
+    assert!(!page.contains("/settings/apps/nodata/backup.zip"), "{page}");
+    // Clearing writes to the app, so it stays unavailable until the app loads.
+    assert!(!page.contains("/settings/apps/cleared/clear"), "{page}");
+
+    let response = handler
+        .handle(get("/settings/apps/cleared/backup.zip"))
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        header(&response, &axum::http::header::CONTENT_DISPOSITION),
+        "attachment; filename=\"cleared-backup.zip\""
+    );
+    let zip = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    // The zip stores files uncompressed, so the history file is in it byte for byte.
+    assert!(
+        zip.windows(history.len()).any(|window| window == history),
+        "the history file is in the zip"
+    );
+
+    let none = handler
+        .handle(get("/settings/apps/nodata/backup.zip"))
+        .await;
+    assert_eq!(none.status(), StatusCode::NOT_FOUND);
+    let none = body_of(none).await;
+    assert!(none.contains("has no saved data"), "{none}");
+    // A name that is not an app's, such as the node's own records, is never zipped.
+    for path in [
+        "/settings/apps/_sys/backup.zip",
+        "/settings/apps/..%2F..%2Fidentity/backup.zip",
+        "/settings/apps/never-installed/backup.zip",
+    ] {
+        let status = handler.handle(get(path)).await.status();
+        assert_eq!(status, StatusCode::NOT_FOUND, "{path}");
+    }
+}
+
 /// A name that does not match deletes nothing. The page comes back with 422 and the
 /// reason beside the field, tied to it for a screen reader.
 #[tokio::test]

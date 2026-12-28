@@ -980,22 +980,32 @@ fn apps_page(cx: &Context<'_>, body: &mut String) -> Result<()> {
         }
         body.push_str("</dl>\n");
 
-        // Clear data is a link to its own page, which asks for the app's name
-        // (`clear_page`); the owner alone can clear, so a session is not shown the link.
-        body.push_str("<div class=\"pv-actions\">");
-        body.push_str(&backup_link(&row.slug));
-        if cx.owner && loaded.is_some() {
-            let _ = write!(
-                body,
-                "<a href=\"/settings/apps/{slug}/clear\" class=\"pv-btn pv-btn-danger\">{} Clear \
-                 data<span class=\"pv-visually-hidden\"> for {title}</span></a>",
-                icon("trash"),
-                slug = escape(&row.slug),
-                title = escape(row.title.as_deref().unwrap_or(&row.slug))
-            );
+        // Both actions are the owner's alone, so a session is shown neither. Backup data
+        // copies files, so it is offered for an app that did not load as long as the app
+        // has a data folder. Clear data writes to the app, so it needs the app loaded; it
+        // is a link to its own page, which asks for the app's name (`clear_page`).
+        let backup = cx.owner && cx.node.can_back_up(&row.slug);
+        let clear = cx.owner && loaded.is_some();
+        if backup || clear {
+            body.push_str("<div class=\"pv-actions\">");
+            if backup {
+                body.push_str(&backup_link(&row.slug));
+            }
+            if clear {
+                let _ = write!(
+                    body,
+                    "<a href=\"/settings/apps/{slug}/clear\" class=\"pv-btn pv-btn-danger\">{} \
+                     Clear data<span class=\"pv-visually-hidden\"> for {title}</span></a>",
+                    icon("trash"),
+                    slug = escape(&row.slug),
+                    title = escape(row.title.as_deref().unwrap_or(&row.slug))
+                );
+            }
+            body.push_str("</div>\n");
         }
-        body.push_str("</div>\n");
-        body.push_str(&backup_note(&row.slug));
+        if backup {
+            body.push_str(&backup_note(&row.slug));
+        }
 
         // Permission widenings read as a privacy warning (`spec/app-contract.md §5.4`);
         // warnings about the app's shape keep their own box, so the two are not confused.

@@ -668,7 +668,21 @@ impl Handler {
     /// and takes the node lock, so it runs on a blocking thread.
     fn backup_download(&self, slug: &str) -> Response {
         // The lock is released at the end of this statement; the notice takes it again.
-        let made = self.lock().backup_app_zip(slug);
+        let made = {
+            let node = self.lock();
+            if !node.can_back_up(slug) {
+                // Said in the page's own words: the error for a missing store is about the
+                // program's state, and the owner asked about their files.
+                let detail = format!(
+                    "{slug} has no saved data on this computer, so there is nothing to back up. \
+                     The Apps tab of Space settings shows a Backup data button for each app \
+                     that has data."
+                );
+                let page = shell::error(StatusCode::NOT_FOUND, &detail, self.solo());
+                return headers::html(StatusCode::NOT_FOUND, page);
+            }
+            node.backup_app_zip(slug)
+        };
         match made {
             Ok(bytes) => {
                 let mut response = headers::with_body(StatusCode::OK, headers::ZIP, bytes);

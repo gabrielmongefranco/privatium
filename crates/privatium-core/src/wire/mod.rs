@@ -1846,4 +1846,70 @@ mod tests {
         });
         done_rx.recv_timeout(BOUND).unwrap();
     }
+
+    /// A paired device reads the apps page but cannot download a backup, so the page
+    /// does not offer it the button or the note about the file. A session that asks for
+    /// the file by its address is still refused.
+    #[test]
+    fn a_paired_device_is_not_offered_backup_data_and_cannot_download_it() {
+        use crate::app::AppRoot;
+        use crate::http::auth::{Session, SessionKind};
+        const LINK: &str = "/settings/apps/notes/backup.zip";
+        let root = tempfile::tempdir().unwrap();
+        let mut node = Node::open(root.path()).unwrap();
+        let apps = node.paths().apps_dir();
+        std::fs::create_dir_all(apps.join("notes")).unwrap();
+        std::fs::write(
+            apps.join("notes").join("app.toml"),
+            "[app]\nslug = \"notes\"\ntitle = \"Notes\"\nversion = \"1.0.0\"\napi = 1\ntier = \"lua\"\n",
+        )
+        .unwrap();
+        std::fs::write(apps.join("notes").join("app.lua"), "").unwrap();
+        let report = node.load_apps(&[AppRoot::local(apps)]).unwrap();
+        assert!(node.app("notes").is_some(), "the app loaded");
+        assert!(node.paths().data_dir().join("notes").is_dir());
+        let id = node.id().clone();
+        let handler = Handler::new(node, report);
+
+        let ask = |path: &str, paired: bool| {
+            let mut request = axum::http::Request::builder()
+                .uri(path)
+                .body(Body::empty())
+                .unwrap();
+            if paired {
+                request.extensions_mut().insert(Session {
+                    device: id.clone(),
+                    node: id.clone(),
+                    x25519: String::new(),
+                    kind: SessionKind::Device,
+                });
+            }
+            request
+        };
+        current_thread().block_on(async {
+            let text = |response: Response| async move {
+                let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+                String::from_utf8_lossy(&bytes).into_owned()
+            };
+
+            let owner = handler.dispatch(ask("/settings/apps", false)).await;
+            assert_eq!(owner.status(), StatusCode::OK);
+            let owner = text(owner).await;
+            assert!(owner.contains(LINK), "{owner}");
+            assert!(owner.contains("id=\"backup-note-notes\""), "{owner}");
+
+            let paired = handler.dispatch(ask("/settings/apps", true)).await;
+            assert_eq!(paired.status(), StatusCode::OK);
+            let paired = text(paired).await;
+            assert!(paired.contains("id=\"app-notes\""), "{paired}");
+            assert!(!paired.contains("backup.zip"), "{paired}");
+            assert!(!paired.contains("backup-note-notes"), "{paired}");
+            assert!(!paired.contains("Backup data"), "{paired}");
+
+            let refused = handler.dispatch(ask(LINK, true)).await;
+            assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+            let allowed = handler.dispatch(ask(LINK, false)).await;
+            assert_eq!(allowed.status(), StatusCode::OK);
+        });
+    }
 }
