@@ -370,6 +370,7 @@ impl Handler {
                         .is_some_and(|t| t.trim().eq_ignore_ascii_case("text/html"))
                 })
             });
+        let cross_site = data::is_cross_site(request);
         let public = self
             .peek(move |node| {
                 let route =
@@ -382,6 +383,14 @@ impl Handler {
                     | Route::Health
                     | Route::Manifest
                     | Route::Static { .. } => Some(Public::Asset),
+                    // A link from another site to the data API gets no bootstrap page,
+                    // whose channel would load the API address without that marking
+                    // (`spec/data-api.md §2.1`).
+                    Route::App { rest, .. }
+                        if cross_site && (rest == "/api" || rest.starts_with("/api/")) =>
+                    {
+                        None
+                    }
                     _ if html => Some(Public::Page),
                     Route::App { slug, rest, .. }
                         if rest != "/api" && !rest.starts_with("/api/") =>

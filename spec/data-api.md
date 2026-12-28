@@ -251,14 +251,15 @@ client has no page at all:
   origin cannot send that content type without a CORS preflight, which the node never
   answers.
 - A request a browser marks `Sec-Fetch-Site: cross-site` is refused (403), before
-  anything is read. The data API refuses every such request, a page load included. On
-  any other route one kind is let through: a `GET` or `HEAD` the browser also marks
-  `Sec-Fetch-Mode: navigate` and `Sec-Fetch-Dest: document`, which is a link someone
-  followed from another site into the browser window. That site cannot read the
-  response, so the request goes on to the owner check and the bootstrap page of
-  `spec/protocol.md §8.4`, as a page load from the node's own origin does. A page inside
-  a frame, a fetch, and a form POST from another site are refused. A same-origin page and
-  a client that is not a browser carry no `cross-site` marking.
+  anything is read. Every such request to the data API is refused, a page load
+  included, and gets no bootstrap page. On any other route one kind is let through: a
+  `GET` or `HEAD` the browser also marks `Sec-Fetch-Mode: navigate` and
+  `Sec-Fetch-Dest: document`, which is a link someone followed from another site into
+  the browser window. That site cannot read the response, so the request goes on to the
+  owner check and the bootstrap page of `spec/protocol.md §8.4`, as a page load from the
+  node's own origin does. A page inside a frame, a fetch, and a form POST from another
+  site are refused. A same-origin page and a client that is not a browser carry no
+  `cross-site` marking.
 - A GET answers JSON or a stream that no cross-origin page can read: there is no CORS
   header, `nosniff` is on every response (`spec/protocol.md §9.3`), and `EventSource` is
   bound by the same rule as `fetch`.

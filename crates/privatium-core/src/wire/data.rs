@@ -253,7 +253,7 @@ fn method_not_allowed(allow: &'static str) -> Response {
 /// `Sec-Fetch-Site: cross-site` — a browser saying another site made this request. The
 /// API is same-origin by design (`spec/data-api.md §2`); a request from anywhere else is
 /// refused before anything is read, whatever its method.
-fn is_cross_site(request: &Request) -> bool {
+pub(super) fn is_cross_site(request: &Request) -> bool {
     request
         .headers()
         .get("sec-fetch-site")

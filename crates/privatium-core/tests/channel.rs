@@ -421,14 +421,16 @@ async fn test_spec_data_2_1_a_cross_site_post_is_refused() {
     assert_eq!(lines.lines().count(), 1, "{lines}");
 }
 
-/// `spec/data-api.md §2.1` — a link from another site to the data API is refused by the
-/// API itself, for the owner too: what is let through to a page is never let through to
-/// the data.
+/// `spec/data-api.md §2.1` — a link from another site to the data API is refused: by the
+/// API itself for the owner, and before any bootstrap page for another device, whose
+/// channel would otherwise load the API address for it. What is let through to a page is
+/// never let through to the data.
 #[tokio::test]
 async fn test_spec_data_2_1_a_cross_site_navigation_to_the_data_api_is_refused() {
     let root = tempfile::tempdir().unwrap();
     let h = handler(&root);
     for path in [
+        "/a/hello/api",
         "/a/hello/api/events",
         "/a/hello/api/node",
         "/a/sketch/api/schema",
@@ -443,6 +445,27 @@ async fn test_spec_data_2_1_a_cross_site_navigation_to_the_data_api_is_refused()
             .await;
         assert_eq!(response.status(), 403, "{path}");
         assert!(text_of(response).await.contains("data API"), "{path}");
+
+        for method in ["GET", "HEAD"] {
+            let response = h
+                .handle(from_another_site(
+                    lan(method, path, "text/html"),
+                    "navigate",
+                    "document",
+                ))
+                .await;
+            assert_eq!(response.status(), 403, "lan {method} {path}");
+        }
+        // The same link followed from the node's own origin still gets the bootstrap page.
+        let mut same_site = lan("GET", path, "text/html");
+        same_site
+            .headers_mut()
+            .insert("sec-fetch-site", "same-origin".parse().unwrap());
+        assert_eq!(
+            h.handle(same_site).await.status(),
+            200,
+            "same-origin {path}"
+        );
     }
 }
 
