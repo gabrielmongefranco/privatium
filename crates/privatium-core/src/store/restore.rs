@@ -231,7 +231,8 @@ impl Store {
     ///
     /// **Unconditional** (`docs/plans/phase-1.md §2.5`): nothing in the existing cache is
     /// trusted or kept. The tiers decide where the rows come from, not whether the rebuild
-    /// is partial. The tombstone set and the rank table are rebuilt from the whole log on
+    /// is partial, and every tier first drops what `schema.sql` no longer declares
+    /// ([`drop_undeclared`](Self::drop_undeclared)). The tombstone set and the rank table are rebuilt from the whole log on
     /// every tier, because a snapshot never carries them (`materialize::rebuild_winners`).
     ///
     /// The log is read once, here, and every tier and check works from that reading.
@@ -513,6 +514,8 @@ impl Store {
         };
         let tx = conn
             .unchecked_transaction()
+            .map_err(|error| unreadable("", error.to_string()))?;
+        self.drop_undeclared()
             .map_err(|error| unreadable("", error.to_string()))?;
         materialize::create_tables(&tx, &self.schema().tables)
             .map_err(|error| unreadable("", error.to_string()))?;

@@ -1672,6 +1672,119 @@ fn test_a_view_resolves_and_survives_rematerializing() {
     assert_eq!(animals, 1);
 }
 
+/// Every table, view, index and trigger in the cache's `main` database, as `(type, name)`.
+fn cache_objects(fixture: &Fixture) -> BTreeSet<(String, String)> {
+    fixture
+        .store
+        .conn()
+        .prepare(
+            "SELECT type, name FROM main.sqlite_master WHERE name NOT LIKE 'sqlite_%' \
+             ORDER BY name",
+        )
+        .unwrap()
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+}
+
+fn objects(list: &[(&str, &str)]) -> BTreeSet<(String, String)> {
+    list.iter()
+        .map(|(kind, name)| ((*kind).to_owned(), (*name).to_owned()))
+        .collect()
+}
+
+/// A table or view that `schema.sql` no longer declares leaves the cache at the next
+/// rebuild, so app SQL cannot read rows that later events would have changed, and a
+/// table that becomes a view of the same name, or the reverse, still loads
+/// (`spec/app-contract.md §4.5`: changing `schema.sql` is safe at any time).
+#[test]
+fn test_a_table_or_view_the_schema_no_longer_declares_leaves_the_cache() {
+    let first = "CREATE TABLE note (id VARCHAR PRIMARY KEY, body VARCHAR);
+         CREATE INDEX note_body ON note (body);
+         CREATE VIEW v_note AS SELECT id, body FROM note;";
+    let mut fixture = Fixture::open(first);
+    let ts = ts_offset_secs(-60);
+    let dev = fixture.dev.clone();
+    fixture.append(&event(
+        1,
+        1,
+        &ts,
+        &dev,
+        "note",
+        "n1",
+        Some(r#"{"body":"synthetic"}"#),
+    ));
+    fixture.rematerialize();
+    assert_eq!(fixture.cell("v_note", "n1", "body"), "synthetic");
+
+    // The table becomes a view of the same name, and the old view and index are gone.
+    let second = "CREATE TABLE memo (id VARCHAR PRIMARY KEY, body VARCHAR);
+         CREATE VIEW note AS SELECT id, body FROM memo;";
+    let fixture = fixture.reopen(second);
+    assert_eq!(
+        cache_objects(&fixture),
+        objects(&[
+            ("table", "memo"),
+            ("view", "note"),
+            ("table", "pv_rank"),
+            ("table", "pv_tombstone"),
+        ])
+    );
+    assert_eq!(
+        fixture.count("note"),
+        0,
+        "the old table's row is still readable"
+    );
+
+    // And back: the view becomes a table again, and the row comes back from the log.
+    let fixture = fixture.reopen("CREATE TABLE note (id VARCHAR PRIMARY KEY, body VARCHAR);");
+    assert_eq!(
+        cache_objects(&fixture),
+        objects(&[
+            ("table", "note"),
+            ("table", "pv_rank"),
+            ("table", "pv_tombstone"),
+        ])
+    );
+    assert_eq!(fixture.cell("note", "n1", "body"), "synthetic");
+}
+
+/// The same holds when a snapshot loads the tables: a cache built under another
+/// `schema.sql` keeps none of its own objects once the snapshot's tier has loaded.
+#[test]
+fn test_a_snapshot_tier_removes_what_the_schema_no_longer_declares() {
+    let first = "CREATE TABLE note (id VARCHAR PRIMARY KEY, body VARCHAR);";
+    let mut fixture = Fixture::open(first);
+    let dev = fixture.dev.clone();
+    fixture.append(&event(
+        1,
+        1,
+        "2026-08-28T14:03:11.412Z",
+        &dev,
+        "note",
+        "n1",
+        Some(r#"{"body":"synthetic"}"#),
+    ));
+    fixture.rematerialize();
+    fixture.snapshot(common::at("2026-08-30T03:00:00Z"));
+
+    let second = "CREATE TABLE memo (id VARCHAR PRIMARY KEY, body VARCHAR);
+         CREATE VIEW note AS SELECT id, body FROM memo;";
+    let fixture = fixture.reopen(second);
+    let (fixture, restored) = fixture.reopen_restoring(first);
+    assert_eq!(restored.tier, Tier::Sqlite, "{restored:?}");
+    assert_eq!(
+        cache_objects(&fixture),
+        objects(&[
+            ("table", "note"),
+            ("table", "pv_rank"),
+            ("table", "pv_tombstone"),
+        ])
+    );
+    assert_eq!(fixture.cell("note", "n1", "body"), "synthetic");
+}
+
 /// The system tables of `spec/data-dictionary.md §1` and `§3`, materialized by `Node::open`.
 ///
 /// Step 4 of `docs/plans/phase-1.md §2.6`, checked through the two rows the bootstrap

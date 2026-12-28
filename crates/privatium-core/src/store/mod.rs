@@ -2,7 +2,7 @@
 // crates/privatium-core/src/store/mod.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-01
-// Last Modified: 2026-12-27
+// Last Modified: 2026-12-28
 // Summary: One app's cache/<slug>.sqlite: the framework's connection that materializes it from the log
 //          or from a snapshot (spec/protocol.md §5.3), the read-only sandboxed connection app
 //          SQL gets (spec/app-contract.md §7), the incremental apply of this node's events
@@ -77,6 +77,15 @@ const MAX_FUTURE_HOURS: i64 = 24;
 /// table the framework writes into `cache/_sys.sqlite` rather than an event in the
 /// replicated `_sys` log. Disposable, like everything in `cache/`.
 const HEALTH_TABLE: &str = "pv_health";
+
+/// What the framework keeps in the `_sys` cache beside the declared objects, as
+/// `(type, name)`: the health view and the two tables behind it, which outlive a rebuild of
+/// the `_sys` tables (`spec/data-dictionary.md §4`).
+const SYS_FRAMEWORK_OBJECTS: [(&str, &str); 3] = [
+    ("table", HEALTH_TABLE),
+    ("table", "pv_peer"),
+    ("view", "v_health"),
+];
 
 /// How long the framework's connection waits for a reader before a write fails.
 const BUSY: Duration = Duration::from_secs(5);
@@ -309,7 +318,8 @@ impl Store {
     /// The replay over an already-staged log, in one transaction.
     pub(crate) fn replay_events(&mut self, events: &[Event]) -> Result<(), StoreError> {
         self.in_transaction(|| {
-            materialize::replay(&self.conn, &self.schema.tables, events)
+            self.drop_undeclared()
+                .and_then(|()| materialize::replay(&self.conn, &self.schema.tables, events))
                 .and_then(|()| materialize::rebuild_winners(&self.conn, events))
                 .and_then(|()| self.create_indexes())
                 .and_then(|()| self.create_views())
@@ -826,6 +836,65 @@ impl Store {
             deferred: None,
         };
         self.fresh = false;
+    }
+
+    /// Drop every table, view, index and trigger in the cache that `schema.sql` does not
+    /// declare as that kind of object, except the framework's own.
+    ///
+    /// Runs first in every rebuild, inside its transaction, so the tiers decide where the
+    /// rows come from and nothing an earlier `schema.sql` made survives. Such an object
+    /// would keep its last rows, readable through app SQL and changed by no later event,
+    /// and a name the new file declares as a view where the cache holds a table, or the
+    /// reverse, could not be dropped by the statement meant for the new kind. Each object
+    /// is dropped by the kind the catalog reports, and under `main.` because a tier-1
+    /// load has the snapshot's files attached.
+    pub(crate) fn drop_undeclared(&self) -> Result<(), StoreError> {
+        let found = self
+            .conn
+            .prepare(
+                "SELECT type, name FROM main.sqlite_master \
+                 WHERE type IN ('table', 'view', 'index', 'trigger') \
+                 AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\' AND sql IS NOT NULL",
+            )
+            .map_err(StoreError::Sql)?
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .map_err(StoreError::Sql)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(StoreError::Sql)?;
+        // Views and triggers before the tables they read, and an index before its table,
+        // whose drop would take the index with it.
+        for kind in ["view", "trigger", "index", "table"] {
+            for (_, name) in found
+                .iter()
+                .filter(|(found, name)| found == kind && !self.keeps(kind, name))
+            {
+                self.conn
+                    .execute_batch(&format!(
+                        "DROP {} IF EXISTS main.{};",
+                        kind.to_ascii_uppercase(),
+                        materialize::quote_ident(name)
+                    ))
+                    .map_err(StoreError::Sql)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether a rebuild keeps the cache object `name` of type `kind`: `schema.sql`
+    /// declares it as that kind, or the framework made it.
+    fn keeps(&self, kind: &str, name: &str) -> bool {
+        let declared = match kind {
+            "table" => self.schema.table(name).is_some(),
+            "view" => self.schema.views.iter().any(|view| view.name == name),
+            "index" => self.schema.indexes.iter().any(|index| index.name == name),
+            _ => false,
+        };
+        declared
+            || (kind == "table"
+                && (name == materialize::TOMBSTONE_TABLE || name == materialize::RANK_TABLE))
+            || (self.is_sys && SYS_FRAMEWORK_OBJECTS.contains(&(kind, name)))
     }
 
     /// Every index `schema.sql` declared, recreated from the author's own statement

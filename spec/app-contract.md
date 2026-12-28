@@ -289,7 +289,9 @@ name in a snapshot (`spec/protocol.md §5.1`), so a name that holds a path separ
 `..` would otherwise point outside the app's own data.
 
 Changing `schema.sql` rematerializes from the logs. Safe at any time, loses nothing; new
-columns are NULL for old events.
+columns are NULL for old events. A table, view or index that the file no longer declares
+is removed from the cache by that rebuild, and its events stay in the log, so declaring it
+again brings its rows back.
 
 `schema.sql` is declarations: `CREATE TABLE`, `CREATE VIEW`, `CREATE INDEX` and comments.
 Nothing in it writes a row, drops or alters an object, opens a transaction or sets a
