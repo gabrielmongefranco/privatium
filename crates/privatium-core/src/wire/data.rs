@@ -1232,13 +1232,15 @@ impl Handler {
                 }
             }
             // `§4.6`: a minted id that belonged to a deleted row must not key another —
-            // in the cache's tombstone set, or deleted earlier in this very batch.
-            let mut deleted_here: Vec<&str> = Vec::new();
+            // in the cache's tombstone set, or deleted earlier in this very batch. A row
+            // is its table and its id (`§4.5`), so a deletion in one table does not block
+            // the same id in another.
+            let mut deleted_here: Vec<(&str, &str)> = Vec::new();
             for (index, item) in parsed.iter().enumerate() {
                 let Event { tbl, id, d } = &item.change;
                 let reuse = d.is_some()
                     && item.client_id
-                    && (deleted_here.contains(&id.as_str())
+                    && (deleted_here.contains(&(tbl.as_str(), id.as_str()))
                         || app.store().is_tombstoned(tbl, id).unwrap_or(false));
                 if reuse {
                     let mut detail = Map::new();
@@ -1254,7 +1256,7 @@ impl Handler {
                     );
                 }
                 if d.is_none() {
-                    deleted_here.push(id.as_str());
+                    deleted_here.push((tbl.as_str(), id.as_str()));
                 }
             }
             let changes: Vec<Event> = parsed.into_iter().map(|item| item.change).collect();

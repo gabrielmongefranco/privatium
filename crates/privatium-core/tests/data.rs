@@ -466,6 +466,54 @@ async fn test_spec_4_6_tombstoned_minted_id_refused() {
     assert_eq!(raw_lines(&handler, "sketch").len(), 5);
 }
 
+/// `spec/protocol.md §4.6` — a row is its table and its id (`§4.5`), so a batch that
+/// deletes one table's row and puts the same id in another table is accepted, as the same
+/// two writes sent one after the other are. A put back into the table the row was deleted
+/// from, in the same batch, is still 409.
+#[tokio::test]
+async fn test_spec_4_6_a_deletion_leaves_the_same_id_free_in_another_table() {
+    let root = tempfile::tempdir().unwrap();
+    let handler = handler(&root);
+    let post = |events: Vec<Value>| post_json("/a/sketch/api/events", &json!({ "events": events }));
+    let in_table = |tbl: &str, id: &str| {
+        let mut event = stroke(Some(id));
+        event["tbl"] = Value::String(tbl.to_owned());
+        event
+    };
+
+    let x = ulid();
+    let (status, _) = json_of(handler.handle(post(vec![stroke(Some(&x))])).await).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, body) = json_of(
+        handler
+            .handle(post(vec![
+                json!({ "op": "del", "tbl": "stroke", "id": x }),
+                in_table("archive", &x),
+            ]))
+            .await,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["appended"], 2, "{body}");
+
+    let y = ulid();
+    let (status, _) = json_of(handler.handle(post(vec![stroke(Some(&y))])).await).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, body) = json_of(
+        handler
+            .handle(post(vec![
+                json!({ "op": "del", "tbl": "stroke", "id": y }),
+                in_table("archive", &y),
+                stroke(Some(&y)),
+            ]))
+            .await,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["index"], 2, "{body}");
+    assert_eq!(raw_lines(&handler, "sketch").len(), 4);
+}
+
 /// `spec/data-api.md §2` — a POST may name the node and the app it is for, and one that
 /// names another node or another app is 409 before anything is appended. The right
 /// names land, and so does a body that names neither.

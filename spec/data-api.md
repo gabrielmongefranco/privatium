@@ -197,8 +197,9 @@ Constraints, each refusing the whole batch and naming the event's `index` from 0
 - `id` MUST be a valid ULID. Mint one client-side with `pv.ulid()` or server-side by
   omitting it from a put (the server mints and returns it); a del names its id.
 - A minted id that keyed a row whose winning event is a tombstone is never the key of
-  another row (`spec/protocol.md §4.6`): a put under it is 409, whether the tombstone is
-  in the cache or earlier in the same batch. A repeated del is a replay and lands. This
+  another row (`spec/protocol.md §4.6`): a put of that row, the same `tbl` and `id`, is
+  409, whether the tombstone is in the cache or earlier in the same batch. A repeated del
+  is a replay and lands. This
   endpoint is where `§4.6` is enforced; a server-side caller may re-assert a key it chose.
 - If the app has a `schema.sql`, every value that names a declared column is normalized
   as `spec/lua-api.md §3.3` describes — `12.5` lands as `"12.50"` in a `DECIMAL(18,2)`,
