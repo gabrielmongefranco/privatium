@@ -26,15 +26,32 @@ export function saveHandoff(handoff, path, node) {
   sessionStorage.setItem(HANDOFF, JSON.stringify({ handoff, path: url.pathname + url.search, node }));
 }
 
-/** Remove the reference before attaching; an interrupted attachment is never retried. */
-export function takeHandoff(path, node) {
+/**
+ * Remove the reference before attaching; an interrupted attachment is never retried.
+ * A reference kept for another page is not this page's response: it is passed to
+ * `release`, so the node can drop the response, and this page then loads normally.
+ */
+export function takeHandoff(path, node, release = () => {}) {
   const raw = sessionStorage.getItem(HANDOFF);
   if (raw === null) return null;
   sessionStorage.removeItem(HANDOFF);
   let value;
   try { value = JSON.parse(raw); } catch { throw uncertainty(); }
-  if (value?.path !== path || value.node !== node || !/^[0-7][0-9A-HJKMNP-TV-Z]{25}$/.test(value.handoff)) throw uncertainty();
+  if (value?.node !== node || !/^[0-7][0-9A-HJKMNP-TV-Z]{25}$/.test(value.handoff)) throw uncertainty();
+  if (value.path !== path) { release(value.handoff); return null; }
   return value.handoff;
+}
+
+/**
+ * The address to open after a form was sent, so that a new document always loads. A
+ * browser loads no document for an address that differs from the current page's only
+ * by its fragment, and the form's response would then never be shown, so the fragment
+ * is left off in that case. `here` is the current page's address.
+ */
+export function freshDocument(destination, here = location.href) {
+  const target = new URL(destination), current = new URL(here);
+  target.hash = ''; current.hash = '';
+  return target.href === current.href ? target.href : new URL(destination).href;
 }
 
 /**
@@ -397,7 +414,7 @@ async function submit(form, button, node) {
   const connection = await channel();
   const response = await connection.fetch(destination.href, { method, body, navigation: true });
   if ([301, 302, 303].includes(response.status) && response.headers.has('location')) {
-    await response.body?.cancel(); location.assign(localUrl(new URL(response.headers.get('location'), destination)).href); return;
+    await response.body?.cancel(); location.assign(freshDocument(localUrl(new URL(response.headers.get('location'), destination)))); return;
   }
   if (!response.handoff) {
     await response.body?.cancel();
@@ -406,7 +423,7 @@ async function submit(form, button, node) {
   }
   try { saveHandoff(response.handoff, destination.href, node); }
   catch { await connection.release(response.handoff); throw uncertainty(); }
-  location.assign(destination.href);
+  location.assign(freshDocument(destination));
 }
 
 async function start() {
@@ -421,7 +438,8 @@ async function start() {
   // A record whose key handles this browser no longer holds is no pairing either (§7.6).
   try { connection = await channel(); }
   catch (error) { if (error?.unpaired !== true) throw error; pairingScreen(); return; }
-  const handoff = takeHandoff(path, node);
+  // Releasing a response kept for another page must not delay or fail this page.
+  const handoff = takeHandoff(path, node, stale => { connection.release(stale).then(reply => reply.body?.cancel()).catch(() => {}); });
   const response = handoff ? await connection.resume(handoff) : await connection.fetch(path, { headers: { accept: 'text/html' } });
   if ([301, 302, 303, 307, 308].includes(response.status) && response.headers.has('location')) {
     await response.body?.cancel(); location.replace(localUrl(new URL(response.headers.get('location'), location.href)).href); return;

@@ -1,13 +1,13 @@
 // Project:  Privatium™  |  File: crates/privatium-core/tests/js/navigation.test.mjs
 // Authors:  Gabriel Mongefranco (@gabrielmongefranco)
-// Created:  2026-09-05  |  Modified: 2026-10-04
+// Created:  2026-09-05  |  Modified: 2026-12-28
 // Summary:  Encrypted HTMX dispatch, metadata-only document handoffs, and the scope rule
 //           that decides when a boosted request swaps a page in place (§8.3.1).
 //           See main README.md for full license information.
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { bridgeHtmx, formRequest, saveHandoff, takeHandoff, resourceIntegrity } from '../../assets/shell/client.js';
+import { bridgeHtmx, formRequest, freshDocument, saveHandoff, takeHandoff, resourceIntegrity } from '../../assets/shell/client.js';
 import { createHash } from 'node:crypto';
 import { storage, framedPage, boosted } from './harness.mjs';
 import { inScope, isSwap, installNavigation } from '../../assets/shell/chrome.js';
@@ -37,9 +37,47 @@ test('test_spec_8_3_1_browser_stores_only_reference_and_consumes_before_attach',
   assert.equal(takeHandoff('/a/hello/name', 'synthetic'), id);
   assert.equal(sessionStorage.length, 0);
   assert.equal(takeHandoff('/a/hello/name', 'synthetic'), null);
+  // A reference this page cannot trust is removed too, and the page says the response is lost.
   saveHandoff(id, '/a/hello/name', 'synthetic');
-  assert.throws(() => takeHandoff('/different', 'synthetic'));
+  assert.throws(() => takeHandoff('/a/hello/name', 'another'), /previous response is unavailable/);
   assert.equal(sessionStorage.length, 0);
+});
+
+test('test_a_form_response_kept_for_another_page_is_released_and_this_page_opens_normally', () => {
+  globalThis.sessionStorage = storage();
+  globalThis.location = { href: 'http://192.0.2.1/a/hello/', origin: 'http://192.0.2.1' };
+  const id = '01J00000000000000000000000', released = [];
+  saveHandoff(id, '/a/hello/name', 'synthetic');
+  assert.equal(takeHandoff('/a/hello/other', 'synthetic', reference => released.push(reference)), null);
+  assert.deepEqual(released, [id], 'the node is told to drop the response nobody will read');
+  assert.equal(sessionStorage.length, 0);
+  // The page it was kept for still gets it, and nothing is released then.
+  saveHandoff(id, '/a/hello/name', 'synthetic');
+  assert.equal(takeHandoff('/a/hello/name', 'synthetic', reference => released.push(reference)), id);
+  assert.equal(released.length, 1);
+  // Stored text that is not a reference is never sent to the node.
+  sessionStorage.setItem('pv:response', JSON.stringify({ handoff: 'synthetic text', path: '/a/hello/name', node: 'synthetic' }));
+  assert.throws(() => takeHandoff('/a/hello/other', 'synthetic', reference => released.push(reference)));
+  sessionStorage.setItem('pv:response', JSON.stringify({ handoff: id, path: '/a/hello/name', node: 'another' }));
+  assert.throws(() => takeHandoff('/a/hello/other', 'synthetic', reference => released.push(reference)));
+  assert.equal(released.length, 1);
+  assert.equal(sessionStorage.length, 0);
+});
+
+test('test_a_form_that_posts_back_to_its_own_page_with_a_fragment_loads_a_fresh_document', () => {
+  const here = 'http://192.0.2.1/a/hello/items?sort=name';
+  globalThis.location = { href: here, origin: 'http://192.0.2.1' };
+  const form = action => control({ action, method: 'post' });
+  // An address that differs from the current one only by a fragment loads no document, so the fragment goes.
+  for (const action of ['#', '#list', '?sort=name#list', '/a/hello/items?sort=name#list']) {
+    assert.equal(freshDocument(formRequest(form(action), null, here).destination, here), here, action);
+  }
+  // The page's own address may itself hold a fragment.
+  assert.equal(freshDocument(new URL(here + '#list'), here + '#top'), here);
+  assert.equal(freshDocument(new URL(here), here + '#top'), here);
+  // Any other page loads a document anyway and keeps its fragment.
+  assert.equal(freshDocument(formRequest(form('/a/hello/other#list'), null, here).destination, here), 'http://192.0.2.1/a/hello/other#list');
+  assert.equal(freshDocument(formRequest(form('?sort=age#list'), null, here).destination, here), 'http://192.0.2.1/a/hello/items?sort=age#list');
 });
 
 test('test_spec_8_3_htmx_keeps_its_lifecycle_and_never_sends_plaintext', async () => {

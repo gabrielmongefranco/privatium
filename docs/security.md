@@ -245,6 +245,9 @@ cache. This is response delivery, not event deduplication (`protocol.md §8.3.1`
 If delivery is lost, the operation may already have completed. The browser asks you to
 check before submitting again. It does not automatically repeat the form.
 
+If the tab opens a different page before the response is shown, the browser asks the
+node to drop the response and opens the page you asked for.
+
 ## 3b. Relays, discovery, and what leaks
 
 Three pieces of infrastructure sit outside your machines. None can read your data; each
