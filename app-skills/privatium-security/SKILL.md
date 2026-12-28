@@ -49,7 +49,9 @@ The SQLite connection your SQL runs on is read-only, `query_only`, and behind an
 authorizer that refuses every write, every `PRAGMA`, `ATTACH` and extension loading. This
 is not adjustable hardening — a connection that could `ATTACH` could read
 `identity/node.key`. It is a connection of its own, opened for your request and closed
-with it; the framework writes through a separate handle while yours reads. Nothing you
+with it; the framework writes through a separate handle. `BEGIN` and `SAVEPOINT` are
+refused too: each statement reads on its own, so a read never holds the cache file after
+it ends and a write by the framework never waits on your handler. Nothing you
 can write in SQL reaches the filesystem: no `ATTACH`, no `VACUUM INTO`, no
 `load_extension()`. Read your data from your tables and views; a write is a Lua error
 you may catch, and it changed nothing.

@@ -1465,6 +1465,50 @@ fn test_spec_app_contract_7_app_connection_can_only_read() {
     assert_eq!(name, "Gabriel");
 }
 
+/// `spec/app-contract.md §7` — app SQL cannot open a transaction. A read inside one would
+/// keep its hold on the cache file after the statement ended, and every write the
+/// framework makes — applying an event, a rebuild — would wait on it and then fail,
+/// though the event is already in the log.
+#[test]
+fn test_spec_app_contract_7_app_sql_cannot_open_a_transaction() {
+    let mut fixture = Fixture::open(HELLO_DDL);
+    let app = fixture.store.app_conn().unwrap();
+
+    for sql in [
+        "BEGIN",
+        "BEGIN DEFERRED",
+        "BEGIN IMMEDIATE",
+        "BEGIN EXCLUSIVE",
+        "SAVEPOINT held",
+    ] {
+        let refused = app.execute_batch(sql);
+        assert!(refused.is_err(), "app SQL was allowed to run: {sql}");
+        assert!(app.is_autocommit(), "{sql} left a transaction open");
+    }
+
+    // A read after the refused BEGIN lets go of the file when it ends, so the framework's
+    // connection writes at once.
+    let rows: i64 = app
+        .query_row("SELECT count(*) FROM profile", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(rows, 0);
+    let dev = fixture.dev.clone();
+    fixture.append(&event(
+        1,
+        1,
+        &ts_offset_secs(-60),
+        &dev,
+        "profile",
+        "a",
+        Some(r#"{"display_name":"Ada"}"#),
+    ));
+    fixture.store.materialize(&store::cutoff_now()).unwrap();
+    let rows: i64 = app
+        .query_row("SELECT count(*) FROM profile", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(rows, 1);
+}
+
 // ---------------------------------------------------------------------------------------
 // schema.sql
 // ---------------------------------------------------------------------------------------
