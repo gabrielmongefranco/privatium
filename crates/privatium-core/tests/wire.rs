@@ -451,6 +451,68 @@ async fn test_tier2_index_at_mount_and_nothing_outside_web() {
     }
 }
 
+/// `docs/security.md §7` — under a Tier 2 app's `web/`, a link whose real target lies
+/// outside the app folder is a 404, whether it is the file asked for, a folder on the way
+/// to it, or the folder whose `index.html` a trailing slash asks for. A link that stays
+/// inside the folder is served, and the load names each link that does not.
+#[cfg(unix)]
+#[tokio::test]
+async fn test_tier2_link_out_of_the_app_folder_is_not_served() {
+    use std::os::unix::fs::symlink;
+    let root = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    fs::write(
+        outside.path().join("secret.txt"),
+        "SYNTHETIC-OUTSIDE-LINE\n",
+    )
+    .unwrap();
+    fs::write(
+        outside.path().join("index.html"),
+        "SYNTHETIC-OUTSIDE-INDEX\n",
+    )
+    .unwrap();
+    let apps = privatium_core::Paths::rooted(root.path()).apps_dir();
+    let dir = write_web_app(&apps, "webln", &[("web/page.txt", "inside page\n")]);
+    symlink("../../../identity/node.key", dir.join("web/k.bin")).unwrap();
+    symlink(outside.path(), dir.join("web/shared")).unwrap();
+    symlink("page.txt", dir.join("web/alias.txt")).unwrap();
+
+    let (node, report) = open(&root);
+    let key = fs::read(node.paths().node_key()).unwrap();
+    let named: Vec<&str> = report
+        .warnings
+        .iter()
+        .filter_map(|warning| match warning {
+            Warning::LinkOutsideApp { slug, file } if slug == "webln" => Some(file.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(named, ["web/k.bin", "web/shared"]);
+    let handler = Handler::new(node, report);
+
+    let alias = handler.handle(get("/a/webln/alias.txt")).await;
+    assert_eq!(alias.status(), StatusCode::OK);
+    assert_eq!(body_of(alias).await, "inside page\n");
+    for path in [
+        "/a/webln/k.bin",
+        "/a/webln/shared/secret.txt",
+        "/a/webln/shared/",
+        "/a/webln/shared/index.html",
+    ] {
+        let refused = handler.handle(get(path)).await;
+        assert_eq!(refused.status(), StatusCode::NOT_FOUND, "{path}");
+        let bytes = to_bytes(refused.into_body(), usize::MAX).await.unwrap();
+        assert!(
+            !bytes.windows(key.len()).any(|w| w == key.as_slice()),
+            "{path}"
+        );
+        assert!(
+            !String::from_utf8_lossy(&bytes).contains("SYNTHETIC-OUTSIDE"),
+            "{path}"
+        );
+    }
+}
+
 /// ADR 0003 — `Response` bodies are streams. A 1 MiB file comes back as many frames of at
 /// most 64 KiB, the first of them before the rest was read.
 #[tokio::test]

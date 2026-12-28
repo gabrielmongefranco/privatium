@@ -116,6 +116,9 @@ Before recommending an owner install anything:
 - [ ] Grep for `<?raw`, `innerHTML`, `eval`, string-concatenated SQL
 - [ ] Does it read `sys.v_*` views beyond what its function needs?
 - [ ] Tier 3? Then it is unsandboxed native code — treat accordingly
+- [ ] Any symbolic links? The node neither reads nor serves a file behind a link whose
+      target is outside the app folder, and names each such link as a load warning, but a
+      link aimed at `identity/` or a home folder says something about the author
 - [ ] `privatium lint` clean?
 
 Tell the owner in plain terms: **installing an app means running someone else's code on

@@ -421,6 +421,17 @@ Therefore:
   every write, every `PRAGMA`, `ATTACH` and extension loading. These are hard requirements,
   not defaults to be overridden, and the framework's own connection is never handed out.
 - Apps may read `sys.v_*` views but MUST NOT write to `sys` tables.
+- The node reads and serves only files that are really inside the app folder. A
+  symbolic link in the folder whose real target is outside it is refused, so a cloned
+  folder with a link such as `static/k.bin` pointing at `../../../identity/node.key`
+  cannot hand that file to a browser or to the app. A request for a file behind such a
+  link gets a 404. A template or `sample/seed.jsonl` behind one is treated as missing,
+  `require` refuses a `lib/` module behind one, and an `app.toml`, `app.lua` or
+  `schema.sql` behind one stops the app from loading. Each time the app loads, the node
+  names every such link once, as a load warning, so the owner can replace it with a copy
+  of the file. A link whose target stays inside the folder works as before, and so does
+  an app folder that is itself a link, such as a development checkout linked into
+  `apps/`.
 - The install flow warns the owner in the same terms you would warn them about running a
   script from a stranger.
 - There is no app registry in `pv/1`, deliberately. A registry implies curation, curation

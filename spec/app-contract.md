@@ -397,7 +397,9 @@ apps/<slug>/
 ```
 
 `web/index.html` is served at the app's mount point. Everything under `web/` is served
-as it is, except that an HTML document receives the standard chrome, described next.
+as it is, except that an HTML document receives the standard chrome, described next, and
+that a file behind a symbolic link whose real target is outside the app folder is not
+served at all (`docs/security.md §7`).
 There is no build step imposed — if you want a build step, run it yourself and commit the
 output.
 

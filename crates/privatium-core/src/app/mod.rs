@@ -47,6 +47,7 @@ use crate::{
 
 pub mod csp;
 pub mod examples;
+pub(crate) mod folder;
 pub mod manifest;
 pub mod scaffold;
 pub mod seed;
@@ -235,6 +236,15 @@ pub enum Warning {
         /// The tag that was not found: `</head>`, `<body>` or `</body>`.
         anchor: &'static str,
     },
+    /// A link in the app folder whose real target lies outside it (`docs/security.md §7`).
+    /// The node neither reads nor serves the file, so a request for it is a 404 and a
+    /// template, module or seed behind it is not loaded.
+    LinkOutsideApp {
+        /// The app.
+        slug: String,
+        /// The link beneath the app folder, as `static/logo.png`.
+        file: String,
+    },
 }
 
 impl Warning {
@@ -247,7 +257,8 @@ impl Warning {
             | Self::SoloAppNotLoaded { slug }
             | Self::RouteShadowed { slug, .. }
             | Self::UnknownIcon { slug, .. }
-            | Self::ChromeAnchorMissing { slug, .. } => slug,
+            | Self::ChromeAnchorMissing { slug, .. }
+            | Self::LinkOutsideApp { slug, .. } => slug,
         }
     }
 
@@ -309,6 +320,11 @@ impl fmt::Display for Warning {
                 "{slug}: {file} has no {anchor}, so the standard chrome is not inserted and the \
                  document is served as written; add the tag, or set [ui] chrome = \"none\" \
                  (spec/app-contract.md §5)"
+            ),
+            Self::LinkOutsideApp { slug, file } => write!(
+                f,
+                "{slug}: {file} is a link to a file outside the app folder, so the node does not \
+                 read or serve it; replace the link with a copy of the file (docs/security.md §7)"
             ),
         }
     }
@@ -677,8 +693,9 @@ impl App {
     /// `sample/seed.jsonl`, if the folder ships one (`spec/app-contract.md §9`).
     #[must_use]
     pub fn seed_path(&self) -> Option<PathBuf> {
-        let path = self.dir.as_ref()?.join(SEED_PATH);
-        path.is_file().then_some(path)
+        let dir = self.dir.as_ref()?;
+        let path = dir.join(SEED_PATH);
+        folder::is_file_within(dir, &path).then_some(path)
     }
 
     /// The app's live stream, to subscribe to (`spec/data-api.md §3`). Subscribe under
@@ -930,6 +947,7 @@ impl Node {
         let path = app.seed_path().ok_or_else(|| Error::NoSeed {
             slug: slug.to_owned(),
         })?;
+        let dir = app.dir.clone().unwrap_or_default();
         let records = self.live_records(slug)?.len();
         if records > 0 {
             return Err(Error::SeedRefused {
@@ -938,7 +956,7 @@ impl Node {
             });
         }
 
-        let text = fs::read_to_string(&path).map_err(io_at(&path))?;
+        let text = folder::read_to_string(&dir, &path).map_err(io_at(&path))?;
         let events = seed::parse(&text).map_err(|error| Error::Seed {
             path: path.clone(),
             line: error.line,
@@ -1778,7 +1796,7 @@ impl Node {
         };
 
         let path = candidate.dir.join(MANIFEST_FILE);
-        let text = match fs::read_to_string(&path) {
+        let text = match folder::read_to_string(&candidate.dir, &path) {
             Ok(text) => text,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 return Err(refused(
@@ -1832,7 +1850,8 @@ impl Node {
             .check_files(&candidate.dir)
             .map_err(|error| refused_with(Stage::Validate, error.to_string()))?;
 
-        let schema = match fs::read_to_string(candidate.dir.join(SCHEMA_FILE)) {
+        let schema = match folder::read_to_string(&candidate.dir, &candidate.dir.join(SCHEMA_FILE))
+        {
             Ok(sql) if sql.trim().is_empty() => Schema::empty(),
             Ok(sql) => Schema::parse(&sql)
                 .map_err(|error| refused_with(Stage::Schema, error.to_string()))?,
@@ -1866,6 +1885,14 @@ impl Node {
             .collect();
         if manifest.nav.advertise && slug.len() > MAX_ADVERTISED_SLUG {
             warnings.push(Warning::SlugTooLongToAdvertise { slug: slug.clone() });
+        }
+        // Each link out of the folder is named once here; every read and serve path
+        // refuses the file on its own as well, since the folder can change after load.
+        for file in folder::links_outside(&candidate.dir) {
+            warnings.push(Warning::LinkOutsideApp {
+                slug: slug.clone(),
+                file,
+            });
         }
         // An icon the set lacks is drawn as the fallback glyph, so the app loads and the
         // owner is told — for the launcher's icon and for each menu item's alike.
@@ -2193,7 +2220,8 @@ fn app_row(
 /// framework prefix would shadow in solo mode, as routes (`/settings`, `/static`, …).
 /// Every `.html` file under `web/`, as `web/<path>`, that lacks a chrome anchor, with the
 /// anchor it lacks (`spec/app-contract.md §5`). A file that cannot be read as text is
-/// skipped: the serve path serves it as it is, and nothing can be said about its tags.
+/// skipped: the serve path serves it as it is, and nothing can be said about its tags. So
+/// is a file behind a link out of the app folder, which is never served.
 fn documents_without_anchors(app_dir: &Path) -> Vec<(String, &'static str)> {
     let mut files = Vec::new();
     collect_html(&app_dir.join("web"), "web", &mut files);
@@ -2201,7 +2229,7 @@ fn documents_without_anchors(app_dir: &Path) -> Vec<(String, &'static str)> {
     files
         .into_iter()
         .filter_map(|rel| {
-            let text = fs::read_to_string(app_dir.join(&rel)).ok()?;
+            let text = folder::read_to_string(app_dir, &app_dir.join(&rel)).ok()?;
             crate::http::apps::chrome_anchors(&text)
                 .err()
                 .map(|anchor| (rel, anchor))
@@ -2209,7 +2237,8 @@ fn documents_without_anchors(app_dir: &Path) -> Vec<(String, &'static str)> {
         .collect()
 }
 
-/// Walk `dir`, pushing every `.html` and `.htm` file as `<rel>/<name>`.
+/// Walk `dir`, pushing every `.html` and `.htm` file as `<rel>/<name>`. A linked folder is
+/// not entered, so a link to one of its own parents cannot loop.
 fn collect_html(dir: &Path, rel: &str, into: &mut Vec<String>) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
@@ -2218,8 +2247,10 @@ fn collect_html(dir: &Path, rel: &str, into: &mut Vec<String>) {
         let path = entry.path();
         let name = entry.file_name().to_string_lossy().into_owned();
         let child = format!("{rel}/{name}");
-        if path.is_dir() {
+        if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
             collect_html(&path, &child, into);
+        } else if path.is_dir() {
+            continue;
         } else if path
             .extension()
             .is_some_and(|ext| ext.eq_ignore_ascii_case("html") || ext.eq_ignore_ascii_case("htm"))

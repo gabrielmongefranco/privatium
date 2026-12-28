@@ -214,9 +214,11 @@ impl Frame {
         };
         let app_dir = dir.parent().map(std::path::Path::to_path_buf);
         for asset in self.styles.iter_mut().chain(self.scripts.iter_mut()) {
-            let path = app_dir.as_ref().map(|app| app.join(&asset.entry));
-            asset.integrity = path
-                .and_then(|path| std::fs::read(path).ok())
+            // A file behind a link out of the app folder is not read; it is not served
+            // either (`docs/security.md §7`).
+            asset.integrity = app_dir
+                .as_ref()
+                .and_then(|app| crate::app::folder::read(app, &app.join(&asset.entry)).ok())
                 .map(|bytes| crate::http::assets::integrity_of(&bytes));
         }
     }

@@ -359,6 +359,172 @@ end)
     }
 }
 
+/// The `Warning::LinkOutsideApp` files the load named for `slug`, in order.
+fn links_outside(report: &LoadReport, slug: &str) -> Vec<String> {
+    report
+        .warnings
+        .iter()
+        .filter_map(|warning| match warning {
+            Warning::LinkOutsideApp { slug: of, file } if of == slug => Some(file.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// `docs/security.md §7` — a link in the app folder whose real target lies outside it is
+/// neither served nor read: a static file behind one is a 404 (here the node's private
+/// key), a template behind one is missing, a seed behind one is not offered, and the load
+/// names each link once. A link whose target stays inside the folder works as before.
+#[cfg(unix)]
+#[tokio::test]
+async fn test_a_link_out_of_the_app_folder_is_neither_served_nor_read() {
+    use std::os::unix::fs::symlink;
+    let root = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    fs::write(
+        outside.path().join("secret.txt"),
+        "SYNTHETIC-OUTSIDE-LINE\n",
+    )
+    .unwrap();
+    fs::write(
+        outside.path().join("seed.jsonl"),
+        "{\"op\":\"put\",\"tbl\":\"note\",\"id\":\"a\",\"d\":{\"text\":\"SYNTHETIC\"}}\n",
+    )
+    .unwrap();
+    configure(&root, LUA_CONFIG);
+    app(
+        &root,
+        "linked",
+        r#"
+local pv = require 'privatium'
+pv.get('/leak', function() return pv.render('leak') end)
+pv.get('/alias', function() return pv.render('alias') end)
+"#,
+        &[
+            ("static/ok.css", "p { color: black; }"),
+            ("views/page.lsp", "<h1>Inside page</h1>"),
+        ],
+    );
+    let dir = privatium_core::Paths::rooted(root.path())
+        .apps_dir()
+        .join("linked");
+    symlink("../../../identity/node.key", dir.join("static/k.bin")).unwrap();
+    symlink(outside.path(), dir.join("static/shared")).unwrap();
+    symlink("../app.toml", dir.join("static/manifest.txt")).unwrap();
+    symlink(
+        outside.path().join("secret.txt"),
+        dir.join("views/leak.lsp"),
+    )
+    .unwrap();
+    symlink("page.lsp", dir.join("views/alias.lsp")).unwrap();
+    fs::create_dir_all(dir.join("lib")).unwrap();
+    symlink(outside.path(), dir.join("lib/shared")).unwrap();
+    fs::create_dir_all(dir.join("sample")).unwrap();
+    symlink(
+        outside.path().join("seed.jsonl"),
+        dir.join("sample/seed.jsonl"),
+    )
+    .unwrap();
+
+    let (node, report) = open(&root, false);
+    let key = fs::read(node.paths().node_key()).unwrap();
+    assert_eq!(
+        fs::read(dir.join("static/k.bin")).unwrap(),
+        key,
+        "the link reaches the node's key"
+    );
+    assert_eq!(
+        links_outside(&report, "linked"),
+        [
+            "lib/shared",
+            "sample/seed.jsonl",
+            "static/k.bin",
+            "static/shared",
+            "views/leak.lsp"
+        ]
+    );
+    assert!(report.failed.is_empty(), "{:?}", report.failed);
+    assert!(node.seed_available("linked").is_none());
+    let handler = Handler::new(node, report);
+
+    assert_eq!(
+        handler
+            .handle(get("/a/linked/static/ok.css"))
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    let inside = handler.handle(get("/a/linked/static/manifest.txt")).await;
+    assert_eq!(inside.status(), StatusCode::OK, "a link inside the folder");
+    for path in [
+        "/a/linked/static/k.bin",
+        "/a/linked/static/%6B.bin",
+        "/a/linked/static/./k.bin",
+        "/a/linked/static/shared/secret.txt",
+        "/a/linked/static/shared/",
+    ] {
+        let refused = handler.handle(get(path)).await;
+        assert_eq!(refused.status(), StatusCode::NOT_FOUND, "{path}");
+        let bytes = to_bytes(refused.into_body(), usize::MAX).await.unwrap();
+        assert!(
+            !bytes.windows(key.len()).any(|w| w == key.as_slice()),
+            "{path}"
+        );
+        assert!(
+            !String::from_utf8_lossy(&bytes).contains("SYNTHETIC-OUTSIDE"),
+            "{path}"
+        );
+    }
+
+    let leak = handler.handle(get("/a/linked/leak")).await;
+    assert_eq!(leak.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(!body_of(leak).await.contains("SYNTHETIC-OUTSIDE"));
+    let alias = body_of(handler.handle(get("/a/linked/alias")).await).await;
+    assert!(alias.contains("Inside page"), "{alias}");
+}
+
+/// `docs/security.md §7` — `app.toml`, `app.lua` and `schema.sql` behind a link out of
+/// the app folder are not read, so the app does not load, and the reason names the file.
+#[cfg(unix)]
+#[test]
+fn test_a_required_file_linked_out_of_the_app_folder_stops_the_load() {
+    use std::os::unix::fs::symlink;
+    let outside = tempfile::tempdir().unwrap();
+    fs::write(
+        outside.path().join("app.lua"),
+        "local pv = require 'privatium'\n",
+    )
+    .unwrap();
+    fs::write(
+        outside.path().join("schema.sql"),
+        "CREATE TABLE note (id VARCHAR PRIMARY KEY);\n",
+    )
+    .unwrap();
+    fs::write(outside.path().join("app.toml"), lua_manifest("tomlout")).unwrap();
+    for (slug, file) in [
+        ("luaout", "app.lua"),
+        ("sqlout", "schema.sql"),
+        ("tomlout", "app.toml"),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        configure(&root, LUA_CONFIG);
+        app(&root, slug, "local pv = require 'privatium'\n", &[]);
+        let path = privatium_core::Paths::rooted(root.path())
+            .apps_dir()
+            .join(slug)
+            .join(file);
+        let _ = fs::remove_file(&path);
+        symlink(outside.path().join(file), &path).unwrap();
+        let (_node, report) = open(&root, false);
+        assert!(report.loaded.is_empty(), "{slug}: {report:?}");
+        let reason = report.failed[0].to_string();
+        assert!(
+            reason.contains(&format!("{file}: a link to a file outside the app folder")),
+            "{slug}: {reason}"
+        );
+    }
+}
+
 #[cfg(unix)]
 fn symlink(target: &Path, link: &Path) -> bool {
     std::os::unix::fs::symlink(target, link).is_ok()

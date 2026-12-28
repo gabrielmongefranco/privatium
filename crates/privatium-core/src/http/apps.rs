@@ -2,7 +2,7 @@
 // crates/privatium-core/src/http/apps.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-03
-// Last Modified: 2026-10-04
+// Last Modified: 2026-12-28
 // Summary: What answers beneath an app's mount (spec/protocol.md §9.1). Tier 2: web/ served with
 //          index.html at the mount point, streamed in 64 KiB frames, under that app's own CSP
 //          (spec/app-contract.md §5, §5.4); an HTML document is buffered and receives the
@@ -27,7 +27,7 @@
 // You should have received a copy of the GNU General Public License along
 // with this program. If not, see <https://www.gnu.org/licenses/>.
 
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 
 use axum::body::{Body, to_bytes};
 use axum::http::header::{
@@ -128,6 +128,11 @@ pub fn insert_chrome(document: &str, pieces: &shell::ChromePieces) -> Result<Str
 /// `base` is the mount for a Tier 2 app's `web/`, and `<mount>static/` for a Tier 1
 /// app's `static/`.
 ///
+/// `dir` is a folder directly inside the app folder. A file whose real path lies outside
+/// the app folder, through a link to the file or to a folder on the way, is a 404 like a
+/// missing one (`docs/security.md §7`); [`stays_in_app_folder`] checks the path `ServeDir`
+/// is about to open.
+///
 /// `chrome` is what a Tier 2 app's HTML documents receive (`spec/app-contract.md §5`):
 /// a complete `text/html` answer to a GET is buffered and served with the pieces at its
 /// anchors, the file's own validators dropped since the bytes are no longer the file's.
@@ -143,6 +148,14 @@ pub async fn serve_web(
     solo: bool,
     chrome: Option<&shell::ChromePieces>,
 ) -> Response {
+    if !stays_in_app_folder(&dir, rest) {
+        let mut response = headers::html(
+            StatusCode::NOT_FOUND,
+            shell::not_found(&url_path(base, rest), solo),
+        );
+        app_headers(&mut response, csp);
+        return response;
+    }
     let (parts, body) = request.into_parts();
     let is_get = parts.method == Method::GET;
     let mut uri = rest.to_owned();
@@ -186,6 +199,57 @@ pub async fn serve_web(
     }
     app_headers(&mut response, csp);
     response
+}
+
+/// Whether the file `ServeDir` would open for `rest` beneath `dir` lies inside the app
+/// folder, `dir`'s parent, once links are resolved. The path is built as `ServeDir` builds
+/// it: percent-decoded as UTF-8, `.` dropped, and refused at `..` or a root, which
+/// `ServeDir` answers with a 404 by itself. A folder is checked together with the
+/// `index.html` a trailing slash asks for. A path that does not exist passes, and
+/// `ServeDir` answers it with a 404.
+fn stays_in_app_folder(dir: &Path, rest: &str) -> bool {
+    let Some(app_dir) = dir.parent() else {
+        return false;
+    };
+    let Some(decoded) = decode_path(rest.trim_start_matches('/')) else {
+        return true;
+    };
+    let mut path = dir.to_path_buf();
+    for component in Path::new(&decoded).components() {
+        match component {
+            Component::Normal(part) => path.push(part),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => return true,
+        }
+    }
+    let index = path.join("index.html");
+    [path, index].iter().all(|candidate| {
+        crate::app::folder::real_path_within(app_dir, candidate)
+            .map_or_else(|error| !crate::app::folder::is_outside(&error), |_| true)
+    })
+}
+
+/// `%XX` decoded to its byte, and anything else, a `%` without two hex digits included,
+/// kept as it is: what `ServeDir` decodes a path with. `None` when the bytes are not
+/// UTF-8, which `ServeDir` answers with a 404.
+fn decode_path(text: &str) -> Option<String> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let hex = |at: usize| bytes.get(at).and_then(|b| (*b as char).to_digit(16));
+        match (bytes[i], hex(i + 1), hex(i + 2)) {
+            (b'%', Some(high), Some(low)) => {
+                out.push((high * 16 + low) as u8);
+                i += 3;
+            }
+            (byte, _, _) => {
+                out.push(byte);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8(out).ok()
 }
 
 /// A complete `text/html` answer small enough to buffer: a 200, not a range or a
@@ -389,4 +453,25 @@ fn app_headers(response: &mut Response, csp: &str) {
 
 fn url_path(mount: &str, rest: &str) -> String {
     crate::wire::router::url(mount, rest)
+}
+
+// AGENTS.md, Style: unwrap() is permitted in tests. The crate-level deny reaches unit
+// tests inside src/, so each one opts out where it is declared.
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The check must look at the file `ServeDir` opens, so it decodes as `ServeDir` does:
+    /// `+` is a plus sign in a path, and a `%` without two hex digits is kept.
+    #[test]
+    fn a_path_decodes_as_serve_dir_decodes_it() {
+        assert_eq!(decode_path("a+b%20c.txt").as_deref(), Some("a+b c.txt"));
+        assert_eq!(decode_path("k%2Ebin").as_deref(), Some("k.bin"));
+        assert_eq!(decode_path("sub%2fx").as_deref(), Some("sub/x"));
+        assert_eq!(decode_path("100%").as_deref(), Some("100%"));
+        assert_eq!(decode_path("%zz%4").as_deref(), Some("%zz%4"));
+        assert_eq!(decode_path("%C3%A9").as_deref(), Some("é"));
+        assert_eq!(decode_path("%FF"), None);
+    }
 }

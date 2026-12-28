@@ -3,7 +3,7 @@ This file is part of Privatium
 docs/app-repository.md
 Author(s): Gabriel Mongefranco
 Created: 2026-09-26
-Last Modified: 2026-12-19
+Last Modified: 2026-12-28
 Summary: How to start a Privatium app in a repository of its own: the repository template, the
          app folder, the assistant guides, the framework version pin, and how to run, lint and
          share the app. Ends with a prompt that walks an AI assistant through the same steps.
@@ -223,7 +223,10 @@ privatium dev --app tracker
 ```
 
 The loader follows the link, and the `dev` command prints the app's folder and URL. Save
-a file, refresh the browser, and the change is there. On Windows without permission to
+a file, refresh the browser, and the change is there. Links inside the app folder are
+different: the node neither reads nor serves a file behind a link whose target is outside
+the folder, and it names each such link as a load warning (`docs/security.md §7`). Copy a
+shared file into the app folder instead of linking to it. On Windows without permission to
 create symbolic links, copy the folder into the data directory instead and copy it again
 after each change.
 

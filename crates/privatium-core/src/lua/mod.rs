@@ -29,7 +29,6 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 
@@ -241,7 +240,7 @@ impl SourceContext {
 #[must_use]
 pub fn context_in(dir: &Path, message: &str) -> Option<SourceContext> {
     let (file, reported) = locate(message)?;
-    let text = fs::read_to_string(dir.join(&file)).ok()?;
+    let text = crate::app::folder::read_to_string(dir, &dir.join(&file)).ok()?;
     let count = text.lines().count() as u32;
     if count == 0 {
         return None;
@@ -698,7 +697,7 @@ impl Host {
         lua.set_app_data(VmData {
             slug: self.slug.clone(),
             mount: self.mount.clone(),
-            lib_dir: fs::canonicalize(self.dir.join("lib")).ok(),
+            lib_dir: crate::app::folder::real_path_within(&self.dir, &self.dir.join("lib")).ok(),
             schema: Arc::clone(&self.schema),
             phase: Phase::Loading,
             routes: Vec::new(),
@@ -718,7 +717,8 @@ impl Host {
         let env = sandbox::install_env(&lua).map_err(|error| error.to_string())?;
 
         let path = self.dir.join("app.lua");
-        let source = fs::read(&path).map_err(|error| format!("app.lua: {error}"))?;
+        let source = crate::app::folder::read(&self.dir, &path)
+            .map_err(|error| format!("app.lua: {error}"))?;
         let loaded = lua
             .load(source)
             .set_name("@app.lua")

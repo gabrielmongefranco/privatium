@@ -25,7 +25,7 @@
 // You should have received a copy of the GNU General Public License along
 // with this program. If not, see <https://www.gnu.org/licenses/>.
 
-use std::fs;
+use std::io::ErrorKind;
 use std::path::PathBuf;
 
 use mlua::chunk::ChunkMode;
@@ -220,15 +220,15 @@ fn require(lua: &Lua, name: String) -> mlua::Result<Value> {
     let path = lib_dir.join(relative).with_extension("lua");
     // Canonical on both sides: a symlink inside lib/ pointing outside resolves to its
     // target, and the target is not under lib/.
-    let canonical = fs::canonicalize(&path)
-        .map_err(|_| mlua::Error::runtime(format!("require: module {name:?} not found in lib/")))?;
-    if !canonical.starts_with(&lib_dir) {
-        return Err(mlua::Error::runtime(format!(
-            "require: module {name:?} resolves outside lib/"
-        )));
-    }
-    let source = fs::read(&canonical)
-        .map_err(|error| mlua::Error::runtime(format!("require: {name:?}: {error}")))?;
+    let source = crate::app::folder::read(&lib_dir, &path).map_err(|error| {
+        mlua::Error::runtime(if crate::app::folder::is_outside(&error) {
+            format!("require: module {name:?} resolves outside lib/")
+        } else if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) {
+            format!("require: module {name:?} not found in lib/")
+        } else {
+            format!("require: {name:?}: {error}")
+        })
+    })?;
     let chunk_name = format!("@lib/{}.lua", name.replace('.', "/"));
     let value: Value = lua
         .load(source)
