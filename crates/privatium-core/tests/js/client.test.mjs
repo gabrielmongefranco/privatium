@@ -218,6 +218,15 @@ test('test_a_handshake_that_ends_any_other_way_is_not_called_a_refusal', async (
   }
 });
 
+test('test_a_space_with_too_many_connections_starting_asks_the_person_to_wait', async () => {
+  assert.ok(nodeSource.includes('4429, TOO_MANY_HANDSHAKES'), 'the node still closes a socket past its bound with this code');
+  const error = await handshakeEndedBy(closed(4429, 'synthetic <b>peer</b> text'));
+  assert.equal(error.refused, undefined, 'the device was not turned away, so nothing offers to forget its pairing');
+  assert.match(error.message, /too many connections/);
+  assert.match(error.message, /Wait a moment, then reload this page/);
+  assert.ok(!error.message.includes('synthetic'), 'the text the peer sent is never shown');
+});
+
 test('test_spec_8_3_browser_bounds_unread_body_and_refuses_future_frames', async () => {
   const { socket, transport } = connection();
   const promise = transport.fetch('/api/events'); await tick();

@@ -192,6 +192,9 @@ function refusal(reason) {
   return Object.assign(new Error('This space did not accept this device. Its owner may have removed it. Reload this page. If you see this message again, forget this pairing, then pair this device again with a new code from the owner.'), { refused: 'device' });
 }
 
+/** The error for a handshake the node closed with 4429 (§8.3): it has no place for one more socket yet. */
+const crowded = () => new Error('This space has too many connections starting at the same time. Wait a moment, then reload this page.');
+
 /**
  * Begin the handshake the stored record calls for (§7.6). A record that carries the
  * X25519 private key as bytes gives the unsigned handshake. A record without it means
@@ -234,7 +237,9 @@ export async function channel() {
       function refuse(event) {
         if (settled) return;
         settled = true; cleanup(); handshake.close(); socket.close();
-        reject(event?.type === 'close' && event.code === 4403 ? refusal(event.reason) : fail());
+        if (event?.type === 'close' && event.code === 4403) reject(refusal(event.reason));
+        else if (event?.type === 'close' && event.code === 4429) reject(crowded());
+        else reject(fail());
       }
       async function hello(event) {
         socket.removeEventListener('message', hello);

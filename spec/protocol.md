@@ -1263,7 +1263,13 @@ the first case. The exception is a node peer remembered at admission: while no
 admit a node session. Any existing row supersedes the hint, including a malformed,
 non-node, or revoked row; `sys_node_revocation` MUST override both sources.
 A node SHOULD bound the time the handshake may take and close a peer
-that falls silent; the reference node allows ten seconds. The client MUST verify `cert`
+that falls silent; the reference node allows ten seconds. A node SHOULD also bound how
+many sockets may be in the handshake at one time, in total and from one source address,
+because a socket can send a frame as large as a request (below) before the node knows
+who sent it. A socket past the bound is closed with code 4429 before its hello is read,
+and its client MAY open a new connection later. The reference node allows 32 in total,
+and 8 from one address that is not its own machine; a session that is open counts
+toward neither. It refuses a hello or a confirm longer than 8192 bytes. The client MUST verify `cert`
 against its pinned cluster public key before it sends the confirm, and MUST treat a
 failure as §8.1. The session is the connection: no cookie carries it, and a new
 connection is a new handshake.

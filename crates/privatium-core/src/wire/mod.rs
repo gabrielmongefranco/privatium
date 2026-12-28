@@ -124,6 +124,8 @@ pub struct Handler {
     revoked: tokio::sync::broadcast::Sender<String>,
     /// How long a `/ws` or `/ws/pair` peer may take over its handshake.
     timeouts: channel::ChannelTimeouts,
+    /// The `/ws` sockets that have not finished the handshake, which are bounded.
+    handshakes: channel::Handshakes,
 }
 
 impl std::fmt::Debug for Handler {
@@ -156,6 +158,7 @@ impl Handler {
             handoffs: handoff::Handoffs::default(),
             revoked: tokio::sync::broadcast::channel(64).0,
             timeouts: channel::ChannelTimeouts::default(),
+            handshakes: channel::Handshakes::default(),
         }
     }
 

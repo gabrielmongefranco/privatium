@@ -32,6 +32,17 @@ one is dropped, a name is cut to length — and the UDP responder answers a boun
 of probes a second from a bounded number of addresses, so a flood of invented addresses
 cannot use it to amplify traffic.
 
+A device proves who it is in the first messages of the encrypted channel
+(`spec/protocol.md §8.3`). Until it has, the node keeps a place for its connection for
+at most ten seconds, and it keeps few such places: 32 in total, and 8 for one address
+that is not the node's own machine. A connection past either number is closed with code
+4429 before the node reads anything from it, and the browser asks the person to wait a
+moment and reload. A first message longer than 8192 bytes is refused. A session that is
+open holds no place. These limits bound the memory a stranger can make the node use;
+they do not remove it. Each connection that holds a place can still make the node hold
+one message as large as a request, which is `api.max_body` plus 64 KiB, until its ten
+seconds end. With the default settings that is about 130 MiB in total.
+
 Pairing opens only from the node itself — the devices page, `privatium pair`, or
 `--open` on a node no device has paired with yet — and the code is shown there as four
 emoji and two words. A phone that loads the node's address gets the pairing screen; a

@@ -33,7 +33,7 @@ use super::{Keys, Result, Role, Session, SessionError, validate_id};
 use crate::identity::{Certificate, Identity};
 
 // Certificates are bounded to 4096 bytes; a base64 certificate plus hello fits here.
-const MAX_HELLO_BYTES: usize = 8192;
+pub(crate) const MAX_HELLO_BYTES: usize = 8192;
 
 /// First text frame, sent by the device (`spec/protocol.md §8.3`).
 #[derive(Debug, Serialize, Deserialize)]
