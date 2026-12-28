@@ -119,8 +119,8 @@ pub(crate) fn read_log_deferring(
     cutoff: &str,
 ) -> Result<(Vec<Event>, Option<String>), StoreError> {
     let mut segments: Vec<(PathBuf, u64)> = match fs::read_dir(log_dir) {
-        Ok(entries) => entries
-            .filter_map(Result::ok)
+        Ok(entries) => listed(entries, log_dir)?
+            .into_iter()
             .filter(is_segment)
             .map(|entry| {
                 let len = segment_len(&entry).unwrap_or(u64::MAX);
@@ -140,6 +140,22 @@ pub(crate) fn read_log_deferring(
     let mut deferred = Deferred::default();
     let events = read_upto(&segments, app, cutoff, &mut deferred)?;
     Ok((events, deferred.earliest.map(crate::log::format_ts)))
+}
+
+/// Every entry of the listing of `dir`, or an error naming `dir` at the first entry that
+/// could not be read, as the cache's stat of the same folder reports it. Skipping that
+/// entry would leave its file's events out of a replay the watermark counts as complete.
+fn listed<T>(
+    entries: impl Iterator<Item = std::io::Result<T>>,
+    dir: &Path,
+) -> Result<Vec<T>, StoreError> {
+    entries
+        .map(|entry| {
+            entry.map_err(|error| StoreError::Schema {
+                problem: format!("{}: {error}", dir.display()),
+            })
+        })
+        .collect()
 }
 
 /// A segment's length, read from the file rather than from the folder listing, without
@@ -528,6 +544,23 @@ mod tests {
             .unwrap()
             .is_empty()
         );
+    }
+
+    /// An entry of the log folder that cannot be read fails the listing, naming the
+    /// folder, as the cache's own stat of the folder does. Skipping it would leave that
+    /// file's events out of a replay the watermark counts as complete.
+    #[test]
+    fn a_folder_entry_that_cannot_be_read_fails_the_listing() {
+        let dir = Path::new("synthetic/log");
+        let entries = vec![
+            Ok(1),
+            Err(std::io::Error::other("synthetic read failure")),
+            Ok(3),
+        ];
+        let error = listed(entries.into_iter(), dir).unwrap_err().to_string();
+        assert!(error.contains("synthetic/log"), "{error}");
+        assert!(error.contains("synthetic read failure"), "{error}");
+        assert_eq!(listed(vec![Ok(1), Ok(2)].into_iter(), dir).unwrap(), [1, 2]);
     }
 
     /// One line of app `hello`, table `t`, written by device `aaaaaaaa`.
