@@ -95,6 +95,70 @@ async fn a_join_left_while_the_cluster_is_adopted_still_tells_the_other_node() {
     }
 }
 
+/// A code that does not match, typed into the join form against a real node, is the
+/// code field's error: the page marks that field, ties the error to it, keeps the
+/// address and never sends the code back. A wrong code is found by the joining node
+/// itself, before it sends anything, so it arrives as a refused join and not as the
+/// other node's refusal.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_wrong_code_on_the_join_form_is_shown_beside_the_code_field() {
+    let a = common::Fixture::new().await;
+    let b = common::Fixture::new().await;
+    let shown = {
+        let mut node = a.handler.node().lock().unwrap();
+        node.pair_node(Duration::from_secs(120))
+            .unwrap()
+            .words
+            .join(" ")
+    };
+    let wrong = std::iter::repeat_with(privatium_core::pair::Code::random)
+        .map(|code| code.words().join(" "))
+        .find(|words| *words != shown)
+        .unwrap();
+    let typed = format!("127.0.0.1:{}", a.port);
+    let token = b.handler.csrf().token("/settings/join");
+    let field = |text: &str| -> String {
+        text.bytes()
+            .map(|byte| {
+                if byte.is_ascii_alphanumeric() {
+                    (byte as char).to_string()
+                } else {
+                    format!("%{byte:02X}")
+                }
+            })
+            .collect()
+    };
+    let request = axum::http::Request::builder()
+        .method("POST")
+        .uri("/settings/join")
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body(privatium_core::Body::from(format!(
+            "url={}&code={}&_csrf={token}",
+            field(&typed),
+            field(&wrong)
+        )))
+        .unwrap();
+    let (status, page) = owner_request(&b, request).await;
+    assert_eq!(status, 400, "{page}");
+    assert!(page.contains(&format!("value=\"{typed}\"")), "{page}");
+    assert!(
+        !page.contains(&wrong),
+        "the code is never sent back: {page}"
+    );
+    assert!(
+        page.contains("aria-invalid=\"true\" aria-describedby=\"join-code-error\""),
+        "the code field is marked: {page}"
+    );
+    let error = page
+        .split("id=\"join-code-error\"")
+        .nth(1)
+        .and_then(|rest| rest.split("</p>").next())
+        .unwrap_or_else(|| panic!("no error beside the code field: {page}"));
+    assert!(error.contains("did not match"), "{error}");
+    assert!(!page.contains("join-url-error"), "{page}");
+    assert!(!page.contains("id=\"join-error\""), "{page}");
+}
+
 /// `spec/protocol.md §10.2`, `§10.4`: a node with nobody looking at it still applies
 /// what arrives, and a write on one machine reaches the other without anyone asking.
 /// The system log crosses before any app, so a peer is known before its rows are.

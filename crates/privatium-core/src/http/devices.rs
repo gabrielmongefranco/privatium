@@ -672,8 +672,15 @@ pub struct JoinFailure {
 impl JoinFailure {
     /// The join of the address `typed` ended with `error`.
     pub(crate) fn new(typed: &str, error: &Error) -> Self {
+        // The joining node finds a wrong code itself, before it sends anything, and
+        // reports it as a refused join that carries the pairing error's own words.
+        let wrong_code = match error {
+            Error::Pair(PairError::WrongCode) => true,
+            Error::Join { problem, .. } => *problem == PairError::WrongCode.to_string(),
+            _ => false,
+        };
         let (field, message) = match error {
-            Error::Pair(PairError::WrongCode) => (
+            _ if wrong_code => (
                 JoinField::Code,
                 "That code did not match. Check the code on the other space and enter it again."
                     .to_owned(),
