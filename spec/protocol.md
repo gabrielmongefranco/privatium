@@ -222,6 +222,16 @@ and any future node without further ceremony.
 A cluster-key mismatch is handled identically to a node-key mismatch (§8.1): full-screen
 refusal, no override.
 
+A certificate is dated by the clock of the node that issued it, and two computers' clocks
+never agree exactly. Every verifier, whether a device at a connection, a node checking a
+peer at pairing or admission, or a node reading its own `node.cert` at start, MUST accept
+a certificate whose `issued_at` is up to 24 hours later than its own clock, and MUST
+refuse one dated further ahead. That refusal MUST say that the two computers disagree
+about the date and time, not that the certificate or the identity files are invalid. The
+date is checked only once the signature has verified, so a forged certificate is refused
+as forged and never reported as a clock problem. Expiry is decided by `expires_at` alone,
+which stays exactly `issued_at + 180 days` (§2.3.1).
+
 #### 2.3.3 Trade-off, stated plainly
 
 Distributing the cluster private key to every node means **compromising any one node

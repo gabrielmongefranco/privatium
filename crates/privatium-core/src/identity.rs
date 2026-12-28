@@ -65,6 +65,11 @@ const ADOPT_COMMITTED: &str = "adopt";
 /// A certificate with fewer than this many days left is renewed (`§2.3.1`).
 const RENEWAL_WINDOW: jiff::SignedDuration = jiff::SignedDuration::from_secs(90 * 86_400);
 
+/// How far a certificate's `issued_at` may be ahead of the clock checking it
+/// (`spec/protocol.md §2.3.2`): it is dated by the clock of the node that issued it, and
+/// two computers' clocks never agree exactly.
+const CLOCK_ALLOWANCE: jiff::SignedDuration = jiff::SignedDuration::from_secs(86_400);
+
 /// A Node ID: the first 40 bits of `SHA-256(public_key)` rendered as 8 characters of
 /// lowercase Crockford Base32 (`spec/protocol.md §2.1`).
 ///
@@ -477,6 +482,12 @@ pub enum CertificateError {
         "cannot verify node certificate: identity mismatch; restore the matching identity files"
     )]
     Identity,
+    /// Dated more than a day ahead of the clock checking it (`spec/protocol.md §2.3.2`):
+    /// the computer that issued it and this one disagree about the date and time.
+    #[error(
+        "cannot verify node certificate: it is dated more than a day ahead of this computer's clock, so the two computers disagree about the date and time; correct the clock that is wrong and try again"
+    )]
+    Clock,
 }
 
 /// Cluster-signed node membership (`spec/protocol.md §2.3.1`). All fields are public.
@@ -555,7 +566,9 @@ impl Certificate {
     }
 
     /// Verify signature, key-derived IDs, canonical encodings, and validity at `now`.
-    /// Refuses malformed, unauthentic, not-yet-valid, or expired certificates. No I/O.
+    /// Refuses malformed, unauthentic, or expired certificates, and one dated more than a
+    /// day ahead of `now` as [`CertificateError::Clock`] (`spec/protocol.md §2.3.2`).
+    /// No I/O.
     pub fn verify(
         &self,
         cluster_pub: &VerifyingKey,
@@ -575,10 +588,11 @@ impl Certificate {
         }
         let issued = parse_instant(&self.issued_at)?;
         let expires = self.expires()?;
-        if expires.duration_since(issued) != jiff::SignedDuration::from_secs(180 * 86_400)
-            || now < issued
-        {
+        if expires.duration_since(issued) != jiff::SignedDuration::from_secs(180 * 86_400) {
             return Err(CertificateError::Format);
+        }
+        if issued.duration_since(now) > CLOCK_ALLOWANCE {
+            return Err(CertificateError::Clock);
         }
         if now >= expires {
             return Err(CertificateError::Expired);

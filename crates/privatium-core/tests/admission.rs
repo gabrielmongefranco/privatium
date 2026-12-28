@@ -6,9 +6,9 @@
 // Summary: Node admission against spec/protocol.md §2.3–§2.3.4, §6.1 and §7.4.2: two nodes in one
 //          process, each in its own data root, the eight messages driven as data through
 //          Node::pairing_* on the window's side and Node::join_* on the dialer's, in both
-//          directions; disposability, the swap, the expired state, re-admission, renewal at
-//          runtime, revocation, the cluster filter, and the first-start question a join
-//          settles (spec/app-contract.md §9).
+//          directions; disposability, the swap, two clocks that disagree, the expired state,
+//          re-admission, renewal at runtime, revocation, the cluster filter, and the
+//          first-start question a join settles (spec/app-contract.md §9).
 // Notes: See README file for documentation and full license information.
 //
 // Copyright © 2026 Gabriel Mongefranco
@@ -128,22 +128,34 @@ fn exchange(
     url: &str,
     when: jiff::Timestamp,
 ) -> Result<Exchanged, Error> {
-    let hello = node.pairing_hello(when);
+    exchange_at(node, client, url, when, when)
+}
+
+/// [`exchange`] with a clock for each side: `node_when` is what the window's side reads
+/// from its clock, `client_when` what the dialer reads from its own.
+fn exchange_at(
+    node: &mut Node,
+    client: &mut Node,
+    url: &str,
+    node_when: jiff::Timestamp,
+    client_when: jiff::Timestamp,
+) -> Result<Exchanged, Error> {
+    let hello = node.pairing_hello(node_when);
     let code = code_of(node);
-    let (mut joining, start) = client.join_start_at(url, code, &hello, when)?;
-    let (attempt, reply) = node.pairing_begin(fresh_source(), when, &start)?;
+    let (mut joining, start) = client.join_start_at(url, code, &hello, client_when)?;
+    let (attempt, reply) = node.pairing_begin(fresh_source(), node_when, &start)?;
     let confirm = joining.reply(&reply)?;
-    let (sealed, node_sealed) = node.pairing_confirm(attempt, &confirm, when)?;
-    let (decided, client_sealed) = joining.finish(&node_sealed, when)?;
-    let outcome = node.pairing_finish(sealed, &client_sealed, when)?;
-    let step = decided.next(when)?;
+    let (sealed, node_sealed) = node.pairing_confirm(attempt, &confirm, node_when)?;
+    let (decided, client_sealed) = joining.finish(&node_sealed, client_when)?;
+    let outcome = node.pairing_finish(sealed, &client_sealed, node_when)?;
+    let step = decided.next(client_when)?;
     match (outcome, step) {
         (PairOutcome::Admit(admission), JoinStep::AwaitAdmit(mut awaiting)) => {
-            let (pending, admit) = node.pairing_admit(admission, when)?;
-            let applied = awaiting.verify(&admit, when)?;
-            let joined = client.join_apply_at(applied, when)?;
+            let (pending, admit) = node.pairing_admit(admission, node_when)?;
+            let applied = awaiting.verify(&admit, client_when)?;
+            let joined = client.join_apply_at(applied, client_when)?;
             let message = awaiting.joined()?;
-            let paired = node.pairing_admitted(pending, &message, when)?;
+            let paired = node.pairing_admitted(pending, &message, node_when)?;
             assert_eq!(paired.device, client.id().as_str());
             Ok(Exchanged {
                 client: joined,
@@ -152,9 +164,9 @@ fn exchange(
             })
         }
         (PairOutcome::Join(admission), JoinStep::SendAdmit { bytes, pending }) => {
-            let (node_side, message) = node.pairing_adopt(admission, &bytes, when)?;
+            let (node_side, message) = node.pairing_adopt(admission, &bytes, node_when)?;
             let applied = pending.admitted(&message)?;
-            let joined = client.join_apply_at(applied, when)?;
+            let joined = client.join_apply_at(applied, client_when)?;
             Ok(Exchanged {
                 client: joined,
                 node_joined: node_side.joined,
@@ -998,6 +1010,101 @@ fn test_spec_2_3_a_join_interrupted_mid_swap_completes_at_the_next_start() {
     let node = open(&root);
     assert_eq!(cluster_of(&node), founded);
     assert!(!staging.exists());
+}
+
+// ---------------------------------------------------------------------------------------
+// §2.3.2 — two clocks that disagree
+// ---------------------------------------------------------------------------------------
+
+/// Replace the certificate of `root`'s node with one issued at `issued` under its own
+/// cluster key, as a node whose clock read `issued` when it renewed holds.
+fn certificate_issued_at(root: &tempfile::TempDir, issued: jiff::Timestamp) {
+    let node = open(root);
+    let cert = node
+        .identity()
+        .sign_certificate(&node.identity().verifying_key(), issued)
+        .unwrap();
+    let path = node.paths().identity_dir().join("node.cert");
+    drop(node);
+    fs::write(path, serde_json::to_vec(&cert).unwrap()).unwrap();
+}
+
+/// `§2.3.2` — a join succeeds when the admitter's clock is a few seconds ahead of the
+/// joiner's. The certificate the admitter issues is dated by its own clock and checked
+/// by the joiner's, whichever side dialed; and a window's node that renewed by a clock
+/// ahead of the dialer's still starts and is still trusted by the dialer.
+#[test]
+fn test_spec_2_3_2_a_join_succeeds_when_the_admitters_clock_is_a_few_seconds_ahead() {
+    let joiner_clock = now();
+    let admitter_clock = joiner_clock + jiff::SignedDuration::from_secs(3);
+    let (root_a, root_b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let mut a = open(&root_a);
+    pair_a_browser(&mut a, "b3nn8t2q");
+
+    // The established admitter dials the fresh node's window.
+    let mut b = open(&root_b);
+    b.pair_node_at(Duration::from_secs(120), joiner_clock)
+        .unwrap();
+    let outcome = exchange_at(
+        &mut b,
+        &mut a,
+        "http://192.0.2.1:8420",
+        joiner_clock,
+        admitter_clock,
+    )
+    .unwrap();
+    assert!(outcome.node_joined, "the fresh node joined");
+    assert_eq!(cluster_of(&b), cluster_of(&a));
+    assert_eq!(
+        b.identity().certificate().issued_at,
+        privatium_core::log::format_ts(admitter_clock)
+    );
+    assert_eq!(b.standing(joiner_clock).unwrap(), Standing::Member);
+
+    // The admitter renewed by its clock, opens the window, and a fresh node dials it.
+    drop(a);
+    certificate_issued_at(&root_a, admitter_clock);
+    let mut a = open(&root_a);
+    let root_c = tempfile::tempdir().unwrap();
+    let mut c = open(&root_c);
+    a.pair_node_at(Duration::from_secs(120), admitter_clock)
+        .unwrap();
+    let outcome = exchange_at(
+        &mut a,
+        &mut c,
+        "http://192.0.2.1:8420",
+        admitter_clock,
+        joiner_clock,
+    )
+    .unwrap();
+    assert!(outcome.client.joined, "the fresh node joined");
+    assert_eq!(cluster_of(&c), cluster_of(&a));
+    assert_eq!(c.standing(joiner_clock).unwrap(), Standing::Member);
+}
+
+/// `§2.3.2` — clocks more than a day apart refuse the join and say so: the dialer reads
+/// the window's certificate as dated two days ahead, refuses it as a clock problem rather
+/// than an invalid message, and adopts nothing.
+#[test]
+fn test_spec_2_3_2_a_join_between_clocks_two_days_apart_is_refused_as_a_clock_problem() {
+    let (root_a, root_b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let mut a = open(&root_a);
+    pair_a_browser(&mut a, "b3nn8t2q");
+    let mut b = open(&root_b);
+    let founded = cluster_of(&b);
+    a.pair_node_at(Duration::from_secs(120), now()).unwrap();
+    let refused = exchange_at(
+        &mut a,
+        &mut b,
+        "http://192.0.2.1:8420",
+        now(),
+        now() - days(2),
+    )
+    .unwrap_err();
+    let message = refused.to_string();
+    assert!(message.contains("date and time"), "{message}");
+    assert!(!message.contains("invalid"), "{message}");
+    assert_eq!(cluster_of(&b), founded);
 }
 
 // ---------------------------------------------------------------------------------------

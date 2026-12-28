@@ -1,16 +1,17 @@
 // Project:  Privatium™  |  File: crates/privatium-core/tests/js/session.test.mjs
 // Authors:  Gabriel Mongefranco (@gabrielmongefranco)
-// Created:  2026-09-05  |  Modified: 2026-12-07
+// Created:  2026-09-05  |  Modified: 2026-12-28
 // Summary:  Rust/browser session interoperability and failure-closed crypto under
-//           spec/protocol.md §8, including operation without crypto.subtle, and the
-//           signed confirm of a device whose keys are handles (§8.3).
+//           spec/protocol.md §8, including operation without crypto.subtle, the
+//           signed confirm of a device whose keys are handles (§8.3), and the day a
+//           certificate may be dated ahead of this device's clock (§2.3.2).
 //           See main README.md for full license information.
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
-import { derive, Frame, clientHandshake, signedClientHandshake } from '../../assets/shell/session.js';
+import { derive, Frame, clientHandshake, signedClientHandshake, nodeId, verifyCertificate } from '../../assets/shell/session.js';
 import { ed25519, x25519 } from '../../assets/shell/vendor/noble/curves/ed25519.js';
 
 const vector = JSON.parse(readFileSync(new URL('../fixtures/session-vectors.json', import.meta.url)));
@@ -140,6 +141,24 @@ test('test_spec_8_3_signed_handshake_fails_closed_when_it_cannot_sign_or_agree',
   const hello = JSON.parse(vector.handshake.node_hello); hello.id = '00000000';
   await assert.rejects(startSigned(async () => { asked++; return new Uint8Array(64); }).finish(JSON.stringify(hello), now), /pinned/);
   assert.equal(asked, 0);
+});
+
+test('test_spec_2_3_2_a_certificate_up_to_a_day_ahead_verifies_and_further_is_a_clock_problem', () => {
+  const clusterSeed = fixed(9), nodePublic = ed25519.getPublicKey(fixed(8));
+  const cluster = ed25519.getPublicKey(clusterSeed), id = nodeId(nodePublic);
+  const now = Date.parse('2026-09-04T12:00:00.000Z'), day = 86400000;
+  const issue = (issued, signer = clusterSeed) => {
+    const fields = { node_id: id, node_pub: b64(nodePublic), cluster_id: nodeId(cluster),
+      issued_at: new Date(issued).toISOString(), expires_at: new Date(issued + 180 * day).toISOString() };
+    const sig = ed25519.sign(encoder.encode(JSON.stringify(fields)), signer);
+    return b64(encoder.encode(JSON.stringify({ ...fields, sig: b64(sig) })));
+  };
+  const pins = { id, cluster };
+  for (const ahead of [0, 3000, day]) verifyCertificate(issue(now + ahead), pins, id, now);
+  assert.throws(() => verifyCertificate(issue(now + day + 1), pins, id, now),
+    error => /date and time/.test(error.message) && !/pinned/.test(error.message));
+  // Dated ahead under a key the device never pinned: the identity refusal, never the clock one.
+  assert.throws(() => verifyCertificate(issue(now + 2 * day, fixed(7)), pins, id, now), /pinned/);
 });
 
 test('test_spec_8_1_invalid_certificates_never_produce_a_confirm', () => {

@@ -328,10 +328,70 @@ fn test_spec_2_3_1_signed_invalid_certificate_fields_are_refused() {
     }
     assert!(
         original
-            .verify(&key.verifying_key(), instant() - days(1))
+            .verify(
+                &key.verifying_key(),
+                instant() - days(1) - jiff::SignedDuration::from_millis(1)
+            )
             .is_err()
     );
     assert!(Certificate::from_base64(&"A".repeat(8193)).is_err());
+}
+
+/// `spec/protocol.md §2.3.2` — a certificate dated up to a day ahead of the verifying
+/// clock verifies, because two computers' clocks differ; one dated further ahead is
+/// refused as a clock problem, and the message says the clocks disagree.
+#[test]
+fn test_spec_2_3_2_a_certificate_up_to_a_day_ahead_verifies_and_further_is_a_clock_problem() {
+    let cert: Certificate =
+        serde_json::from_str(include_str!("fixtures/identity/node.cert")).unwrap();
+    let cluster = ed25519_dalek::SigningKey::from_bytes(&[42; 32]).verifying_key();
+    cert.verify(&cluster, instant() - jiff::SignedDuration::from_secs(3))
+        .unwrap();
+    cert.verify(&cluster, instant() - days(1)).unwrap();
+    let refused = cert
+        .verify(
+            &cluster,
+            instant() - days(1) - jiff::SignedDuration::from_millis(1),
+        )
+        .unwrap_err();
+    assert_eq!(refused, CertificateError::Clock);
+    let message = refused.to_string();
+    assert!(message.contains("date and time"), "{message}");
+    assert!(!message.contains("restore"), "{message}");
+    // A forged certificate dated ahead is refused for its signature, never for the clock.
+    let mut forged = cert.clone();
+    forged.sig = STANDARD.encode([0; 64]);
+    assert_eq!(
+        forged.verify(&cluster, instant() - days(2)),
+        Err(CertificateError::Signature)
+    );
+}
+
+/// `§2.3.2` — a node whose own certificate is dated more than a day ahead of its clock
+/// does not start, and says the clocks disagree rather than that its identity files are
+/// damaged. One dated an hour ahead starts.
+#[test]
+fn test_spec_2_3_2_startup_reports_a_certificate_dated_too_far_ahead_as_a_clock_problem() {
+    let root = tempfile::tempdir().unwrap();
+    let node = Node::open(root.path()).unwrap();
+    let path = node.paths().identity_dir().join("node.cert");
+    let sign = |issued| {
+        let cert = node
+            .identity()
+            .sign_certificate(&node.identity().verifying_key(), issued)
+            .unwrap();
+        serde_json::to_vec(&cert).unwrap()
+    };
+    let hour_ahead = sign(jiff::Timestamp::now() + jiff::SignedDuration::from_hours(1));
+    let two_days_ahead = sign(jiff::Timestamp::now() + days(2));
+    drop(node);
+    fs::write(&path, &hour_ahead).unwrap();
+    drop(Node::open(root.path()).unwrap());
+    fs::write(&path, &two_days_ahead).unwrap();
+    let message = Node::open(root.path()).unwrap_err().to_string();
+    assert!(message.contains("date and time"), "{message}");
+    assert!(!message.contains("restore"), "{message}");
+    assert_eq!(fs::read(&path).unwrap(), two_days_ahead);
 }
 
 #[test]

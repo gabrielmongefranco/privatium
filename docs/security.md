@@ -40,13 +40,16 @@ a revoked device's open channel closes at once. A paired device cannot open pair
 revoke another device or rename the node: those need the owner at the node.
 
 The session helpers reject invalid keys, expired or mismatched certificates, altered
-handshake transcripts, and unauthentic frames. A failed frame permanently closes its
-direction; the transport must close the whole connection. Fresh ephemeral keys are
-required on reconnect, and counters stop at 2³² frames per direction. Browser helpers
-use vendored Noble cryptography and `crypto.getRandomValues`. On a plain-HTTP page they
-use nothing from `crypto.subtle`, because a browser does not offer it there. On an HTTPS
-page they use `crypto.subtle` for one purpose: to create and use the device's two private
-keys as keys that scripts cannot read (section 2.3).
+handshake transcripts, and unauthentic frames. A certificate is dated by the clock of
+the node that issued it, so one dated up to a day ahead of the device's clock is
+accepted; one dated further ahead is refused with a message saying that the two
+computers disagree about the date and time (`spec/protocol.md §2.3.2`). A failed frame
+permanently closes its direction; the transport must close the whole connection. Fresh
+ephemeral keys are required on reconnect, and counters stop at 2³² frames per direction.
+Browser helpers use vendored Noble cryptography and `crypto.getRandomValues`. On a
+plain-HTTP page they use nothing from `crypto.subtle`, because a browser does not offer
+it there. On an HTTPS page they use `crypto.subtle` for one purpose: to create and use
+the device's two private keys as keys that scripts cannot read (section 2.3).
 
 ## 1. Who this protects against, and who it does not
 

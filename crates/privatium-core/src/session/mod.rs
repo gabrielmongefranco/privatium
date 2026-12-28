@@ -2,7 +2,7 @@
 // crates/privatium-core/src/session/mod.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-05
-// Last Modified: 2026-12-20
+// Last Modified: 2026-12-28
 // Summary: Directional session keys and authenticated frames with owned counters and terminal refusals
 //          (spec/protocol.md §8, §8.3).
 // Notes: See README file for documentation and full license information.
@@ -47,6 +47,12 @@ pub enum SessionError {
         "cannot establish session: pinned identity verification failed; explicitly re-pair to proceed"
     )]
     PinnedKey,
+    /// The node's certificate is dated more than a day ahead of this device's clock
+    /// (`spec/protocol.md §2.3.2`); the two disagree about the date and time.
+    #[error(
+        "cannot establish session: this device and the node disagree about the date and time; correct the clock that is wrong and reconnect"
+    )]
+    Clock,
     /// Authentication failed; the frame state must never be used again.
     #[error("cannot authenticate session frame; close the connection and reconnect")]
     Authentication,

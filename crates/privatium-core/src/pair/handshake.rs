@@ -346,7 +346,10 @@ impl Joiner {
         let certificate = Certificate::from_base64(&admit.cert).map_err(|_| PairError::Admit)?;
         certificate
             .verify(&public, now)
-            .map_err(|_| PairError::Admit)?;
+            .map_err(|error| match error {
+                crate::identity::CertificateError::Clock => PairError::Clock,
+                _ => PairError::Admit,
+            })?;
         if certificate.node_id != own_id
             || certificate.node_pub != STANDARD.encode(own_pub.as_bytes())
         {
@@ -1177,6 +1180,7 @@ impl Client {
             // A node being re-admitted presents the certificate that expired; its key is
             // proven by `sig`, and the direction rule decides what happens next.
             Err(crate::identity::CertificateError::Expired) if node_client => {}
+            Err(crate::identity::CertificateError::Clock) => return Err(PairError::Clock),
             Err(_) => return Err(PairError::Format),
         }
         if cluster_pub.is_weak()

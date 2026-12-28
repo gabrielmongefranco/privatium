@@ -127,6 +127,12 @@ pub enum PairError {
     /// under the key it came with, or that names another node (`§7.4.2`).
     #[error("cannot join: the admission could not be verified")]
     Admit,
+    /// A certificate the other node sent is dated more than a day ahead of this
+    /// computer's clock (`§2.3.2`). Short enough to arrive whole as a close reason.
+    #[error(
+        "cannot pair: the two computers disagree about the date and time; correct the clock that is wrong and try again"
+    )]
+    Clock,
     /// The other node's key is in `sys_node_revocation` (`§2.3.4`).
     #[error("cannot admit: this node's key is revoked from the cluster (spec/protocol.md §2.3.4)")]
     Revoked,
@@ -162,6 +168,7 @@ impl PairError {
             | Self::TwoClusters
             | Self::NoAdmitter(_)
             | Self::Revoked
+            | Self::Clock
             | Self::DeviceKnown
             | Self::Changed => 4403,
         }
