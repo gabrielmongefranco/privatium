@@ -1570,6 +1570,10 @@ travel inside the encrypted channel of §8.3, using its existing frames.
   head, heads JSON beyond 1 MiB, or more than 1024 pages for an app/device in a pass.
   Repeat pulls until `pv-next == pv-head`. Reads freeze the complete-line boundary of
   each segment, so concurrent appends do not extend an in-flight response.
+- The reference node gives one peer at most five minutes of a pass, so a peer that
+  answers slowly cannot hold up the others. A peer that has not finished by then is
+  refused, and the pass does not complete. The ranges already received are kept, and
+  the next pass continues from fresh heads.
 - A push MUST be `application/x-ndjson` (otherwise 415), at most `api.max_body` bytes
   (otherwise 413), and newline terminated. Empty input is a no-op. Success answers
   200 with `{"head": seq}` after durable receipt. Invalid or missing query values

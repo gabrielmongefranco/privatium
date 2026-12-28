@@ -43,6 +43,9 @@ const PAGE_LIMIT: usize = 1024;
 const APPEND_SETTLE: Duration = Duration::from_secs(1);
 /// The longest a local append waits for that pause before a pass starts anyway.
 const APPEND_SETTLE_LIMIT: Duration = Duration::from_secs(5);
+/// The longest one peer's part of a pass may take. Each exchange has its own limit, but
+/// a peer that answered every page just inside it could hold the engine for hours.
+const PEER_PASS_LIMIT: Duration = Duration::from_secs(5 * 60);
 type Outcome<T> = std::result::Result<T, &'static str>;
 
 /// Why one log's ranges stopped. A refusal concerns that log alone and leaves the
@@ -87,6 +90,8 @@ pub(super) struct Engine {
     candidates: BTreeMap<String, endpoints::Candidates>,
     seen: BTreeSet<String>,
     answered: bool,
+    /// [`PEER_PASS_LIMIT`], held here so a test can shorten it.
+    peer_limit: Duration,
 }
 
 impl Engine {
@@ -106,6 +111,7 @@ impl Engine {
             candidates: BTreeMap::new(),
             seen: BTreeSet::new(),
             answered: false,
+            peer_limit: PEER_PASS_LIMIT,
         }
     }
 
@@ -281,27 +287,35 @@ impl Engine {
                 id: peer.id.clone(),
                 ..PeerReport::default()
             };
-            let deadline = Instant::now() + endpoints::SEARCH_TIMEOUT;
-            let first = self.peer_pass(&peer, &mut outcome, deadline).await;
-            let result = if first.as_ref().is_err_and(|reason| {
-                matches!(
-                    *reason,
-                    "peer connection closed"
-                        | "peer connection was lost"
-                        | "peer response timed out"
-                )
-            }) && Instant::now() < deadline
-            {
-                self.peer_pass(&peer, &mut outcome, deadline).await
-            } else {
-                first
-            };
+            // What a peer already sent stays durable, so the next pass goes on from the
+            // heads it reaches; a slow peer delays the others by this limit at most.
+            let limit = self.peer_limit;
+            let result = tokio::time::timeout(limit, self.visit(&peer, &mut outcome))
+                .await
+                .unwrap_or(Err("peer took too long to finish its part of the pass"));
             if let Err(reason) = result {
                 outcome.refusals.push(reason.into());
             }
             report.peers.push(outcome);
         }
         report
+    }
+
+    /// One peer's part of a pass, tried once more when the channel dropped early.
+    async fn visit(&mut self, peer: &PeerEntry, outcome: &mut PeerReport) -> Outcome<()> {
+        let deadline = Instant::now() + endpoints::SEARCH_TIMEOUT;
+        let first = self.peer_pass(peer, outcome, deadline).await;
+        if first.as_ref().is_err_and(|reason| {
+            matches!(
+                *reason,
+                "peer connection closed" | "peer connection was lost" | "peer response timed out"
+            )
+        }) && Instant::now() < deadline
+        {
+            self.peer_pass(peer, outcome, deadline).await
+        } else {
+            first
+        }
     }
 
     async fn connect(
@@ -842,6 +856,127 @@ mod tests {
             append,
             items,
         )
+    }
+
+    /// A peer that completes the pinned handshake, lists `apps` apps, and answers each
+    /// app's heads after `delay`, inside the exchange limit. Returns its entry and the
+    /// task serving it.
+    async fn slow_peer(
+        identity: crate::Identity,
+        device_x25519: String,
+        apps: usize,
+        delay: Duration,
+    ) -> (PeerEntry, tokio::task::JoinHandle<()>) {
+        use crate::session::handshake::{DevicePins, Handshake};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let entry = PeerEntry {
+            id: identity.id().to_string(),
+            x25519: x25519_dalek::PublicKey::from(&identity.x25519_static()).to_bytes(),
+            url: Some(format!("http://{}", listener.local_addr().unwrap())),
+        };
+        let listed: BTreeMap<String, BTreeMap<String, u64>> = (0..apps)
+            .map(|n| (format!("slow-{n}"), BTreeMap::new()))
+            .collect();
+        let listed = serde_json::to_vec(&listed).unwrap();
+        let task = tokio::spawn(async move {
+            while let Ok((tcp, _)) = listener.accept().await {
+                let mut socket = tokio_tungstenite::accept_async(tcp).await.unwrap();
+                let Some(Ok(Message::Text(hello))) = socket.next().await else {
+                    continue;
+                };
+                let pins = DevicePins {
+                    x25519: Some(device_x25519.clone()),
+                    revoked: false,
+                    signed_by: None,
+                };
+                let (pending, reply) = Handshake::node(&identity, |_| Some(pins), &hello).unwrap();
+                socket.send(Message::Text(reply.into())).await.unwrap();
+                let Some(Ok(Message::Binary(confirm))) = socket.next().await else {
+                    continue;
+                };
+                let mut session = pending.confirm(&confirm).unwrap();
+                while let Some(Ok(Message::Binary(bytes))) = socket.next().await {
+                    let request = Frame::decode(&session.receive.open(&bytes).unwrap()).unwrap();
+                    let path = request.path.unwrap_or_default();
+                    let body = if path == "/api/v1/sync/heads" {
+                        listed.clone()
+                    } else if path.starts_with("/api/v1/sync/heads?") {
+                        tokio::time::sleep(delay).await;
+                        b"{}".to_vec()
+                    } else {
+                        Vec::new()
+                    };
+                    let mut head = Frame::new(request.id, Kind::Res);
+                    head.status = Some(200);
+                    head.headers = Some(BTreeMap::new());
+                    let mut chunk = Frame::new(request.id, Kind::Chunk);
+                    chunk.payload = Bytes::from(body);
+                    for frame in [head, chunk, Frame::new(request.id, Kind::End)] {
+                        let sealed = session.send.seal(&frame.encode().unwrap()).unwrap();
+                        if socket.send(Message::Binary(sealed.into())).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+        (entry, task)
+    }
+
+    /// A peer that answers every request inside the exchange limit, but slowly enough
+    /// that its part of a pass would last for minutes, is refused once its part has used
+    /// the time it is given. The pass then ends, so the peers after it and the engine's
+    /// other reasons to sync are not held up.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_a_slow_peer_cannot_hold_a_pass_past_its_time_limit() {
+        use base64::Engine as _;
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join("data")).unwrap();
+        let peer_root = tempfile::tempdir().unwrap();
+        let identity = crate::Identity::load_or_create(peer_root.path()).unwrap();
+        let secret = x25519_dalek::StaticSecret::from([9; 32]);
+        let device = base64::engine::general_purpose::STANDARD
+            .encode(x25519_dalek::PublicKey::from(&secret).as_bytes());
+        let cluster = identity.cluster_public();
+        let (entry, server) = slow_peer(identity, device, 1000, Duration::from_millis(200)).await;
+        let facts = SyncFacts {
+            paths: crate::Paths::rooted(root.path()),
+            id: "aaaaaaaa".into(),
+            cluster_id: "synthetic".into(),
+            cluster,
+            secret,
+            discovery: None,
+        };
+        let (_peers, peer_rx) = watch::channel(PeerTable {
+            max_body: 1024 * 1024,
+            peers: BTreeMap::from([(entry.id.clone(), entry)]),
+            until: Some(jiff::Timestamp::now() + jiff::SignedDuration::from_hours(24)),
+        });
+        let (_append, append_rx) = watch::channel(0);
+        let (inbox, mut items) = mpsc::channel(8);
+        let (events, _) = watch::channel(0);
+        // The node's side of the queue: every record the engine asks for is accepted.
+        let node = tokio::spawn(async move {
+            while let Some(item) = items.recv().await {
+                if let Item::Control { done, .. } = item {
+                    let _ = done.send(Ok(()));
+                }
+            }
+        });
+        let mut engine = Engine::new(facts, peer_rx, append_rx, inbox, events);
+        engine.peer_limit = Duration::from_secs(1);
+        let report = tokio::time::timeout(Duration::from_secs(30), engine.pass())
+            .await
+            .expect("the pass ends once the peer has used its time");
+        let peer = &report.peers[0];
+        assert!(!peer.completed, "{report:?}");
+        assert_eq!(
+            peer.refusals,
+            ["peer took too long to finish its part of the pass"],
+            "{report:?}"
+        );
+        server.abort();
+        node.abort();
     }
 
     /// `spec/protocol.md §10.4`: local appends that keep arriving do not hold the engine.
