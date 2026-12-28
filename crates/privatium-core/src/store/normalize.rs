@@ -270,10 +270,22 @@ fn epoch(n: i64) -> Option<jiff::Timestamp> {
 #[must_use]
 pub fn parse_date(text: &str, order: DateOrder) -> Option<jiff::civil::Date> {
     let text = text.trim();
+    if let Some(date) = date_alone(text, order) {
+        return Some(date);
+    }
+    // A timestamp gives the date it was written on, before any offset moves it:
+    // `2026-09-03T23:30:00-05:00` is the third. Its time has to parse as well, or the
+    // date would be taken from a value that is not a timestamp at all.
+    let date = iso_date(text.get(..10)?)?;
+    parse_timestamp(text, order).map(|_| date)
+}
+
+/// A date with nothing after it, in any spelling [`parse_date`] accepts.
+fn date_alone(text: &str, order: DateOrder) -> Option<jiff::civil::Date> {
+    let text = text.trim();
     if text.is_empty() {
         return None;
     }
-    // `YYYY-MM-DD`, alone or as the start of a timestamp.
     if let Some(date) = iso_date(text) {
         return Some(date);
     }
@@ -353,12 +365,10 @@ pub fn parse_date(text: &str, order: DateOrder) -> Option<jiff::civil::Date> {
     None
 }
 
+/// `YYYY-MM-DD`, and nothing after it.
 fn iso_date(text: &str) -> Option<jiff::civil::Date> {
     let bytes = text.as_bytes();
-    if bytes.len() < 10 || bytes[4] != b'-' || bytes[7] != b'-' {
-        return None;
-    }
-    if bytes.len() > 10 && !matches!(bytes[10], b'T' | b't' | b' ') {
+    if bytes.len() != 10 || bytes[4] != b'-' || bytes[7] != b'-' {
         return None;
     }
     ymd(&text[..4], &text[5..7], &text[8..10])
@@ -502,24 +512,37 @@ pub fn parse_timestamp(text: &str, order: DateOrder) -> Option<jiff::Timestamp> 
     if text.bytes().all(|b| b.is_ascii_digit()) && matches!(text.len(), 10 | 13) {
         return text.parse::<i64>().ok().and_then(epoch);
     }
-    // A date alone: midnight UTC.
-    if let Some(date) = parse_date(text, order) {
-        return date.to_zoned(utc()).ok().map(|z| z.timestamp());
+    // A date with nothing after it: midnight UTC. A date followed by a time that does not
+    // parse is not this, so that time refuses the value rather than becoming midnight.
+    if let Some(date) = date_alone(text, order) {
+        return in_utc(date, jiff::civil::Time::midnight());
     }
-    // A date, a space, a time — `3/9/2026 2:30 pm`. Try every split.
+    // An ISO date, a `T` and a time the ISO parse above does not read, such as a one-digit
+    // hour or a 12-hour clock: `2026-09-03T9:30`.
+    if let Some(date) = text.get(..10).and_then(iso_date)
+        && matches!(text.as_bytes().get(10), Some(b'T' | b't'))
+        && let Some(time) = parse_time(&text[11..])
+    {
+        return in_utc(date, time);
+    }
+    // A date, a space, a time: `2026-09-03 9:30`, `3/9/2026 2:30 pm`. Try every split.
     for (index, _) in text.match_indices(' ') {
         if let (Some(date), Some(time)) = (
-            parse_date(&text[..index], order),
+            date_alone(&text[..index], order),
             parse_time(&text[index + 1..]),
         ) {
-            return date
-                .to_datetime(time)
-                .to_zoned(utc())
-                .ok()
-                .map(|z| z.timestamp());
+            return in_utc(date, time);
         }
     }
     None
+}
+
+/// `date` at `time`, read as UTC.
+fn in_utc(date: jiff::civil::Date, time: jiff::civil::Time) -> Option<jiff::Timestamp> {
+    date.to_datetime(time)
+        .to_zoned(utc())
+        .ok()
+        .map(|z| z.timestamp())
 }
 
 // AGENTS.md, Style: unwrap() is permitted in tests. The crate-level deny reaches unit
@@ -606,6 +629,41 @@ mod tests {
         assert_eq!(ts("1756000000"), "2025-08-24T01:46:40.000Z");
         assert_eq!(ts("1756000000412"), "2025-08-24T01:46:40.412Z");
         assert_eq!(ts("soon"), "none");
+    }
+
+    /// A date followed by a time keeps that time, on a 12-hour clock or with a one-digit
+    /// hour too. A time that does not parse refuses the value rather than being dropped,
+    /// which would write midnight. A DATE takes a timestamp's own date, and refuses one
+    /// whose time does not parse.
+    #[test]
+    fn a_date_with_a_time_keeps_the_time_or_is_refused() {
+        let us = DateOrder::MonthFirst;
+        let ts = |text: &str| {
+            parse_timestamp(text, us)
+                .map(crate::log::format_ts)
+                .unwrap_or_else(|| "none".to_owned())
+        };
+        assert_eq!(ts("2026-09-03 9:30"), "2026-09-03T09:30:00.000Z");
+        assert_eq!(ts("2026-09-03 2:30 pm"), "2026-09-03T14:30:00.000Z");
+        assert_eq!(ts("2026-09-03T9:30"), "2026-09-03T09:30:00.000Z");
+        assert_eq!(d("2026-09-03 14:03", us), "2026-09-03");
+        assert_eq!(d("2026-09-03 2:30 pm", us), "2026-09-03");
+        assert_eq!(
+            d("2026-09-03T23:30:00-05:00", us),
+            "2026-09-03",
+            "the date as written, before the offset moves it"
+        );
+        for bad in [
+            "2026-09-03T25:00:00Z",
+            "2026-09-03T14:03:99",
+            "2026-09-03Tgarbage",
+            "2026-09-03 junk",
+            "2026-09-03T14:00 2:30 pm",
+            "3/9/2026 25:00",
+        ] {
+            assert_eq!(ts(bad), "none", "{bad}");
+            assert_eq!(d(bad, us), "none", "{bad}");
+        }
     }
 
     fn column(name: &str, ty: &str) -> Column {
