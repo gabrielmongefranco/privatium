@@ -312,3 +312,181 @@ async fn test_spec_8_4_cross_site_bootstrap_and_forged_device_are_refused() {
     ));
     assert_eq!(h.handle(req).await.status(), 403);
 }
+
+/// The request a browser on this machine sends, from the owner's own keyboard.
+fn loopback(method: &str, path: &str, accept: &str) -> Request {
+    let mut request = lan(method, path, accept);
+    request
+        .headers_mut()
+        .insert("host", "127.0.0.1:8420".parse().unwrap());
+    request
+        .extensions_mut()
+        .insert(Peer("127.0.0.1:4000".parse().unwrap()));
+    request
+}
+
+/// `request` as a browser marks it when another site made it: `mode` and `dest` say how.
+fn from_another_site(mut request: Request, mode: &str, dest: &str) -> Request {
+    let headers = request.headers_mut();
+    headers.insert("sec-fetch-site", "cross-site".parse().unwrap());
+    headers.insert("sec-fetch-mode", mode.parse().unwrap());
+    headers.insert("sec-fetch-dest", dest.parse().unwrap());
+    request
+}
+
+async fn text_of(response: privatium_core::Response) -> String {
+    let body = to_bytes(response.into_body(), 1 << 20).await.unwrap();
+    String::from_utf8_lossy(&body).into_owned()
+}
+
+/// `spec/data-api.md §2.1` — a link followed from another site loads the page in the
+/// browser window, where that site cannot read it: the owner's browser opens the page
+/// itself, and another device gets the bootstrap page that opens its channel, for GET
+/// and HEAD alike.
+#[tokio::test]
+async fn test_spec_data_2_1_a_link_from_another_site_opens_the_page() {
+    let root = tempfile::tempdir().unwrap();
+    let h = handler(&root);
+    for path in ["/", "/settings", "/a/hello/"] {
+        let response = h
+            .handle(from_another_site(
+                loopback("GET", path, "text/html"),
+                "navigate",
+                "document",
+            ))
+            .await;
+        assert_eq!(response.status(), 200, "{path}");
+        let html = text_of(response).await;
+        assert!(html.contains("<h1"), "{path}: {html}");
+        assert!(!html.contains("data-pv-bootstrap"), "{path}: {html}");
+    }
+    let response = h
+        .handle(from_another_site(
+            loopback("HEAD", "/settings", "text/html"),
+            "navigate",
+            "document",
+        ))
+        .await;
+    assert_eq!(response.status(), 200);
+
+    let response = h
+        .handle(from_another_site(
+            lan("GET", "/a/hello/", "text/html"),
+            "navigate",
+            "document",
+        ))
+        .await;
+    assert_eq!(response.status(), 200);
+    let html = text_of(response).await;
+    assert!(html.contains(&assets::versioned("client.js")), "{html}");
+}
+
+/// `spec/data-api.md §2.1` — a POST from another site is refused, a form that submits as
+/// a navigation included, and nothing is appended. The same POST from the node's own
+/// origin is accepted.
+#[tokio::test]
+async fn test_spec_data_2_1_a_cross_site_post_is_refused() {
+    let root = tempfile::tempdir().unwrap();
+    let h = handler(&root);
+    let append = || {
+        let mut request = loopback("POST", "/a/sketch/api/events", "application/json");
+        request
+            .headers_mut()
+            .insert("content-type", "application/json".parse().unwrap());
+        *request.body_mut() =
+            Body::from(r#"{"events":[{"op":"put","tbl":"stroke","d":{"width":3}}]}"#);
+        request
+    };
+    assert_eq!(h.handle(append()).await.status(), 200);
+    for (mode, dest) in [
+        ("navigate", "document"),
+        ("cors", "empty"),
+        ("no-cors", "empty"),
+    ] {
+        let response = h.handle(from_another_site(append(), mode, dest)).await;
+        assert_eq!(response.status(), 403, "{mode} {dest}");
+    }
+    for request in [
+        loopback("POST", "/a/hello/", "text/html"),
+        lan("POST", "/a/hello/", "text/html"),
+    ] {
+        let response = h
+            .handle(from_another_site(request, "navigate", "document"))
+            .await;
+        assert_eq!(response.status(), 403);
+    }
+    let node = h.node().lock().unwrap();
+    let log = node.paths().app_log("sketch", node.id());
+    let lines = std::fs::read_to_string(log).unwrap();
+    assert_eq!(lines.lines().count(), 1, "{lines}");
+}
+
+/// `spec/data-api.md §2.1` — a link from another site to the data API is refused by the
+/// API itself, for the owner too: what is let through to a page is never let through to
+/// the data.
+#[tokio::test]
+async fn test_spec_data_2_1_a_cross_site_navigation_to_the_data_api_is_refused() {
+    let root = tempfile::tempdir().unwrap();
+    let h = handler(&root);
+    for path in [
+        "/a/hello/api/events",
+        "/a/hello/api/node",
+        "/a/sketch/api/schema",
+        "/a/sketch/api/stream",
+    ] {
+        let response = h
+            .handle(from_another_site(
+                loopback("GET", path, "text/html"),
+                "navigate",
+                "document",
+            ))
+            .await;
+        assert_eq!(response.status(), 403, "{path}");
+        assert!(text_of(response).await.contains("data API"), "{path}");
+    }
+}
+
+/// `spec/data-api.md §2.1` — from another site, only a navigation of the whole window is
+/// let through: a fetch, a page inside a frame, a script or image load, and a navigation
+/// that does not say it loads a document are refused, from this machine and from the
+/// network alike.
+#[tokio::test]
+async fn test_spec_data_2_1_a_cross_site_fetch_to_a_page_is_refused() {
+    let root = tempfile::tempdir().unwrap();
+    let h = handler(&root);
+    for (mode, dest) in [
+        ("cors", "empty"),
+        ("cors", "document"),
+        ("no-cors", "script"),
+        ("no-cors", "image"),
+        ("navigate", "iframe"),
+        ("navigate", "frame"),
+        ("navigate", "empty"),
+    ] {
+        for path in ["/settings", "/a/hello/"] {
+            let response = h
+                .handle(from_another_site(
+                    loopback("GET", path, "text/html"),
+                    mode,
+                    dest,
+                ))
+                .await;
+            assert_eq!(response.status(), 403, "{path} {mode} {dest}");
+        }
+        let response = h
+            .handle(from_another_site(
+                lan("GET", "/a/hello/", "text/html"),
+                mode,
+                dest,
+            ))
+            .await;
+        assert_eq!(response.status(), 403, "lan {mode} {dest}");
+    }
+    let mut navigation = from_another_site(
+        loopback("GET", "/settings", "text/html"),
+        "navigate",
+        "document",
+    );
+    navigation.headers_mut().remove("sec-fetch-dest");
+    assert_eq!(h.handle(navigation).await.status(), 403, "no destination");
+}
