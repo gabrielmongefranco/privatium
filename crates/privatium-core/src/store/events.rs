@@ -243,7 +243,7 @@ fn read_upto(
             Err(error) => return Err(unreadable(segment)(error)),
         };
         let text = whole_lines(&bytes);
-        let lines = envelopes(&text);
+        let lines = envelopes(text);
         let short = batch::incomplete(&heads(&lines));
         keep(lines, &short, app, horizon, deferred, &mut events);
     }
@@ -299,7 +299,7 @@ fn read_tail_within(
         return Ok(None);
     }
     let text = whole_lines(&tail);
-    let lines = envelopes(&text);
+    let lines = envelopes(text);
     let tail_heads = heads(&lines);
     if !batch::incomplete(&tail_heads).is_empty() {
         return Ok(None);
@@ -323,7 +323,7 @@ fn read_tail_within(
             _ => &before[..],
         };
         let earlier_text = whole_lines(whole);
-        let earlier = envelopes(&earlier_text);
+        let earlier = envelopes(earlier_text);
         match batch::separable(&heads(&earlier), cut, &tail_heads) {
             Some(true) => break,
             Some(false) => return Ok(None),
@@ -367,18 +367,22 @@ fn read_present(segment: &Path, from: u64, to: u64) -> Result<Option<Vec<u8>>, S
     }
 }
 
-/// A segment's bytes up to its last newline, as text. A syntactically complete JSON
-/// object without its newline is still a torn append; the origin must finish it before
-/// replay (`spec/protocol.md §4.1`).
-fn whole_lines(bytes: &[u8]) -> std::borrow::Cow<'_, str> {
+/// A segment's bytes up to its last newline. A syntactically complete JSON object
+/// without its newline is still a torn append; the origin must finish it before replay
+/// (`spec/protocol.md §4.1`).
+fn whole_lines(bytes: &[u8]) -> &[u8] {
     let end = bytes.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
-    String::from_utf8_lossy(&bytes[..end])
+    &bytes[..end]
 }
 
-/// Every line of `text` that parses as an envelope, in file order. A blank line and a
-/// line that is not JSON are not lines of the log.
-fn envelopes(text: &str) -> Vec<Line<'_>> {
-    text.lines()
+/// Every line of `bytes` that parses as an envelope, in file order. A blank line, a line
+/// that is not UTF-8 and a line that is not JSON are not lines of the log, as the log
+/// reader has it too. Decoding a bad byte as a replacement character instead would put
+/// a changed value in the tables.
+fn envelopes(bytes: &[u8]) -> Vec<Line<'_>> {
+    bytes
+        .split(|b| *b == b'\n')
+        .filter_map(|raw| std::str::from_utf8(raw).ok())
         .map(|raw| raw.trim_end_matches('\r'))
         .filter(|raw| !raw.trim().is_empty())
         .filter_map(|raw| serde_json::from_str::<Line<'_>>(raw).ok())
@@ -582,6 +586,33 @@ mod tests {
             .unwrap()
             .is_empty()
         );
+    }
+
+    /// A line that is not UTF-8 (`spec/protocol.md §4.1`) is skipped, as the log reader
+    /// skips it, rather than read with its bad bytes replaced, which would put a changed
+    /// value in the tables. The lines around it are read as written.
+    #[test]
+    fn a_line_that_is_not_utf8_is_skipped_not_altered() {
+        const CUTOFF: &str = "2026-06-01T00:00:00.000Z";
+        let one = "2026-01-01T00:00:00.000Z";
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("log");
+        fs::create_dir_all(&log).unwrap();
+        let path = log.join("aaaaaaaa.jsonl");
+        let mut bytes = line(1, one, None, "a").into_bytes();
+        bytes.extend_from_slice(
+            br#"{"seq":2,"lam":2,"ts":"2026-01-01T00:00:00.000Z","dev":"aaaaaaaa","app":"hello","op":"put","tbl":"t","id":"b","d":{"name":"Synthetic "#,
+        );
+        bytes.push(0xFF);
+        bytes.extend_from_slice(b"\"}}\n");
+        bytes.extend_from_slice(line(3, one, None, "c").as_bytes());
+        fs::write(&path, &bytes).unwrap();
+
+        let ids =
+            |events: Vec<Event>| -> Vec<String> { events.into_iter().map(|e| e.id).collect() };
+        assert_eq!(ids(read_log(&log, "hello", CUTOFF).unwrap()), ["a", "c"]);
+        let tail = read_tail(&path, 0, bytes.len() as u64, "hello", CUTOFF).unwrap();
+        assert_eq!(ids(tail.unwrap()), ["a", "c"]);
     }
 
     /// An entry of the log folder that cannot be read fails the listing, naming the
