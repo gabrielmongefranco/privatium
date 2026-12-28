@@ -345,11 +345,11 @@ fn unreadable(segment: &Path) -> impl Fn(std::io::Error) -> StoreError + '_ {
     }
 }
 
-/// The error for a segment that is gone, or shorter than it was, when it is read.
+/// The error for a segment that is gone, or shorter than it was listed at, when it is read.
 fn replaced(segment: &Path) -> StoreError {
     StoreError::Schema {
         problem: format!(
-            "{}: this log file was removed or shortened while it was being read, which \
+            "{}: this log file was removed or shortened after it was listed, which \
              happens while another program such as a file syncer replaces it; try again \
              once that program has finished",
             segment.display()
