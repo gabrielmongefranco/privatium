@@ -24,6 +24,8 @@
 
 use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use curve25519_dalek::scalar::Scalar;
@@ -40,6 +42,33 @@ pub mod spake2;
 pub use code::{Code, CodeError, GLYPHS, Glyph, WORDS};
 pub use join::{JoinClient, JoinNode, JoinOutcome};
 pub use node::{Admission, AdmitPending, PairOutcome};
+
+/// The node's one pairing operation at a time (`spec/protocol.md §7.5`): an outgoing
+/// join, or an incoming exchange from its accepted start to its end. Two that overlapped
+/// would each act on what the node was when it began, such as its cluster or whether it
+/// may still join another. The node and the handler that serves it share one slot, so
+/// `Node::join` takes the same turn as the handler's joins and exchanges.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct PairingSlot(Arc<AtomicBool>);
+
+/// The turn of the operation that holds the [`PairingSlot`], given back when dropped.
+pub(crate) struct PairingTurn(Arc<AtomicBool>);
+
+impl PairingSlot {
+    /// The turn, or `None` while another operation holds it.
+    pub(crate) fn take(&self) -> Option<PairingTurn> {
+        self.0
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok()
+            .map(|_| PairingTurn(Arc::clone(&self.0)))
+    }
+}
+
+impl Drop for PairingTurn {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
 
 /// The outcome of a join (`spec/protocol.md §2.3.1`, `spec/app-contract.md §6`): the
 /// cluster this node now belongs to, the node on the other side, whether this node was

@@ -127,7 +127,7 @@ pub struct Handler {
     /// The `/ws` sockets that have not finished the handshake, which are bounded.
     handshakes: channel::Handshakes,
     /// The one pairing operation this node runs at a time (`spec/protocol.md §7.5`).
-    pairing: channel::PairingSlot,
+    pairing: crate::pair::PairingSlot,
 }
 
 impl std::fmt::Debug for Handler {
@@ -149,6 +149,7 @@ impl Handler {
         let auth = AuthLayer::for_adapter(node.id().clone());
         let mode = node.config().node.mode;
         let default_origin = format!("http://{}:{}", Ipv4Addr::LOCALHOST, node.config().node.port);
+        let pairing = node.pairing_slot.clone();
         Self {
             node: Arc::new(Mutex::new(node)),
             report: Arc::new(report),
@@ -161,7 +162,7 @@ impl Handler {
             revoked: tokio::sync::broadcast::channel(64).0,
             timeouts: channel::ChannelTimeouts::default(),
             handshakes: channel::Handshakes::default(),
-            pairing: channel::PairingSlot::default(),
+            pairing,
         }
     }
 

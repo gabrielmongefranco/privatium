@@ -646,6 +646,9 @@ pub struct Node {
     /// Where pages served to pulling peers ended, by app, device and the `seq` the next
     /// page follows. Node-local and in memory (`spec/protocol.md §10.2`).
     pull_resume: BTreeMap<(String, String, u64), sync::source::Resume>,
+    /// The one pairing operation this node runs at a time, shared with the handler that
+    /// serves it (`spec/protocol.md §7.5`).
+    pairing_slot: pair::PairingSlot,
     /// Whether this start renewed an expired certificate because no other member
     /// of the cluster could re-admit this node (`spec/protocol.md §2.3.1`).
     renewed_alone: bool,
@@ -772,6 +775,7 @@ impl Node {
             sync_seen: std::collections::BTreeSet::new(),
             sync_expired: std::collections::BTreeSet::new(),
             pull_resume: BTreeMap::new(),
+            pairing_slot: pair::PairingSlot::default(),
             renewed_alone: false,
             lock,
         };

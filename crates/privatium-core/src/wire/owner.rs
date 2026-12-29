@@ -66,11 +66,6 @@ struct JoinRequest {
 const JOIN_SHAPE: &str = "400 Bad Request: the body is {\"url\": \"http://host:port\", \"code\": \
                           \"two words\"} and nothing else\n";
 
-/// Why the owner's join did not start: this node is already pairing (`spec/protocol.md
-/// §7.5`).
-const JOIN_BUSY: &str =
-    "this space is busy with another pairing; wait for it to finish and try again";
-
 /// A form's body past `http::FORM_LIMIT`.
 const FORM_TOO_LARGE: &str = "413 Payload Too Large: a form here carries a token and a short \
                               value and nothing else\n";
@@ -294,7 +289,7 @@ impl Handler {
         let Some(turn) = self.pairing.take() else {
             return Err(Error::Join {
                 url: url.to_owned(),
-                problem: JOIN_BUSY.to_owned(),
+                problem: join::JOIN_BUSY.to_owned(),
             });
         };
         let stage = Arc::new(AtomicU8::new(JOIN_OPEN));

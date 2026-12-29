@@ -225,15 +225,27 @@ pub fn join_target(url: &str) -> Result<String> {
     Ok(format!("ws://{authority}/ws/pair"))
 }
 
+/// Why a join did not start: this node is already pairing (`spec/protocol.md §7.5`).
+pub(crate) const JOIN_BUSY: &str =
+    "this space is busy with another pairing; wait for it to finish and try again";
+
 impl Node {
     /// Join the cluster of the node at `url`, whose owner opened a window for a node and
     /// read out `code` (`spec/app-contract.md §6`, `spec/protocol.md §2.3.1`). Dials
     /// `<url>/ws/pair` on a runtime of its own and drives the exchange; whichever side
     /// `§2.3.1` admits, this node ends in the peer's cluster or the peer in this node's.
-    /// Refused by name when the code is wrong, the other node refuses, or nobody can
-    /// admit; the code never appears in the error.
+    /// Refused by name when the code is wrong, the other node refuses, nobody can admit,
+    /// or this node already runs a pairing operation (`§7.5`), such as an exchange that
+    /// a handler serving it began; the code never appears in the error.
     pub fn join(&mut self, url: &str, code: Code) -> Result<Joined> {
         let target = join_target(url)?;
+        // One pairing operation at a time (`§7.5`), shared with a handler serving this node.
+        let Some(_turn) = self.pairing_slot.take() else {
+            return Err(Error::Join {
+                url: url.to_owned(),
+                problem: JOIN_BUSY.to_owned(),
+            });
+        };
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()

@@ -24,7 +24,6 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -134,32 +133,6 @@ impl Drop for Place {
                 unfinished.by_address.remove(&address);
             }
         }
-    }
-}
-
-/// The node's one pairing operation at a time (`spec/protocol.md §7.5`): an outgoing
-/// join, or an incoming exchange from its accepted start to its end. Two that overlapped
-/// would each act on what the node was when it began, such as its cluster or whether it
-/// may still join another.
-#[derive(Clone, Default)]
-pub(super) struct PairingSlot(Arc<AtomicBool>);
-
-/// The turn of the operation that holds the [`PairingSlot`], given back when dropped.
-pub(super) struct PairingTurn(Arc<AtomicBool>);
-
-impl PairingSlot {
-    /// The turn, or `None` while another operation holds it.
-    pub(super) fn take(&self) -> Option<PairingTurn> {
-        self.0
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .ok()
-            .map(|_| PairingTurn(Arc::clone(&self.0)))
-    }
-}
-
-impl Drop for PairingTurn {
-    fn drop(&mut self) {
-        self.0.store(false, Ordering::Release);
     }
 }
 
@@ -721,6 +694,22 @@ mod tests {
             .run_join("http://127.0.0.1:1", code)
             .await
             .unwrap_err();
+        assert!(refused.to_string().contains("busy"), "{refused}");
+        drop(incoming);
+        assert!(handler.pairing.take().is_some());
+    }
+
+    /// `spec/protocol.md §7.5` — an embedder's `Node::join` on a node that a handler serves
+    /// takes the same turn, so it is refused while an exchange runs there, before anything
+    /// is dialed.
+    #[test]
+    fn test_spec_7_5_an_embedded_join_is_refused_while_another_pairing_runs() {
+        let root = tempfile::tempdir().unwrap();
+        let (handler, ..) = pairing(&root);
+        let code = handler.lock().pairing().unwrap().code();
+        let incoming = handler.pairing.take().unwrap();
+        // Nothing listens at port 1, so a join that dialed would fail another way.
+        let refused = handler.lock().join("http://127.0.0.1:1", code).unwrap_err();
         assert!(refused.to_string().contains("busy"), "{refused}");
         drop(incoming);
         assert!(handler.pairing.take().is_some());
