@@ -905,7 +905,7 @@ impl Node {
         let dir = self.paths.identity_dir();
         let expired = self.identity.is_expired(now);
         if expired {
-            if !self.renews_alone(now)? {
+            if !self.renews_alone()? {
                 return Err(crate::identity::CertificateError::Expired.into());
             }
             self.identity.renew_alone(&dir, now)?;
@@ -929,19 +929,21 @@ impl Node {
     }
 
     /// Whether this node may renew its own expired certificate (`spec/protocol.md
-    /// §2.3.1`): no revocation names it, and its `sys_node` table holds no other active
-    /// member of its cluster, so no member exists that could re-admit it. Another node's
-    /// row is an active member while its `cluster_id` is this cluster's, its
-    /// `cert_expires_at` is after `now`, its `sys_device` row is not revoked and neither
-    /// `sys_node_revocation` nor `sys_device_revocation` names it. An expiry that cannot be
-    /// read counts as active, so doubt keeps the node waiting for re-admission.
-    pub fn renews_alone(&self, now: jiff::Timestamp) -> Result<bool> {
+    /// §2.3.1`): no revocation names it, and its `sys_node` table holds no other member
+    /// of its cluster, so no member exists that could re-admit it. Another node's row is
+    /// a member while its `cluster_id` is this cluster's, its `sys_device` row is not
+    /// revoked and neither `sys_node_revocation` nor `sys_device_revocation` names it,
+    /// whatever `cert_expires_at` says: that expiry stopped changing while this node was
+    /// offline, so the node may still be running and able to re-admit this one.
+    pub fn renews_alone(&self) -> Result<bool> {
         let own = self.identity.id().as_str();
         if self.node_revoked(own)? {
             return Ok(false);
         }
+        // Grain: one row per other node of this cluster that no revocation names. A node
+        // with no `sys_device` row counts, since nothing says it was revoked.
         let sql = format!(
-            "SELECT n.cert_expires_at FROM {} n LEFT JOIN {} d ON d.id = n.id \
+            "SELECT count(*) FROM {} n LEFT JOIN {} d ON d.id = n.id \
              WHERE n.id <> ?1 AND n.cluster_id = ?2 AND d.revoked_at IS NULL \
              AND n.id NOT IN (SELECT id FROM {}) \
              AND NOT EXISTS (SELECT 1 FROM {} r WHERE r.id = n.id)",
@@ -950,25 +952,16 @@ impl Node {
             sys::REVOCATION,
             sys::DEVICE_REVOCATION
         );
-        let sql_error = |error| Error::Store(Box::new(StoreError::Sql(error)));
-        let conn = self.store.conn();
-        let mut statement = conn.prepare(&sql).map_err(sql_error)?;
-        let expiries = statement
-            .query_map(
+        let members: i64 = self
+            .store
+            .conn()
+            .query_row(
+                &sql,
                 rusqlite::params![own, self.identity.cluster_id().as_str()],
-                |row| row.get::<_, Option<String>>(0),
+                |row| row.get(0),
             )
-            .map_err(sql_error)?;
-        for expiry in expiries {
-            let active = expiry
-                .map_err(sql_error)?
-                .and_then(|text| text.parse::<jiff::Timestamp>().ok())
-                .is_none_or(|expires| now < expires);
-            if active {
-                return Ok(false);
-            }
-        }
-        Ok(true)
+            .map_err(|error| Error::Store(Box::new(StoreError::Sql(error))))?;
+        Ok(members == 0)
     }
 
     /// Revoke a node (`spec/protocol.md §2.3.4`): its `sys_device` row marked revoked and

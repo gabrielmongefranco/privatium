@@ -1539,15 +1539,33 @@ async fn test_spec_9_2_the_pairing_card_reports_an_admission_only_once_it_ends()
 }
 
 /// `spec/protocol.md §2.3.1` — the Space settings page names the way back an expired
-/// space has: re-admission while another space of its cluster is active, and its own
-/// renewal at the next start or daily check once it is the only active space.
+/// space has: re-admission while another space of its cluster is recorded, whatever
+/// expiry its row records, or revoking that space on the devices page if it is gone for
+/// good; and its own renewal at the next start or daily check once no other space is
+/// left. The revoke button works while the space serves its owner alone.
 #[tokio::test]
 async fn test_spec_2_3_1_the_space_page_names_the_way_back_for_an_expired_space() {
     let root = tempfile::tempdir().unwrap();
     {
         let mut node = Node::open(root.path()).unwrap();
         let cluster = node.identity().cluster_id().as_str().to_owned();
-        let until = jiff::Timestamp::now() + jiff::SignedDuration::from_hours(24 * 100);
+        // The other space's row was last refreshed long ago, so its recorded expiry has
+        // passed too.
+        let until = jiff::Timestamp::now() - jiff::SignedDuration::from_hours(24 * 30);
+        node.sys_log_mut()
+            .put(
+                sys::DEVICE,
+                "c4mm9t3r",
+                &json!({
+                    "kind": "node",
+                    "replica": true,
+                    "ed25519_pub": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+                    "x25519_pub": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+                    "paired_at": "2026-09-06T10:00:00.000Z",
+                    "paired_via": "lan",
+                }),
+            )
+            .unwrap();
         node.sys_log_mut()
             .put(
                 sys::NODE,
@@ -1574,27 +1592,28 @@ async fn test_spec_2_3_1_the_space_page_names_the_way_back_for_an_expired_space(
     let h = handler(&root);
     let page = body_of(h.handle(owner(Method::GET, "/settings")).await).await;
     assert!(page.contains("until it is re-admitted"), "{page}");
-    assert!(!page.contains("only active space"), "{page}");
-    // The other space is revoked, so this one is the only active space of its cluster.
-    {
-        let mut node = h.node().lock().unwrap();
-        node.sys_log_mut()
-            .put(
-                sys::REVOCATION,
-                "c4mm9t3r",
-                &json!({ "revoked_at": "2026-09-07T00:00:00.000Z", "revoked_by": "as3nn9tm" }),
-            )
-            .unwrap();
-        node.refresh().unwrap();
-    }
+    assert!(page.contains("gone for good"), "{page}");
+    assert!(page.contains("href=\"/settings/devices\""), "{page}");
+    assert!(!page.contains("No other space of its cluster"), "{page}");
+    assert_clean("/settings for an expired space with another space", &page);
+
+    // The owner revokes the other space from the devices page.
+    let devices = body_of(h.handle(owner(Method::GET, "/settings/devices")).await).await;
+    assert!(
+        devices.contains("action=\"/settings/devices/c4mm9t3r/revoke\""),
+        "{devices}"
+    );
+    let revoked = h
+        .handle(form(&h, "/settings/devices/c4mm9t3r/revoke", ""))
+        .await;
+    assert_eq!(revoked.status(), StatusCode::SEE_OTHER);
+    assert!(h.node().lock().unwrap().node_revoked("c4mm9t3r").unwrap());
+
     let page = body_of(h.handle(owner(Method::GET, "/settings")).await).await;
-    assert!(page.contains("only active space in its cluster"), "{page}");
+    assert!(page.contains("No other space of its cluster"), "{page}");
     assert!(page.contains("restart Privatium"), "{page}");
     assert!(!page.contains("until it is re-admitted"), "{page}");
-    assert_clean(
-        "/settings for an expired space with no other active space",
-        &page,
-    );
+    assert_clean("/settings for an expired space with no other space", &page);
 }
 
 /// `spec/cli.md §5.1` PV401–PV407, over the join form, the *Admit a space* button and

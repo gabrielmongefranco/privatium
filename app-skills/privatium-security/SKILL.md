@@ -215,8 +215,11 @@ verification.
 A node renews its own certificate when fewer than ninety days remain: at start, once a
 day while it runs, and after each completed sync (`spec/protocol.md §2.3.1`). An expired
 certificate requires re-admission, unless the node's `sys_node` table holds no other
-active member of its cluster; that node renews its own certificate, because nobody could
-re-admit it. Do not bypass expiry in any other way, such as by signing a replacement.
+member of its cluster that is not revoked; that node renews its own certificate, because
+nobody could re-admit it. Another node's row counts whatever expiry it records, since that
+expiry stopped changing while this node was offline. An owner whose other nodes are gone
+for good revokes them, and the expired node then renews. Do not bypass expiry in any
+other way, such as by signing a replacement.
 
 The cluster private key lives in `identity/cluster.key` on nodes only. It MUST NOT be sent to
 a phone, tablet, or browser, and MUST NOT appear in any event, log, snapshot, or backup
@@ -228,7 +231,7 @@ failing whenever one particular machine is off. Nodes are machines the owner phy
 controls; devices are not.
 
 Revocation is bounded by the 180-day certificate lifetime, not instant. A revoked node
-that has not heard of its revocation and finds no other active member renews its own
+that has not heard of its revocation and finds no other member renews its own
 certificate, so the bound does not hold for it. An owner needing a hard cut must rotate
 the cluster and re-pair everything.
 

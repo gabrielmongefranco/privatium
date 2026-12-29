@@ -564,7 +564,7 @@ pub enum Standing {
     /// A node with a valid certificate that no revocation names.
     Member,
     /// The certificate has expired. The node is re-admitted, or renews its own certificate
-    /// when no other active member of its cluster exists (`spec/protocol.md §2.3.1`).
+    /// when no other member of its cluster exists (`spec/protocol.md §2.3.1`).
     Expired,
     /// `sys_node_revocation` names this node; it is re-initialized, never re-admitted.
     Revoked,
@@ -635,7 +635,7 @@ pub struct Node {
     /// Where pages served to pulling peers ended, by app, device and the `seq` the next
     /// page follows. Node-local and in memory (`spec/protocol.md §10.2`).
     pull_resume: BTreeMap<(String, String, u64), sync::source::Resume>,
-    /// Whether this start renewed an expired certificate because no other active member
+    /// Whether this start renewed an expired certificate because no other member
     /// of the cluster could re-admit this node (`spec/protocol.md §2.3.1`).
     renewed_alone: bool,
     /// The root's lock (`spec/protocol.md §3.1`). Last, so it is released after every
@@ -764,7 +764,7 @@ impl Node {
             renewed_alone: false,
             lock,
         };
-        // A node with no other active member renews its own expired certificate at start,
+        // A node with no other member renews its own expired certificate at start,
         // since no member exists that could re-admit it (spec/protocol.md §2.3.1). It reads
         // the tables, so it runs once they exist. A certificate due for renewal is one put
         // back from the node's record; any other unexpired one was renewed with the keys.
@@ -785,7 +785,7 @@ impl Node {
     }
 
     /// Whether this start renewed this node's expired certificate itself, because its
-    /// `sys_node` table holds no other active member that could re-admit it
+    /// `sys_node` table holds no other member that could re-admit it
     /// (`spec/protocol.md §2.3.1`). A caller tells the owner; nothing else depends on it.
     #[must_use]
     pub fn renewed_alone(&self) -> bool {

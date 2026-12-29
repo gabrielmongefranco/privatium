@@ -653,21 +653,23 @@ fn standing_section(cx: &Context<'_>, body: &mut String) {
                  logs. Joining combines the app data already held by both spaces.",
             );
         }
-        // The only active space of its cluster renews its own certificate, since nobody
-        // could re-admit it (spec/protocol.md §2.3.1); this shows until it has.
-        Ok(crate::Standing::Expired) if cx.node.renews_alone(now).unwrap_or(false) => {
+        // A space with no other space of its cluster left renews its own certificate,
+        // since nobody could re-admit it (spec/protocol.md §2.3.1); this shows until it has.
+        Ok(crate::Standing::Expired) if cx.node.renews_alone().unwrap_or(false) => {
             dl(
                 body,
                 "Certificate",
                 &format!(
                     "<span class=\"pv-badge pv-badge-warn\">{} expired</span> on {expires}. \
-                     This is the only active space in its cluster, so it renews its own \
-                     certificate at its next start or daily check. Until then it serves you \
-                     here and answers no other device. To renew it now, restart Privatium.",
+                     No other space of its cluster is left to re-admit it, so it renews its \
+                     own certificate at its next start or daily check. Until then it serves \
+                     you here and answers no other device. To renew it now, restart Privatium.",
                     icon("shield-exclamation")
                 ),
             );
         }
+        // Every other space of the cluster that is not revoked could still re-admit this
+        // one, whatever expiry its row records, so the owner revokes the ones that are gone.
         Ok(crate::Standing::Expired) => {
             dl(
                 body,
@@ -677,7 +679,10 @@ fn standing_section(cx: &Context<'_>, body: &mut String) {
                      This space serves you here and answers no other device until it is \
                      re-admitted: run <code>privatium pair --node</code> on another space of \
                      this cluster and join it from here, or open <em>Admit a space</em> here \
-                     and run <code>privatium pair --join</code> there.",
+                     and run <code>privatium pair --join</code> there. If the other spaces of \
+                     this cluster are gone for good, revoke them on the \
+                     <a href=\"/settings/devices\">Devices page</a>. This space then renews \
+                     its own certificate at its next daily check or start.",
                     icon("shield-exclamation")
                 ),
             );

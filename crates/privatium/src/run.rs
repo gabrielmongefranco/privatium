@@ -151,12 +151,12 @@ pub fn run(global: &Global, options: Options) -> Result<u8> {
                 }
                 // An expired or revoked node serves its owner alone (spec/protocol.md
                 // §2.3.1, §2.3.4); said here as well as on the settings page.
-                // A space with no other active space in its cluster renewed its own expired
+                // A space with no other space of its cluster left renewed its own expired
                 // certificate at start, so only one with other members is told to wait.
                 if node.renewed_alone() {
                     eprintln!(
-                        "privatium: this space's certificate had expired; it is the only active \
-                         space in its cluster, so it renewed the certificate itself and paired \
+                        "privatium: this space's certificate had expired; no other space of its \
+                         cluster is left, so it renewed the certificate itself and paired \
                          devices can connect again (spec/protocol.md §2.3.1)"
                     );
                 }
@@ -165,7 +165,9 @@ pub fn run(global: &Global, options: Options) -> Result<u8> {
                         "privatium: this space's certificate has expired; it serves this computer \
                          alone until another space of its cluster re-admits it: run \
                          `privatium pair --node` on one of the two and `privatium pair --join` \
-                         on the other (spec/protocol.md §2.3.1)"
+                         on the other. If the other spaces are gone for good, revoke them on the \
+                         Devices settings page, and this space renews its certificate at its \
+                         next daily check or start (spec/protocol.md §2.3.1)"
                     ),
                     Ok(privatium_core::Standing::Revoked) => eprintln!(
                         "privatium: this space was revoked from its cluster; it serves this computer \
@@ -567,8 +569,8 @@ fn maintain_once(handler: &Arc<Handler>, slugs: &[String], verbose: bool) {
     };
     let now = jiff::Timestamp::now();
     // Daily as well as at start and after a completed sync, so a space with no other space
-    // to sync with renews too (spec/protocol.md §2.3.1). An expired space with other active
-    // members waits for re-admission, which its start message explained.
+    // to sync with renews too (spec/protocol.md §2.3.1). An expired space with other members
+    // waits for re-admission, or for the owner to revoke them, as its start message explained.
     match lock().renew_certificate_if_due(now) {
         Ok(true) => eprintln!("privatium: node certificate renewed (spec/protocol.md §2.3.1)"),
         Ok(false) => {}

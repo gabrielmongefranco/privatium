@@ -66,10 +66,13 @@ your backup of `identity/`, then start Privatium again.
 the only node in its cluster, it renews its own certificate as it starts and says so, and
 your phones work again. If the cluster has another node, the expired one serves you alone:
 it serves this computer, answers no phone and no other node, and says so on its Space
-settings page and when it starts. The way back is to re-admit it to its own cluster. Run
-`privatium pair --node` on another node of the cluster and `privatium pair --join` on
-this one, or the other way round. That keeps its identity, its data and its devices and
-issues a fresh certificate.
+settings page and when it starts. It waits even when the other node has been off just as
+long, because it cannot tell whether that node still runs. The way back is to re-admit it
+to its own cluster. Run `privatium pair --node` on another node of the cluster and
+`privatium pair --join` on this one, or the other way round. That keeps its identity, its
+data and its devices and issues a fresh certificate. If the other nodes are gone for good,
+revoke each of them on this node's Devices settings page instead. This node then renews
+its own certificate at its next daily check, or when you restart Privatium.
 
 Restoring `data/` preserves records of the original nodes and clusters. Your keys in
 `identity/` determine which node and cluster this installation uses. Other records can

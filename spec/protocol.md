@@ -170,7 +170,7 @@ audits either refusal as one failure and closes with 4403 (§7.4.2).
 `expires_at` MUST be `issued_at + 180 days`. A running node renews its own certificate at
 start, once a day and after every completed sync (below), so a node in use never expires,
 whether or not it has another node to sync with. A node offline longer than 180 days MUST
-be re-admitted, unless no other active member of its cluster exists (below).
+be re-admitted, unless no other member of its cluster exists (below).
 
 The signed message is the JSON object `{"node_id","node_pub","cluster_id","issued_at",
 "expires_at"}` with the keys in that order, no whitespace, UTF-8 — `node_pub` in base64,
@@ -184,12 +184,14 @@ accepted. A refusal is not a completion: a 409 means the peer's head moved, so t
 stops and the next trigger starts from fresh heads (§10.2). A pass that stopped early
 renews nothing. At or after `expires_at`, it MUST refuse self-renewal and require
 re-admission instead, with one exception. A node whose `sys_node` table holds no other
-**active** member of its cluster MUST renew its own expired certificate, at start and at
-the daily check, because no member exists that could re-admit it. Another node's row is
-an active member while its `cluster_id` is this node's cluster, its `cert_expires_at` is
-later than now, it is not revoked as a device (`spec/data-dictionary.md §3.2b`), and
-`sys_node_revocation` does not name it. A node whose own ID is in `sys_node_revocation`
-never renews this way (§2.3.4).
+member of its cluster MUST renew its own expired certificate, at start and at the daily
+check, because no member exists that could re-admit it. Another node's row is a member
+while its `cluster_id` is this node's cluster, it is not revoked as a device
+(`spec/data-dictionary.md §3.2b`) and `sys_node_revocation` does not name it, whatever
+its `cert_expires_at` says. That expiry stopped changing while this node was offline, so
+it says nothing about whether the other node still runs: a node MUST NOT count another
+node's row out because of it. A node whose own ID is in `sys_node_revocation` never
+renews this way (§2.3.4).
 Deleting `node.cert` renews nothing either: a node that finds it missing beside a cluster
 key it did not create at this start MUST put back the certificate its own `sys_node` row
 records for its current cluster, expired or not, and issues a new one only when there is
@@ -200,10 +202,13 @@ owner alone: it answers loopback and in-process callers as the owner (§8.4), pr
 certificate on `/ws` — every non-loopback handshake is refused with close code 4403 —
 opens no channel to a peer, opens no pairing window for devices, advertises with
 `pair = 0`, records `cert.expired` once (`spec/data-dictionary.md §3.10`) and says so on
-its settings page. For a node with another active member, re-admission is the only way
-out: the node is joined to its own cluster again, from either side as reachability
-allows, and keeps its key, its row and its cluster. A node with no other active member
-renews its own certificate instead, as above, and its settings page says so.
+its settings page. For a node with another member, the way out is re-admission: the
+node is joined to its own cluster again, from either side as reachability allows, and
+keeps its key, its row and its cluster. When the other members are gone for good, the
+owner revokes them (§2.3.4), which an expired node MUST allow, and the node then has no
+other member and renews its own certificate at its next daily check or start. Its
+settings page says both. A node with no other member renews its own certificate, as
+above, and its settings page says so.
 
 **Re-admission.** An admitter that finds the joiner's key already in `sys_device`,
 active, with `kind = 'node'`, its `sys_node.cluster_id` the admitter's own cluster and
@@ -273,7 +278,7 @@ key is refused at pairing (§7.4.2) — and it is re-initialized instead (§2.4)
 
 There is no CRL and no online check. The gap is bounded by the 180-day certificate lifetime:
 a revoked node stays trusted by a device that never syncs, for at most that long. One case
-has no bound: a revoked node that has not heard of its revocation and finds no other active
+has no bound: a revoked node that has not heard of its revocation and finds no other
 member in its own `sys_node` table renews its own certificate (§2.3.1). An owner who needs
 a hard cut MUST rotate the cluster (§2.3.5).
 
