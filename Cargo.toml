@@ -144,6 +144,13 @@ lto           = "thin"
 codegen-units = 1
 strip         = "debuginfo"
 
+# Debug and test builds keep file and line numbers, which a panic's backtrace needs, and
+# drop the rest of the debug information. Full debug data more than doubles the size of
+# target/ and of the CI cache, and slows linking of the many test binaries. A debugger
+# session that needs variables can set CARGO_PROFILE_DEV_DEBUG=full for one build.
+[profile.dev]
+debug = "line-tables-only"
+
 # The engine at -O0 is several times slower than at -O3, and the tests replay logs through
 # it thousands of times. This overrides only that package and only in dev; the C compile
 # is a minute either way. [profile.release] above is untouched.
