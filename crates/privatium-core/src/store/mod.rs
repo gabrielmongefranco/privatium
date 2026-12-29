@@ -324,14 +324,13 @@ impl Store {
     /// snapshot tiers in [`restore`](Self::restore) are optimizations that must agree with
     /// it (`docs/plans/phase-1.md §2.5`), and when in doubt this is the one that is right.
     pub fn materialize(&mut self, cutoff: &str) -> Result<(), StoreError> {
-        // Stat before reading, so a file that grows while it is read — a file syncer
-        // delivering a new copy (`spec/protocol.md §10.5`) — leaves the tables stale
-        // rather than counted as read.
-        let inputs = self.take_inputs()?;
-        let (events, deferred) = self.read_log_deferring(cutoff)?;
-        self.replay_events(&events)?;
-        self.watermark.segments = inputs.segments;
-        self.watermark.deferred = deferred;
+        // The watermark is the lengths the replay read, so a file that a file syncer
+        // removes or grows around the read (`spec/protocol.md §10.5`) leaves the tables
+        // stale rather than counted as read.
+        let read = self.read_log_deferring(cutoff)?;
+        self.replay_events(&read.events)?;
+        self.watermark.segments = read.segments;
+        self.watermark.deferred = read.deferred;
         Ok(())
     }
 
@@ -828,11 +827,8 @@ impl Store {
     }
 
     /// [`read_log`](Self::read_log), with the earliest `ts` it left out for being past
-    /// `cutoff` (`events::read_log_deferring`).
-    pub(crate) fn read_log_deferring(
-        &self,
-        cutoff: &str,
-    ) -> Result<(Vec<Event>, Option<String>), StoreError> {
+    /// `cutoff` and the length it read of each segment (`events::read_log_deferring`).
+    pub(crate) fn read_log_deferring(&self, cutoff: &str) -> Result<events::LogRead, StoreError> {
         events::read_log_deferring(&self.log_dir, &self.slug, cutoff)
     }
 

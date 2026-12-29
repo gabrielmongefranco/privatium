@@ -103,21 +103,39 @@ struct Line<'a> {
 /// No audit row is written from here. The log reader's `recover()` reports each rejection
 /// and each short batch once.
 pub(crate) fn read_log(log_dir: &Path, app: &str, cutoff: &str) -> Result<Vec<Event>, StoreError> {
-    read_log_deferring(log_dir, app, cutoff).map(|(events, _)| events)
+    read_log_deferring(log_dir, app, cutoff).map(|read| read.events)
 }
 
-/// [`read_log`], together with the earliest `ts` among the events left out because they
-/// were past `cutoff` (`§4.4`), or `None` when none was.
-///
-/// An event left out today is in the replay once the clock reaches it, and the segment
-/// that holds it may never grow again to say so. The cache records this instant so it
-/// can tell when it has fallen behind a replay without anything on disk changing
-/// (`Materialized::deferred`).
+/// One reading of an app's whole log: its events, what it left out for being too far
+/// ahead, and the segments it read.
+#[derive(Debug, Default)]
+pub(crate) struct LogRead {
+    /// Every sane event, in file order ([`read_log`]).
+    pub events: Vec<Event>,
+    /// The earliest `ts` among the events left out because they were past the cutoff
+    /// (`§4.4`), or `None` when none was.
+    ///
+    /// An event left out today is in the replay once the clock reaches it, and the
+    /// segment that holds it may never grow again to say so. The cache records this
+    /// instant so it can tell when it has fallen behind a replay without anything on disk
+    /// changing (`Materialized::deferred`).
+    pub deferred: Option<String>,
+    /// Segment file name → the bytes read of it, a torn last line included.
+    ///
+    /// The cache records these as the lengths its tables were built from
+    /// (`Materialized::segments`). They come from the same listing as the events, so a
+    /// file that leaves the folder before the listing is in neither, and one that grows
+    /// after it keeps the shorter length, which leaves the tables stale.
+    pub segments: BTreeMap<String, u64>,
+}
+
+/// [`read_log`], together with what it left out for being past `cutoff` and the length
+/// it read of each segment ([`LogRead`]).
 pub(crate) fn read_log_deferring(
     log_dir: &Path,
     app: &str,
     cutoff: &str,
-) -> Result<(Vec<Event>, Option<String>), StoreError> {
+) -> Result<LogRead, StoreError> {
     let mut segments: Vec<(PathBuf, u64)> = match fs::read_dir(log_dir) {
         Ok(entries) => listed(entries, log_dir)?
             .into_iter()
@@ -128,7 +146,7 @@ pub(crate) fn read_log_deferring(
             })
             .collect(),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok((Vec::new(), None));
+            return Ok(LogRead::default());
         }
         Err(error) => {
             return Err(StoreError::Schema {
@@ -138,8 +156,20 @@ pub(crate) fn read_log_deferring(
     };
     segments.sort();
     let mut deferred = Deferred::default();
-    let events = read_upto(&segments, app, cutoff, &mut deferred)?;
-    Ok((events, deferred.earliest.map(crate::log::format_ts)))
+    let (events, read) = read_upto(&segments, app, cutoff, &mut deferred)?;
+    let segments = segments
+        .iter()
+        .zip(read)
+        .filter_map(|((path, _), len)| {
+            let name = path.file_name()?.to_string_lossy().into_owned();
+            Some((name, len))
+        })
+        .collect();
+    Ok(LogRead {
+        events,
+        deferred: deferred.earliest.map(crate::log::format_ts),
+        segments,
+    })
 }
 
 /// Every entry of the listing of `dir`, or an error naming `dir` at the first entry that
@@ -199,7 +229,7 @@ pub(crate) fn read_log_upto(
     cutoff: &str,
 ) -> Result<(Vec<Event>, Option<u64>), StoreError> {
     let mut deferred = Deferred::default();
-    let events = read_upto(segments, app, cutoff, &mut deferred)?;
+    let (events, _) = read_upto(segments, app, cutoff, &mut deferred)?;
     Ok((events, deferred.lowest_lam))
 }
 
@@ -214,24 +244,27 @@ struct Deferred {
 }
 
 /// [`read_log_upto`], lowering `deferred` to the `ts` and the `lam` of every event it
-/// leaves out for being past `cutoff`.
+/// leaves out for being past `cutoff`. Returned with the events is the number of bytes
+/// read of each segment, in the order of `segments`.
 ///
 /// A segment that is gone, or holds fewer than its `len` bytes, is an error rather than
 /// a shorter read. A log only grows, so either means another program, such as a file
 /// syncer that deletes and recreates a file, is replacing it (`spec/protocol.md §10.5`).
-/// The caller's lengths, taken before this read, would count the missing lines as read
-/// and the tables built without them as current. A `len` of `u64::MAX` reads the whole
+/// The lengths the segments were listed at would count the missing lines as read and
+/// the tables built without them as current. A `len` of `u64::MAX` reads the whole
 /// file.
 fn read_upto(
     segments: &[(PathBuf, u64)],
     app: &str,
     cutoff: &str,
     deferred: &mut Deferred,
-) -> Result<Vec<Event>, StoreError> {
+) -> Result<(Vec<Event>, Vec<u64>), StoreError> {
     let horizon: Option<jiff::Timestamp> = cutoff.parse().ok();
     let mut events = Vec::new();
+    let mut read = Vec::with_capacity(segments.len());
     for (segment, len) in segments {
         if *len == 0 {
+            read.push(0);
             continue;
         }
         let bytes = match read_range(segment, 0, *len) {
@@ -242,12 +275,13 @@ fn read_upto(
             }
             Err(error) => return Err(unreadable(segment)(error)),
         };
+        read.push(bytes.len() as u64);
         let text = whole_lines(&bytes);
         let lines = envelopes(text);
         let short = batch::incomplete(&heads(&lines));
         keep(lines, &short, app, horizon, deferred, &mut events);
     }
-    Ok(events)
+    Ok((events, read))
 }
 
 /// How far ahead of a tail [`read_tail`] first looks for the header of a batch the
@@ -635,7 +669,7 @@ mod tests {
     /// `spec/protocol.md §10.5`: a node MUST notice a segment another program replaced, and
     /// re-materialize. A listed segment that is gone, or shorter than it was listed at, by
     /// the time it is read is one a file syncer is replacing. Read as empty or short, it
-    /// would build tables that the lengths taken before the read then count as current,
+    /// would build tables that the lengths it was listed at then count as current,
     /// so it is an error and no watermark is saved.
     #[test]
     fn test_spec_10_5_a_listed_segment_gone_or_shorter_when_read_is_an_error() {
@@ -673,6 +707,51 @@ mod tests {
             None,
             "a tail of a file that is gone gives no answer"
         );
+    }
+
+    /// `spec/protocol.md §10.5`: a node MUST notice a segment another program created, grew
+    /// or replaced. The cache compares each segment's length with what the tables were built
+    /// from, so the reading of the log reports the segments it listed and the bytes it read
+    /// of each, from one listing. A file that leaves the folder before that listing is then
+    /// absent from both the replay and the lengths, rather than counted as read.
+    #[test]
+    fn test_spec_10_5_a_replay_reports_the_segments_and_lengths_it_read() {
+        const CUTOFF: &str = "2026-06-01T00:00:00.000Z";
+        let one = "2026-01-01T00:00:00.000Z";
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("log");
+        fs::create_dir_all(&log).unwrap();
+        let whole = [line(1, one, None, "a"), line(2, one, None, "b")].concat();
+        // A line still being written counts toward the length, as a stat of the file does,
+        // and is left out of the replay until its newline arrives.
+        let torn = format!("{whole}{{\"seq\":3");
+        fs::write(log.join("aaaaaaaa.jsonl"), &torn).unwrap();
+        fs::write(log.join("bbbbbbbb.jsonl"), "").unwrap();
+        fs::write(log.join("aaaaaaaa.jsonl.tmp"), &whole).unwrap();
+        fs::create_dir(log.join("cccccccc.jsonl")).unwrap();
+
+        let read = read_log_deferring(&log, "hello", CUTOFF).unwrap();
+        assert_eq!(read.events.len(), 2);
+        assert_eq!(read.deferred, None);
+        assert_eq!(
+            read.segments,
+            BTreeMap::from([
+                ("aaaaaaaa.jsonl".to_owned(), torn.len() as u64),
+                ("bbbbbbbb.jsonl".to_owned(), 0),
+            ])
+        );
+
+        fs::remove_file(log.join("aaaaaaaa.jsonl")).unwrap();
+        let read = read_log_deferring(&log, "hello", CUTOFF).unwrap();
+        assert!(read.events.is_empty());
+        assert_eq!(
+            read.segments,
+            BTreeMap::from([("bbbbbbbb.jsonl".to_owned(), 0)]),
+            "a file gone before the listing is in neither the replay nor the lengths"
+        );
+
+        let absent = read_log_deferring(&dir.path().join("absent"), "hello", CUTOFF).unwrap();
+        assert!(absent.events.is_empty() && absent.segments.is_empty());
     }
 
     /// One line of app `hello`, table `t`, written by device `aaaaaaaa`.

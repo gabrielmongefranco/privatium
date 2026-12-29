@@ -238,9 +238,12 @@ impl Store {
     ///
     /// The log is read once, here, and every tier and check works from that reading.
     pub fn restore(&mut self, cutoff: &str) -> Result<Restored, StoreError> {
-        // Stat before reading, as `materialize` does.
-        let inputs = self.take_inputs()?;
-        let (events, deferred) = self.read_log_deferring(cutoff)?;
+        // The watermark is the lengths this reading took, as `materialize` records them.
+        let events::LogRead {
+            events,
+            deferred,
+            segments,
+        } = self.read_log_deferring(cutoff)?;
         let attempt = self.attempt(&events, true)?;
         let restored = match attempt.loaded {
             Some(tier) => {
@@ -264,7 +267,7 @@ impl Store {
             }
         };
         self.record_restore(&restored);
-        self.watermark.segments = inputs.segments;
+        self.watermark.segments = segments;
         self.set_deferred(deferred);
         Ok(restored)
     }

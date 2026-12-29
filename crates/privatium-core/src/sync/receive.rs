@@ -166,9 +166,12 @@ impl Node {
                     let before = held_before(&self.paths, app, &added, &cutoff)?;
                     let recovered = loaded.log.rescan()?;
                     audit_recovery(&mut self.sys, app, &recovered)?;
-                    let (after, deferred) =
-                        events::read_log_deferring(loaded.log.log_dir(), app, &cutoff)
-                            .map_err(boxed)?;
+                    let events::LogRead {
+                        events: after,
+                        deferred,
+                        ..
+                    } = events::read_log_deferring(loaded.log.log_dir(), app, &cutoff)
+                        .map_err(boxed)?;
                     // Only a device whose file was opened for its range can hold new
                     // events; one refused before anything was written added none.
                     let accepted = after
