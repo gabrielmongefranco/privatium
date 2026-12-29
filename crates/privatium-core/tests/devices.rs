@@ -61,8 +61,13 @@ fn device_row(label: &str, user_agent: &str) -> Value {
     })
 }
 
+/// The address a device on the network uses for the node in these tests: a documentation
+/// address, so the test lists it the way an owner lists a name under `allowed_hosts`.
+const NODE_ADDRESS: &str = "192.0.2.1";
+
 fn handler(root: &tempfile::TempDir) -> Handler {
     let mut node = Node::open(root.path()).unwrap();
+    node.config_mut().node.allowed_hosts = vec![NODE_ADDRESS.into()];
     let report = node
         .load_apps(&[AppRoot::bundled(common::repo_apps_dir())])
         .unwrap();
@@ -116,7 +121,7 @@ fn lan(method: Method, path: &str) -> Request {
     let mut request = axum::http::Request::builder()
         .method(method)
         .uri(path)
-        .header("host", "192.0.2.1:8420")
+        .header("host", format!("{NODE_ADDRESS}:8420"))
         .header("accept", "application/json")
         .body(Body::empty())
         .unwrap();

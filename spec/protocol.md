@@ -696,6 +696,9 @@ A node MUST advertise the parent type and SHOULD advertise one subtype per enabl
 whose slug is ≤ 15 characters. Slugs longer than 15 characters MUST NOT be advertised as
 subtypes (DNS label constraint) and this MUST be surfaced as a warning at app load.
 
+**Host name:** the Node ID followed by `.local.`, such as `k7m2q9xf.local.`. A device on
+another machine may use it as `Host` (§8.4).
+
 **Instance name:** the owner-set display name — `sys_node.display_name`, set on the node's
 settings page, the Node ID while none is set (§9.2) — ≤ 63 bytes UTF-8. Collision handling
 is the mDNS stack's responsibility; implementations MUST NOT invent their own suffixing.
@@ -1456,13 +1459,32 @@ attacker's domain. A transport §8.2 exempts serves as it did before the channel
 A node in the expired or revoked state (§2.3.1, §2.3.4) answers its owner this way and
 nobody else.
 
+A peer that is not this machine and holds no session gets even the bootstrap set only
+when its `Host` names this node. A node MUST answer 403 to such a request, before any
+upgrade of `/ws` or `/ws/pair`, unless its `Host` is one of these, each with or without
+a port:
+
+- a loopback name or address, as for the owner above;
+- one of the node's own interface addresses;
+- the host name of the node's mDNS record, its Node ID followed by `.local` (§6.1);
+- a name the owner lists under `[node] allowed_hosts` in `config.toml`
+  (`spec/cli.md §2`). An entry without a port matches every port.
+
+Letter case and a final dot do not count, and a request with no `Host` is refused. The
+refusal MUST say that the address is not one this node answers to, and that the owner
+can add the name to `allowed_hosts`. This rule is what defeats DNS rebinding from
+another machine. A web page whose own name an attacker pointed at the node sends that
+name as `Host`, and its `Origin` names the same host, so the `Origin` rule below lets it
+through.
+
 A browser names the page that opens a WebSocket in the `Origin` header. A node MUST
 answer 403 to an upgrade of `/ws/pair` or `/ws` whose `Origin`, when present, is anything
 other than `http://` or `https://` followed by exactly the request's `Host`. A page sends
 the `https` form when a proxy that holds a certificate serves the node under that host.
-Such a proxy has to run on another machine and pass `Host` through unchanged, because
-the paragraph above refuses a request that connects from this machine and names another
-host.
+Such a proxy has to run on another machine, pass `Host` through unchanged, and have its
+name listed under `[node] allowed_hosts`. The paragraphs above refuse a request that
+connects from this machine and names another host, and one from another machine that
+names a host this node does not answer to.
 
 A proxy, tunnel or port forward on the node's own machine connects from loopback for
 whoever reached it, so its requests would otherwise pass for the owner's. A request from
@@ -1907,8 +1929,9 @@ Two mitigations, and an implementation SHOULD support both:
    transitions are invisible.
 2. **One resolvable name for every path** — a DNS name answering with the LAN address at home
    and a reachable address away — gives a single origin, LAN latency at home, and a working
-   PWA on cellular. Note that some routers' DNS-rebind protection strips private addresses
-   from responses; document this rather than working around it.
+   PWA on cellular. The node answers that name only once the owner lists it under
+   `[node] allowed_hosts` (§8.4). Note that some routers' DNS-rebind protection strips
+   private addresses from responses; document this rather than working around it.
 
 Implementations MUST NOT attempt to work around mixed-content restrictions, and MUST NOT
 present a browser client with an endpoint list it cannot legally use.
@@ -1978,6 +2001,7 @@ An implementation claiming `pv/1` conformance MUST satisfy all of:
 - [ ] Pinned key mismatch has no override path (§8.1)
 - [ ] Session layer never skipped on plain HTTP (§8.2)
 - [ ] Plain HTTP from a non-loopback peer serves only the bootstrap set (§8.4)
+- [ ] A peer on another machine whose `Host` does not name this node is refused, the bootstrap set included (§8.4)
 - [ ] A request from this machine that carries a proxy's forwarding header is refused, whatever its `Host` (§8.4)
 - [ ] Framework-named scripts and stylesheets carry integrity through the channel (§8.3)
 - [ ] Unauthenticated endpoints leak no app data (§9.2)

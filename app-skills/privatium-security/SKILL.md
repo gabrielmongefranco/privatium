@@ -129,7 +129,11 @@ everything. Treat it like a script a stranger emailed you.
 
 The node provides live `/ws/pair` and `/ws` transports. Non-loopback clients need a
 paired channel for application data; only bootstrap documents and public assets are
-served without it. Pairing opens only with the owner's standing — the devices page,
+served without it. From another machine, even those answer only a `Host` that names the
+node: one of its addresses, a loopback name, its `<node ID>.local` name, or a name the
+owner lists under `[node] allowed_hosts`. That refusal is what stops DNS rebinding, so
+never loosen it to make a proxy or a DNS name work; list the name instead
+(`spec/protocol.md §8.4`). Pairing opens only with the owner's standing — the devices page,
 `privatium pair`, or `--open` on a node no device has paired with — never from a paired
 session (`spec/protocol.md §9.2`); the same holds for labelling or revoking a device and
 naming the node. A revoked device's open channel is closed at once. Session transports

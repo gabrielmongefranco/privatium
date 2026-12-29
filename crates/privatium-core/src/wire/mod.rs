@@ -315,6 +315,7 @@ impl Handler {
         use http::auth::{Public, Session};
         request.extensions_mut().remove::<Public>();
         request.extensions_mut().remove::<http::auth::Bootstrap>();
+        request.extensions_mut().remove::<http::auth::UnknownHost>();
         let mode = self.mode;
         let path = request.uri().path().to_owned();
         if let Some(session) = request.extensions().get::<Session>().cloned() {
@@ -354,6 +355,33 @@ impl Handler {
         // its own keyboard — is the owner's (spec/protocol.md §8.4); the layer holds it
         // to the Host rule below.
         if peer.is_none_or(|p| http::auth::is_this_machine(p.ip())) {
+            return true;
+        }
+        // Another machine reaches the node only by a name the node answers to, so a page
+        // whose own name an attacker pointed here (DNS rebinding) gets nothing, not even
+        // the bootstrap set (`spec/protocol.md §8.4`). A request with no `Host` is refused.
+        let host = request
+            .headers()
+            .get(HOST)
+            .and_then(|host| host.to_str().ok())
+            .map(str::to_owned);
+        let named = match host {
+            Some(host) => {
+                // Copied out so the interface list is read without the node lock held.
+                let (id, allowed) = self
+                    .peek(|node| {
+                        (
+                            node.id().as_str().to_owned(),
+                            node.config().node.allowed_hosts.clone(),
+                        )
+                    })
+                    .await;
+                http::auth::host_names_this_node(&host, &id, &allowed)
+            }
+            None => false,
+        };
+        if !named {
+            request.extensions_mut().insert(http::auth::UnknownHost);
             return true;
         }
         if request.method() != Method::GET && request.method() != Method::HEAD {
@@ -1529,7 +1557,7 @@ fn ui_settings(node: &Node) -> UiSettings {
 
 /// `host[:port]` and nothing else: letters, digits, `.`, `-`, `:`, and brackets for IPv6.
 /// What may follow `http://` in a CSP `host-source`.
-fn is_authority(host: &str) -> bool {
+pub(crate) fn is_authority(host: &str) -> bool {
     !host.is_empty()
         && host.len() <= 255
         && host

@@ -403,8 +403,8 @@ impl Config {
     }
 
     /// What this file can get wrong on its own: solo mode with no app named, an HTTP
-    /// port below the lowest one allowed (`spec/protocol.md §6.6`), and a `[lua]` limit
-    /// outside its range.
+    /// port below the lowest one allowed (`spec/protocol.md §6.6`), an `allowed_hosts`
+    /// entry that is not a host name, and a `[lua]` limit outside its range.
     ///
     /// Whether the named app exists, whether its slug is well formed, and whether it is a
     /// reserved slug (`spec/protocol.md §1.1`) are all questions for the app loader, which
@@ -420,6 +420,18 @@ impl Config {
                      as {DEFAULT_PORT}.",
                 self.node.port,
                 u16::MAX
+            )));
+        }
+        if let Some(entry) = self
+            .node
+            .allowed_hosts
+            .iter()
+            .find(|entry| !is_allowed_host_entry(entry))
+        {
+            return Err(invalid(format!(
+                "[node] allowed_hosts has {entry:?}, which is not a host name. Write the name \
+                 alone, with an optional port, such as \"proxy.example.org\" or \
+                 \"proxy.example.org:8443\"."
             )));
         }
         if self.node.mode == Mode::Solo && self.node.app.is_none() {
@@ -443,6 +455,10 @@ pub struct NodeConfig {
     /// HTTP port. `spec/cli.md §2` defaults it to 8420; `--port` overrides for one run.
     /// 1024 or higher (`spec/protocol.md §6.6`), or 0 for a port the system chooses.
     pub port: u16,
+    /// More names a device on another machine may use in `Host` to reach this node, such
+    /// as a proxy's name or a DNS name, each with an optional port (`spec/protocol.md
+    /// §8.4`). Empty by default: the node's own addresses and mDNS name need no entry.
+    pub allowed_hosts: Vec<String>,
 }
 
 impl Default for NodeConfig {
@@ -451,8 +467,15 @@ impl Default for NodeConfig {
             mode: Mode::Host,
             app: None,
             port: DEFAULT_PORT,
+            allowed_hosts: Vec::new(),
         }
     }
+}
+
+/// Whether an `[node] allowed_hosts` entry is a host name or address with an optional
+/// port, and nothing else: no scheme, path, user name or wildcard.
+fn is_allowed_host_entry(entry: &str) -> bool {
+    crate::wire::is_authority(entry) && !entry.starts_with(':') && !entry.starts_with('.')
 }
 
 /// `[node] mode` (`spec/app-contract.md §2.1`, `§2.2`).
@@ -820,5 +843,45 @@ mod tests {
         assert!(!is_allowed_port(1023));
         assert!(is_allowed_port(MIN_PORT));
         assert!(is_allowed_port(0));
+    }
+
+    /// `[node] allowed_hosts` takes host names and addresses, each with an optional port.
+    /// An entry with a scheme, a path or a wildcard does not load, and the error names the
+    /// file, the key and the entry, and shows what to write instead.
+    #[test]
+    fn allowed_hosts_takes_names_and_refuses_anything_else() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(
+            &path,
+            "[node]\nallowed_hosts = [\"proxy.example.test\", \"203.0.113.5:8443\", \"[2001:db8::5]\"]\n",
+        )
+        .unwrap();
+        assert_eq!(
+            Config::load(&path).unwrap().node.allowed_hosts,
+            ["proxy.example.test", "203.0.113.5:8443", "[2001:db8::5]"]
+        );
+        for bad in [
+            "https://proxy.example.test",
+            "proxy.example.test/",
+            "*.example.test",
+            "user@proxy.example.test",
+            "",
+            ":8443",
+            "proxy example",
+        ] {
+            std::fs::write(&path, format!("[node]\nallowed_hosts = [{bad:?}]\n")).unwrap();
+            let error = Config::load(&path).unwrap_err();
+            assert!(
+                matches!(error, Error::ConfigInvalid { .. }),
+                "{bad}: {error:?}"
+            );
+            let text = error.to_string();
+            assert!(text.contains("config.toml"), "{text}");
+            assert!(text.contains("allowed_hosts"), "{text}");
+            assert!(text.contains(&format!("{bad:?}")), "{text}");
+            assert!(text.contains("proxy.example.org"), "{text}");
+        }
+        assert!(Config::default().node.allowed_hosts.is_empty());
     }
 }

@@ -101,6 +101,11 @@ pub(crate) enum Public {
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Bootstrap;
 
+/// A request from another machine whose `Host` does not name this node
+/// (`spec/protocol.md §8.4`). The core router marks it; the layer refuses it.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct UnknownHost;
+
 /// `node.auth_layer()`.
 #[derive(Debug, Clone)]
 pub struct AuthLayer {
@@ -187,6 +192,9 @@ where
             request.extensions_mut().insert(Device(device));
             return AuthFuture::Inner(Box::pin(self.inner.call(request)));
         }
+        if request.extensions().get::<UnknownHost>().is_some() {
+            return AuthFuture::Refused(Some(headers::text(StatusCode::FORBIDDEN, UNKNOWN_HOST)));
+        }
         if request.extensions().get::<Public>().is_some() && !self.require_peer {
             if matches!(request.extensions().get::<Public>(), Some(Public::Page)) {
                 request.extensions_mut().insert(Bootstrap);
@@ -256,6 +264,14 @@ fn header_is(request: &Request, name: &str, value: &str) -> bool {
 /// What a refused caller reads: how to use the authenticated channel, with no node data.
 pub(crate) const FORBIDDEN: &str = "403 Forbidden — pair this device and use the encrypted channel; \
                          web apps use pv.js (spec/protocol.md §8.4).\n";
+
+/// What a device on another machine reads when the address it used is not one this node
+/// answers to: what happened, and what the owner can change.
+const UNKNOWN_HOST: &str = "403 Forbidden — this node does not answer to the address this \
+                            request used. Open it at the address it shows when it starts. \
+                            If you reach it through another name, such as a proxy's, the \
+                            node's owner can add that name to allowed_hosts under [node] in \
+                            config.toml and restart the node (spec/protocol.md §8.4).\n";
 
 /// What a request through a proxy on this machine reads: why it is refused and what works.
 const PROXIED: &str = "403 Forbidden — this request came through a proxy or tunnel on the \
@@ -386,6 +402,63 @@ pub fn host_names_this_machine(host: &str) -> bool {
         || host_address(host).is_some_and(|ip| local_addresses().contains(&canonical(ip)))
 }
 
+/// Whether an HTTP `Host` value names this node to a device on another machine
+/// (`spec/protocol.md §8.4`): a name [`host_names_this_machine`] accepts, the host name of
+/// the node's mDNS record (`<node ID>.local`), or an entry of `allowed`, the
+/// `[node] allowed_hosts` of `config.toml`. Any of them may carry a port, and an entry
+/// without a port matches every port. Letter case and a final dot are ignored.
+///
+/// Refusing every other name is what stops DNS rebinding from another machine: a web page
+/// whose own name an attacker pointed at this node sends that name as `Host`, and its
+/// `Origin` matches, so the `Origin` check alone lets it in.
+#[must_use]
+pub fn host_names_this_node(host: &str, node_id: &str, allowed: &[String]) -> bool {
+    if host_names_this_machine(host) {
+        return true;
+    }
+    let (name, port) = name_and_port(host);
+    if name.is_empty() {
+        return false;
+    }
+    if !node_id.is_empty()
+        && name
+            .strip_suffix(".local")
+            .is_some_and(|id| id.eq_ignore_ascii_case(node_id))
+    {
+        return true;
+    }
+    allowed.iter().any(|entry| {
+        let (entry_name, entry_port) = name_and_port(entry);
+        entry_name == name && entry_port.is_none_or(|entry_port| Some(entry_port) == port)
+    })
+}
+
+/// A `Host` value or an `allowed_hosts` entry split into its name, in lowercase and
+/// without a final dot, and its port when it has one. A value that is not shaped as
+/// `name[:port]` or `[address][:port]` comes back whole, with no port.
+fn name_and_port(host: &str) -> (String, Option<&str>) {
+    let is_port = |port: &str| !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit());
+    let (name, port) = if host.starts_with('[') {
+        match host.find(']').map(|end| host.split_at(end + 1)) {
+            Some((name, "")) => (name, None),
+            Some((name, rest)) => match rest.strip_prefix(':') {
+                Some(port) if is_port(port) => (name, Some(port)),
+                _ => (host, None),
+            },
+            None => (host, None),
+        }
+    } else {
+        match host.rsplit_once(':') {
+            Some((name, port)) if is_port(port) => (name, Some(port)),
+            _ => (host, None),
+        }
+    };
+    (
+        name.strip_suffix('.').unwrap_or(name).to_ascii_lowercase(),
+        port,
+    )
+}
+
 /// Whether an HTTP `Host` value names this machine's loopback: `localhost`,
 /// `*.localhost`, an IPv4 loopback address, or `[::1]`, each with an optional port.
 #[must_use]
@@ -455,6 +528,70 @@ mod tests {
             "[::1]x",
         ] {
             assert!(!host_is_loopback(bad), "{bad}");
+        }
+    }
+
+    /// The names a device on another machine may use, beyond this machine's own: the
+    /// mDNS host name and the configured entries, with the ports each allows.
+    #[test]
+    fn names_of_this_node() {
+        let allowed = vec![
+            "proxy.example.test".to_owned(),
+            "pinned.example.test:8443".to_owned(),
+            "[2001:db8::5]".to_owned(),
+        ];
+        let names = |host: &str| host_names_this_node(host, "k7m2q9xf", &allowed);
+        for ok in [
+            "localhost:8420",
+            "127.0.0.1",
+            "k7m2q9xf.local",
+            "k7m2q9xf.local:8420",
+            "K7M2Q9XF.LOCAL.",
+            "proxy.example.test",
+            "proxy.example.test:443",
+            "PROXY.example.test.",
+            "pinned.example.test:8443",
+            "[2001:db8::5]",
+            "[2001:db8::5]:8420",
+        ] {
+            assert!(names(ok), "{ok}");
+        }
+        for bad in [
+            "",
+            ":8420",
+            "attacker.example",
+            "attacker.example:8420",
+            "local",
+            ".local",
+            "other.local:8420",
+            "k7m2q9xf.local.attacker.example",
+            "k7m2q9xf.localhost.attacker.example",
+            "proxy.example.test.attacker.example",
+            "attacker.proxy.example.test",
+            "pinned.example.test",
+            "pinned.example.test:8444",
+            "[2001:db8::6]:8420",
+            "[2001:db8::5]x",
+            "203.0.113.5:8420",
+        ] {
+            assert!(!names(bad), "{bad}");
+        }
+        assert!(!host_names_this_node("attacker.example", "", &[]));
+    }
+
+    /// Every address of this machine's interfaces names it, with or without the port.
+    #[test]
+    fn interface_addresses_name_this_node() {
+        for ip in local_addresses() {
+            let (bare, with_port) = match ip {
+                IpAddr::V4(v4) => (v4.to_string(), format!("{v4}:8420")),
+                IpAddr::V6(v6) => (format!("[{v6}]"), format!("[{v6}]:8420")),
+            };
+            assert!(host_names_this_node(&bare, "k7m2q9xf", &[]), "{bare}");
+            assert!(
+                host_names_this_node(&with_port, "k7m2q9xf", &[]),
+                "{with_port}"
+            );
         }
     }
 }

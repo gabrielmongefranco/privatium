@@ -248,7 +248,9 @@ async fn test_spec_9_2_unauthenticated_leaks_nothing() {
         assert!(!text.contains(forbidden), "{forbidden} in {text}");
     }
 
-    // Outside the bootstrap set, an unauthenticated peer sees a pairing refusal (§8.4).
+    // Outside the bootstrap set, an unauthenticated peer that names the node by its mDNS
+    // name sees a pairing refusal (§8.4).
+    let mdns_name = format!("{id}.local:8420");
     for (path, _) in HOST_ROUTES {
         if path.starts_with("/static/")
             || matches!(
@@ -263,7 +265,10 @@ async fn test_spec_9_2_unauthenticated_leaks_nothing() {
             continue;
         }
         let response = handler
-            .handle(with_peer(get(path), "192.168.1.5:40000"))
+            .handle(with_host(
+                with_peer(get(path), "192.168.1.5:40000"),
+                &mdns_name,
+            ))
             .await;
         assert_eq!(response.status(), StatusCode::FORBIDDEN, "{path}");
         let text = body_of(response).await;
@@ -1769,10 +1774,14 @@ async fn test_spec_8_4_a_request_from_this_machines_own_address_is_the_owner() {
             "{ip}: loopback names are this machine"
         );
     }
-    // A peer that is not this machine — TEST-NET-1 — gets the bootstrap, whatever it
-    // sends as Host.
+    // A peer that is not this machine — TEST-NET-1 — gets the bootstrap when its Host
+    // names the node, here by the node's mDNS name.
+    let id = handler.node().lock().unwrap().id().as_str().to_owned();
     let stranger = handler
-        .handle(page("192.0.2.10".parse().unwrap(), "192.0.2.1:8420"))
+        .handle(page(
+            "192.0.2.10".parse().unwrap(),
+            &format!("{id}.local:8420"),
+        ))
         .await;
     let body = String::from_utf8(
         to_bytes(stranger.into_body(), usize::MAX)
@@ -1845,7 +1854,11 @@ async fn test_spec_8_4_a_request_through_a_proxy_on_this_machine_is_refused() {
     assert_eq!(direct.status(), StatusCode::OK);
     assert!(body_of(direct).await.contains("<h2>Settings</h2>"));
 
-    let mut stranger = with_peer(get("/settings"), "192.0.2.10:40000");
+    let id = handler.node().lock().unwrap().id().as_str().to_owned();
+    let mut stranger = with_host(
+        with_peer(get("/settings"), "192.0.2.10:40000"),
+        &format!("{id}.local:8420"),
+    );
     stranger
         .headers_mut()
         .insert("accept", "text/html".parse().unwrap());

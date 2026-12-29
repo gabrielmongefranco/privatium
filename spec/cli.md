@@ -112,10 +112,30 @@ interface under `--verbose`. The node binds every interface on `[node] port`, an
 is no flag to choose one; a loopback request stays the owner's own, with no pairing
 (`spec/protocol.md §8.4`). A port below 1024 is refused (`spec/protocol.md §6.6`): on
 `--port` it is a usage error, and in `config.toml` it stops the start and names the file.
-Port 0 asks the operating system for a free port. `--open` opens a browser on the node
-and prints a QR code of the LAN URL beside the URL in text; on a node with no paired
-device it also opens one pairing window as the node starts and prints the code beneath
-the QR code (`spec/protocol.md §7.1`), and once any device is paired it does that no more.
+Port 0 asks the operating system for a free port.
+
+`[node] allowed_hosts` lists more names that a device on another machine may use to
+reach the node, such as an HTTPS proxy's name, a DNS or dynamic DNS name, or the
+computer's own `.local` name:
+
+```toml
+[node]
+allowed_hosts = ["notes.example.org", "203.0.113.5:8443"]
+```
+
+Each entry is a host name or an address, with an optional port. An entry without a port
+matches every port. The node always answers to its own interface addresses, loopback
+names and the `.local` name it advertises (`spec/protocol.md §6.1`), so those need no
+entry. From another machine, a request that names any other host is refused, the
+pairing page and the WebSocket routes included, and the refusal says to add the name
+here (`spec/protocol.md §8.4`). An entry that is not a host name, such as one that
+starts with `https://` or ends with a path, stops the start and names the file. The node
+reads the list when it starts.
+
+`--open` opens a browser on the node and prints a QR code of the LAN URL beside the URL in
+text; on a node with no paired device it also opens one pairing window as the node starts
+and prints the code beneath the QR code (`spec/protocol.md §7.1`), and once any device is
+paired it does that no more.
 
 **The port in use.** `--port` holds for one run and is never written to `config.toml`, so
 the node records the port it actually bound in `local/port` (`spec/data-dictionary.md

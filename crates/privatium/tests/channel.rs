@@ -722,6 +722,40 @@ async fn test_spec_8_4_websocket_refuses_a_cross_origin_upgrade() {
     }
 }
 
+/// `spec/protocol.md §8.4` — after DNS rebinding, a page at `attacker.example` opens a
+/// WebSocket whose `Host` and `Origin` both name that domain, from another machine. Both
+/// WebSocket routes refuse it before the upgrade, with the message that says how the
+/// owner adds a name, while the same device naming this node still upgrades.
+#[tokio::test]
+async fn test_spec_8_4_websocket_refuses_a_host_that_does_not_name_this_node() {
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
+    let f = Fixture::new().await;
+    for path in ["/ws", "/ws/pair"] {
+        let upgrade = |host: String| {
+            let mut request = format!("ws://127.0.0.1:{}{path}", f.port)
+                .into_client_request()
+                .unwrap();
+            let headers = request.headers_mut();
+            headers.insert("host", host.parse().unwrap());
+            headers.insert("origin", format!("http://{host}").parse().unwrap());
+            tokio_tungstenite::connect_async(request)
+        };
+        match upgrade(format!("attacker.example:{}", f.port)).await {
+            Err(tokio_tungstenite::tungstenite::Error::Http(response)) => {
+                assert_eq!(response.status(), 403, "{path}");
+                let body = String::from_utf8_lossy(response.body().as_deref().unwrap_or_default())
+                    .into_owned();
+                assert!(body.contains("allowed_hosts"), "{path}: {body}");
+            }
+            other => panic!("{path} upgraded a rebound host: {:?}", other.map(|_| ())),
+        }
+        assert!(
+            upgrade(format!("127.0.0.1:{}", f.port)).await.is_ok(),
+            "{path} refused this node's own address"
+        );
+    }
+}
+
 /// `spec/protocol.md §8.4` — a page served through a proxy that holds a certificate has
 /// an `https` origin with the node's own host, and both WebSocket routes accept it. Any
 /// other host or port, and any other scheme, is still refused.

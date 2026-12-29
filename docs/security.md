@@ -22,10 +22,11 @@ Non-normative narrative. Normative requirements live in `spec/protocol.md §7–
 
 **Current build:** the node provides live pairing at `/ws/pair` and the encrypted
 application channel at `/ws`. The node binds IPv4 on every interface and IPv6 where
-available. Unpaired LAN browsers receive only the bootstrap set; a request from the
-node's own machine — loopback, or the node's own LAN address opened from its keyboard —
-keeps the owner's existing access, held to a `Host` header that names the machine the
-same way (`spec/protocol.md §8.4`). The node advertises itself over mDNS and answers UDP probes
+available. Unpaired LAN browsers receive only the bootstrap set, and only when they use
+an address or name the node answers to (§2.1); a request from the node's own machine —
+loopback, or the node's own LAN address opened from its keyboard — keeps the owner's
+existing access, held to a `Host` header that names the machine the same way
+(`spec/protocol.md §8.4`). The node advertises itself over mDNS and answers UDP probes
 (`spec/protocol.md §6`); what it advertises is its public identity and app slugs, never
 data. What it hears back is checked before it is listed — an ID that is not shaped as
 one is dropped, a name is cut to length — and the UDP responder answers a bounded number
@@ -162,6 +163,33 @@ mDNS. What a guest gets from that:
 A guest is a **passive** adversary, so property 1 never enters into it. Property 2 excludes
 them, and it does so identically on plain HTTP and on TLS.
 
+A web page cannot take the guest's place. DNS rebinding is a trick where a website points
+its own name at your node's address, so a visitor's browser sends that site's requests to
+your node. Such a request names the site in its `Host` header. From another machine, the
+node answers only a `Host` that names the node itself:
+
+- one of the node's own addresses, with or without the port;
+- a loopback name, such as `localhost`;
+- the `.local` name the node advertises, which is its Node ID followed by `.local`;
+- a name you list under `allowed_hosts` in the `[node]` section of `config.toml`.
+
+It refuses every other name before it serves the pairing page, the manifest or a
+WebSocket (`spec/protocol.md §8.4`). The refusal tells the visitor that the node does not
+answer to that address, and that you can add the name to `allowed_hosts`.
+
+What this does not stop:
+
+- A device on your network can still do everything a guest can, because it can use the
+  node's real address. Pairing keeps guests out, not this check.
+- The node trusts every name you list under `allowed_hosts` the same way. List only names
+  you control, such as your own proxy's.
+- Any other name stops working from other machines until you list it. That includes a
+  DNS or dynamic DNS name, a public address that your router forwards to the node, and
+  the computer's own `.local` name, which is not the one the node advertises. For
+  example: `allowed_hosts = ["notes.example.org"]`. Restart the node after you change it.
+- Requests from the node's own computer follow the owner rule of `spec/protocol.md §8.4`,
+  which checks `Host` in its own way.
+
 ### 2.2 Pair once, trusted after
 
 The browser generates its own keypair during pairing and stores it with the pinned cluster
@@ -206,6 +234,9 @@ three things of the proxy:
     or address as `Host`, as nginx does by default, every visitor is treated as the
     owner. If it passes `Host` through, a visitor only has to send that name.
 - The proxy passes the `Host` header through unchanged.
+- The proxy's name is listed under `allowed_hosts` in the `[node]` section of
+  `config.toml`, such as `allowed_hosts = ["notes.example.org"]`. The node refuses any
+  other name from another machine (§2.1).
 - The proxy passes WebSocket connections through, including the `Origin` header.
 
 The proxy still reads the pages from the node over plain HTTP. The certificate protects

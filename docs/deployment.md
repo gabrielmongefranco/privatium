@@ -25,6 +25,10 @@ uses loopback. `--verbose` lists other interface addresses. No bind flag is need
 `--port` picks another port for one run. While the node runs, it keeps the port it uses
 in `local/port` inside the data folder, so `privatium pair` finds it on that port too.
 
+A device on another machine reaches the node at one of its addresses, at the `.local`
+name it advertises, or at a name listed under `[node] allowed_hosts`, such as a proxy's
+or a DNS name (`spec/cli.md §2`). The node refuses any other name.
+
 The node advertises itself on the local network over mDNS and answers UDP probes on port
 52525 (`spec/protocol.md §6`); `--no-discovery` turns both off for one run, and the
 `discovery.mdns` and `discovery.udp` settings turn each off durably. A phone pairs by
@@ -211,6 +215,8 @@ answers. Queued writes replay idempotently because they carry ULIDs.
 then at a public name is on two different origins, with two service workers and two storage
 buckets — the app does not degrade, it becomes a different installation. Native clients
 sidestep this entirely. For browsers, one resolvable name across every path is the answer.
+List that name under `[node] allowed_hosts`, because the node refuses a name it does not
+answer to (`spec/cli.md §2`).
 
 ## 6. Packaging
 
