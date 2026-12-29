@@ -114,7 +114,8 @@ pub fn snapshot(global: &Global, app: Option<&str>, verify: bool) -> Result<u8> 
 }
 
 /// A backup as `restore` reads it: the folder given, or a zip file unpacked into a new
-/// folder in the system's temporary folder, which is removed when this is dropped.
+/// folder in the system's temporary folder, which is removed when this is dropped, with
+/// a warning naming it when it cannot be.
 struct Backup {
     /// What `--from` named, for the report.
     given: std::path::PathBuf,
@@ -138,7 +139,10 @@ impl Backup {
             .prefix("privatium-restore-")
             .tempdir()
             .context("making a temporary folder to unpack the zip file into")?;
-        backup::unpack(from, unpacked.path()).map_err(|error| refused(&error))?;
+        if let Err(error) = backup::unpack(from, unpacked.path()) {
+            warn_if_left(unpacked);
+            return Err(refused(&error));
+        }
         Ok(Self {
             given: from.to_path_buf(),
             folder: unpacked.path().to_path_buf(),
@@ -149,6 +153,34 @@ impl Backup {
     /// Whether `--from` named a zip file.
     fn is_zip(&self) -> bool {
         self.unpacked.is_some()
+    }
+}
+
+impl Drop for Backup {
+    fn drop(&mut self) {
+        if let Some(unpacked) = self.unpacked.take() {
+            warn_if_left(unpacked);
+        }
+    }
+}
+
+/// Delete the folder a zip file was unpacked into. When that fails, the message names
+/// the folder and says to delete it, because it holds a copy of the owner's records.
+fn remove_unpacked(unpacked: tempfile::TempDir) -> std::result::Result<(), String> {
+    let path = unpacked.path().to_path_buf();
+    unpacked.close().map_err(|error| {
+        format!(
+            "privatium restore: the temporary folder {} could not be deleted ({error}). It \
+             holds a copy of the records in the zip file. Delete that folder yourself.",
+            path.display()
+        )
+    })
+}
+
+/// [`remove_unpacked`], with a failure written to standard error.
+fn warn_if_left(unpacked: tempfile::TempDir) {
+    if let Err(message) = remove_unpacked(unpacked) {
+        eprintln!("{message}");
     }
 }
 
@@ -419,6 +451,32 @@ fn report_tier(slug: &str, restored: &Restored, predicted: bool) {
 #[cfg(test)]
 mod tests {
     use super::names_in_prose;
+
+    /// A temporary folder that cannot be deleted is not left in silence: the message
+    /// names it and says to delete it, because it holds a copy of the owner's records.
+    #[cfg(unix)]
+    #[test]
+    fn a_temporary_folder_that_cannot_be_deleted_is_named() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let unpacked = tempfile::tempdir().unwrap();
+        let path = unpacked.path().to_path_buf();
+        let locked = path.join("hello");
+        std::fs::create_dir(&locked).unwrap();
+        std::fs::write(locked.join("log.jsonl"), "1\n").unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let left = super::remove_unpacked(unpacked);
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let removed_anyway = !path.exists();
+        let _ = std::fs::remove_dir_all(&path);
+        if removed_anyway {
+            // Running with permission to delete anything, so no failure can be made here.
+            return;
+        }
+        let message = left.unwrap_err();
+        assert!(message.contains(&path.display().to_string()), "{message}");
+        assert!(message.contains("Delete that folder"), "{message}");
+    }
 
     /// One name, two and three each read as a sentence would list them.
     #[test]

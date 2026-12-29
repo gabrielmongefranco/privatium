@@ -177,7 +177,8 @@ To read the records again, restore the file into a data folder of its own:
    the command and the address to open.
 
 `restore` unpacks the file into a temporary folder that only your account can open, and
-deletes that folder when it finishes. Your computer needs enough free space for the
+deletes that folder when it finishes. If it cannot delete the folder, it names the folder
+so that you can delete it yourself. Your computer needs enough free space for the
 unpacked files.
 
 You can also unzip the file with your computer's own tool into `privatium-test/data/`,

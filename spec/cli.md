@@ -537,8 +537,8 @@ it stops unpacking a file that grows past its given size. One file, or all of th
 together, may unpack to at most 0xFFFF_FFFE bytes, the most a zip file without Zip64
 records holds. `restore` unpacks the zip file into a new folder in the system's temporary
 folder, which only the owner's account can open, before anything in the data root is
-created or locked, and removes that folder when the restore ends; `--dry-run` reads a zip
-file the same way. A refused zip file is named with what is wrong with it and what the
+created or locked, and removes that folder when the restore ends, or names it and asks the
+owner to delete it when it cannot be removed; `--dry-run` reads a zip file the same way. A refused zip file is named with what is wrong with it and what the
 owner can do.
 
 Every folder directly inside the backup's `data/`, and every folder at the top of a zip
