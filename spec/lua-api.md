@@ -128,8 +128,8 @@ local row  = pv.get_row('fill', id)
 Runs on the sandboxed SQLite connection (`spec/app-contract.md §7`), with
 `cache/_sys.sqlite` attached read-only as `sys`, so `pv.query('SELECT * FROM
 sys.v_app_nav')` answers (`spec/data-dictionary.md §4`). Parameters are bound, never
-interpolated; string concatenation into SQL MUST be rejected by the linter. A `nil`
-parameter binds `NULL`. Lua keeps no `nil` in a table, so the list's length is its last
+interpolated; string concatenation into SQL MUST be rejected by the linter. A `nil` or
+`pv.null` (§3.3) parameter binds `NULL`. Lua keeps no `nil` in a table, so the list's length is its last
 position, or its `n` when it has one: when the last value may be `nil`, pass
 `{a, b, n = 2}` or `table.pack(a, b)`, as in `WHERE (? IS NULL OR drug = ?)`. A list whose
 length differs from the statement's number of placeholders is an error. Sums over
@@ -215,11 +215,12 @@ written back as it was read. This covers a `JSON` column (§3.2), `pv.setting`, 
 of a `pv.on('append')` event (§3.4). A `null` object field arrives as an absent key, which
 `spec/data-dictionary.md §2.1` makes the same thing, and a `null` that is the whole value,
 such as a setting stored as `null`, arrives as `nil`. `pv.null` is written as `null`
-wherever a value is written as JSON: in `data`, inside a nested table, and by `pv.json`.
-It is equal only to itself, so test for it with `v == pv.null`. Like any userdata it is
-true in a condition, so `if v then` does not skip it. `type(pv.null)` is `'userdata'`, and
-a template prints it as nothing, as it prints `nil`. A table that uses
-`pv.null` as a key is refused like any other key that is not a string or a position.
+wherever a value is written as JSON: in `data`, inside a nested table, and by `pv.json`,
+and a `pv.query` parameter that is `pv.null` binds `NULL` (§3.2). It is equal only to
+itself, so test for it with `v == pv.null`. Like any userdata it is true in a condition,
+so `if v then` does not skip it. `type(pv.null)` is `'userdata'`, and a template prints it
+as nothing, as it prints `nil`. A table that uses `pv.null` as a key is refused like any
+other key that is not a string or a position.
 
 **Typed writes.** When `schema.sql` declares the table, every value that names a declared
 column is checked and normalized before the append, and a value that is not its type

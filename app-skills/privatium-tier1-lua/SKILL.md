@@ -170,10 +170,10 @@ reads the stream through the encrypted channel for you. The knowledge page of
 - Read a row as SQLite holds it: a `BIGINT` and `count(*)` are Lua integers, a `DECIMAL`
   is a string, a `BOOLEAN` a boolean, a `JSON` column a table. A `null` inside a JSON
   array is `pv.null`, so the array keeps its positions: test it with `v == pv.null`, never
-  `if v then`, since `pv.null` is true in a condition; it is written back as `null`. Print
-  or `fmt.money` a `DECIMAL` as it is; for arithmetic wrap it in `pv.dec()` — `+ - * /`
-  are exact, `/` rounds half away from zero at the larger scale, `a:div(b, 4)` names the
-  scale
+  `if v then`, since `pv.null` is true in a condition; it is written back as `null` and
+  binds as `NULL` in `pv.query`. Print or `fmt.money` a `DECIMAL` as it is; for
+  arithmetic wrap it in `pv.dec()` — `+ - * /` are exact, `/` rounds half away from zero
+  at the larger scale, `a:div(b, 4)` names the scale
 - Total a `DECIMAL` column with `decimal_sum(col)`, never `SUM(col)`, and add to a `DATE`
   with `date(col, '+30 days')`, never `col + 30` — the linter refuses both (`PV308`)
 - Write dates, times and timestamps in any common spelling — `3/9/2026`, `March 9, 2026`,

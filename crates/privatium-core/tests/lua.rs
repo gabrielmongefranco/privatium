@@ -1274,7 +1274,8 @@ end)
     assert_eq!(read["rows"][1]["big"], 2);
 }
 
-/// `spec/lua-api.md §3.2` — a `nil` parameter binds `NULL`, wherever it is in the list.
+/// `spec/lua-api.md §3.2` — a `nil` or `pv.null` parameter binds `NULL`, wherever it is in
+/// the list.
 /// A `nil` at the end is counted when the table says how many values it holds, as
 /// `table.pack` does, so the optional-filter idiom works. A list with too many or too few
 /// values, or a key that is not a position, is an error that says so.
@@ -1305,6 +1306,7 @@ local cases = {
   low_n = function() return pv.query('SELECT ?, ?', { 1, 2, n = 1 }) end,
   bad_n = function() return pv.query('SELECT ?', { 1, n = 'one' }) end,
   float_n = function() return pv.query1('SELECT ? AS a, ? IS NULL AS b', { 'x', n = 2.0 }) end,
+  json_null = function() return pv.query1('SELECT ? AS a, ? IS NULL AS b, ? AS c', { 'x', pv.null, 'y' }) end,
 }
 pv.get('/p', function(req)
   local ok, value = pcall(cases[req.query.case])
@@ -1342,6 +1344,14 @@ end)
         float_n["row"],
         serde_json::json!({ "a": "x", "b": 1 }),
         "{float_n}"
+    );
+    // A decoded JSON array passed as the list keeps a `null` as `pv.null`, which binds
+    // `NULL` as a `nil` in the same place would.
+    let json_null = probe("json_null").await;
+    assert_eq!(
+        json_null["row"],
+        serde_json::json!({ "a": "x", "b": 1, "c": "y" }),
+        "{json_null}"
     );
     assert_eq!(probe("filter_off").await["row"]["c"], 2);
     assert_eq!(probe("filter_on").await["row"]["c"], 1);

@@ -410,7 +410,7 @@ fn table_to_json(table: &Table, walk: &mut Walk<'_>) -> mlua::Result<serde_json:
 /// decimals and `nil`s, for a statement with `expected` placeholders. Nothing is ever
 /// interpolated (`spec/lua-api.md §3.2`).
 ///
-/// A `nil` is `NULL`. Lua keeps no `nil` in a table, so the list's length is its largest
+/// A `nil` or `pv.null` is `NULL`. Lua keeps no `nil` in a table, so the list's length is its largest
 /// position, or its `n` when it has one, as `table.pack` writes; that is how a `nil` at
 /// the end is counted. The length is checked against `expected` before anything is built,
 /// so `{[1e9] = 1}` costs nothing.
@@ -467,6 +467,8 @@ pub fn bind_params(
     for position in 1..=length {
         out.push(match params.raw_get::<Value>(position)? {
             Value::Nil => rusqlite::types::Value::Null,
+            // `pv.null`, a JSON `null` read from inside an array, is `NULL` as `nil` is.
+            null if null.is_null() => rusqlite::types::Value::Null,
             Value::Boolean(b) => rusqlite::types::Value::Integer(i64::from(b)),
             Value::Integer(i) => rusqlite::types::Value::Integer(i),
             Value::Number(n) => rusqlite::types::Value::Real(n),
