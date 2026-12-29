@@ -1873,8 +1873,9 @@ node that leaves one out MUST NOT count it as read, so it reads the segment at i
 start or once the segment changes, and MUST tell the owner once with a `log.unreadable`
 warning (`spec/data-dictionary.md §3.10`) that names the device. A node MUST NOT leave out
 a segment of `_sys`, because that segment may hold the revocations that decide who may
-connect (§2.3.4). It stops instead, with a message that says why. A folder is kept in step by file sync or by network sync (§10.2), never both,
-because the two would be two writers of one device's file.
+connect (§2.3.4). It stops instead, with a message that says why. A folder is kept in
+step by file sync or by network sync (§10.2), never both, because the two would be two
+writers of one device's file.
 
 **An always-on machine is the RECOMMENDED answer to remote access**, and it can serve up to
 four independent functions. Each is separately enableable; none is a protocol-level role.
