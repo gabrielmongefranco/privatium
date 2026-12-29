@@ -256,3 +256,31 @@ fn setting_aside_without_an_incomplete_line_changes_nothing() {
         Error::AppNotLoaded { .. }
     ));
 }
+
+/// One line of another device's `notes` log.
+fn peer_line(dev: &str, seq: u64, id: &str) -> String {
+    format!(
+        r#"{{"seq":{seq},"lam":{seq},"ts":"{}","dev":"{dev}","app":"{APP}","op":"put","tbl":"note","id":"{id}","d":{{"body":"Example"}}}}"#,
+        common::ts_offset_secs(-60)
+    )
+}
+
+/// `§4.1` — while this node's own app log ends in an incomplete line, another device's
+/// lines still arrive and are served, even when the tables were behind the log before
+/// they came, and the owner is told about the line no more than once.
+#[test]
+fn test_spec_4_1_lines_from_another_device_arrive_while_the_own_log_ends_mid_line() {
+    let root = tempfile::tempdir().unwrap();
+    let (mut node, log) = torn_app(root.path());
+    // A file syncer adds a line to a third device's file, so the tables are behind.
+    hand_append(
+        &log.with_file_name("m3n4p5q6.jsonl"),
+        &peer_line("m3n4p5q6", 1, "q1"),
+        "\n",
+    );
+    let line = format!("{}\n", peer_line("k7m2q9xf", 1, "p1"));
+    node.receive(APP, "k7m2q9xf", line.as_bytes()).unwrap();
+    assert_eq!(notes(&mut node), ["a", "b", "p1", "q1"]);
+    assert!(node.app(APP).unwrap().log().unfinished_line().is_some());
+    assert_eq!(audit_rows(&node, sys::KIND_LOG_UNFINISHED).len(), 1);
+}

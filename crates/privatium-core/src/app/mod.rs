@@ -375,6 +375,27 @@ pub struct RecordSummary {
 /// [`Node::clear_app`] sizes its batches with it.
 const TOMBSTONE_ENVELOPE_BYTES: usize = 256;
 
+/// [`AppLog::rescan`] of the loaded app `slug`, taking this node's own file that ends in
+/// the middle of a line as a scan with nothing new to audit. The store reads the whole
+/// lines before that line, so the tables are rebuilt from them and the app stays readable;
+/// the log takes no append until the owner sets the line aside (`spec/protocol.md §4.1`),
+/// and the owner hears about it once, with a `log.unfinished` alert in `sys_log`.
+pub(crate) fn rescan_over_unfinished(
+    sys_log: &mut AppLog,
+    slug: &str,
+    app_log: &mut AppLog,
+) -> Result<log::Recovered> {
+    match app_log.rescan() {
+        Err(Error::PartialLine { path, offset }) if app_log.replaced().is_none() => {
+            if app_log.newly_unfinished().is_some() {
+                audit_unfinished(sys_log, slug, &path, offset)?;
+            }
+            Ok(log::Recovered::default())
+        }
+        other => other,
+    }
+}
+
 /// The bytes `text` takes as a JSON string in a log line, quotes and escapes included.
 /// A quote or a backslash takes two bytes and a control character six, so the length of
 /// the text itself is not an upper bound.
@@ -1535,18 +1556,8 @@ impl Node {
         if !app.store.is_stale().map_err(boxed)? {
             return Ok(false);
         }
-        let recovered = match app.log.rescan() {
+        let recovered = match rescan_over_unfinished(&mut self.sys, slug, &mut app.log) {
             Ok(recovered) => recovered,
-            // This node's own file ends in the middle of a line. The store reads the whole
-            // lines before it, so the tables are rebuilt from them and the app stays
-            // readable; the log takes no append until the owner sets the line aside
-            // (`spec/protocol.md §4.1`), and the owner hears about it once.
-            Err(Error::PartialLine { path, offset }) if app.log.replaced().is_none() => {
-                if app.log.newly_unfinished().is_some() {
-                    audit_unfinished(&mut self.sys, slug, &path, offset)?;
-                }
-                log::Recovered::default()
-            }
             Err(error) => {
                 // A replaced file that cannot be read to its end is still reported.
                 if let Some(reason) = app.log.newly_replaced() {

@@ -26,6 +26,7 @@ use std::path::PathBuf;
 
 use axum::body::Bytes;
 
+use crate::app::rescan_over_unfinished;
 use crate::log::foreign::Receiver;
 use crate::store::events;
 use crate::wire::ApiSettings;
@@ -200,7 +201,7 @@ impl Node {
                     // A received device's events as its file held them before the copy.
                     // A completed batch can bring in events that were in the file already.
                     let before = held_before(&self.paths, app, &added, &cutoff)?;
-                    let recovered = loaded.log.rescan()?;
+                    let recovered = rescan_over_unfinished(&mut self.sys, app, &mut loaded.log)?;
                     audit_recovery(&mut self.sys, app, &recovered)?;
                     let read = loaded.store.read_log_deferring(&cutoff).map_err(boxed)?;
                     let (after, deferred) = (read.events, read.deferred);
