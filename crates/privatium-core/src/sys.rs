@@ -166,6 +166,15 @@ pub const KIND_RESTORE_TIER2: &str = "restore.tier2";
 /// `alert` that MUST surface in the UI.
 pub const KIND_RESTORE_TIER3: &str = "restore.tier3";
 
+/// Passes with a peer stopped completing (`spec/protocol.md §10.4`). A `warn`, written
+/// once until a pass with that peer completes again.
+pub const KIND_SYNC_INCOMPLETE: &str = "sync.incomplete";
+
+/// A foreign log's torn tail differed from the line its origin sent, so nothing was
+/// written (`spec/protocol.md §10.2`). A `warn`, written once until that log receives
+/// a range again.
+pub const KIND_SYNC_DIVERGED: &str = "sync.diverged";
+
 /// A Tier 1 request exceeded one of the `[lua]` limits (`spec/lua-api.md §5`). The request
 /// failed; the node did not.
 pub const KIND_LUA_LIMIT_EXCEEDED: &str = "lua.limit_exceeded";

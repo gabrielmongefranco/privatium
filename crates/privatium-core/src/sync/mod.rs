@@ -41,6 +41,11 @@ use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::{Error, Node, Result, Standing, boxed, log, store, sys};
 
+/// How many passes in a row with one peer must not complete before the owner is warned
+/// that passes with it stopped completing. A pass or two that fail while the network
+/// comes up at start write no warning.
+const ALERT_AFTER_FAILURES: u32 = 3;
+
 /// Outcomes for the peers considered by one explicit synchronization pass.
 #[derive(Debug, Clone, Default, serde::Serialize)]
 pub struct SyncReport {
@@ -602,6 +607,163 @@ mod tests {
         assert_eq!(rows, 1);
     }
 
+    /// The `sync.incomplete` rows about `peer`, as `(severity, detail)`.
+    fn incomplete_rows(node: &Node, peer: &str) -> Vec<(String, String)> {
+        node.store
+            .conn()
+            .prepare("SELECT severity, detail FROM sys_audit WHERE kind = ? AND subject = ?")
+            .unwrap()
+            .query_map([sys::KIND_SYNC_INCOMPLETE, peer], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+            .unwrap()
+            .collect::<std::result::Result<_, _>>()
+            .unwrap()
+    }
+
+    /// A pass that did not complete is kept as the peer's status at once. The owner is
+    /// warned once passes with the peer have stopped completing, which is the third in a
+    /// row, so a peer that was briefly out of reach at start writes nothing. The warning
+    /// names the operation and the app, and is not written again until a pass completes.
+    #[test]
+    fn test_passes_that_stop_completing_warn_the_owner_once_until_one_completes() {
+        let root = tempfile::tempdir().unwrap();
+        let mut node = Node::open(root.path()).unwrap();
+        remember(&mut node, "cccccccc");
+        let reason = "peer refused a push range; ask its heads on the next pass";
+        let stopped = |failures| Control::Stopped {
+            peer: "cccccccc".into(),
+            reason,
+            app: Some("notes".into()),
+            failures,
+        };
+        let own = node.paths.app_log("_sys", node.id());
+        let before = std::fs::read(&own).unwrap();
+        for failures in 1..=2 {
+            node.sync_control(stopped(failures)).unwrap();
+        }
+        let status = node.sync_status("cccccccc").unwrap();
+        assert_eq!(
+            status.stopped,
+            Some(Stopped {
+                reason,
+                app: Some("notes".into())
+            })
+        );
+        assert_eq!(status.completed_at, None);
+        assert_eq!(
+            std::fs::read(&own).unwrap(),
+            before,
+            "a pass that stopped once or twice is no event"
+        );
+
+        for failures in 3..=5 {
+            node.sync_control(stopped(failures)).unwrap();
+        }
+        let rows = incomplete_rows(&node, "cccccccc");
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0].0, "warn");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&rows[0].1).unwrap(),
+            serde_json::json!({ "reason": reason, "app": "notes" })
+        );
+
+        node.sync_control(Control::Completed("cccccccc".into()))
+            .unwrap();
+        let status = node.sync_status("cccccccc").unwrap();
+        assert!(status.completed_at.is_some());
+        assert_eq!(status.stopped, None);
+        assert_eq!(incomplete_rows(&node, "cccccccc").len(), 1);
+
+        for failures in 1..=4 {
+            node.sync_control(stopped(failures)).unwrap();
+        }
+        assert_eq!(
+            incomplete_rows(&node, "cccccccc").len(),
+            2,
+            "passes that stop completing again warn again"
+        );
+        assert!(node.sync_status("cccccccc").unwrap().completed_at.is_some());
+    }
+
+    /// One synthetic envelope of device `bbbbbbbb`'s `hello` log.
+    fn foreign_line(seq: u64, id: &str) -> String {
+        format!(
+            "{{\"seq\":{seq},\"lam\":{seq},\"ts\":\"2026-01-01T00:00:00.000Z\",\"dev\":\"bbbbbbbb\",\"app\":\"hello\",\"op\":\"put\",\"tbl\":\"item\",\"id\":\"{id}\",\"d\":{{}}}}\n"
+        )
+    }
+
+    /// The `sync.diverged` rows about device `bbbbbbbb`, as `(severity, detail)`.
+    fn diverged_rows(node: &Node) -> Vec<(String, serde_json::Value)> {
+        node.store
+            .conn()
+            .prepare("SELECT severity, detail FROM sys_audit WHERE kind = ? AND subject = ?")
+            .unwrap()
+            .query_map([sys::KIND_SYNC_DIVERGED, "bbbbbbbb"], |row| {
+                let detail: String = row.get(1)?;
+                Ok((row.get(0)?, serde_json::from_str(&detail).unwrap()))
+            })
+            .unwrap()
+            .collect::<std::result::Result<_, _>>()
+            .unwrap()
+    }
+
+    /// `spec/protocol.md §10.2`: a foreign file that ends inside a line the origin sent
+    /// differently is refused without writing, and the segment and offset are reported
+    /// to the owner. The report is one `warn` row, written again only after a range for
+    /// that log has landed.
+    #[test]
+    fn test_spec_10_2_a_diverged_foreign_tail_is_reported_to_the_owner_once() {
+        let root = tempfile::tempdir().unwrap();
+        let mut node = Node::open(root.path()).unwrap();
+        let dir = node.paths.app_log_dir("hello");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("bbbbbbbb.jsonl");
+        let (first, second) = (foreign_line(1, "row-1"), foreign_line(2, "row-2"));
+        let torn = &second[..second.len() - 10];
+        std::fs::write(&path, [first.as_str(), torn].concat()).unwrap();
+        let offset = first.len();
+
+        let differing = foreign_line(2, "row-9");
+        for _ in 0..2 {
+            assert!(matches!(
+                node.receive("hello", "bbbbbbbb", differing.as_bytes()),
+                Err(Error::ForeignDiverged { .. })
+            ));
+        }
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            [first.as_bytes(), torn.as_bytes()].concat()
+        );
+        let rows = diverged_rows(&node);
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0].0, "warn");
+        assert_eq!(
+            rows[0].1,
+            serde_json::json!({
+                "app": "hello",
+                "segment": "bbbbbbbb.jsonl",
+                "offset": offset,
+            })
+        );
+
+        // The origin's own line lands, and a later divergence is reported again.
+        node.receive("hello", "bbbbbbbb", second.as_bytes())
+            .unwrap();
+        let third = foreign_line(3, "row-3");
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        std::io::Write::write_all(&mut file, &third.as_bytes()[..third.len() - 10]).unwrap();
+        drop(file);
+        assert!(
+            node.receive("hello", "bbbbbbbb", foreign_line(3, "row-8").as_bytes())
+                .is_err()
+        );
+        assert_eq!(diverged_rows(&node).len(), 2);
+    }
+
     /// `v_health.unsynced_peers` (`spec/data-dictionary.md §4`) through a process's life:
     /// NULL before `start_sync`, the count of peers with no completed pass after it, the
     /// same count after the `_sys` tables are rebuilt, lower once a peer completes, and
@@ -739,7 +901,37 @@ pub(crate) enum Control {
         to: endpoints::Kind,
     },
     Completed(String),
+    /// A pass with `peer` did not complete. `reason` is the fixed text of the latest
+    /// refusal, `app` the app whose log it concerned, and `failures` how many passes in
+    /// a row with this peer have now not completed.
+    Stopped {
+        peer: String,
+        reason: &'static str,
+        app: Option<String>,
+        failures: u32,
+    },
     Expired,
+}
+
+/// How copying with one peer went in this process (`spec/protocol.md §10.2`). Node-local
+/// and in memory: it is one node's view of another and is never an event.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct PeerStatus {
+    /// When a pass with the peer last completed, in UTC.
+    pub(crate) completed_at: Option<jiff::Timestamp>,
+    /// Why the latest pass did not complete, while none has completed since.
+    pub(crate) stopped: Option<Stopped>,
+    /// Whether the owner has been told that passes with this peer stopped completing.
+    alerted: bool,
+}
+
+/// The latest pass with a peer that did not complete.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Stopped {
+    /// The fixed text of the refusal, which names the operation and never a line.
+    pub(crate) reason: &'static str,
+    /// The app whose log the refusal concerned, when it concerned one.
+    pub(crate) app: Option<String>,
 }
 
 /// Bounded handoff from sockets to the root-lock owner. It owns no writer.
@@ -928,6 +1120,11 @@ impl Node {
                 }
             }
         }
+    }
+
+    /// How copying with `peer` went in this process, if a pass with it has ended.
+    pub(crate) fn sync_status(&self, peer: &str) -> Option<&PeerStatus> {
+        self.sync_status.get(peer)
     }
 
     /// Subscribe to inbox arrivals after `start_sync`. Refresh loaded apps and deliver
@@ -1150,6 +1347,7 @@ impl Node {
                 } => sources.push((app, dev, limit, done)),
             }
         }
+        let has_pages_or_sources = !grouped.is_empty() || !sources.is_empty();
         for (app, dev, limit, done) in sources {
             let opened = source::Source::open(&self.paths, &app, &dev, limit)
                 .map_err(|_| "local log source could not be opened");
@@ -1189,31 +1387,55 @@ impl Node {
                             .push(done);
                     }
                 }
-                let mut reports = self.receive_ranges(&app, &ranges).unwrap_or_default();
+                // The peer is told only a fixed reason, so the error itself goes to
+                // standard error, where the person running the node can read it.
+                let mut reports = match self.receive_ranges(&app, &ranges) {
+                    Ok(reports) => reports,
+                    Err(error) => {
+                        eprintln!(
+                            "privatium: could not receive synchronized lines for app {app}: {error}"
+                        );
+                        BTreeMap::new()
+                    }
+                };
                 for (dev, done) in replies {
-                    let report = reports
-                        .remove(&dev)
-                        .and_then(Result::ok)
-                        .ok_or("received range could not be durably validated and applied");
+                    let report = match reports.remove(&dev) {
+                        Some(Ok(report)) => Ok(report),
+                        Some(Err(error)) => {
+                            // A diverged tail was reported where it was found.
+                            if !matches!(error, Error::ForeignDiverged { .. }) {
+                                eprintln!(
+                                    "privatium: refused synchronized lines of device {dev} for app {app}: {error}"
+                                );
+                            }
+                            Err("received range could not be durably validated and applied")
+                        }
+                        None => Err("received range could not be durably validated and applied"),
+                    };
                     for done in done {
                         let _ = done.send(report);
                     }
                 }
             }
+            // A control that wrote nothing, such as a peer's status kept in memory, is
+            // not a change the caller has to act on.
+            let mut changed = has_pages_or_sources;
             for (control, done) in controls {
                 let result = self
                     .sync_control(control)
+                    .map(|wrote| changed |= wrote)
                     .map_err(|_| "synchronization control could not be recorded");
                 let _ = done.send(result);
             }
             self.publish_peers()?;
-            Ok(true)
+            Ok(changed)
         })();
         self.draining = false;
         result
     }
 
-    fn sync_control(&mut self, control: Control) -> Result<()> {
+    /// Record what the engine reported, and say whether anything was written.
+    fn sync_control(&mut self, control: Control) -> Result<bool> {
         match control {
             Control::Completed(peer) => {
                 self.require_sync_standing()?;
@@ -1225,11 +1447,19 @@ impl Node {
                 if self.sync.as_ref().is_some_and(|s| s.automatic) {
                     self.store.note_peer_synced(&peer).map_err(boxed)?;
                 }
+                self.sync_status.insert(
+                    peer,
+                    PeerStatus {
+                        completed_at: Some(jiff::Timestamp::now()),
+                        stopped: None,
+                        alerted: false,
+                    },
+                );
                 self.renew_certificate_if_due(jiff::Timestamp::now())?;
             }
             Control::PeerSeen(peer) => {
                 if self.sync_seen.contains(&peer) {
-                    return Ok(());
+                    return Ok(false);
                 }
                 self.sys.put(
                     sys::AUDIT,
@@ -1240,7 +1470,7 @@ impl Node {
             }
             Control::PeerExpired(peer) => {
                 if self.sync_expired.contains(&peer) {
-                    return Ok(());
+                    return Ok(false);
                 }
                 self.sys.put(
                     sys::AUDIT,
@@ -1264,12 +1494,47 @@ impl Node {
                     ),
                 )?;
             }
+            Control::Stopped {
+                peer,
+                reason,
+                app,
+                failures,
+            } => {
+                let status = self.sync_status.entry(peer.clone()).or_default();
+                status.stopped = Some(Stopped {
+                    reason,
+                    app: app.clone(),
+                });
+                // Only the warning below is written anywhere; a status change alone
+                // costs no write.
+                if status.alerted || failures < ALERT_AFTER_FAILURES {
+                    return Ok(false);
+                }
+                let mut detail = serde_json::json!({ "reason": reason });
+                if let Some(app) = app {
+                    detail["app"] = app.into();
+                }
+                self.sys.put(
+                    sys::AUDIT,
+                    &crate::new_ulid(),
+                    &sys::AuditRow::warn(
+                        &log::now(),
+                        sys::KIND_SYNC_INCOMPLETE,
+                        Some(&peer),
+                        &detail.to_string(),
+                    ),
+                )?;
+                if let Some(status) = self.sync_status.get_mut(&peer) {
+                    status.alerted = true;
+                }
+            }
             Control::Expired => {
                 self.audit_standing(jiff::Timestamp::now())?;
             }
         }
         self.refresh_sys(&store::cutoff_now())?;
         self.flush()?;
-        self.publish_peers()
+        self.publish_peers()?;
+        Ok(true)
     }
 }

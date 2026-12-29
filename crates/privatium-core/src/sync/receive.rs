@@ -81,6 +81,8 @@ impl Node {
         };
         let mut reports = BTreeMap::new();
         let mut touched = false;
+        // Whether a refusal was written to the `_sys` log for the owner.
+        let mut reported = false;
         let mut added: BTreeMap<String, Added> = BTreeMap::new();
         for (dev, bytes) in ranges {
             let result = (|| {
@@ -115,16 +117,50 @@ impl Node {
                     lines: bytes.iter().filter(|b| **b == b'\n').count(),
                 })
             })();
-            if let Err(crate::Error::ForeignDiverged { path, offset }) = &result {
-                eprintln!(
-                    "privatium: cannot complete foreign log {} at byte {offset}: origin prefix differs; compare the origin and this copy before retrying",
-                    path.display()
-                );
+            let key = (app.to_owned(), dev.clone());
+            match &result {
+                Err(crate::Error::ForeignDiverged { path, offset }) => {
+                    eprintln!(
+                        "privatium: cannot complete foreign log {} at byte {offset}: origin prefix differs; compare the origin and this copy before retrying",
+                        path.display()
+                    );
+                    // The owner of a node that runs in the background reads no standard
+                    // error, so the first refusal is also an audit row (§10.2).
+                    if !self.sync_diverged.contains(&key) {
+                        let segment = path
+                            .file_name()
+                            .map(|name| name.to_string_lossy().into_owned())
+                            .unwrap_or_default();
+                        let detail =
+                            serde_json::json!({ "app": app, "segment": segment, "offset": offset })
+                                .to_string();
+                        self.sys.put(
+                            sys::AUDIT,
+                            &crate::new_ulid(),
+                            &sys::AuditRow::warn(
+                                &crate::log::now(),
+                                sys::KIND_SYNC_DIVERGED,
+                                Some(dev),
+                                &detail,
+                            ),
+                        )?;
+                        self.sync_diverged.insert(key);
+                        reported = true;
+                    }
+                }
+                Ok(_) if !bytes.is_empty() => {
+                    self.sync_diverged.remove(&key);
+                }
+                _ => {}
             }
             touched |= !bytes.is_empty() && result.is_ok();
             reports.insert(dev.clone(), result);
         }
         if !touched {
+            if reported {
+                self.refresh_sys(&cutoff)?;
+                self.flush()?;
+            }
             return Ok(reports);
         }
         // Read from the added bytes alone where that reads them as a replay of the whole

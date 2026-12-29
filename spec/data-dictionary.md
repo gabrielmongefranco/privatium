@@ -470,7 +470,7 @@ Security-relevant events. Replicated, so a pairing on the laptop is visible from
 `device.revoked`, `key.mismatch`, `app.installed`, `app.enabled`, `app.disabled`,
 `app.load_failed`, `lua.limit_exceeded`, `snapshot.created`, `snapshot.pruned`,
 `restore.tier2`, `restore.tier3`, `clock.skew`, `event.rejected`, `batch.incomplete`,
-`log.replaced`, `sync.peer_seen`, `config.changed`.
+`log.replaced`, `sync.peer_seen`, `sync.incomplete`, `sync.diverged`, `config.changed`.
 
 `lua.limit_exceeded` (`spec/lua-api.md §5`) is `warn`, its `subject` the app, and its
 `detail` names the route, which limit (`instructions` | `memory` | `seconds`), and what
@@ -485,6 +485,14 @@ for an app replaced by one it did not write and stopped appending to it, once ea
 opens that app's log. Its `subject` is the app, and its `detail` names the app and what was
 found, such as a file shorter than what the node wrote. When the file replaced is
 `_sys`'s own, the row cannot be written, and the node reports it on standard error only.
+
+`sync.incomplete` (`spec/protocol.md §10.4`) is `warn`, its `subject` the peer, and its
+`detail` names the fixed reason the latest pass did not complete and, when the refusal
+concerned one app's log, that app. A node writes it once when passes with that peer stop
+completing, and again only after one has completed. `sync.diverged` (`§10.2`) is `warn`,
+its `subject` the device whose log was refused, and its `detail` names the app, the
+segment's file name and the byte offset. A node writes it once per log until a range for
+that log lands. Neither holds a line's contents.
 
 `key.mismatch`, `node.admitted`, `node.revoked`, `cluster.rotated`, `restore.tier3` and
 `log.replaced` MUST be `alert` and MUST surface in the UI, not only in the log.

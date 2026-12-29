@@ -9,9 +9,10 @@
 //          in place, the join form (§2.3.1), this node's standing, and the nodes discovered on
 //          the network as peers and strangers (§6.1), by ID — each named once, since a space
 //          with no display name advertises its own ID as its name. The code is shown in both
-//          renderings, words first (§7.2). Every label, user agent and display name is a
-//          device's or the owner's text and is escaped on the way into the page; the forms
-//          appear for the owner alone.
+//          renderings, words first (§7.2). Under each other space the page says when the last
+//          copy with it finished and, when the latest did not, why (§10.4). Every label, user
+//          agent and display name is a device's or the owner's text and is escaped on the way
+//          into the page; the forms appear for the owner alone.
 // Notes: See README file for documentation and full license information.
 //
 // Copyright © 2026 Gabriel Mongefranco
@@ -28,6 +29,7 @@
 // You should have received a copy of the GNU General Public License along
 // with this program. If not, see <https://www.gnu.org/licenses/>.
 
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 use crate::http::pairing::DISCLOSURE;
@@ -140,6 +142,7 @@ pub fn page(cx: &Context<'_>, body: &mut String) -> Result<()> {
     body.push_str("</div>\n");
 
     let rows = active_devices(cx)?;
+    let titles = app_titles(cx)?;
     body.push_str(
         "<table class=\"pv-records\" role=\"table\" aria-label=\"Devices\"><thead role=\"rowgroup\"><tr role=\"row\">\
          <th scope=\"col\">Device</th><th scope=\"col\">Kind</th><th scope=\"col\">Replica</th>\
@@ -202,9 +205,11 @@ pub fn page(cx: &Context<'_>, body: &mut String) -> Result<()> {
             },
             found_name(&row.id, row.display_name.as_deref().unwrap_or("")),
             if this_node {
-                " <span class=\"pv-badge pv-badge-ok\">this space</span>"
+                " <span class=\"pv-badge pv-badge-ok\">this space</span>".to_owned()
+            } else if row.kind.as_deref() == Some("node") {
+                copy_status(cx, &row, &titles, now)
             } else {
-                ""
+                String::new()
             },
             escape(kind_word(row.kind.as_deref())),
             // The node refuses a session from this device unless the device signs it (§8.3).
@@ -225,6 +230,157 @@ pub fn page(cx: &Context<'_>, body: &mut String) -> Result<()> {
     }
     body.push_str("</tbody></table>\n");
     Ok(())
+}
+
+/// Every app's title by slug, for naming an app's records in a copy status.
+fn app_titles(cx: &Context<'_>) -> Result<BTreeMap<String, String>> {
+    Ok(query(
+        cx.node,
+        &format!("SELECT id, title FROM {} WHERE title IS NOT NULL", sys::APP),
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?
+    .into_iter()
+    .collect())
+}
+
+/// How copying with another space went in this process, in words under its name
+/// (`spec/protocol.md §10.4`). The icon is hidden from assistive technology, and the
+/// words say everything the icon does.
+fn copy_status(
+    cx: &Context<'_>,
+    row: &DeviceRow,
+    titles: &BTreeMap<String, String>,
+    now: jiff::Timestamp,
+) -> String {
+    let name = escape(
+        row.label
+            .as_deref()
+            .or(row.display_name.as_deref())
+            .filter(|name| !name.is_empty())
+            .unwrap_or(&row.id),
+    );
+    let status = cx.node.sync_status(&row.id);
+    let completed = status.and_then(|status| status.completed_at);
+    let (glyph, words) = match (status.and_then(|status| status.stopped.as_ref()), completed) {
+        (None, Some(at)) => (
+            "check-circle",
+            format!("Last copied with {name} {}.", crate::log::relative(at, now)),
+        ),
+        (None, None) => (
+            "clock",
+            format!("No copy with {name} has finished since Privatium started on this computer."),
+        ),
+        (Some(stopped), completed) => {
+            let records = stopped.app.as_deref().map(|app| match app {
+                sys::SLUG => "the list of devices and settings".to_owned(),
+                app => escape(titles.get(app).map_or(app, String::as_str)),
+            });
+            let lead = match completed {
+                Some(at) => format!(
+                    "Last copied with {name} {}, and the latest copy did not finish.",
+                    crate::log::relative(at, now)
+                ),
+                None => format!(
+                    "No copy with {name} has finished since Privatium started on this computer."
+                ),
+            };
+            (
+                "exclamation-triangle",
+                format!(
+                    "{lead} {}",
+                    stopped_words(stopped.reason, &name, records.as_deref())
+                ),
+            )
+        }
+    };
+    format!(
+        "<div class=\"pv-help pv-sync\">{} {words}</div>",
+        icon(glyph)
+    )
+}
+
+/// What a pass that did not complete means to the owner, and what to do next. `reason`
+/// is the engine's fixed text for the refusal; `name` and `records` are escaped markup.
+fn stopped_words(reason: &str, name: &str, records: Option<&str>) -> String {
+    let records = records
+        .map(|records| format!(" for {records}"))
+        .unwrap_or_default();
+    const AGAIN: &str = "This space tries again by itself.";
+    match reason {
+        "no usable endpoint is known"
+        | "endpoint connection failed or timed out"
+        | "peer handshake timed out"
+        | "peer disconnected during handshake"
+        | "peer connection closed"
+        | "peer connection was lost"
+        | "peer response timed out"
+        | "peer took too long to finish its part of the pass" => format!(
+            "This space could not reach {name}. Check that {name} is turned on, runs \
+             Privatium, and is on the same network as this computer. {AGAIN}"
+        ),
+        "peer certificate expired" => format!(
+            "The membership of {name} in this cluster has ended. Choose Admit a space above, \
+             then join this cluster again from {name}."
+        ),
+        "local membership expired or was revoked" => "This space is no longer a member of \
+             its cluster, so it copies nothing. Open Settings › Space to see what to do."
+            .to_owned(),
+        "peer pins changed or peer was revoked"
+        | "range sender expired, was revoked, or changed pins"
+        | "synchronization control could not be recorded" => format!(
+            "{name} was revoked, or its keys changed, while the copy ran. If you did not \
+             revoke it, wait a minute. {AGAIN}"
+        ),
+        "peer certificate or pinned identity was refused"
+        | "could not start the pinned handshake"
+        | "peer sent an invalid handshake message"
+        | "peer handshake exceeds the message bound"
+        | "peer refused the authenticated health request"
+        | "peer response authentication failed" => format!(
+            "{name} could not prove that it is the space this one was joined with. If you set \
+             up Privatium again on {name}, revoke it here and admit it again."
+        ),
+        "peer advertises missing lines for this node's own log" => format!(
+            "{name} holds more of this space's own records{records} than this space does, \
+             which happens after an older backup is restored. The backup and restore guide \
+             says what to do, in the part about putting the identity folder back."
+        ),
+        "peer refused a push range; ask its heads on the next pass"
+        | "push acknowledgement differs from the sent range"
+        | "invalid push response" => format!(
+            "{name} did not accept the records this space sent{records}. {AGAIN} If this \
+             message stays, open the devices page on {name} to see why."
+        ),
+        "peer refused a pull range"
+        | "pull page made no valid sequence progress"
+        | "pull cursor differs from the durable received head"
+        | "missing or invalid sequence header"
+        | "received range could not be durably validated and applied"
+        | "pull range exceeded the page limit" => format!(
+            "This space could not save the records {name} sent{records}. {AGAIN} If this \
+             message stays, restart Privatium on both computers."
+        ),
+        "local app heads could not be read"
+        | "local log head could not be read"
+        | "local log heads could not be read"
+        | "local log cannot form a bounded page"
+        | "local log source could not be opened"
+        | "local push range made no sequence progress"
+        | "push range exceeds the peer request body bound"
+        | "push range exceeded the page limit" => format!(
+            "This space could not read its own copy of the records{records}. Check that the \
+             disk is not full and that the data folder can be read, then restart Privatium."
+        ),
+        reason if reason.starts_with("peer certificate is dated more than a day ahead") => {
+            "The two computers disagree about the date and time. Set the correct date and \
+             time on both of them."
+                .to_owned()
+        }
+        _ => format!(
+            "The copy stopped before it finished. {AGAIN} If this message stays, restart \
+             Privatium on both computers."
+        ),
+    }
 }
 
 /// The pairing card with no code on it: a heading, `message` as a status, and the
@@ -920,4 +1076,101 @@ pub fn listening_rows(cx: &Context<'_>, body: &mut String) {
         "On this computer",
         &code(&format!("http://127.0.0.1:{}/", cx.node.config().node.port)),
     );
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+    use crate::sync::{PeerStatus, Stopped};
+    use base64::Engine as _;
+
+    /// The devices page as the owner sees it.
+    fn render(node: &crate::Node) -> String {
+        let report = crate::LoadReport::default();
+        let csrf = crate::http::csrf::Csrf::new(&node.identity);
+        let cx = Context {
+            node,
+            report: &report,
+            csrf: &csrf,
+            owner: true,
+        };
+        let mut body = String::new();
+        page(&cx, &mut body).unwrap();
+        body
+    }
+
+    /// A paired space labeled `label`, and the app `notes` titled Notes.
+    fn with_space(node: &mut crate::Node, id: &str, label: &str) {
+        let key = base64::engine::general_purpose::STANDARD.encode([1u8; 32]);
+        node.sys
+            .put(
+                sys::DEVICE,
+                id,
+                &serde_json::json!({
+                    "kind": "node",
+                    "replica": true,
+                    "label": label,
+                    "ed25519_pub": key,
+                    "x25519_pub": key,
+                    "paired_at": "2026-09-06T10:00:00.000Z",
+                    "paired_via": "lan",
+                }),
+            )
+            .unwrap();
+        node.sys
+            .put(sys::APP, "notes", &serde_json::json!({ "title": "Notes" }))
+            .unwrap();
+        node.refresh().unwrap();
+    }
+
+    /// Next to each other space, the devices page says in words when the last copy with
+    /// it finished and, when the latest one did not, why and what to do. A label is the
+    /// device's text and is escaped like everywhere else on the page.
+    #[test]
+    fn test_the_devices_page_says_when_each_space_last_copied_and_why_copying_stopped() {
+        let root = tempfile::tempdir().unwrap();
+        let mut node = crate::Node::open(root.path()).unwrap();
+        with_space(&mut node, "k7m2q9xf", "Desktop");
+        with_space(&mut node, "b3nn8t2q", "<b>Laptop</b>");
+        let page = render(&node);
+        assert!(
+            page.contains(
+                "No copy with Desktop has finished since Privatium started on this computer."
+            ),
+            "{page}"
+        );
+
+        let now = jiff::Timestamp::now();
+        let mut copied = PeerStatus::default();
+        copied.completed_at = Some(now - jiff::SignedDuration::from_hours(72));
+        node.sync_status.insert("k7m2q9xf".into(), copied);
+        let mut refused = PeerStatus::default();
+        refused.completed_at = Some(now - jiff::SignedDuration::from_hours(2));
+        refused.stopped = Some(Stopped {
+            reason: "peer refused a push range; ask its heads on the next pass",
+            app: Some("notes".into()),
+        });
+        node.sync_status.insert("b3nn8t2q".into(), refused);
+        let page = render(&node);
+        assert!(
+            page.contains("Last copied with Desktop 3 days ago."),
+            "{page}"
+        );
+        assert!(
+            page.contains(
+                "Last copied with &lt;b&gt;Laptop&lt;/b&gt; 2 hours ago, and the latest copy did \
+                 not finish. &lt;b&gt;Laptop&lt;/b&gt; did not accept the records this space \
+                 sent for Notes. This space tries again by itself."
+            ),
+            "{page}"
+        );
+        assert!(!page.contains("<b>Laptop"), "{page}");
+        // Only the two other spaces have a copy status; this space's own row has none.
+        assert_eq!(
+            page.matches("class=\"pv-help pv-sync\"").count(),
+            2,
+            "{page}"
+        );
+    }
 }

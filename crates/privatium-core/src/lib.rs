@@ -643,6 +643,12 @@ pub struct Node {
     sync_wake: Option<tokio::sync::watch::Sender<u64>>,
     sync_seen: std::collections::BTreeSet<String>,
     sync_expired: std::collections::BTreeSet<String>,
+    /// How copying with each peer went in this process, by peer ID, for the devices page.
+    /// Node-local and in memory, never an event (`spec/protocol.md §10.2`).
+    sync_status: BTreeMap<String, sync::PeerStatus>,
+    /// Foreign logs, by app and device, whose torn tail differed from what the origin
+    /// sent. Each is reported to the owner once until a range for it lands again.
+    sync_diverged: std::collections::BTreeSet<(String, String)>,
     /// Where pages served to pulling peers ended, by app, device and the `seq` the next
     /// page follows. Node-local and in memory (`spec/protocol.md §10.2`).
     pull_resume: BTreeMap<(String, String, u64), sync::source::Resume>,
@@ -774,6 +780,8 @@ impl Node {
             sync_wake: None,
             sync_seen: std::collections::BTreeSet::new(),
             sync_expired: std::collections::BTreeSet::new(),
+            sync_status: BTreeMap::new(),
+            sync_diverged: std::collections::BTreeSet::new(),
             pull_resume: BTreeMap::new(),
             pairing_slot: pair::PairingSlot::default(),
             renewed_alone: false,

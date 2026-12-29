@@ -402,24 +402,7 @@ fn fmt_rel(_: &Lua, value: Value) -> mlua::Result<String> {
             Err(_) => return Ok(text),
         },
     };
-    let seconds = jiff::Timestamp::now().duration_since(then).as_secs();
-    let (past, magnitude) = (seconds >= 0, seconds.unsigned_abs());
-    let phrase = |n: u64, unit: &str| {
-        let plural = if n == 1 { "" } else { "s" };
-        if past {
-            format!("{n} {unit}{plural} ago")
-        } else {
-            format!("in {n} {unit}{plural}")
-        }
-    };
-    Ok(match magnitude {
-        0..=44 => "just now".to_owned(),
-        45..=3_599 => phrase(magnitude.div_ceil(60).max(1), "minute"),
-        3_600..=86_399 => phrase(magnitude / 3_600, "hour"),
-        86_400..=2_591_999 => phrase(magnitude / 86_400, "day"),
-        2_592_000..=31_535_999 => phrase(magnitude / 2_592_000, "month"),
-        _ => phrase(magnitude / 31_536_000, "year"),
-    })
+    Ok(crate::log::relative(then, jiff::Timestamp::now()))
 }
 
 /// Whether a `fmt` argument is `nil` or `pv.null`, a JSON `null` read from inside an

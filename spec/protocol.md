@@ -1691,7 +1691,9 @@ travel inside the encrypted channel of §8.3, using its existing frames.
 - A foreign file ending mid-line MUST be completed only when its bytes are a strict
   prefix of the full line received from the origin. Append only the missing suffix.
   Otherwise refuse without writing and report the segment and offset to the owner;
-  never truncate or expose an internal path to a channel client.
+  never truncate or expose an internal path to a channel client. The reference node
+  records `sync.diverged` (`spec/data-dictionary.md §3.10`) the first time a log is
+  refused this way, and again only after a range for that log has landed.
 - A range starts with the lines without a `seq` that follow the receiver's head
   envelope. A write that stopped part-way can leave some of them whole in the copy.
   The receiver writes only the part of the range it does not already hold byte for
@@ -1733,8 +1735,8 @@ travel inside the encrypted channel of §8.3, using its existing frames.
 - Received ranges MUST update caches from replay order (§4.5), fold accepted Lamport
   counters (§4.3), and publish each accepted event to app subscribers. Short batches
   and rejected future events produce no app callbacks or append frames.
-- Peer heads, endpoint attempts and where served pages ended are node-local, in memory
-  in the reference node, rebuilt at start. They MUST NOT be events or sync. A page that
+- Peer heads, endpoint attempts, where served pages ended, and how the latest pass with
+  each peer ended are node-local, in memory in the reference node, rebuilt at start. They MUST NOT be events or sync. A page that
   follows another starts where that one ended, after checking that the line there is
   still the envelope it ended with, so a catch-up does not read the log from its start
   for every page. The receive inbox holds at most 64 items (received pages, control
@@ -1793,6 +1795,12 @@ Requirements:
 Only known peers in this node's cluster are dialed. A successful alternate after failure
 records `endpoint.failover` with the endpoint kinds, without URLs. The first authenticated
 contact per peer per process records `sync.peer_seen` once.
+
+The reference node keeps, for each peer, when a pass with it last completed and the fixed
+reason the latest pass did not, and shows both to the owner next to the peer on the
+devices page. When three passes in a row with a peer do not complete, it records
+`sync.incomplete` once, naming the operation that was refused and never a line's
+contents. It records it again only after a pass with that peer has completed.
 
 **Browser clients are restricted to their own origin.** An HTTPS page cannot fetch an
 `http://` LAN endpoint — mixed content forbids it — so a browser client MUST hold exactly

@@ -68,6 +68,30 @@ pub fn format_ts(at: jiff::Timestamp) -> String {
     TIMESTAMP.timestamp_to_string(&at)
 }
 
+/// `then` in words relative to `now`, as a person reads it: `just now`, `5 minutes ago`,
+/// `in 3 days`. Shared by Lua's `fmt.rel` and the framework's own pages.
+#[must_use]
+pub(crate) fn relative(then: jiff::Timestamp, now: jiff::Timestamp) -> String {
+    let seconds = now.duration_since(then).as_secs();
+    let (past, magnitude) = (seconds >= 0, seconds.unsigned_abs());
+    let phrase = |n: u64, unit: &str| {
+        let plural = if n == 1 { "" } else { "s" };
+        if past {
+            format!("{n} {unit}{plural} ago")
+        } else {
+            format!("in {n} {unit}{plural}")
+        }
+    };
+    match magnitude {
+        0..=44 => "just now".to_owned(),
+        45..=3_599 => phrase(magnitude.div_ceil(60).max(1), "minute"),
+        3_600..=86_399 => phrase(magnitude / 3_600, "hour"),
+        86_400..=2_591_999 => phrase(magnitude / 86_400, "day"),
+        2_592_000..=31_535_999 => phrase(magnitude / 2_592_000, "month"),
+        _ => phrase(magnitude / 31_536_000, "year"),
+    }
+}
+
 /// One app's event log: every segment on disk, the one this node writes, and the app's
 /// Lamport counter.
 ///

@@ -64,13 +64,6 @@ impl From<&'static str> for Refused {
     }
 }
 
-/// Record why a log was refused, once however many logs share the reason.
-fn note_refusal(report: &mut PeerReport, reason: &str) {
-    if !report.refusals.iter().any(|seen| seen == reason) {
-        report.refusals.push(reason.into());
-    }
-}
-
 /// One origin's log and how far each side has it.
 struct LogRange<'a> {
     app: &'a str,
@@ -92,6 +85,11 @@ pub(super) struct Engine {
     answered: bool,
     /// [`PEER_PASS_LIMIT`], held here so a test can shorten it.
     peer_limit: Duration,
+    /// The latest refusal in the peer's part of the current pass, and the app whose log
+    /// it concerned, for the status the owner reads.
+    last_refusal: Option<(&'static str, Option<String>)>,
+    /// How many passes in a row have not completed, by peer.
+    failures: BTreeMap<String, u32>,
 }
 
 impl Engine {
@@ -112,6 +110,8 @@ impl Engine {
             seen: BTreeSet::new(),
             answered: false,
             peer_limit: PEER_PASS_LIMIT,
+            last_refusal: None,
+            failures: BTreeMap::new(),
         }
     }
 
@@ -300,11 +300,14 @@ impl Engine {
         let mut report = SyncReport::default();
         self.candidates
             .retain(|id, _| peers.iter().any(|peer| &peer.id == id));
+        self.failures
+            .retain(|id, _| peers.iter().any(|peer| &peer.id == id));
         for peer in peers {
             let mut outcome = PeerReport {
                 id: peer.id.clone(),
                 ..PeerReport::default()
             };
+            self.last_refusal = None;
             // What a peer already sent stays durable, so the next pass goes on from the
             // heads it reaches; a slow peer delays the others by this limit at most.
             let limit = self.peer_limit;
@@ -313,10 +316,46 @@ impl Engine {
                 .unwrap_or(Err("peer took too long to finish its part of the pass"));
             if let Err(reason) = result {
                 outcome.refusals.push(reason.into());
+                self.last_refusal = Some((reason, None));
             }
+            self.note_outcome(&peer.id, outcome.completed).await;
             report.peers.push(outcome);
         }
         report
+    }
+
+    /// Keep count of the passes with `peer` that did not complete, and tell the node why
+    /// the latest one stopped, so the owner can read it (`spec/protocol.md §10.4`).
+    async fn note_outcome(&mut self, peer: &str, completed: bool) {
+        if completed {
+            self.failures.remove(peer);
+            return;
+        }
+        let failures = self.failures.entry(peer.to_owned()).or_default();
+        *failures = failures.saturating_add(1);
+        let failures = *failures;
+        let (reason, app) = self
+            .last_refusal
+            .take()
+            .unwrap_or(("the pass stopped before it finished", None));
+        // A node that stopped taking records has stopped the engine as well.
+        let _ = self
+            .control(Control::Stopped {
+                peer: peer.to_owned(),
+                reason,
+                app,
+                failures,
+            })
+            .await;
+    }
+
+    /// Record why one app's log was refused, once however many logs share the reason,
+    /// and keep it as the latest refusal for the peer's status.
+    fn refuse(&mut self, report: &mut PeerReport, app: &str, reason: &'static str) {
+        if !report.refusals.iter().any(|seen| seen == reason) {
+            report.refusals.push(reason.into());
+        }
+        self.last_refusal = Some((reason, Some(app.to_owned())));
     }
 
     /// One peer's part of a pass, tried once more when the channel dropped early.
@@ -467,7 +506,7 @@ impl Engine {
             // log a peer will not take: the logs after it would never sync while it stood.
             let Ok(local) = source::app_heads(&self.facts.paths, &app, self.limit()) else {
                 whole = false;
-                note_refusal(report, "local app heads could not be read");
+                self.refuse(report, &app, "local app heads could not be read");
                 continue;
             };
             let devices: BTreeSet<_> = local
@@ -480,7 +519,7 @@ impl Engine {
             for dev in devices {
                 if local.unreadable.contains(&dev) {
                     whole = false;
-                    note_refusal(report, "local log head could not be read");
+                    self.refuse(report, &app, "local log head could not be read");
                     continue;
                 }
                 let ours = local.heads.get(&dev).copied().unwrap_or(0);
@@ -497,7 +536,7 @@ impl Engine {
                     // apps after it: they would never sync while it stood.
                     Err(Refused::Log(reason)) => {
                         whole = false;
-                        note_refusal(report, reason);
+                        self.refuse(report, &app, reason);
                     }
                     Err(Refused::Fault(reason)) => return Err(reason),
                 }

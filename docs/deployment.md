@@ -149,6 +149,12 @@ a **Revoke** button that removes it from the cluster on every node that hears of
 (`docs/security.md §8`). Each node holds every device's log after synchronization;
 one pairing lets a phone use either node once their system logs have crossed.
 
+The devices page also says, under each of your other nodes, when the last copy with it
+finished, such as "Last copied with Desktop 3 days ago." When the latest copy did not
+finish, the page says why and what to do, such as checking that the other computer is
+turned on and on the same network. Privatium keeps this only while it runs, so right
+after a restart the page says that no copy has finished yet.
+
 Joining keeps every node's data, and sync is a union. Admission replaces three identity
 files and nothing under `data/`. After the first pass both nodes hold both devices'
 logs. What you see depends on the app: Sketch has one shared canvas, so drawings started

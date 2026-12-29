@@ -264,7 +264,8 @@ your copy. If you put `identity/` back with an older copy, it gives new lines nu
 that the old computer already gave to other lines. That causes two problems:
 
 - Another computer in your cluster that holds the old computer's later lines does not
-  finish syncing with this one. Sync can finish again later, once this computer has
+  finish syncing with this one. The Devices page on each of the two computers says so
+  under the other one. Sync can finish again later, once this computer has
   written more lines than the old one did, in each app and in its own records. That
   computer then holds different lines under the same numbers, and nothing warns you.
 - A newer backup that you find later cannot be restored after this computer has written
