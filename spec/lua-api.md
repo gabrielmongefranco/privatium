@@ -216,8 +216,9 @@ of a `pv.on('append')` event (§3.4). A `null` object field arrives as an absent
 `spec/data-dictionary.md §2.1` makes the same thing, and a `null` that is the whole value,
 such as a setting stored as `null`, arrives as `nil`. `pv.null` is written as `null`
 wherever a value is written as JSON: in `data`, inside a nested table, and by `pv.json`.
-It is equal only to itself, so test for it with `v == pv.null`. `type(pv.null)` is
-`'userdata'`, and a template prints it as nothing, as it prints `nil`. A table that uses
+It is equal only to itself, so test for it with `v == pv.null`. Like any userdata it is
+true in a condition, so `if v then` does not skip it. `type(pv.null)` is `'userdata'`, and
+a template prints it as nothing, as it prints `nil`. A table that uses
 `pv.null` as a key is refused like any other key that is not a string or a position.
 
 **Typed writes.** When `schema.sql` declares the table, every value that names a declared

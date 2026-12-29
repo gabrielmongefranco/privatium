@@ -1806,6 +1806,7 @@ pv.get('/rmw', function()
     n = #tags,
     first = tags[1],
     second_is_null = tags[2] == pv.null,
+    second_is_true = tags[2] and true or false,
     third = tags[3],
     inner_null_absent = tags[4].note == nil,
     inner_kind = tags[4].kind,
@@ -1842,6 +1843,10 @@ end)
     assert_eq!(body["seen"]["n"], 4, "{body}");
     assert_eq!(body["seen"]["first"], "a");
     assert_eq!(body["seen"]["second_is_null"], true);
+    assert_eq!(
+        body["seen"]["second_is_true"], true,
+        "pv.null is true in a condition"
+    );
     assert_eq!(body["seen"]["third"], "b");
     assert_eq!(body["seen"]["inner_null_absent"], true);
     assert_eq!(body["seen"]["inner_kind"], "k");

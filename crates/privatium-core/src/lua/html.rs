@@ -59,9 +59,9 @@ fn concat_part(lua: &mlua::Lua, value: &Value) -> mlua::Result<String> {
     }
 }
 
-/// What `<?= v ?>` emits for `v` (`spec/lua-api.md §4`): nothing for nil or `pv.null`, the markup of an
-/// `Html`, and the escaped text of anything else that has a text — a string, a number, a
-/// boolean, a userdata with `__tostring` such as `pv.dec`. A table or a function has no
+/// What `<?= v ?>` emits for `v` (`spec/lua-api.md §4`): nothing for nil or `pv.null`, the
+/// markup of an `Html`, and the escaped text of anything else that has a text — a string, a
+/// number, a boolean, a userdata with `__tostring` such as `pv.dec`. A table or a function has no
 /// text and is an error, which names the template line by way of the traceback.
 pub(crate) fn emit_escaped(lua: &mlua::Lua, value: &Value) -> mlua::Result<String> {
     match value {
