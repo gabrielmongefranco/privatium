@@ -653,12 +653,11 @@ impl Writer {
             return Ok(None);
         }
         let keep = last_line_start(&mut file, len).map_err(io_at(&self.path))?;
-        let mut tail = vec![0_u8; usize::try_from(len - keep).unwrap_or(0)];
+        let bytes = len - keep;
         file.seek(SeekFrom::Start(keep))
-            .and_then(|_| file.read_exact(&mut tail))
             .map_err(io_at(&self.path))?;
 
-        let side = write_side_file(&self.path, &tail, now)?;
+        let side = write_side_file(&self.path, &mut (&file).take(bytes), bytes, now)?;
         sync_parent(&side, Durability::Sync)?;
         file.set_len(keep)
             .and_then(|()| file.sync_all())
@@ -669,7 +668,7 @@ impl Writer {
         // own doing, not another program's.
         self.known = Some(Known::read(&self.path)?.unwrap_or_default());
         self.unread = false;
-        Ok(Some((side, tail.len() as u64)))
+        Ok(Some((side, bytes)))
     }
 
     /// Poison the writer as a failed commit would, for a test of the recovery path.
@@ -836,9 +835,17 @@ fn sync_parent(path: &Path, durability: Durability) -> Result<()> {
     Ok(())
 }
 
-/// Write `bytes` to a new file beside `log`, named `<log file name>.<UTC time>.incomplete`
-/// with a number after the time when that name is taken, and flush it. Returns its path.
-fn write_side_file(log: &Path, bytes: &[u8], now: jiff::Timestamp) -> Result<PathBuf> {
+/// Copy `bytes` bytes from `source` to a new file beside `log`, named
+/// `<log file name>.<UTC time>.incomplete` with a number after the time when that name is
+/// taken, and flush it. Returns its path. Copied in pieces, so a long unfinished line
+/// needs no memory of its size, and a copy that comes up short is an error, because the
+/// log is shortened only after every byte is in the new file.
+fn write_side_file(
+    log: &Path,
+    source: &mut impl Read,
+    bytes: u64,
+    now: jiff::Timestamp,
+) -> Result<PathBuf> {
     use std::io::Write as _;
     let name = log
         .file_name()
@@ -861,7 +868,14 @@ fn write_side_file(log: &Path, bytes: &[u8], now: jiff::Timestamp) -> Result<Pat
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(error) => return Err(io_at(&side)(error)),
         };
-        file.write_all(bytes)
+        let copied = std::io::copy(source, &mut file).map_err(io_at(&side))?;
+        if copied != bytes {
+            return Err(io_at(&side)(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                format!("{copied} of the {bytes} bytes after the last newline were copied"),
+            )));
+        }
+        file.flush()
             .and_then(|()| file.sync_all())
             .map_err(io_at(&side))?;
         return Ok(side);
