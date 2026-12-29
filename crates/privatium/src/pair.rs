@@ -437,3 +437,40 @@ fn request(
     }
     serde_json::from_slice(body).context("reading the node's answer as JSON")
 }
+
+#[cfg(test)]
+// AGENTS.md, Style: unwrap() is permitted in tests.
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use privatium_core::Paths;
+
+    use super::recorded_port;
+
+    /// `local/port` is untrusted: only a port from 1024 to 65535 is used, and a missing
+    /// file, a low port, a number past 65535, extra text, a byte order mark, an empty file
+    /// or one too long to be a port are all ignored.
+    #[test]
+    fn only_a_port_number_a_node_could_bind_is_read_from_local_port() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = Paths::rooted(root.path());
+        std::fs::create_dir_all(paths.local_dir()).unwrap();
+        assert_eq!(recorded_port(&paths), None);
+        for (text, port) in [
+            ("8421\n", Some(8421)),
+            ("65535\r\n", Some(65535)),
+            ("1024", Some(1024)),
+            ("1023\n", None),
+            ("80\n", None),
+            ("0\n", None),
+            ("99999\n", None),
+            ("-8421\n", None),
+            ("8420; rm -rf ~\n", None),
+            ("\u{feff}8420", None),
+            ("", None),
+            ("        8421\n", None),
+        ] {
+            std::fs::write(paths.local_port(), text).unwrap();
+            assert_eq!(recorded_port(&paths), port, "{text:?}");
+        }
+    }
+}

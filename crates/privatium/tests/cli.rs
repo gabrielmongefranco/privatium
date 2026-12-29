@@ -2823,29 +2823,31 @@ fn test_cli_pair_with_a_stale_local_port_says_the_space_is_not_running() {
         assert!(err.contains(&format!("port {stale}")), "{err}");
         assert!(err.contains("privatium --data-dir"), "{err}");
         assert!(!out.contains("four emoji"), "{out}");
-
-        // The start command keeps the flags this command was given, and `--join` is
-        // told to run itself again rather than `pair`, which would open a window.
-        let config = Path::new(&b).join("config.toml");
-        let config = config.to_str().unwrap();
-        let (code, _, err) = privatium(
-            root_b.path(),
-            &[
-                "--data-dir",
-                &b,
-                "--config",
-                config,
-                "pair",
-                "--join",
-                "http://127.0.0.1:9",
-            ],
-        );
-        assert_eq!(code, 1, "{err}");
-        assert!(err.contains("does not seem to be running"), "{err}");
-        assert!(err.contains("--config"), "{err}");
-        assert!(!err.contains("run `privatium pair` again"), "{err}");
-        assert!(!err.contains("Type the code"), "{err}");
     }
+
+    // The start command keeps the flags this command was given, and `--join` is told to
+    // run itself again rather than `pair`, which would open a window. The port the file
+    // names now is the other space's, which answers at once.
+    fs::write(&port_file, format!("{}\n", other.port)).unwrap();
+    let config = Path::new(&b).join("config.toml");
+    let config = config.to_str().unwrap();
+    let (code, _, err) = privatium(
+        root_b.path(),
+        &[
+            "--data-dir",
+            &b,
+            "--config",
+            config,
+            "pair",
+            "--join",
+            "http://127.0.0.1:9",
+        ],
+    );
+    assert_eq!(code, 1, "{err}");
+    assert!(err.contains("does not seem to be running"), "{err}");
+    assert!(err.contains("--config"), "{err}");
+    assert!(!err.contains("run `privatium pair` again"), "{err}");
+    assert!(!err.contains("Type the code"), "{err}");
     let (status, body) = http(other.port, "GET", "/api/v1/pair", "");
     assert_eq!(status, 200);
     assert_eq!(
@@ -2857,6 +2859,8 @@ fn test_cli_pair_with_a_stale_local_port_says_the_space_is_not_running() {
 
 /// `§8` — a `local/port` that does not hold a port number a node could have bound is
 /// untrusted input: it is reported and not used, and `pair` tries the configured port.
+/// Which contents count as a port is checked in `src/pair.rs`; one run is enough here,
+/// since each one waits for a refused connection, which can take two seconds on Windows.
 #[test]
 fn test_cli_pair_ignores_a_local_port_that_holds_no_port_number() {
     let root_b = tempfile::tempdir().unwrap();
@@ -2864,19 +2868,14 @@ fn test_cli_pair_ignores_a_local_port_that_holds_no_port_number() {
     let b = data_dir_on(&root_b, configured);
     let port_file = Path::new(&b).join("local").join("port");
     fs::create_dir_all(port_file.parent().unwrap()).unwrap();
-    for junk in ["80\n", "99999\n", "8420; rm -rf ~\n", "\u{feff}8420", ""] {
-        fs::write(&port_file, junk).unwrap();
-        let (code, _, err) = privatium(root_b.path(), &["--data-dir", &b, "pair"]);
-        assert_eq!(code, 1, "{junk:?}: {err}");
-        assert!(
-            err.contains(&format!("no node is running on 127.0.0.1:{configured}")),
-            "{junk:?}: {err}"
-        );
-        assert!(
-            err.contains("does not hold a port number"),
-            "{junk:?}: {err}"
-        );
-    }
+    fs::write(&port_file, "8420; rm -rf ~\n").unwrap();
+    let (code, _, err) = privatium(root_b.path(), &["--data-dir", &b, "pair"]);
+    assert_eq!(code, 1, "{err}");
+    assert!(
+        err.contains(&format!("no node is running on 127.0.0.1:{configured}")),
+        "{err}"
+    );
+    assert!(err.contains("does not hold a port number"), "{err}");
 }
 
 /// `§2` — a node that stops on Ctrl-C removes `local/port`, so the next `pair` does not
