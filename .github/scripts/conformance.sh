@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Project:  Privatium™  |  File: .github/scripts/conformance.sh
 # Authors:  Gabriel Mongefranco (@gabrielmongefranco)
-# Created:  2026-09-05  |  Modified: 2026-12-28
+# Created:  2026-09-05  |  Modified: 2026-12-29
 # Summary:  The conformance checklist of spec/protocol.md §13, asserted by test name: every
 #           item this build can satisfy, plus the two docs/roadmap.md bullets that are easy
 #           to lose (every route through core::handle; bodies stream both ways). The test
@@ -342,7 +342,10 @@ run privatium cli \
 run privatium cluster \
   test_spec_4_1_a_restored_node_pulls_its_own_later_lines_before_it_writes \
   test_spec_4_1_a_log_a_pass_confirmed_is_not_held_again_after_a_restart \
-  test_spec_10_2_a_peer_holding_another_line_under_this_nodes_seq_keeps_the_log_closed
+  test_spec_10_2_a_peer_holding_another_line_under_this_nodes_seq_keeps_the_log_closed \
+  test_spec_4_1_an_own_log_with_a_seq_gap_matches_an_identical_peer_copy \
+  test_spec_4_1_a_held_own_log_with_a_seq_gap_confirms_against_an_identical_copy \
+  test_spec_10_2_a_peer_copy_that_differs_after_a_seq_gap_is_refused
 run privatium-core apps \
   test_spec_4_1_a_node_with_no_other_active_member_does_not_wait_for_a_pass \
   test_spec_4_1_a_member_with_an_expired_recorded_certificate_still_makes_a_restored_node_wait \

@@ -2,7 +2,7 @@
 // crates/privatium/tests/cluster.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-07
-// Last Modified: 2026-12-28
+// Last Modified: 2026-12-29
 // Summary: Nodes of one cluster over real sockets: admission as two child binaries (spec/cli.md §8,
 //          spec/protocol.md §2.3.1) — `pair --node` on one and `pair --join` on the other, in
 //          both directions, a wrong code and the usage error — and synchronization between
@@ -1110,6 +1110,116 @@ async fn test_spec_10_2_a_diverged_own_log_is_found_again_after_a_restart() {
         held_by_b,
         "the peer received nothing of the log"
     );
+}
+
+/// `spec/protocol.md §4.1`, `§10.2`: a device's own `seq` may skip numbers, as after a
+/// partial restore. When both nodes hold the same own log with such a gap, the pass
+/// compares the peer's last line with the same line of the file and completes, though the
+/// number just below the peer's head is not in either file.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_spec_4_1_an_own_log_with_a_seq_gap_matches_an_identical_peer_copy() {
+    let a = common::Fixture::new().await;
+    let b = common::Fixture::new().await;
+    b.join(&a).await;
+    let dev = b.id();
+    let log: String = [1, 2, 5]
+        .into_iter()
+        .map(|seq| blocked_line(&dev, seq, 16))
+        .collect();
+    write_blocked_log(&b, log.as_bytes());
+    let copy = a.root.path().join(format!("data/blocked/log/{dev}.jsonl"));
+    fs::create_dir_all(copy.parent().unwrap()).unwrap();
+    fs::write(&copy, log.as_bytes()).unwrap();
+
+    for _ in 0..2 {
+        let report = b.pass().await;
+        let peer = &report.peers[0];
+        assert!(peer.completed, "{report:?}");
+        assert!(peer.refusals.is_empty(), "{report:?}");
+    }
+    let own = b.root.path().join(format!("data/blocked/log/{dev}.jsonl"));
+    assert_eq!(fs::read(&own).unwrap(), log.as_bytes());
+    assert_eq!(fs::read(&copy).unwrap(), log.as_bytes());
+}
+
+/// `spec/protocol.md §4.1`, `§10.2`: a peer that holds another line under this node's
+/// number past a `seq` gap is refused, though both copies agree before the gap and end at
+/// the same number. The log stays closed and the file is left as it is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_spec_10_2_a_peer_copy_that_differs_after_a_seq_gap_is_refused() {
+    let a = common::Fixture::new().await;
+    let b = common::Fixture::new().await;
+    b.join(&a).await;
+    let dev = b.id();
+    let before: String = [1, 2]
+        .into_iter()
+        .map(|seq| blocked_line(&dev, seq, 16))
+        .collect();
+    let log = before.clone() + &blocked_line(&dev, 5, 16);
+    write_blocked_log(&b, log.as_bytes());
+    let other = before + &blocked_line(&dev, 5, 24);
+    let copy = a.root.path().join(format!("data/blocked/log/{dev}.jsonl"));
+    fs::create_dir_all(copy.parent().unwrap()).unwrap();
+    fs::write(&copy, other.as_bytes()).unwrap();
+
+    let report = b.pass().await;
+    let peer = &report.peers[0];
+    assert!(!peer.completed, "{report:?}");
+    assert!(
+        peer.refusals
+            .iter()
+            .any(|reason| reason == "this node's own log differs from the peer's copy"),
+        "{report:?}"
+    );
+    let own = b.root.path().join(format!("data/blocked/log/{dev}.jsonl"));
+    assert_eq!(fs::read(&own).unwrap(), log.as_bytes());
+    assert_eq!(fs::read(&copy).unwrap(), other.as_bytes());
+}
+
+/// `spec/protocol.md §4.1`, `§10.2`: a restored node holds its own log until a pass
+/// confirms its head. When its own file skips a number and a peer holds the same file,
+/// the pass confirms the log, opens it, and the next line follows the highest number.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_spec_4_1_a_held_own_log_with_a_seq_gap_confirms_against_an_identical_copy() {
+    let (b, root, dev, held_by_b) = restored_from_an_older_backup(&["r1"], &["r2"]).await;
+    let log = [held_by_b, own_item(&dev, 5, "r5").into_bytes()].concat();
+    let own = root
+        .path()
+        .join(format!("data/{}/log/{dev}.jsonl", common::APP));
+    fs::write(&own, &log).unwrap();
+    let copy = b
+        .root
+        .path()
+        .join(format!("data/{}/log/{dev}.jsonl", common::APP));
+    fs::write(&copy, &log).unwrap();
+
+    let a = common::Fixture::open(root).await;
+    assert_eq!(
+        a.handler.node().lock().unwrap().own_log_hold(common::APP),
+        Some(privatium_core::log::Hold::Unconfirmed)
+    );
+    teach_address(&a, &b);
+    let report = a.pass().await;
+    let peer = &report.peers[0];
+    assert!(peer.completed, "{report:?}");
+    assert!(peer.refusals.is_empty(), "{report:?}");
+    assert_eq!(
+        a.handler.node().lock().unwrap().own_log_hold(common::APP),
+        None
+    );
+    assert_eq!(fs::read(&own).unwrap(), log);
+
+    a.append("r6", "after the restore");
+    let seqs: Vec<u64> = String::from_utf8(a.bytes(&dev))
+        .unwrap()
+        .lines()
+        .map(|line| {
+            serde_json::from_str::<serde_json::Value>(line).unwrap()["seq"]
+                .as_u64()
+                .unwrap()
+        })
+        .collect();
+    assert_eq!(seqs, vec![1, 2, 5, 6]);
 }
 
 /// A put of one synthetic item through `app`'s data API, as a page sends it.

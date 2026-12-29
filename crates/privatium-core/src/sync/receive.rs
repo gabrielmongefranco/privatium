@@ -2,7 +2,7 @@
 // crates/privatium-core/src/sync/receive.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-07
-// Last Modified: 2026-12-28
+// Last Modified: 2026-12-29
 // Summary: Foreign log validation, the rank-aware cache apply, and notification delivery for
 //          spec/protocol.md §10.2, §4.3, §4.5 and spec/lua-api.md §3.4.
 // Notes: See README file for documentation and full license information.
@@ -521,7 +521,8 @@ enum Compared {
 }
 
 /// Compare `bytes`, a peer's page of this node's own log for `app` after envelope
-/// `after`, with this node's own file from the same envelope on. The file is read up to
+/// `after`, with this node's own file from the same place on: just past that envelope,
+/// or from the first envelope above it when the file skips that number. The file is read up to
 /// its last whole line. A log in more than one segment is refused rather than compared.
 fn compare_own(
     paths: &crate::Paths,
@@ -550,12 +551,14 @@ fn compare_own(
     let path = segment.path();
     let tail = inspect_tail(path, limit)?;
     let mut file = std::fs::File::open(path).map_err(crate::io_at(path))?;
-    // Just past envelope `after`, where the page starts.
+    // Where the page starts, found as a peer's pull finds it: just past envelope
+    // `after`, or at the first envelope above it when `seq` skips `after`, which a
+    // device's own log may do after a partial restore (`spec/protocol.md §4.1`).
     let mut start = 0;
     if after > 0 {
         let mut lines = BufReader::new((&mut file).take(tail.complete));
         let mut position = 0;
-        let mut found = false;
+        let mut seen = 0;
         loop {
             let mut line = Vec::new();
             let read = lines
@@ -564,13 +567,16 @@ fn compare_own(
             if read == 0 {
                 break;
             }
-            position += read as u64;
-            if envelope_seq(&line, app, own).ok().flatten() == Some(after) {
-                found = true;
+            let seq = envelope_seq(&line, app, own).ok().flatten();
+            if let Some(seq) = seq {
+                seen = seq;
+            }
+            if seen >= after && seq.is_none_or(|seq| seq > after) {
                 break;
             }
+            position += read as u64;
         }
-        if !found {
+        if seen < after {
             return Err(Error::ForeignLine {
                 problem: "the page does not follow this node's own lines",
             });
