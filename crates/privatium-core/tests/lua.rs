@@ -1817,6 +1817,7 @@ pv.get('/rmw', function()
     first = tags[1],
     second_is_null = tags[2] == pv.null,
     second_is_true = tags[2] and true or false,
+    second_formatted = fmt.date(tags[2]) .. fmt.money(tags[2]) .. fmt.rel(tags[2]),
     third = tags[3],
     inner_null_absent = tags[4].note == nil,
     inner_kind = tags[4].kind,
@@ -1856,6 +1857,10 @@ end)
     assert_eq!(
         body["seen"]["second_is_true"], true,
         "pv.null is true in a condition"
+    );
+    assert_eq!(
+        body["seen"]["second_formatted"], "",
+        "fmt.date, fmt.money and fmt.rel give nothing for pv.null, as for nil"
     );
     assert_eq!(body["seen"]["third"], "b");
     assert_eq!(body["seen"]["inner_null_absent"], true);
