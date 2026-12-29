@@ -42,8 +42,9 @@ use tokio::sync::{mpsc, oneshot, watch};
 use crate::{Error, Node, Result, Standing, boxed, log, store, sys};
 
 /// How many passes in a row with one peer must not complete before the owner is warned
-/// that passes with it stopped completing. A pass or two that fail while the network
-/// comes up at start write no warning.
+/// that passes with it stopped completing. The engine retries a failed peer after 5 and
+/// then 30 seconds, so a peer out of reach for half a minute, as at start before the
+/// network is up, writes no warning (`spec/protocol.md §10.4`).
 const ALERT_AFTER_FAILURES: u32 = 3;
 
 /// Outcomes for the peers considered by one explicit synchronization pass.

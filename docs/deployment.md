@@ -152,8 +152,10 @@ one pairing lets a phone use either node once their system logs have crossed.
 The devices page also says, under each of your other nodes, when the last copy with it
 finished, such as "Last copied with Desktop 3 days ago." When the latest copy did not
 finish, the page says why and what to do, such as checking that the other computer is
-turned on and on the same network. Privatium keeps this only while it runs, so right
-after a restart the page says that no copy has finished yet.
+turned on and on the same network. A node whose copy did not finish tries again after
+5 seconds, then after 30 seconds, then every minute, even when nothing else happens.
+Privatium keeps this only while it runs, so right after a restart the page says that no
+copy has finished yet.
 
 Joining keeps every node's data, and sync is a union. Admission replaces three identity
 files and nothing under `data/`. After the first pass both nodes hold both devices'

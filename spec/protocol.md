@@ -1786,7 +1786,11 @@ Requirements:
 - A node re-attempts on discovery, explicit `sync_now`, and a sixty-second timer after
   a peer has answered. Automatic sync also runs at startup and one second after local
   appends settle, or five seconds after the first of them when they do not settle;
-  discovery is checked every five seconds. Network-change and foreground
+  discovery is checked every five seconds. A peer whose pass did not complete is tried
+  again after five seconds, then after thirty seconds, then every sixty seconds until a
+  pass with it completes, whether or not any peer has answered yet. A node whose first
+  pass failed at startup, as when the network was not yet up, therefore still syncs
+  while idle, with no discovery and no local appends. Network-change and foreground
   triggers are a native client's responsibility (Phase 4).
   A client MUST NOT rely on a background timer alone.
 - After exhausting candidates, enter offline mode (§10.6) rather than blocking the UI.
@@ -1798,9 +1802,10 @@ contact per peer per process records `sync.peer_seen` once.
 
 The reference node keeps, for each peer, when a pass with it last completed and the fixed
 reason the latest pass did not, and shows both to the owner next to the peer on the
-devices page. When three passes in a row with a peer do not complete, it records
-`sync.incomplete` once, naming the operation that was refused and never a line's
-contents. It records it again only after a pass with that peer has completed.
+devices page. When three passes in a row with a peer do not complete, which takes at
+least the first two retries above, it records `sync.incomplete` once, naming the
+operation that was refused and never a line's contents. It records it again only after a
+pass with that peer has completed.
 
 **Browser clients are restricted to their own origin.** An HTTPS page cannot fetch an
 `http://` LAN endpoint — mixed content forbids it — so a browser client MUST hold exactly

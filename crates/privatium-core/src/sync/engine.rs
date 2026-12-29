@@ -46,6 +46,13 @@ const APPEND_SETTLE_LIMIT: Duration = Duration::from_secs(5);
 /// The longest one peer's part of a pass may take. Each exchange has its own limit, but
 /// a peer that answered every page just inside it could hold the engine for hours.
 const PEER_PASS_LIMIT: Duration = Duration::from_secs(5 * 60);
+/// How long a peer whose pass did not complete waits before it is tried again: after the
+/// first such pass, after the second, and after every later one (`spec/protocol.md §10.4`).
+const RETRY_AFTER: [Duration; 3] = [
+    Duration::from_secs(5),
+    Duration::from_secs(30),
+    Duration::from_secs(60),
+];
 type Outcome<T> = std::result::Result<T, &'static str>;
 
 /// Why one log's ranges stopped. A refusal concerns that log alone and leaves the
@@ -62,6 +69,13 @@ impl From<&'static str> for Refused {
     fn from(reason: &'static str) -> Self {
         Self::Fault(reason)
     }
+}
+
+/// A peer whose latest pass did not complete: how many in a row have not, and when it is
+/// tried again.
+struct Retry {
+    failures: u32,
+    due: tokio::time::Instant,
 }
 
 /// One origin's log and how far each side has it.
@@ -88,8 +102,8 @@ pub(super) struct Engine {
     /// The latest refusal in the peer's part of the current pass, and the app whose log
     /// it concerned, for the status the owner reads.
     last_refusal: Option<(&'static str, Option<String>)>,
-    /// How many passes in a row have not completed, by peer.
-    failures: BTreeMap<String, u32>,
+    /// The peers whose latest pass did not complete, by ID.
+    retry: BTreeMap<String, Retry>,
 }
 
 impl Engine {
@@ -111,14 +125,15 @@ impl Engine {
             answered: false,
             peer_limit: PEER_PASS_LIMIT,
             last_refusal: None,
-            failures: BTreeMap::new(),
+            retry: BTreeMap::new(),
         }
     }
 
     /// Wait for a reason to sync and then sync: a peer appearing on the network, a
-    /// local write settling, the peer table changing, an explicit request, or the timer
-    /// that catches everything the others miss. A node that waited on the timer alone
-    /// would leave a write sitting for a minute (`spec/protocol.md §10.4`).
+    /// local write settling, the peer table changing, an explicit request, a peer whose
+    /// last pass failed coming due, or the timer that catches everything the others miss.
+    /// A node that waited on the timer alone would leave a write sitting for a minute
+    /// (`spec/protocol.md §10.4`).
     pub(super) async fn run(
         mut self,
         mut requests: mpsc::Receiver<oneshot::Sender<SyncReport>>,
@@ -138,6 +153,9 @@ impl Engine {
             self.pass().await;
         }
         loop {
+            let next_retry = self.retry.values().map(|retry| retry.due).min();
+            // Whether this pass is only for the peers whose retry has come due.
+            let mut retrying = false;
             // Each arm answers with the caller waiting on this pass, if any. A dropped
             // channel or a lapsed standing ends the engine rather than spinning.
             let request = tokio::select! {
@@ -175,6 +193,16 @@ impl Engine {
                 // other arms missed, such as a write on a node that cannot reach us.
                 _ = periodic.tick(), if automatic && self.answered => None,
 
+                // A peer whose last pass did not complete has a timer of its own, which
+                // runs whether or not any peer has answered: a node whose first pass
+                // failed before the network was up still syncs while idle.
+                () = tokio::time::sleep_until(
+                    next_retry.unwrap_or_else(tokio::time::Instant::now),
+                ), if automatic && next_retry.is_some() => {
+                    retrying = true;
+                    None
+                },
+
                 // Discovery is a table another thread fills in, so it is read on a timer
                 // rather than plumbed through as a callback. A pass follows only a
                 // change; an unchanged table is not a reason to dial anyone.
@@ -196,10 +224,15 @@ impl Engine {
                     None
                 },
             };
-            // Whatever started this pass, it offers every local write made so far.
-            unsent = None;
-            self.append.mark_unchanged();
-            let report = self.pass().await;
+            // Any other reason for a pass offers every local write made so far to every
+            // peer. A retry visits only the peers that are due, so the writes still wait
+            // for their own pass to reach the rest.
+            let due = retrying.then(|| self.due());
+            if due.is_none() {
+                unsent = None;
+                self.append.mark_unchanged();
+            }
+            let report = self.pass_among(due.as_ref()).await;
             if let Some(request) = request {
                 let _ = request.send(report);
             }
@@ -295,13 +328,31 @@ impl Engine {
             .map_err(|_| "node stopped before reading the local log")?
     }
 
+    /// The peers whose retry has come due.
+    fn due(&self) -> BTreeSet<String> {
+        let now = tokio::time::Instant::now();
+        self.retry
+            .iter()
+            .filter(|(_, retry)| retry.due <= now)
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+
     async fn pass(&mut self) -> SyncReport {
+        self.pass_among(None).await
+    }
+
+    /// A pass with every peer, or with those in `only`.
+    async fn pass_among(&mut self, only: Option<&BTreeSet<String>>) -> SyncReport {
         let peers: Vec<_> = self.peers.borrow().peers.values().cloned().collect();
         let mut report = SyncReport::default();
         self.candidates
             .retain(|id, _| peers.iter().any(|peer| &peer.id == id));
-        self.failures
+        self.retry
             .retain(|id, _| peers.iter().any(|peer| &peer.id == id));
+        let peers = peers
+            .into_iter()
+            .filter(|peer| only.is_none_or(|only| only.contains(&peer.id)));
         for peer in peers {
             let mut outcome = PeerReport {
                 id: peer.id.clone(),
@@ -324,16 +375,26 @@ impl Engine {
         report
     }
 
-    /// Keep count of the passes with `peer` that did not complete, and tell the node why
-    /// the latest one stopped, so the owner can read it (`spec/protocol.md §10.4`).
+    /// Keep count of the passes with `peer` that did not complete, set when it is tried
+    /// again, and tell the node why the latest one stopped, so the owner can read it
+    /// (`spec/protocol.md §10.4`).
     async fn note_outcome(&mut self, peer: &str, completed: bool) {
         if completed {
-            self.failures.remove(peer);
+            self.retry.remove(peer);
             return;
         }
-        let failures = self.failures.entry(peer.to_owned()).or_default();
-        *failures = failures.saturating_add(1);
-        let failures = *failures;
+        let now = tokio::time::Instant::now();
+        let retry = self.retry.entry(peer.to_owned()).or_insert(Retry {
+            failures: 0,
+            due: now,
+        });
+        retry.failures = retry.failures.saturating_add(1);
+        let wait = usize::try_from(retry.failures.saturating_sub(1))
+            .map_or(RETRY_AFTER.len() - 1, |index| {
+                index.min(RETRY_AFTER.len() - 1)
+            });
+        retry.due = now + RETRY_AFTER[wait];
+        let failures = retry.failures;
         let (reason, app) = self
             .last_refusal
             .take()
@@ -1153,6 +1214,59 @@ mod tests {
         );
         alive.2.abort();
         node.abort();
+    }
+
+    /// `spec/protocol.md §10.4`: a peer whose pass did not complete is tried again after
+    /// five seconds, then thirty, then every sixty, though no peer has ever answered,
+    /// nothing was discovered and nothing was written here. A node whose first pass
+    /// failed at start, before the network was up, still syncs while it sits idle. The
+    /// clock is paused, so the test waits for no real time.
+    #[tokio::test(start_paused = true)]
+    async fn test_a_peer_whose_pass_failed_is_retried_on_a_backoff_while_nothing_else_happens() {
+        let root = tempfile::tempdir().unwrap();
+        let (mut engine, peers, _append, mut items) = engine(root.path());
+        // A peer with no address: every pass with it fails at once, and no socket opens.
+        peers.send_modify(|table| {
+            table.peers.insert(
+                "cccccccc".into(),
+                PeerEntry {
+                    id: "cccccccc".into(),
+                    x25519: [1; 32],
+                    url: None,
+                },
+            );
+        });
+        engine.peers.mark_unchanged();
+        let (_requests, request_rx) = mpsc::channel(8);
+        let start = tokio::time::Instant::now();
+        let run = tokio::spawn(engine.run(request_rx, true));
+        let mut tries = Vec::new();
+        let watched = tokio::time::timeout(Duration::from_secs(600), async {
+            while tries.len() < 6 {
+                match items.recv().await.expect("the engine keeps running") {
+                    Item::Control {
+                        control: Control::Stopped { failures, .. },
+                        done,
+                    } => {
+                        tries.push((start.elapsed().as_secs(), failures));
+                        let _ = done.send(Ok(()));
+                    }
+                    Item::Control { done, .. } => {
+                        let _ = done.send(Ok(()));
+                    }
+                    Item::Page { .. } | Item::Source { .. } => {
+                        panic!("a peer with no address sends or asks for no records")
+                    }
+                }
+            }
+        })
+        .await;
+        assert!(watched.is_ok(), "tries in ten minutes: {tries:?}");
+        assert_eq!(
+            tries,
+            [(0, 1), (5, 2), (35, 3), (95, 4), (155, 5), (215, 6)]
+        );
+        run.abort();
     }
 
     /// `spec/protocol.md §10.4`: local appends that keep arriving do not hold the engine.
