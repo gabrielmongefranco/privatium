@@ -342,7 +342,8 @@ pub struct Skew {
 #[derive(Debug, Clone, Default)]
 pub struct Recovered {
     /// The highest `seq` this node has issued: the highest in its own segments, or the
-    /// head `local/state.jsonl` recorded for it when that is higher. The next event it
+    /// head `local/state.jsonl` recorded for it when that is higher and not above the
+    /// Lamport counter. The next event it
     /// writes is this plus one, which keeps the writer gapless (`§4.1`) over a log that
     /// was appended to by hand, and keeps it from issuing a `seq` twice when its own file
     /// was lost or replaced by an older copy.
@@ -351,6 +352,10 @@ pub struct Recovered {
     /// highest `seq` the files do hold, 0 for none. The lines between that and
     /// [`own_seq`](Self::own_seq) are missing from this disk.
     pub own_missing_after: Option<u64>,
+    /// Set when `local/state.jsonl` recorded a head for this node that no correct writer
+    /// could have issued, because it is above the Lamport counter: that number. It was
+    /// not continued from (`§4.1`).
+    pub ignored_head: Option<u64>,
     /// The Lamport counter, folded over every event **accepted** (`§4.3`).
     pub lam: Lamport,
     /// The highest `seq` seen per device, accepted or not, counted only from lines in
@@ -650,13 +655,19 @@ pub(crate) fn recover(
 
     // §4.1: a `seq` this node recorded is never issued again. A peer may already hold
     // the lines this disk lost, and a second line under one of their numbers would be
-    // refused by that peer for as long as both exist (`§10.2`).
+    // refused by that peer for as long as both exist (`§10.2`). Every line a writer
+    // issues takes a `lam` at least as high as its `seq`, so a recorded head above the
+    // counter was never issued and is not continued from.
     if let Some(recorded) = known_heads.get(own.as_str()).copied()
         && recorded > out.own_seq
     {
-        out.own_missing_after = Some(out.own_seq);
-        out.own_seq = recorded;
-        out.heads.insert(own.as_str().to_owned(), recorded);
+        if recorded > out.lam.get() {
+            out.ignored_head = Some(recorded);
+        } else {
+            out.own_missing_after = Some(out.own_seq);
+            out.own_seq = recorded;
+            out.heads.insert(own.as_str().to_owned(), recorded);
+        }
     }
 
     out.skew = own_tail_ts.and_then(|tail_ts| {

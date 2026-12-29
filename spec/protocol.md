@@ -413,7 +413,10 @@ has issued for each app outside `data/`, in `local/state.jsonl` (§3), and when 
 log file holds less than that record — the file was deleted, or an older copy was
 restored over it — it continues after the recorded number and says so on its error
 stream. The gap this leaves in its own file is the gap the paragraph above tells a reader
-to accept.
+to accept. Every line a writer issues takes a `lam` at least as high as its `seq` (§4.3),
+so a recorded number above the app's Lamport counter was never issued. A node MUST NOT
+continue after such a number: it continues after its own file, says so on its error
+stream, and records the number it now holds in place of the impossible one.
 
 This protects the numbering, not the lost lines. A peer that already holds them keeps
 them. A peer that never received them cannot get them from this node, and refuses the

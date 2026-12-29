@@ -754,6 +754,55 @@ fn test_spec_4_1_line_naming_another_device_than_its_file_moves_no_head() {
     assert_eq!(saved.get(foreign_dev), Some(&1));
 }
 
+/// `spec/protocol.md §4.1` — a number recorded in `local/state.jsonl` that no correct
+/// writer could have issued, such as the highest `seq` there is, does not become the
+/// number this node continues from. Every line a writer issues takes a `lam` at least as
+/// high as its `seq`, so a recorded head above the app's Lamport counter is ignored, the
+/// scan says so, and the next event takes the number after the node's own file.
+#[test]
+fn test_spec_4_1_a_recorded_head_above_the_lamport_counter_is_ignored() {
+    let root = tempfile::tempdir().unwrap();
+
+    let mut session = Session::open(root.path());
+    let dev = session.dev();
+    for n in 0..2 {
+        session
+            .log
+            .put("note", &format!("mine-{n}"), &serde_json::json!({"n": n}))
+            .unwrap();
+    }
+    session.close();
+
+    // An earlier build recorded an impossible head for this node's own log.
+    let state_path = root.path().join("local").join("state.jsonl");
+    let edited: String = fs::read_to_string(&state_path)
+        .unwrap()
+        .lines()
+        .map(|line| {
+            let mut record: Value = serde_json::from_str(line).unwrap();
+            if record["app"] == APP {
+                record["heads"][&dev] = Value::from(u64::MAX);
+            }
+            format!("{record}\n")
+        })
+        .collect();
+    fs::write(&state_path, edited).unwrap();
+
+    let mut session = Session::open(root.path());
+    assert_eq!(session.recovered.ignored_head, Some(u64::MAX));
+    assert_eq!(session.recovered.own_missing_after, None);
+    assert_eq!(session.log.seq(), 2);
+    let seq = session
+        .log
+        .put("note", "mine-2", &serde_json::json!({"n": 2}))
+        .unwrap();
+    assert_eq!(seq, 3);
+    session.close();
+
+    let state = State::load(&state_path).unwrap();
+    assert_eq!(state.get(APP).unwrap().heads.get(&dev), Some(&3));
+}
+
 /// A log file of another device that this node cannot read is left out of an app's log
 /// and named, with its device and what the operating system said, so the owner can be
 /// told (`spec/protocol.md §10.5`). The next scan reads it once it can be read.

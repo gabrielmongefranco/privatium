@@ -213,6 +213,18 @@ impl AppLog {
                 recovered.own_seq, recovered.own_seq
             );
         }
+        if let Some(ignored) = recovered.ignored_head {
+            eprintln!(
+                "privatium: {slug}: local/state.jsonl says this node wrote events up to number \
+                 {ignored}, which is more than it can have written, so the node ignores that \
+                 number. New events continue after number {}, the last one in this node's own \
+                 log (spec/protocol.md §4.1). Nothing needs to be done: the node saves the \
+                 right number in that file. If this message comes back at the next start, \
+                 stop Privatium and delete local/state.jsonl, which the node rebuilds from \
+                 the data folder.",
+                recovered.own_seq
+            );
+        }
 
         if let Some(unfinished) = &recovered.unfinished {
             eprintln!(
