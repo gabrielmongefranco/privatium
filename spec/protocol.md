@@ -1064,11 +1064,12 @@ client → sealed {"x25519":"<base64>","label":"Pixel 9","ua":"<user agent, or a
   `cA` has still spent a guess. A code whose five attempts are spent is replaced before
   the refusal, so 4429 names a code that no longer exists. When that code was the last
   the window may issue (§7.5), the window closes instead: that refusal is still 4429,
-  and every later connection is refused with 4404. A connection refused before
-  its `pA` is accepted — pairing closed, the two-second rule, a malformed message — is
-  not an attempt and writes no `sys_audit` row, which keeps a stranger's connections out
-  of a replicated table; a client that goes away after `pA` without a `cA` is a failed
-  attempt, and the transport reports it as one.
+  and every later connection is refused with 4404. A connection refused before its `pA`
+  is accepted — pairing closed, the two-second rule, a malformed message, another
+  pairing operation running (§7.5) — is not an attempt and writes no `sys_audit` row,
+  which keeps a stranger's connections out of a replicated table; a client that goes
+  away after `pA` without a `cA` is a failed attempt, and the transport reports it as
+  one.
 - An accepted `pA` is an attempt against that code and that window and no other. A `cA`
   that arrives after five failures replaced the code is refused with 4429, and one that
   arrives after another device consumed the window, after the window expired, after the
@@ -1154,6 +1155,15 @@ peer that has proven its key and passed the registry check (§2.3.3).
   `GET /api/v1/pair` (§9.2) with `"closed": "attempts"` until the window's own expiry.
 - Every pairing attempt, success or failure, MUST produce a `sys_audit` event. An
   attempt is a `pA` the node accepted (§7.4.2).
+- A node MUST run at most one pairing operation at a time: a join it dials (§2.3.1), or
+  an exchange on `/ws/pair` from the moment it would accept the `pA` until the exchange
+  ends, whatever the window's kind. Two that overlapped would each act on what the node
+  was when it began, such as its cluster or whether it may still join another. While one
+  runs, a `pA` on any other connection is refused with close code 4429 before it is
+  accepted, so it is not an attempt and writes no `sys_audit` row, and a join the owner
+  asks for is refused before anything is dialed. Both refusals say that the node is busy
+  with another pairing. A peer cannot keep the node busy without spending attempts,
+  because the operation begins only with a `pA` the node accepts.
 
 ### 7.6 Persistence and re-pairing
 

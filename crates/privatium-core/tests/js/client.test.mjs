@@ -642,7 +642,7 @@ test('test_spec_7_2_pad_and_word_field_yield_the_same_sixteen_bits', async () =>
   for (const [thrown, expected] of [
     ['pairing is closed on the node; open it there and try again', /closed on the space/],
     ['the pairing code did not match; check the code on the node and try again', /did not match.*five attempts/],
-    ['too many attempts, or the code was replaced; read the code on the node now and try again in a moment', /too many tries, or a new code/],
+    ['the node is busy with another pairing, saw too many attempts, or replaced the code; read the code on the node now and try again in a moment', /busy with another pairing, there were too many tries, or a new code/],
     ['cannot pair: the node ended the connection (1006)', /^cannot pair: the space ended the connection \(1006\)$/],
     ['cannot pair: this browser will not keep the pairing; enable site storage and try again', /site storage/],
     ['cannot pair: the node stopped answering; check that you are on its network and try again', /^cannot pair: the space stopped answering/],

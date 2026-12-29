@@ -283,7 +283,7 @@ export function closeReason(code) {
   switch (code) {
     case 4404: return 'pairing is closed on the node; open it there and try again';
     case 4401: return 'the pairing code did not match; check the code on the node and try again';
-    case 4429: return 'too many attempts, or the code was replaced; read the code on the node now and try again in a moment';
+    case 4429: return 'the node is busy with another pairing, saw too many attempts, or replaced the code; read the code on the node now and try again in a moment';
     case 4403: return 'cannot pair: the node refused this device; if it was paired before, forget that pairing and pair again';
     case 4400: return 'pairing could not finish; open pairing on the node and try again';
     default: return `cannot pair: the node ended the connection (${code})`;

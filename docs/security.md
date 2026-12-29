@@ -434,6 +434,14 @@ confirmation still on its way is refused and nothing is sealed for it. A device 
 opens the pairing socket and then says nothing is dropped after thirty seconds, with no
 guess counted.
 
+A node runs one pairing at a time (`spec/protocol.md §7.5`). While a device or another
+space is pairing with it, or while it joins another space, any other device that tries is
+told the space is busy and to try again in a moment, and that try is not counted as a
+guess. A join the owner asks for at such a time is refused the same way, before anything
+is dialed. This stops two pairings from acting on an older picture of the node, such as
+a cluster it has just left. Keeping the node busy costs a stranger a guess each time,
+because a pairing starts only when the node accepts a device's first message.
+
 For comparison, a 6-digit banking OTP is roughly 20 bits with far worse ergonomics and
 frequently a 5-minute window.
 

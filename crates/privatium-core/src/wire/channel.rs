@@ -24,6 +24,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -133,6 +134,32 @@ impl Drop for Place {
                 unfinished.by_address.remove(&address);
             }
         }
+    }
+}
+
+/// The node's one pairing operation at a time (`spec/protocol.md §7.5`): an outgoing
+/// join, or an incoming exchange from its accepted start to its end. Two that overlapped
+/// would each act on what the node was when it began, such as its cluster or whether it
+/// may still join another.
+#[derive(Clone, Default)]
+pub(super) struct PairingSlot(Arc<AtomicBool>);
+
+/// The turn of the operation that holds the [`PairingSlot`], given back when dropped.
+pub(super) struct PairingTurn(Arc<AtomicBool>);
+
+impl PairingSlot {
+    /// The turn, or `None` while another operation holds it.
+    pub(super) fn take(&self) -> Option<PairingTurn> {
+        self.0
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok()
+            .map(|_| PairingTurn(Arc::clone(&self.0)))
+    }
+}
+
+impl Drop for PairingTurn {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
     }
 }
 
@@ -643,6 +670,60 @@ mod tests {
         holder.join().unwrap();
         serving.await.unwrap();
         assert_eq!(audited(&handler, &paired.device), (0, true));
+    }
+
+    /// `spec/protocol.md §7.5` — a node runs one pairing operation at a time. While one
+    /// runs, here an outgoing join that holds the node's turn, a device's start is refused
+    /// with 4429 before it is counted: no `pair.failed` row and no device row. An accepted
+    /// start holds the turn until its exchange ends, and the same device then pairs.
+    #[tokio::test(start_paused = true)]
+    async fn test_spec_7_5_a_second_pairing_operation_is_refused_while_one_runs() {
+        let root = tempfile::tempdir().unwrap();
+        let (handler, peer, client, start) = pairing(&root);
+        let joining = handler.pairing.take().unwrap();
+        assert!(handler.pairing.take().is_none());
+        let (socket, mut far) = pipe();
+        let serving = tokio::spawn(pair(handler.clone(), peer, socket));
+        assert!(matches!(far.next().await, Message::Text(_)));
+        far.send(Message::Text(start.clone().into()));
+        assert_eq!(
+            far.closed().await,
+            (4429, crate::pair::PairError::Busy.to_string())
+        );
+        serving.await.unwrap();
+        assert_eq!(audited(&handler, client.device()), (0, false));
+        drop(joining);
+
+        let (socket, mut far) = pipe();
+        let serving = tokio::spawn(pair(handler.clone(), peer, socket));
+        let (paired, client_sealed) = far.pair_up_to_the_sealed_message(client, start).await;
+        assert!(
+            handler.pairing.take().is_none(),
+            "the exchange holds the turn"
+        );
+        far.send(Message::Binary(client_sealed.into()));
+        assert_eq!(far.closed().await, (1000, "paired".to_owned()));
+        serving.await.unwrap();
+        assert_eq!(audited(&handler, &paired.device), (0, true));
+        assert!(handler.pairing.take().is_some(), "the turn is given back");
+    }
+
+    /// `spec/protocol.md §7.5` — the owner's join is refused while another pairing
+    /// operation runs, before anything is dialed, and says so.
+    #[tokio::test]
+    async fn test_spec_7_5_a_join_is_refused_while_another_pairing_runs() {
+        let root = tempfile::tempdir().unwrap();
+        let (handler, ..) = pairing(&root);
+        let code = handler.lock().pairing().unwrap().code();
+        let incoming = handler.pairing.take().unwrap();
+        // Nothing listens at port 1, so a join that dialed would fail another way.
+        let refused = handler
+            .run_join("http://127.0.0.1:1", code)
+            .await
+            .unwrap_err();
+        assert!(refused.to_string().contains("busy"), "{refused}");
+        drop(incoming);
+        assert!(handler.pairing.take().is_some());
     }
 
     /// A channel listens for revocations from before the last check its handshake makes
@@ -1884,6 +1965,11 @@ async fn pair(handler: Handler, peer: Peer, mut socket: impl Wire) {
         }
         let Message::Text(start) = receive_by(&mut socket, deadline).await? else {
             return Err(crate::pair::PairError::Format.into());
+        };
+        // Taken before the start is accepted, so a refusal counts no attempt (§7.5), and
+        // held until the exchange ends, with every step it runs.
+        let Some(_turn) = handler.pairing.take() else {
+            return Err(crate::pair::PairError::Busy.into());
         };
         let (exchange, reply) = attempt
             .step(move |node, device| {

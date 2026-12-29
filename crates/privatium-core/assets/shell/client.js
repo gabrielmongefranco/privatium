@@ -312,7 +312,7 @@ export function pairingScreen(options = {}) {
         const text = error.message || '';
         if (text.includes('pairing is closed')) say('Pairing is closed on the space. Open it there — Settings › Devices › Open pairing, or privatium pair — and press Pair again.');
         else if (text.includes('did not match')) say('The code did not match. Check the code on the space and try again; a code allows five attempts before a new one is shown there.');
-        else if (text.includes('too many attempts')) say('The space refused this attempt: too many tries, or a new code is on its screen now. Read the code there again and press Pair in a moment.');
+        else if (text.includes('too many attempts')) say('The space refused this attempt: it is busy with another pairing, there were too many tries, or a new code is on its screen now. Read the code there again and press Pair in a moment.');
         else say(text.replace(/\bnode\b/g, 'space') || 'Could not pair. Try again.');
         submit.disabled = false;
         return false;

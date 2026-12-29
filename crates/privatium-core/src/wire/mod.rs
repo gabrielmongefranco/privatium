@@ -126,6 +126,8 @@ pub struct Handler {
     timeouts: channel::ChannelTimeouts,
     /// The `/ws` sockets that have not finished the handshake, which are bounded.
     handshakes: channel::Handshakes,
+    /// The one pairing operation this node runs at a time (`spec/protocol.md §7.5`).
+    pairing: channel::PairingSlot,
 }
 
 impl std::fmt::Debug for Handler {
@@ -159,6 +161,7 @@ impl Handler {
             revoked: tokio::sync::broadcast::channel(64).0,
             timeouts: channel::ChannelTimeouts::default(),
             handshakes: channel::Handshakes::default(),
+            pairing: channel::PairingSlot::default(),
         }
     }
 

@@ -160,6 +160,10 @@ pub enum PairError {
         "cannot finish: a space paired, joined, admitted or revoked something meanwhile; open a new window and try again"
     )]
     Changed,
+    /// The node is already running a pairing operation: an outgoing join, or another
+    /// device's or node's exchange (`§7.5`). Refused before the attempt is counted.
+    #[error("the space is busy with another pairing; wait a moment and try again")]
+    Busy,
 }
 
 impl PairError {
@@ -168,7 +172,7 @@ impl PairError {
     pub fn close_code(&self) -> u16 {
         match self {
             Self::Closed => 4404,
-            Self::RateLimited | Self::Exhausted => 4429,
+            Self::RateLimited | Self::Exhausted | Self::Busy => 4429,
             Self::WrongCode => 4401,
             Self::Format | Self::Ttl | Self::Admit => 4400,
             Self::WindowKind { .. }
@@ -639,6 +643,7 @@ mod tests {
             PairError::DeviceKnown,
             PairError::Ttl,
             PairError::Changed,
+            PairError::Busy,
         ];
         for refusal in refusals {
             let text = refusal.to_string();
