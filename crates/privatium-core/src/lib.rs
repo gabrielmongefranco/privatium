@@ -535,11 +535,22 @@ pub enum Error {
     },
 
     /// This node's certificate has expired, so it serves its owner alone until it is
-    /// re-admitted (`spec/protocol.md §2.3.1`); what was asked needs a member.
+    /// re-admitted or renews its own certificate (`spec/protocol.md §2.3.1`); what was
+    /// asked needs a member. The text is for the owner; a peer is told less.
     #[error(
-        "this node's certificate has expired; it serves its owner alone until it is re-admitted with `privatium pair --join` (spec/protocol.md §2.3.1)"
+        "this space's certificate has expired, so it serves only you on this computer{}",
+        if *.alone {
+            "; no other space of its cluster is left, so restart Privatium and it renews the certificate itself (spec/protocol.md §2.3.1)"
+        } else {
+            " until another space of its cluster re-admits it: run `privatium pair --node` there and `privatium pair --join` here. If the other spaces are gone for good, revoke them on the Devices settings page, and this space renews its certificate at its next daily check or start (spec/protocol.md §2.3.1)"
+        }
     )]
-    CertificateExpired,
+    CertificateExpired {
+        /// Whether no other member of the cluster is left, so the node renews its own
+        /// certificate at its next start or daily check rather than waiting for
+        /// re-admission ([`Node::renews_alone`]).
+        alone: bool,
+    },
 
     /// This node's ID is in `sys_node_revocation` (`spec/protocol.md §2.3.4`): it syncs
     /// nothing and admits nobody, and the owner re-initializes it.

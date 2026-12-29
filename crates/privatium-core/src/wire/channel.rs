@@ -249,6 +249,23 @@ mod tests {
         assert!(frame.request(peer, host, session(), 0).is_err());
     }
 
+    /// A node that stops a pairing exchange because it has expired or was revoked closes
+    /// with 4403 and a reason short enough for `close` to send whole, whatever longer
+    /// advice the owner reads for the same error.
+    #[test]
+    fn an_expired_or_revoked_node_refuses_pairing_with_a_reason_that_fits() {
+        for error in [
+            crate::Error::CertificateExpired { alone: true },
+            crate::Error::CertificateExpired { alone: false },
+            crate::Error::NodeRevoked,
+        ] {
+            let (code, reason) = refusal(&error);
+            assert_eq!(code, 4403, "{error}");
+            assert!(reason.len() <= 120, "{} bytes: {reason}", reason.len());
+        }
+        assert!(PAIRING_UNFINISHED.len() <= 120);
+    }
+
     use crate::pair::handshake::Client;
 
     /// The longest a test waits for something that should happen at once.
@@ -1956,14 +1973,28 @@ async fn pair(handler: Handler, peer: Peer, mut socket: impl Wire) {
     }
     let (code, reason) = match result {
         Ok(outcome) => (1000, outcome.to_owned()),
-        Err(Stopped::Refused(crate::Error::Pair(e))) => (e.close_code(), e.to_string()),
-        Err(Stopped::Refused(
-            error @ (crate::Error::CertificateExpired | crate::Error::NodeRevoked),
-        )) => (4403, error.to_string()),
-        Err(Stopped::Refused(_) | Stopped::Late) => (
-            4400,
-            "pairing could not finish; open pairing on the node and try again".to_owned(),
-        ),
+        Err(Stopped::Refused(error)) => refusal(&error),
+        Err(Stopped::Late) => (4400, PAIRING_UNFINISHED.to_owned()),
     };
     close(&mut socket, code, &reason).await;
+}
+
+/// The reason a `/ws/pair` peer reads when the exchange ended without an outcome the node
+/// can name.
+const PAIRING_UNFINISHED: &str = "pairing could not finish; open pairing on the node and try again";
+
+/// The reason a `/ws/pair` peer reads when this node's certificate has expired. The
+/// owner's advice in `Error::CertificateExpired` is longer than a close reason may be.
+const PAIRING_EXPIRED: &str =
+    "that space's certificate has expired; it can pair again once it is renewed or re-admitted";
+
+/// The close code and reason for a pairing exchange the node refused (`spec/protocol.md
+/// §7.4.2`). Every reason fits the 120 bytes `close` sends whole.
+fn refusal(error: &crate::Error) -> (u16, String) {
+    match error {
+        crate::Error::Pair(e) => (e.close_code(), e.to_string()),
+        crate::Error::CertificateExpired { .. } => (4403, PAIRING_EXPIRED.to_owned()),
+        crate::Error::NodeRevoked => (4403, error.to_string()),
+        _ => (4400, PAIRING_UNFINISHED.to_owned()),
+    }
 }

@@ -1166,7 +1166,10 @@ fn test_spec_2_3_1_an_expired_node_starts_for_its_owner_and_refuses_every_channe
     assert!(node.query("notes", "SELECT 1 AS one", &[]).is_ok());
     // No device window; a node window for re-admission, and `pair = 0` regardless.
     let refused = node.pair_at(Duration::from_secs(120), now()).unwrap_err();
-    assert!(matches!(refused, Error::CertificateExpired), "{refused}");
+    assert!(
+        matches!(refused, Error::CertificateExpired { alone: false }),
+        "{refused}"
+    );
     node.pair_node_at(Duration::from_secs(120), now()).unwrap();
     assert!(node.pairing_open(now()));
     assert!(!node.discovery_facts().unwrap().pair(now()));
@@ -1627,6 +1630,32 @@ fn test_spec_2_3_1_an_expired_node_whose_peer_rows_record_past_expiries_still_wa
     let node = open(&root);
     assert!(node.renewed_alone());
     assert_eq!(node.standing(now()).unwrap(), Standing::Member);
+}
+
+/// The refusal an expired node gives its owner names the way back that fits it:
+/// re-admission, or revoking the other nodes, while its cluster records another node;
+/// a restart, which renews the certificate, when no other node is left.
+#[test]
+fn the_expired_refusal_gives_the_owner_advice_that_fits_the_node() {
+    let root = tempfile::tempdir().unwrap();
+    let mut node = open(&root);
+    let issued: jiff::Timestamp = node.identity().certificate().issued_at.parse().unwrap();
+    let later = issued + days(181);
+    let alone = node
+        .pair_at(Duration::from_secs(120), later)
+        .unwrap_err()
+        .to_string();
+    assert!(alone.contains("restart Privatium"), "{alone}");
+    assert!(!alone.contains("--join"), "{alone}");
+
+    add_member(&mut node, "c4mm9t3r", later + days(30));
+    let waiting = node
+        .pair_at(Duration::from_secs(120), later)
+        .unwrap_err()
+        .to_string();
+    assert!(waiting.contains("privatium pair --join"), "{waiting}");
+    assert!(waiting.contains("revoke"), "{waiting}");
+    assert!(!waiting.contains("restart Privatium"), "{waiting}");
 }
 
 /// `§2.3.1` — deleting `node.cert` renews nothing: the node puts back the certificate its

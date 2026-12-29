@@ -173,8 +173,14 @@ mod tests {
         node.identity =
             crate::Identity::load_or_create_at(&node.paths.identity_dir(), jiff::Timestamp::now())
                 .unwrap();
-        assert!(matches!(node.start_sync(), Err(Error::CertificateExpired)));
-        assert!(matches!(node.sync_now(), Err(Error::CertificateExpired)));
+        assert!(matches!(
+            node.start_sync(),
+            Err(Error::CertificateExpired { .. })
+        ));
+        assert!(matches!(
+            node.sync_now(),
+            Err(Error::CertificateExpired { .. })
+        ));
         assert!(node.sync.is_none());
     }
 
@@ -802,7 +808,9 @@ impl Node {
         match self.standing(jiff::Timestamp::now())? {
             Standing::Member => Ok(()),
             Standing::Revoked => Err(Error::NodeRevoked),
-            Standing::Expired => Err(Error::CertificateExpired),
+            Standing::Expired => Err(Error::CertificateExpired {
+                alone: self.renews_alone()?,
+            }),
         }
     }
 

@@ -198,7 +198,7 @@ impl Handler {
                     .await;
                 match opened {
                     Ok(window) => headers::json(StatusCode::OK, &serde_json::json!(window)),
-                    Err(error @ (Error::CertificateExpired | Error::NodeRevoked)) => {
+                    Err(error @ (Error::CertificateExpired { .. } | Error::NodeRevoked)) => {
                         headers::text(StatusCode::CONFLICT, format!("409 Conflict: {error}\n"))
                     }
                     Err(error) => self.failure(&error),
@@ -763,7 +763,7 @@ fn failure_status(error: &Error) -> StatusCode {
         Error::InvalidText { .. } | Error::OwnDevice => StatusCode::BAD_REQUEST,
         Error::DeviceUnknown { .. } => StatusCode::NOT_FOUND,
         Error::Pair(_) | Error::Join { .. } => StatusCode::BAD_REQUEST,
-        Error::CertificateExpired | Error::NodeRevoked => StatusCode::CONFLICT,
+        Error::CertificateExpired { .. } | Error::NodeRevoked => StatusCode::CONFLICT,
         _ => StatusCode::INTERNAL_SERVER_ERROR,
     }
 }

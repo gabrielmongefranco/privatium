@@ -91,7 +91,8 @@ method of `Node` at this version, generated from the source.
 - Bind ports ≥ 1024; ACME is DNS-01 only
 - Inspect `SyncReport`: a refused or interrupted range does not complete a pass
 - Check `standing(now)` before offering anything a cluster member does: an expired or
-  revoked node serves its owner alone until it is re-admitted or re-initialized
+  revoked node serves its owner alone until it is re-admitted, renews its own certificate
+  when no other node of its cluster is left, or is re-initialized
   (`spec/protocol.md §2.3.1`, `§2.3.4`), and `pair` for devices refuses on it
 - Handle `subscribe` events from other devices, even below a previously seen Lamport mark
 - Refresh on `sync_events()` wakes for prompt delivery. If you call nothing, incoming

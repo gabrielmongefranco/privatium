@@ -130,7 +130,11 @@ impl Node {
         match self.standing(now)? {
             Standing::Member => {}
             Standing::Expired if node => {}
-            Standing::Expired => return Err(Error::CertificateExpired),
+            Standing::Expired => {
+                return Err(Error::CertificateExpired {
+                    alone: self.renews_alone()?,
+                });
+            }
             Standing::Revoked => return Err(Error::NodeRevoked),
         }
         self.refresh_pairing(now)?;
