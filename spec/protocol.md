@@ -437,6 +437,14 @@ paragraph above says, which is safe only when its `data/` is the newest copy
 (`docs/backup-and-restore.md`). A node key generated at this start has issued nothing,
 so a node with a new identity never waits.
 
+A node that waits MUST record in `local/state.jsonl` that the log waits, before it records
+any heads its scan recovered, and MUST clear that record only when a completed pass
+confirms the log. Otherwise a node stopped before its first pass finds recorded heads
+that match its files at its next start, and appends under numbers a peer may already
+hold. At every start, and whenever an app is loaded again, a log whose record says it
+waits waits again, whatever its recorded heads say, unless the node has no other member
+to ask, in which case it does not wait and the record is cleared.
+
 While a log waits, every read of it works as usual, and every write of this node's to it
 MUST be refused with a message that says why and what to do; the data API answers 503
 (`spec/data-api.md §2`), and the app's page says so too. Rows a node writes about itself,

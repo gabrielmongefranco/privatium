@@ -228,6 +228,10 @@ pub struct AppLog {
     unreadable_reported: BTreeSet<PathBuf>,
     /// Why this node writes nothing to this log for now, if it does not.
     hold: Option<Hold>,
+    /// Whether this node's own head here waits for a pass to confirm it. Kept apart from
+    /// `hold` because a log that diverges while it waits has still not been confirmed,
+    /// and recorded in `local/state.jsonl` so the next start holds the log again.
+    unconfirmed: bool,
     /// Rows the node itself wrote while the log was held, each group one batch, written
     /// when it opens.
     kept: Vec<Vec<Kept>>,
@@ -346,6 +350,7 @@ impl AppLog {
                 .map(|left_out| left_out.segment.clone())
                 .collect(),
             hold: None,
+            unconfirmed: false,
             kept: Vec::new(),
         };
         // The whole lines before the unfinished one are read and served; nothing is
@@ -367,6 +372,7 @@ impl AppLog {
     /// §4.1`). A log already held stays as it is.
     pub(crate) fn hold_until_confirmed(&mut self) {
         self.hold.get_or_insert(Hold::Unconfirmed);
+        self.unconfirmed = true;
     }
 
     /// Take no write of this node's while it runs, because a peer holds other lines under
@@ -401,6 +407,7 @@ impl AppLog {
             return false;
         }
         self.hold = None;
+        self.unconfirmed = false;
         true
     }
 
@@ -683,9 +690,11 @@ impl AppLog {
         Ok(recovered)
     }
 
-    /// Record what this log now knows into `local/state.jsonl`.
+    /// Record what this log now knows into `local/state.jsonl`, including whether its own
+    /// head still waits for a pass to confirm it.
     pub fn save_to(&self, state: &mut State) {
         state.set(&self.slug, self.lamport.get(), self.heads.clone());
+        state.set_unconfirmed(&self.slug, self.unconfirmed);
     }
 
     /// The app slug.

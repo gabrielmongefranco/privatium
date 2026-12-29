@@ -939,6 +939,49 @@ async fn test_spec_4_1_a_restored_node_pulls_its_own_later_lines_before_it_write
     );
 }
 
+/// `spec/protocol.md §4.1`: a restored node stopped before any pass still waits for one
+/// at its next start. Once a completed pass with an active member has confirmed its own
+/// heads, a restart takes its writes at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_spec_4_1_a_log_a_pass_confirmed_is_not_held_again_after_a_restart() {
+    let held = Some(privatium_core::log::Hold::Unconfirmed);
+    let holds = |fixture: &common::Fixture| {
+        let node = fixture.handler.node().lock().unwrap();
+        (node.own_log_hold(common::APP), node.own_log_hold("_sys"))
+    };
+    let (b, root, dev, held_by_b) = restored_from_an_older_backup(&["r1"], &["r2"]).await;
+    let a = common::Fixture::open(root).await;
+    assert_eq!(holds(&a), (held, held));
+    let root = a.stop().await;
+
+    let a = common::Fixture::open(root).await;
+    assert_eq!(
+        holds(&a),
+        (held, held),
+        "a restart before any pass still waits"
+    );
+    teach_address(&a, &b);
+    let report = a.pass().await;
+    assert!(report.peers[0].completed, "{report:?}");
+    assert_eq!(holds(&a), (None, None));
+    assert_eq!(a.bytes(&dev), held_by_b, "A's later lines came back from B");
+    let root = a.stop().await;
+
+    let a = common::Fixture::open(root).await;
+    assert_eq!(holds(&a), (None, None), "a confirmed log is not held again");
+    a.append("r3", "after the restart");
+    let seqs: Vec<u64> = String::from_utf8(a.bytes(&dev))
+        .unwrap()
+        .lines()
+        .map(|line| {
+            serde_json::from_str::<serde_json::Value>(line).unwrap()["seq"]
+                .as_u64()
+                .unwrap()
+        })
+        .collect();
+    assert_eq!(seqs, vec![1, 2, 3]);
+}
+
 /// `spec/protocol.md §10.2`: when a peer holds a different line under one of this node's
 /// own numbers, this node's file is not a prefix of the peer's copy. The log stays closed
 /// to this node's writes, the owner is told once with a `log.diverged` row, the file is

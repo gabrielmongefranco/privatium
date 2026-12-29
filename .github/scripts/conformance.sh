@@ -341,10 +341,13 @@ run privatium cli \
 # (§3.1, §4.1).
 run privatium cluster \
   test_spec_4_1_a_restored_node_pulls_its_own_later_lines_before_it_writes \
+  test_spec_4_1_a_log_a_pass_confirmed_is_not_held_again_after_a_restart \
   test_spec_10_2_a_peer_holding_another_line_under_this_nodes_seq_keeps_the_log_closed
 run privatium-core apps \
   test_spec_4_1_a_node_with_no_other_active_member_does_not_wait_for_a_pass \
-  test_spec_4_1_a_member_with_an_expired_recorded_certificate_still_makes_a_restored_node_wait
+  test_spec_4_1_a_member_with_an_expired_recorded_certificate_still_makes_a_restored_node_wait \
+  test_spec_4_1_a_node_restarted_before_any_pass_still_holds_its_own_logs \
+  test_spec_4_1_a_held_app_log_stays_held_when_the_app_is_opened_again
 run privatium-core log \
   test_spec_4_1_a_recorded_head_above_the_lamport_counter_is_ignored
 run privatium-core torn_tail \

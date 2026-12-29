@@ -2152,6 +2152,10 @@ impl Node {
         }
 
         let recorded = self.state.get(slug).is_some();
+        let unconfirmed = self
+            .state
+            .get(slug)
+            .is_some_and(|record| record.unconfirmed);
         let (mut log, recovered) = AppLog::open(
             &self.paths,
             slug,
@@ -2161,9 +2165,13 @@ impl Node {
         )?;
         // A log a peer showed to differ stays closed however often it is loaded, and one
         // whose own head is in doubt waits for a pass (`spec/protocol.md §4.1`, `§10.2`).
+        // A diverged log that was waiting for a pass still waits for one at the next start.
         if self.diverged.contains(slug) {
             log.diverge(0);
-        } else if self.must_confirm(&recovered, recorded)? {
+            if unconfirmed {
+                log.hold_until_confirmed();
+            }
+        } else if self.must_confirm(&recovered, recorded, unconfirmed)? {
             log.hold_until_confirmed();
         }
         crate::log::report_own_head(slug, &recovered, log.hold().is_some());
