@@ -309,11 +309,13 @@ run privatium-core data \
 run privatium-core embedded \
   test_spec_data_7_query_refuses_a_result_past_the_limits
 # Sync: a range cut short is completed, and one app that did not reload holds back no
-# other app's callbacks (§10.2, Lua API §3.4); a peer ahead on this node's own log stops
-# only that log (§10.2).
+# other app's callbacks (§10.2, Lua API §3.4); a range received after a line appended by
+# hand leaves the counters past that line (§4.1, §4.3); a peer ahead on this node's own
+# log stops only that log (§10.2).
 run privatium-core sync \
   test_spec_10_2_a_range_cut_short_after_a_line_without_seq_is_completed_not_repeated \
-  test_spec_lua_3_4_an_app_that_did_not_reload_does_not_hold_back_other_apps_callbacks
+  test_spec_lua_3_4_an_app_that_did_not_reload_does_not_hold_back_other_apps_callbacks \
+  test_spec_4_3_a_range_received_after_a_hand_appended_line_keeps_the_counters_past_it
 run privatium cluster \
   test_spec_10_2_a_peer_ahead_on_this_nodes_own_log_does_not_stop_the_other_logs
 # Lua limits: an append loop fails its request, and rawset on the environment lasts one

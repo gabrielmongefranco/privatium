@@ -137,6 +137,10 @@ impl Node {
             self.audit_standing(jiff::Timestamp::now())?;
             self.refresh_sys(&cutoff)?;
         } else if let Some(loaded) = self.apps.get_mut(app) {
+            // A cache that was behind the log before the copy can be behind because another
+            // program added lines the added bytes do not hold. The whole log is then read
+            // again, so the counters cover those lines too (`spec/protocol.md §4.1`, `§4.3`).
+            let tails = tails.filter(|_| current);
             // The events new to this node, so that each is applied and announced once
             // (`spec/data-api.md §3`).
             let (accepted, deferred): (BTreeMap<(String, u64), events::Event>, _) = match &tails {

@@ -1247,3 +1247,73 @@ fn test_spec_4_4_a_received_event_inside_the_horizon_later_is_applied_by_the_nex
     assert!(!stale(&node));
     assert_eq!(digests(&node), replayed(&node, DDL));
 }
+
+/// `spec/protocol.md §4.3`, `§4.1` — a line appended by hand before a range arrives still moves the counters: the next local event ranks above it and, in this node's own file, follows its `seq`.
+#[test]
+fn test_spec_4_3_a_range_received_after_a_hand_appended_line_keeps_the_counters_past_it() {
+    let ts = "2026-09-01T00:00:00.000Z";
+    let hand_append = |node: &Node, dev: &str, text: &str| {
+        use std::io::Write as _;
+        let file = node.paths().app_log_dir(APP).join(format!("{dev}.jsonl"));
+        let mut file = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(file)
+            .unwrap();
+        file.write_all(text.as_bytes()).unwrap();
+    };
+    let local = |node: &mut Node| {
+        node.append(
+            APP,
+            privatium_core::Event::put(
+                "profile",
+                "own",
+                serde_json::json!({"display_name": "local"}),
+            ),
+        )
+        .unwrap()
+    };
+
+    // Another device's file, appended to by another program.
+    let root = tempfile::tempdir().unwrap();
+    let mut node = Node::open(root.path()).unwrap();
+    node.open_app(APP, DDL).unwrap();
+    node.receive(APP, ZULU, named(1, 1, ts, ZULU, "zulu", "first").as_bytes())
+        .unwrap();
+    hand_append(&node, ZULU, &named(2, 500, ts, ZULU, "zulu", "by hand"));
+    node.receive(
+        APP,
+        BRAVO,
+        named(1, 2, ts, BRAVO, "bravo", "sent").as_bytes(),
+    )
+    .unwrap();
+    let own = local(&mut node);
+    assert!(
+        own.lam > 500,
+        "lam {} is not above the line by hand",
+        own.lam
+    );
+    assert_eq!(name_of(&node, "zulu").as_deref(), Some("by hand"));
+    drop(node);
+
+    // This node's own file, appended to by another program.
+    let root = tempfile::tempdir().unwrap();
+    let mut node = Node::open(root.path()).unwrap();
+    node.open_app(APP, DDL).unwrap();
+    let dev = node.id().to_string();
+    assert_eq!(local(&mut node).seq, 1);
+    hand_append(&node, &dev, &named(2, 600, ts, &dev, "mine", "by hand"));
+    node.receive(
+        APP,
+        BRAVO,
+        named(1, 2, ts, BRAVO, "bravo", "sent").as_bytes(),
+    )
+    .unwrap();
+    let own = local(&mut node);
+    assert_eq!(own.seq, 3, "the next seq after the line by hand");
+    assert!(
+        own.lam > 600,
+        "lam {} is not above the line by hand",
+        own.lam
+    );
+}
