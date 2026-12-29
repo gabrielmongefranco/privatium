@@ -14,17 +14,22 @@ set -euo pipefail
 # run <package> <test binary> <test name>...: every name, exactly, and as many passes.
 run() {
   local package="$1" binary="$2"
+  : "$package"
   shift 2
   local expected=$#
   local out
   local target=(--test "$binary")
   [ "$binary" = lib ] && target=(--lib)
-  out="$(cargo test -p "$package" --locked "${target[@]}" -- --exact "$@" 2>&1)" || {
+  # The whole workspace is selected, as the test step selects it, so cargo reuses the
+  # binaries that step built. With `-p` alone, features are resolved for that package
+  # only and every test binary is compiled a second time. The package still names
+  # where the tests live; a name that runs in no binary fails the count below.
+  out="$(cargo test --workspace --locked "${target[@]}" -- --exact "$@" 2>&1)" || {
     echo "$out"
     exit 1
   }
   local passed
-  passed="$(grep -o '[0-9]* passed' <<<"$out" | tail -n 1 | cut -d' ' -f1)"
+  passed="$(grep -o '[0-9]* passed' <<<"$out" | awk '{ total += $1 } END { print total + 0 }')"
   if [[ "$passed" != "$expected" ]]; then
     echo "$out"
     echo "conformance: $binary: expected $expected named tests to run, $passed passed"
