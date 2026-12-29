@@ -157,6 +157,11 @@ pub const KIND_LOG_UNFINISHED: &str = "log.unfinished";
 /// the app without it until it can (`spec/protocol.md §10.5`). A `warn`.
 pub const KIND_LOG_UNREADABLE: &str = "log.unreadable";
 
+/// A peer holds lines under this node's own numbers in an app's log that are not this
+/// node's own file's (`spec/protocol.md §10.2`); the node stopped writing to that log.
+/// A `warn`.
+pub const KIND_LOG_DIVERGED: &str = "log.diverged";
+
 /// A batch in a log file has fewer lines than its first line announced
 /// (`spec/protocol.md §4.1`): a crash between the write and the disk. Its lines are
 /// skipped by every reader and stay in the file; this row is written once.

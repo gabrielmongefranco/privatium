@@ -154,6 +154,8 @@ pub struct Identity {
     certificate: Certificate,
     renewed: bool,
     founded: bool,
+    /// Whether this start generated `node.key`, so no line anywhere can carry this ID yet.
+    generated: bool,
     /// Whether `node.cert` was missing beside a cluster key this start did not create.
     /// [`settle_certificate`](Self::settle_certificate) writes the one held meanwhile.
     certificate_missing: bool,
@@ -289,6 +291,7 @@ impl Identity {
             certificate,
             renewed,
             founded,
+            generated,
             certificate_missing,
         })
     }
@@ -326,6 +329,13 @@ impl Identity {
     /// Whether `node.cert` was missing at load and has not been written since.
     pub(crate) fn certificate_missing(&self) -> bool {
         self.certificate_missing
+    }
+
+    /// Whether this start generated the node key: a node ID no log can hold a line of
+    /// yet, on this disk or on any peer (`spec/protocol.md §4.1`).
+    #[must_use]
+    pub fn generated(&self) -> bool {
+        self.generated
     }
 
     /// Whether this start generated the cluster key — the one case a node founds a

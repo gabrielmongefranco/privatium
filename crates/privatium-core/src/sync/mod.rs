@@ -860,6 +860,10 @@ pub struct PeerTable {
     pub peers: BTreeMap<String, PeerEntry>,
     /// Certificate expiry in UTC; absent if this node is revoked or invalid.
     pub until: Option<jiff::Timestamp>,
+    /// Apps, `_sys` included, whose own log takes no write of this node's for now
+    /// (`spec/protocol.md §4.1`). A pass compares this node's own file with each peer's
+    /// copy of it there.
+    pub held: BTreeSet<String>,
 }
 
 pub(crate) struct SyncFacts {
@@ -882,6 +886,17 @@ pub(crate) enum Item {
     Control {
         control: Control,
         done: oneshot::Sender<std::result::Result<(), &'static str>>,
+    },
+    /// A page of this node's own log as a peer holds it: the lines after envelope
+    /// `after`, the peer's head for this node there being `peer_head`
+    /// (`spec/protocol.md §10.2`).
+    Own {
+        peer: PeerEntry,
+        app: String,
+        after: u64,
+        peer_head: u64,
+        bytes: Vec<u8>,
+        done: oneshot::Sender<std::result::Result<ReceiveReport, &'static str>>,
     },
     /// A request for one log's length-frozen source. The node answers it between its
     /// own writes, so the source never ends inside a batch still being written.
@@ -910,6 +925,12 @@ pub(crate) enum Control {
         reason: &'static str,
         app: Option<String>,
         failures: u32,
+    },
+    /// A pass with the peer reached this node's own log for the app and found or copied
+    /// back every line of this node's own the peer holds there.
+    Confirmed {
+        peer: String,
+        app: String,
     },
     Expired,
 }
@@ -1213,6 +1234,7 @@ impl Node {
             peers,
             until,
             max_body: crate::wire::ApiSettings::read(self).max_body,
+            held: self.held_logs().into_keys().collect(),
         })
     }
 
@@ -1327,6 +1349,7 @@ impl Node {
         let mut grouped: BTreeMap<String, BTreeMap<String, Vec<Pending>>> = BTreeMap::new();
         let mut controls = Vec::new();
         let mut sources = Vec::new();
+        let mut owns = Vec::new();
         for item in items {
             match item {
                 Item::Page {
@@ -1340,6 +1363,14 @@ impl Node {
                     entry.push((peer, bytes, done));
                 }
                 Item::Control { control, done } => controls.push((control, done)),
+                Item::Own {
+                    peer,
+                    app,
+                    after,
+                    peer_head,
+                    bytes,
+                    done,
+                } => owns.push((peer, app, after, peer_head, bytes, done)),
                 Item::Source {
                     app,
                     dev,
@@ -1361,6 +1392,28 @@ impl Node {
         groups.extend(grouped);
         self.draining = true;
         let result = (|| {
+            // Pages of this node's own log, in the order they came: a pass sends the next
+            // only once this one is answered.
+            for (peer, app, after, peer_head, bytes, done) in owns {
+                let table = self.peer_table()?;
+                if table
+                    .until
+                    .is_none_or(|until| jiff::Timestamp::now() >= until)
+                    || table.peers.get(&peer.id) != Some(&peer)
+                {
+                    let _ = done.send(Err("range sender expired, was revoked, or changed pins"));
+                    continue;
+                }
+                let report = match self.receive_own(&app, &peer.id, after, &bytes, peer_head) {
+                    Ok(report) => Ok(report),
+                    Err(crate::Error::OwnLogHeld {
+                        hold: log::Hold::Diverged,
+                        ..
+                    }) => Err("this node's own log differs from the peer's copy"),
+                    Err(_) => Err("this node's own lines could not be validated and received"),
+                };
+                let _ = done.send(report);
+            }
             for (app, group) in groups {
                 // The preceding system range may revoke a sender whose app page was
                 // already queued. Recheck pins here, before any destination is opened.
@@ -1449,20 +1502,26 @@ impl Node {
                     self.store.note_peer_synced(&peer).map_err(boxed)?;
                 }
                 self.sync_status.insert(
-                    peer,
+                    peer.clone(),
                     PeerStatus {
                         completed_at: Some(jiff::Timestamp::now()),
                         stopped: None,
                         alerted: false,
                     },
                 );
-                self.renew_certificate_if_due(jiff::Timestamp::now())?;
+                // Every log this node holds for its own head has been compared with that
+                // member's copy, and its lines copied back (`spec/protocol.md §4.1`).
+                let now = jiff::Timestamp::now();
+                if self.is_active_member(&peer, now)? {
+                    self.confirm_own_logs()?;
+                }
+                self.renew_certificate_if_due(now)?;
             }
             Control::PeerSeen(peer) => {
                 if self.sync_seen.contains(&peer) {
                     return Ok(false);
                 }
-                self.sys.put(
+                self.sys.put_when_open(
                     sys::AUDIT,
                     &crate::new_ulid(),
                     &sys::AuditRow::info(&log::now(), sys::KIND_SYNC_PEER_SEEN, Some(&peer), "{}"),
@@ -1473,7 +1532,7 @@ impl Node {
                 if self.sync_expired.contains(&peer) {
                     return Ok(false);
                 }
-                self.sys.put(
+                self.sys.put_when_open(
                     sys::AUDIT,
                     &crate::new_ulid(),
                     &sys::AuditRow::warn(&log::now(), sys::KIND_CERT_EXPIRED, Some(&peer), "{}"),
@@ -1484,7 +1543,7 @@ impl Node {
                 let detail =
                     serde_json::json!({"from_kind":from.to_string(),"to_kind":to.to_string()})
                         .to_string();
-                self.sys.put(
+                self.sys.put_when_open(
                     sys::AUDIT,
                     &crate::new_ulid(),
                     &sys::AuditRow::info(
@@ -1515,7 +1574,7 @@ impl Node {
                 if let Some(app) = app {
                     detail["app"] = app.into();
                 }
-                self.sys.put(
+                self.sys.put_when_open(
                     sys::AUDIT,
                     &crate::new_ulid(),
                     &sys::AuditRow::warn(
@@ -1527,6 +1586,11 @@ impl Node {
                 )?;
                 if let Some(status) = self.sync_status.get_mut(&peer) {
                     status.alerted = true;
+                }
+            }
+            Control::Confirmed { peer, app } => {
+                if self.is_active_member(&peer, jiff::Timestamp::now())? {
+                    self.confirm_own_log(&app)?;
                 }
             }
             Control::Expired => {

@@ -310,6 +310,33 @@ impl Engine {
             .map_err(|_| "node stopped before durably receiving the range")?
     }
 
+    /// Hand one page of this node's own log, as the peer holds it after envelope `after`,
+    /// to the node, which compares it with its own file and receives what lies past the
+    /// file's end (`spec/protocol.md §10.2`).
+    async fn receive_own(
+        &self,
+        peer: &PeerEntry,
+        app: &str,
+        after: u64,
+        peer_head: u64,
+        bytes: Vec<u8>,
+    ) -> Outcome<super::ReceiveReport> {
+        self.authorized(peer)?;
+        let (done, answer) = oneshot::channel();
+        self.enqueue(Item::Own {
+            peer: peer.clone(),
+            app: app.into(),
+            after,
+            peer_head,
+            bytes,
+            done,
+        })
+        .await?;
+        answer
+            .await
+            .map_err(|_| "node stopped before comparing its own lines")?
+    }
+
     /// One log frozen at its complete-line boundary by the node, between its writes.
     /// This thread does not hold the node lock, and a read of its own could stop inside
     /// a batch the writer has only partly written, which a peer would then audit as a
@@ -570,13 +597,18 @@ impl Engine {
                 self.refuse(report, &app, "local app heads could not be read");
                 continue;
             };
-            let devices: BTreeSet<_> = local
+            let mut devices: BTreeSet<_> = local
                 .heads
                 .keys()
                 .chain(&local.unreadable)
                 .chain(remote.keys())
                 .cloned()
                 .collect();
+            // A log held for this node's own head is confirmed by this pass even where
+            // neither side holds a line of this node's in it.
+            if self.peers.borrow().held.contains(&app) {
+                devices.insert(self.facts.id.clone());
+            }
             for dev in devices {
                 if local.unreadable.contains(&dev) {
                     whole = false;
@@ -615,6 +647,11 @@ impl Engine {
     /// Bring one origin's log level with a peer's, in whichever direction is behind.
     /// A problem with this one log is a [`Refused::Log`], so the pass goes on to the
     /// next; only a channel or standing problem is a [`Refused::Fault`].
+    ///
+    /// This node's own log is first read from the peer and compared with this node's
+    /// file when the peer holds more of it, or when the node holds the log until a pass
+    /// confirms its head (`spec/protocol.md §4.1`); the lines the file lacks are copied
+    /// back, and the rest of the log goes on as usual.
     async fn sync_log(
         &self,
         client: &mut Client,
@@ -625,17 +662,25 @@ impl Engine {
         let LogRange {
             app,
             dev,
-            ours,
+            mut ours,
             theirs,
         } = range;
-        if theirs > ours {
-            // A peer can be ahead on this node's own log after an older `data/` was
-            // restored. The receiver refuses this node's own file, so only that log waits.
-            if dev == self.facts.id {
-                return Err(Refused::Log(
-                    "peer advertises missing lines for this node's own log",
-                ));
+        if dev == self.facts.id {
+            let held = self.peers.borrow().held.contains(app);
+            if theirs > ours || (theirs > 0 && held) {
+                ours = ours.max(self.pull_own(client, peer, app, theirs, report).await?);
             }
+            // Every line of this node's own that the peer holds here is now on this disk,
+            // so a log held for its head can open (`spec/protocol.md §4.1`).
+            if held {
+                self.control(Control::Confirmed {
+                    peer: peer.id.clone(),
+                    app: app.into(),
+                })
+                .await?;
+            }
+        }
+        if theirs > ours {
             let mut after = ours;
             for page in 0..PAGE_LIMIT {
                 self.authorized(peer)?;
@@ -735,6 +780,66 @@ impl Engine {
             }
         }
         Ok(())
+    }
+
+    /// Read the peer's copy of this node's own log for `app` from its first line, up to
+    /// `theirs`, page by page, and hand each page to the node to compare with its own file
+    /// and to receive what lies past the file's end. Returns the head the node's own file
+    /// then reaches with the pages read.
+    async fn pull_own(
+        &self,
+        client: &mut Client,
+        peer: &PeerEntry,
+        app: &str,
+        theirs: u64,
+        report: &mut PeerReport,
+    ) -> std::result::Result<u64, Refused> {
+        let dev = self.facts.id.as_str();
+        let mut after = 0;
+        for page in 0..PAGE_LIMIT {
+            self.authorized(peer)?;
+            let response = client
+                .request(
+                    "GET",
+                    &format!("/api/v1/sync/pull?app={app}&dev={dev}&after={after}"),
+                    Vec::new(),
+                    self.limit().saturating_mul(2),
+                )
+                .await?;
+            if response.status != 200 {
+                return Err(Refused::Log("peer refused a pull range"));
+            }
+            let next = response.number("pv-next")?;
+            let head = response.number("pv-head")?;
+            if next <= after || next > head || head < theirs || response.body.is_empty() {
+                return Err(Refused::Log("pull page made no valid sequence progress"));
+            }
+            let received = self
+                .receive_own(peer, app, after, theirs, response.body)
+                .await
+                .map_err(|reason| {
+                    // A closed inbox is the node going away, not this log's problem.
+                    if self.inbox.is_closed() {
+                        Refused::Fault(reason)
+                    } else {
+                        Refused::Log(reason)
+                    }
+                })?;
+            if received.head != next {
+                return Err(Refused::Log(
+                    "pull cursor differs from the durable received head",
+                ));
+            }
+            report.pulled_lines += received.lines;
+            after = next;
+            if after == head {
+                return Ok(after);
+            }
+            if page + 1 == PAGE_LIMIT {
+                return Err(Refused::Log("pull range exceeded the page limit"));
+            }
+        }
+        Ok(after)
     }
 }
 
@@ -975,6 +1080,7 @@ mod tests {
             max_body: 1024 * 1024,
             peers: BTreeMap::new(),
             until: Some(jiff::Timestamp::now() + jiff::SignedDuration::from_hours(24)),
+            held: BTreeSet::new(),
         });
         let (append, append_rx) = watch::channel(0);
         let (inbox, items) = mpsc::channel(8);
@@ -1069,6 +1175,7 @@ mod tests {
             max_body: 1024 * 1024,
             peers: BTreeMap::from([(entry.id.clone(), entry)]),
             until: Some(jiff::Timestamp::now() + jiff::SignedDuration::from_hours(24)),
+            held: BTreeSet::new(),
         });
         let (append, append_rx) = watch::channel(0);
         let (inbox, items) = mpsc::channel(8);
@@ -1201,6 +1308,9 @@ mod tests {
                     Item::Page { done, .. } => {
                         let _ = done.send(Err("no page is expected"));
                     }
+                    Item::Own { done, .. } => {
+                        let _ = done.send(Err("no page of the node's own log is expected"));
+                    }
                 }
             }
         });
@@ -1254,7 +1364,7 @@ mod tests {
                     Item::Control { done, .. } => {
                         let _ = done.send(Ok(()));
                     }
-                    Item::Page { .. } | Item::Source { .. } => {
+                    Item::Page { .. } | Item::Own { .. } | Item::Source { .. } => {
                         panic!("a peer with no address sends or asks for no records")
                     }
                 }

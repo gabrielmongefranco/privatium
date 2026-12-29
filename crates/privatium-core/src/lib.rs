@@ -375,6 +375,18 @@ pub enum Error {
         reason: String,
     },
 
+    /// This node writes nothing of its own to this app's log for now
+    /// (`spec/protocol.md §4.1`, `§10.2`): it waits to sync with another node of its
+    /// cluster, or a peer holds other lines under its numbers. What the app holds stays
+    /// readable.
+    #[error("{}", held_message(app, *hold))]
+    OwnLogHeld {
+        /// The app, or `_sys` for the node's own records.
+        app: String,
+        /// Why.
+        hold: log::Hold,
+    },
+
     /// A log file ends in the middle of a line.
     ///
     /// What a crash during an append leaves behind. Never repaired by the program on its
@@ -572,6 +584,35 @@ pub enum Error {
     },
 }
 
+/// The owner's words for [`Error::OwnLogHeld`]: what is not saved, why, and what to do.
+fn held_message(app: &str, hold: log::Hold) -> String {
+    let what = if app == sys::SLUG {
+        "Privatium's own records, such as settings and devices".to_owned()
+    } else {
+        format!("the app \"{app}\"")
+    };
+    held_text(&what, hold)
+}
+
+/// [`held_message`] about `what`, a phrase such as `this app`.
+fn held_text(what: &str, hold: log::Hold) -> String {
+    match hold {
+        log::Hold::Unconfirmed => format!(
+            "This computer cannot save changes to {what} yet. It may be missing records it \
+             saved before, so it first syncs with another computer in your cluster and copies \
+             them back. You can still read everything. Keep that other computer on and \
+             connected, then try again."
+        ),
+        log::Hold::Diverged => format!(
+            "This computer cannot save changes to {what}. Its records here do not match the \
+             copy another computer in your cluster holds. You can still read everything. To \
+             fix this, restore your newest backup of the data folder, or set this computer up \
+             again with a new identity and join it to your cluster. The backup and restore \
+             guide explains both."
+        ),
+    }
+}
+
 /// What this node may do for the cluster it belongs to (`spec/protocol.md §2.3.1`,
 /// `§2.3.4`). A member does everything; the other two serve the owner alone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -682,6 +723,13 @@ pub struct Node {
     /// The one pairing operation this node runs at a time, shared with the handler that
     /// serves it (`spec/protocol.md §7.5`).
     pairing_slot: pair::PairingSlot,
+    /// Whether this start found no record of `_sys` in `local/state.jsonl` beside a node
+    /// key it did not generate, so no head of this node's own can be trusted until a
+    /// completed pass confirms it (`spec/protocol.md §4.1`). Cleared by that pass.
+    own_heads_unknown: bool,
+    /// Apps whose own log a peer showed to differ from this node's while this process
+    /// runs, loaded or not (`spec/protocol.md §10.2`).
+    diverged: std::collections::BTreeSet<String>,
     /// Whether this start renewed an expired certificate because no other member
     /// of the cluster could re-admit this node (`spec/protocol.md §2.3.1`).
     renewed_alone: bool,
@@ -734,19 +782,29 @@ impl Node {
         let mut state = local::State::load(&paths.local_state())?;
 
         // 3. The _sys log. Opening it is what recovers `seq` and `lam` (§4.1, §4.3) and
-        //    what applies §4.4 to everything already on disk.
+        //    what applies §4.4 to everything already on disk. A head this node cannot
+        //    trust holds the log until a peer confirms it; whether there is a peer to ask
+        //    is known once the tables exist, below.
+        let own_heads_unknown = !identity.generated() && state.get(sys::SLUG).is_none();
+        let recorded = state.get(sys::SLUG).is_some();
         let (mut sys, recovered) =
             AppLog::open(&paths, sys::SLUG, identity.id(), Durability::Sync, &state)?;
+        if own_head_in_doubt(&recovered, recorded, own_heads_unknown, &identity) {
+            sys.hold_until_confirmed();
+        }
 
         // Reconcile public identity facts from the log, including roots created before
         // cluster identity existed (spec/protocol.md §2.3). Caches carry no authority.
+        // A held log is bootstrapped when it opens.
         let first_run = sys.seq() == 0;
         restore_missing_certificate(&sys, &mut identity, &paths.identity_dir())?;
         // A `_sys` file of this node's own that ends in the middle of a line takes no
         // append until the owner sets the line aside (§4.1); the rows are written at the
         // first start after that.
-        let bootstrapped = bootstrap_sys(&mut sys, &identity);
-        unless_sys_closed(&sys, bootstrapped)?;
+        if sys.hold().is_none() {
+            let bootstrapped = bootstrap_sys(&mut sys, &identity);
+            unless_sys_closed(&sys, bootstrapped)?;
+        }
 
         // 5. Anything step 3 found that the owner is entitled to hear about. After the
         //    bootstrap, because an audit row cannot be written to a log that has no node
@@ -815,9 +873,17 @@ impl Node {
             sync_diverged: std::collections::BTreeSet::new(),
             pull_resume: BTreeMap::new(),
             pairing_slot: pair::PairingSlot::default(),
+            own_heads_unknown,
+            diverged: std::collections::BTreeSet::new(),
             renewed_alone: false,
             lock,
         };
+        // A node whose registry holds no other active member of its cluster has no peer
+        // to learn its own lines from, so it does not wait (spec/protocol.md §4.1).
+        if node.sys.hold().is_some() && !node.has_other_active_member(jiff::Timestamp::now())? {
+            node.confirm_sys()?;
+        }
+        log::report_own_head(sys::SLUG, &recovered, node.sys.hold().is_some());
         // A node with no other member renews its own expired certificate at start,
         // since no member exists that could re-admit it (spec/protocol.md §2.3.1). It reads
         // the tables, so it runs once they exist. A certificate due for renewal is one put
@@ -931,8 +997,108 @@ impl Node {
         } else {
             sys::AuditRow::alert(&at, kind, Some(&id), &detail)
         };
-        self.sys.put(sys::AUDIT, &new_ulid(), &row)?;
+        self.sys.put_when_open(sys::AUDIT, &new_ulid(), &row)?;
         Ok(true)
+    }
+
+    /// Open `_sys` when it waits for a pass to confirm this node's own head, writing the
+    /// node's own rows and what was kept meanwhile, and bring the tables level with them.
+    fn confirm_sys(&mut self) -> Result<()> {
+        if self.sys.open_confirmed() {
+            // The node's own rows first, as at a start that did not wait, so the audit
+            // rows kept meanwhile follow a node row (`spec/protocol.md §2.3`). While the
+            // file ends in the middle of a line, both wait for the owner to set it aside
+            // (§4.1).
+            let bootstrapped = bootstrap_sys(&mut self.sys, &self.identity);
+            unless_sys_closed(&self.sys, bootstrapped)?;
+            self.sys.write_kept_rows()?;
+            self.refresh_sys(&store::cutoff_now())?;
+            self.flush()?;
+        }
+        Ok(())
+    }
+
+    /// Open `app`'s log, or `_sys`, if it waits for a pass to confirm this node's own head
+    /// there (`spec/protocol.md §4.1`): a pass with an active member of the cluster has
+    /// just found or copied back every line of this node's own that member holds there.
+    pub(crate) fn confirm_own_log(&mut self, app: &str) -> Result<()> {
+        if app == sys::SLUG {
+            return self.confirm_sys();
+        }
+        if let Some(loaded) = self.apps.get_mut(app)
+            && loaded.log.confirm()?
+        {
+            self.flush()?;
+        }
+        Ok(())
+    }
+
+    /// Open every log that waits for a pass to confirm this node's own head
+    /// (`spec/protocol.md §4.1`): a pass with an active member of the cluster has just
+    /// completed, so any line of this node's own that member held is now on this disk.
+    pub(crate) fn confirm_own_logs(&mut self) -> Result<()> {
+        self.confirm_sys()?;
+        for app in self.apps.values_mut() {
+            app.log.confirm()?;
+        }
+        self.own_heads_unknown = false;
+        self.flush()
+    }
+
+    /// Why this node writes nothing of its own to `app`'s log for now, if it does not
+    /// (`spec/protocol.md §4.1`, `§10.2`). `_sys` names the node's own records.
+    #[must_use]
+    pub fn own_log_hold(&self, app: &str) -> Option<log::Hold> {
+        if app == sys::SLUG {
+            return self.sys.hold();
+        }
+        match self.apps.get(app) {
+            Some(loaded) => loaded.log.hold(),
+            None => self.diverged.contains(app).then_some(log::Hold::Diverged),
+        }
+    }
+
+    /// What an app's own page says while this node writes nothing of its own to the
+    /// app's log (`spec/protocol.md §4.1`, `§10.2`), or `None` while it writes.
+    #[must_use]
+    pub fn own_log_notice(&self, app: &str) -> Option<String> {
+        self.own_log_hold(app)
+            .map(|hold| held_text("this app", hold))
+    }
+
+    /// What the launcher says while this node writes nothing of its own to its own
+    /// records, `_sys`, or `None` while it writes.
+    #[must_use]
+    pub fn own_records_notice(&self) -> Option<String> {
+        self.sys.hold().map(|hold| held_message(sys::SLUG, hold))
+    }
+
+    /// Every log, `_sys` included, that takes no write of this node's for now.
+    pub(crate) fn held_logs(&self) -> BTreeMap<String, log::Hold> {
+        let mut held: BTreeMap<String, log::Hold> = self
+            .diverged
+            .iter()
+            .map(|app| (app.clone(), log::Hold::Diverged))
+            .collect();
+        if let Some(hold) = self.sys.hold() {
+            held.insert(sys::SLUG.to_owned(), hold);
+        }
+        for (slug, app) in &self.apps {
+            if let Some(hold) = app.log.hold() {
+                held.insert(slug.clone(), hold);
+            }
+        }
+        held
+    }
+
+    /// Whether this start must hold an app's own log until a pass confirms it, given what
+    /// recovery found and whether `local/state.jsonl` holds a record of the log: the head
+    /// is in doubt and another active member exists to ask (`spec/protocol.md §4.1`).
+    pub(crate) fn must_confirm(&self, recovered: &log::Recovered, recorded: bool) -> Result<bool> {
+        Ok(
+            own_head_in_doubt(recovered, recorded, self.own_heads_unknown, &self.identity)
+                && self.has_other_active_member(jiff::Timestamp::now())?,
+        )
     }
 
     /// Write `local/state.jsonl` if anything has changed since it was last written.
@@ -1110,19 +1276,18 @@ impl Node {
             "bytes": snapshot.bytes,
         }))?;
         let at = log::now();
-        self.sys.batch(|batch| {
-            batch.put(
+        self.sys.write_when_open(vec![
+            log::Kept::put(
                 sys::SNAPSHOT,
                 &id,
                 &sys::SnapshotRow::new(snapshot, &counts, &created_by, None),
-            )?;
-            batch.put(
+            )?,
+            log::Kept::put(
                 sys::AUDIT,
                 &new_ulid(),
                 &sys::AuditRow::info(&at, sys::KIND_SNAPSHOT_CREATED, Some(&id), &detail),
-            )
-        })?;
-        Ok(())
+            )?,
+        ])
     }
 
     /// Rebuild `app`'s cache by `spec/protocol.md §5.3`'s three tiers, reporting which one
@@ -1168,7 +1333,7 @@ impl Node {
             let counts = snapshot.manifest.row_counts_json();
             let created_by = self.identity.id().as_str().to_owned();
             let now = log::now();
-            self.sys.put(
+            self.sys.put_when_open(
                 sys::SNAPSHOT,
                 &id.to_string(),
                 &sys::SnapshotRow::new(&snapshot, &counts, &created_by, Some(&now)),
@@ -1213,14 +1378,14 @@ impl Node {
                 "retention_days": retention.snapshot_days,
             }))?;
             let at = log::now();
-            self.sys.batch(|batch| {
-                batch.del(sys::SNAPSHOT, &id)?;
-                batch.put(
+            self.sys.write_when_open(vec![
+                log::Kept::del(sys::SNAPSHOT, &id),
+                log::Kept::put(
                     sys::AUDIT,
                     &new_ulid(),
                     &sys::AuditRow::info(&at, sys::KIND_SNAPSHOT_PRUNED, Some(&id), &detail),
-                )
-            })?;
+                )?,
+            ])?;
         }
         Ok(())
     }
@@ -1376,7 +1541,7 @@ impl Node {
             "port": self.config.node.port,
         }))?;
         let at = log::now();
-        self.sys.put(
+        self.sys.put_when_open(
             sys::AUDIT,
             &new_ulid(),
             &sys::AuditRow::info(&at, sys::KIND_DISCOVERY_METHOD, None, &detail),
@@ -1687,6 +1852,23 @@ impl Node {
     }
 }
 
+/// Whether this node cannot be sure its own head in a log is everything it wrote there
+/// (`spec/protocol.md §4.1`): `local/state.jsonl` was lost, it recorded more than the
+/// files hold or a number no writer could issue, or it holds no record of a log that has
+/// lines of this node's. A node key generated by this start has written nothing anywhere.
+fn own_head_in_doubt(
+    recovered: &log::Recovered,
+    recorded: bool,
+    heads_unknown: bool,
+    identity: &Identity,
+) -> bool {
+    !identity.generated()
+        && (heads_unknown
+            || recovered.own_missing_after.is_some()
+            || recovered.ignored_head.is_some()
+            || (!recorded && recovered.own_seq > 0))
+}
+
 /// `StoreError` is boxed inside [`Error`]; this is the conversion at the call sites.
 fn boxed(source: StoreError) -> Error {
     Error::Store(Box::new(source))
@@ -1919,7 +2101,7 @@ fn audit_scan_findings(sys_log: &mut AppLog, app: &str, recovered: &log::Recover
             "offset": rejected.offset,
         }))?;
         let at = log::now();
-        sys_log.put(
+        sys_log.put_when_open(
             sys::AUDIT,
             &new_ulid(),
             &sys::AuditRow::warn(
@@ -1944,7 +2126,7 @@ fn audit_scan_findings(sys_log: &mut AppLog, app: &str, recovered: &log::Recover
             "offset": short.offset,
         }))?;
         let at = log::now();
-        sys_log.put(
+        sys_log.put_when_open(
             sys::AUDIT,
             &new_ulid(),
             &sys::AuditRow::warn(
@@ -1965,7 +2147,7 @@ fn audit_scan_findings(sys_log: &mut AppLog, app: &str, recovered: &log::Recover
         let at = log::now();
         // No subject. §3.10's subject is a device, app, or snapshot; this is about the
         // node's own clock, and `actor: system` already says whose.
-        sys_log.put(
+        sys_log.put_when_open(
             sys::AUDIT,
             &new_ulid(),
             &sys::AuditRow::warn(&at, sys::KIND_CLOCK_SKEW, None, &detail),
@@ -1989,7 +2171,7 @@ fn audit_scan_findings(sys_log: &mut AppLog, app: &str, recovered: &log::Recover
             "device": left_out.dev,
         }))?;
         let at = log::now();
-        sys_log.put(
+        sys_log.put_when_open(
             sys::AUDIT,
             &new_ulid(),
             &sys::AuditRow::warn(&at, sys::KIND_LOG_UNREADABLE, Some(app), &detail),
@@ -2010,12 +2192,12 @@ fn audit_unfinished(sys_log: &mut AppLog, app: &str, segment: &Path, offset: u64
         "offset": offset,
     }))?;
     let at = log::now();
-    let written = sys_log.put(
+    let written = sys_log.put_when_open(
         sys::AUDIT,
         &new_ulid(),
         &sys::AuditRow::alert(&at, sys::KIND_LOG_UNFINISHED, Some(app), &detail),
     );
-    unless_sys_closed(sys_log, written.map(|_| ()))
+    unless_sys_closed(sys_log, written)
 }
 
 /// Tell the owner, once, that another program replaced this node's own log file for
@@ -2029,12 +2211,12 @@ fn audit_replaced(sys_log: &mut AppLog, app: &str, reason: &str) -> Result<()> {
         "reason": reason,
     }))?;
     let at = log::now();
-    let written = sys_log.put(
+    let written = sys_log.put_when_open(
         sys::AUDIT,
         &new_ulid(),
         &sys::AuditRow::alert(&at, sys::KIND_LOG_REPLACED, Some(app), &detail),
     );
-    match unless_sys_closed(sys_log, written.map(|_| ())) {
+    match unless_sys_closed(sys_log, written) {
         Err(Error::LogReplaced { .. }) if app == sys::SLUG => Ok(()),
         other => other,
     }
@@ -2090,7 +2272,9 @@ fn audit_restore(
     } else {
         sys::AuditRow::warn(&at, kind, Some(subject), &detail)
     };
-    let written = sys_log.put(sys::AUDIT, &new_ulid(), &row).map(|_| true);
+    let written = sys_log
+        .put_when_open(sys::AUDIT, &new_ulid(), &row)
+        .map(|()| true);
     unless_sys_closed(sys_log, written)
 }
 

@@ -2,7 +2,7 @@
 // crates/privatium-core/tests/apps.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-02
-// Last Modified: 2026-12-19
+// Last Modified: 2026-12-28
 // Summary: The app loader against spec/app-contract.md §3, §3.1, §5.4, §8 and §9, spec/protocol.md §1.1
 //          and §12, and spec/data-dictionary.md §3.4 — refusal per app and loud, the index as
 //          events, the sandboxed cache, the store the node-level snapshot and restore reopen,
@@ -1164,6 +1164,37 @@ fn test_spec_4_1_a_lost_own_log_never_reuses_a_recorded_seq() {
         .unwrap();
     assert_eq!(next.seq, 5);
     assert_eq!(profile_rows(&node), 2);
+}
+
+/// `spec/protocol.md §4.1` — a node that lost `local/state.jsonl` cannot be sure its own
+/// heads are everything it wrote, but when its registry holds no other active member of
+/// its cluster there is no peer to learn its lines from, so it does not wait: its logs
+/// take writes at once and continue after the lines in its own files.
+#[test]
+fn test_spec_4_1_a_node_with_no_other_active_member_does_not_wait_for_a_pass() {
+    let root = tempfile::tempdir().unwrap();
+    let node = node_with_profiles(&root, 3);
+    let sys_head = node.sys_log().seq();
+    drop(node);
+    fs::remove_dir_all(root.path().join("local")).unwrap();
+
+    let mut node = open(&root);
+    node.open_app(APP, HELLO_DDL).unwrap();
+    assert_eq!(node.own_log_hold("_sys"), None);
+    assert_eq!(node.own_log_hold(APP), None);
+    assert!(node.sys_log().seq() >= sys_head);
+    let next = node
+        .append(
+            APP,
+            Event::put(
+                "profile",
+                "n1",
+                serde_json::json!({ "display_name": "New" }),
+            ),
+        )
+        .unwrap();
+    assert_eq!(next.seq, 4);
+    assert_eq!(profile_rows(&node), 4);
 }
 
 /// `spec/app-contract.md §9` — the seed loads into an app that holds no records and never

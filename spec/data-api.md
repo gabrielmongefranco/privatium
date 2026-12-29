@@ -216,6 +216,11 @@ Constraints, each refusing the whole batch and naming the event's `index` from 0
   same holds for `pv.append` and the seed: there is one write path.
 - If the app has no `schema.sql`, `d` is stored as-is with no validation.
 
+While this node's own log for the app takes no write of its own (`spec/protocol.md
+§4.1`, `§10.2`), every append answers 503 with a sentence that says why and what to do,
+and nothing is appended. The helper keeps the entry and sends it again later (§6), as for
+any 5xx. Reads answer as usual.
+
 The body MAY also carry `node` and `app`: the `id` and the `app` of `/api/node` (§4) as
 the client last learned them. A `node` that is not this node's ID, or an `app` that is not
 this mount's, is 409 and nothing is appended. `pv.js` sends both with every write, so an

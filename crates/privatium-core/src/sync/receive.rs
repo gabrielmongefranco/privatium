@@ -27,12 +27,13 @@ use std::path::PathBuf;
 use axum::body::Bytes;
 
 use crate::app::rescan_over_unfinished;
-use crate::log::foreign::Receiver;
+use crate::log::Hold;
+use crate::log::foreign::{Receiver, envelope_seq, inspect_tail};
 use crate::store::events;
 use crate::wire::ApiSettings;
 use crate::{
-    Appended, Durability, Event, Node, Result, StreamEvent, audit_recovery, boxed, note_health,
-    store, sys,
+    Appended, Durability, Error, Event, Node, Result, StreamEvent, audit_recovery, boxed, new_ulid,
+    note_health, store, sys,
 };
 
 /// Durable reception outcome. Counts describe newly accepted events, not cache winners.
@@ -68,9 +69,134 @@ impl Node {
         app: &str,
         ranges: &BTreeMap<String, Vec<u8>>,
     ) -> Result<BTreeMap<String, Result<ReceiveReport>>> {
+        self.receive_into(app, ranges, false)
+    }
+
+    /// Receive one page of this node's own log for `app` from `peer`: the lines after
+    /// its envelope `after`, as the peer holds them, its head for this node there being
+    /// `peer_head` (`spec/protocol.md §4.1`, `§10.2`).
+    ///
+    /// The log is held first, so nothing of this node's is written to it before the pass
+    /// that brought the page completes. The page is compared byte for byte with this
+    /// node's own file from the same envelope on. Where the file holds the page or the
+    /// start of it, nothing is written; the part past the file's end is received as any
+    /// origin's range is, and the log's counters follow it. A page that differs from the
+    /// file closes the log for as long as the node runs, tells the owner, and is refused;
+    /// the file is never changed.
+    pub(crate) fn receive_own(
+        &mut self,
+        app: &str,
+        peer: &str,
+        after: u64,
+        bytes: &[u8],
+        peer_head: u64,
+    ) -> Result<ReceiveReport> {
+        let own = self.id().as_str().to_owned();
+        crate::log::foreign::validate_destination(app, &own)?;
+        if !self.hold_own_log(app) {
+            return Err(Error::OwnLogHeld {
+                app: app.to_owned(),
+                hold: Hold::Diverged,
+            });
+        }
+        let limit = ApiSettings::read(self).max_body;
+        match compare_own(&self.paths, app, &own, after, bytes, limit)? {
+            Compared::Differs => {
+                self.own_log_diverged(app, peer, peer_head)?;
+                Err(Error::OwnLogHeld {
+                    app: app.to_owned(),
+                    hold: Hold::Diverged,
+                })
+            }
+            Compared::Within { head } => Ok(ReceiveReport { head, lines: 0 }),
+            Compared::Beyond { at } => {
+                let range = BTreeMap::from([(own.clone(), bytes[at..].to_vec())]);
+                self.receive_into(app, &range, true)?
+                    .remove(&own)
+                    .ok_or(Error::Sync {
+                        problem: "receive result missing",
+                    })?
+            }
+        }
+    }
+
+    /// Hold `app`'s own log, which a peer has just shown may lack lines of this node's,
+    /// so nothing is written to it before they are copied back. Returns `false` when the
+    /// log was found to differ from a peer's copy, and nothing may be received into it.
+    fn hold_own_log(&mut self, app: &str) -> bool {
+        if self.diverged.contains(app) {
+            return false;
+        }
+        if app == sys::SLUG {
+            self.sys.hold_until_confirmed();
+        } else if let Some(loaded) = self.apps.get_mut(app) {
+            loaded.log.hold_until_confirmed();
+        }
+        true
+    }
+
+    /// A peer holds other lines under this node's numbers in `app`, up to `peer_head`:
+    /// close the log for as long as the node runs, record those numbers as used, and tell
+    /// the owner once (`spec/protocol.md §10.2`). The row cannot be written when the log
+    /// is `_sys`'s own, and the error stream is all there is.
+    fn own_log_diverged(&mut self, app: &str, peer: &str, peer_head: u64) -> Result<()> {
+        let first = self.diverged.insert(app.to_owned());
+        if app == sys::SLUG {
+            self.sys.diverge(peer_head);
+        } else if let Some(loaded) = self.apps.get_mut(app) {
+            loaded.log.diverge(peer_head);
+        } else {
+            let known = self.state.get(app).cloned().unwrap_or_default();
+            let mut heads = known.heads;
+            let used = heads.entry(self.id().as_str().to_owned()).or_default();
+            *used = (*used).max(peer_head);
+            self.state.set(app, known.lam.max(peer_head), heads);
+        }
+        if first {
+            let what = if app == sys::SLUG {
+                "Privatium's own records".to_owned()
+            } else {
+                format!("the app \"{app}\"")
+            };
+            eprintln!(
+                "privatium: {what}: another node of this cluster, {peer}, holds events under \
+                 this node's own numbers that are not the ones in this node's log, so this \
+                 node writes nothing more there. Its own log file is left as it is. Restore \
+                 the newest backup of the data folder, or start this computer with a new \
+                 identity and join it to the cluster again (docs/backup-and-restore.md)."
+            );
+            if app != sys::SLUG {
+                let detail = serde_json::to_string(&serde_json::json!({
+                    "app": app,
+                    "peer": peer,
+                    "peer_head": peer_head,
+                }))?;
+                let at = crate::log::now();
+                self.sys.put_when_open(
+                    sys::AUDIT,
+                    &new_ulid(),
+                    &sys::AuditRow::warn(&at, sys::KIND_LOG_DIVERGED, Some(app), &detail),
+                )?;
+                self.refresh_sys(&store::cutoff_now())?;
+            }
+        }
+        self.flush()?;
+        self.publish_peers()
+    }
+
+    /// [`receive_ranges`](Self::receive_ranges), taking this node's own range as well when
+    /// `own_closed` says its writer for the log is held closed.
+    fn receive_into(
+        &mut self,
+        app: &str,
+        ranges: &BTreeMap<String, Vec<u8>>,
+        own_closed: bool,
+    ) -> Result<BTreeMap<String, Result<ReceiveReport>>> {
         for dev in ranges.keys() {
             crate::log::foreign::validate_destination(app, dev)?;
         }
+        let own = self.id().as_str().to_owned();
+        let receives_own = own_closed && ranges.contains_key(&own);
         let cutoff = store::cutoff_now();
         // Whether the tables matched the log before the copy. Only then do the events the
         // copy adds, applied by rank, bring them level with the log again; a cache that
@@ -87,14 +213,12 @@ impl Node {
         let mut added: BTreeMap<String, Added> = BTreeMap::new();
         for (dev, bytes) in ranges {
             let result = (|| {
-                let mut receiver = Receiver::open(
-                    &self.paths,
-                    app,
-                    dev,
-                    self.id(),
-                    Durability::Sync,
-                    ApiSettings::read(self).max_body,
-                )?;
+                let limit = ApiSettings::read(self).max_body;
+                let mut receiver = if receives_own && *dev == own {
+                    Receiver::open_own(&self.paths, app, self.id(), Durability::Sync, limit)?
+                } else {
+                    Receiver::open(&self.paths, app, dev, self.id(), Durability::Sync, limit)?
+                };
                 added.insert(
                     dev.clone(),
                     Added {
@@ -135,7 +259,7 @@ impl Node {
                         let detail =
                             serde_json::json!({ "app": app, "segment": segment, "offset": offset })
                                 .to_string();
-                        self.sys.put(
+                        self.sys.put_when_open(
                             sys::AUDIT,
                             &crate::new_ulid(),
                             &sys::AuditRow::warn(
@@ -177,7 +301,9 @@ impl Node {
             // A cache that was behind the log before the copy can be behind because another
             // program added lines the added bytes do not hold. The whole log is then read
             // again, so the counters cover those lines too (`spec/protocol.md §4.1`, `§4.3`).
-            let tails = tails.filter(|_| current);
+            // Lines of this node's own are read that way too, so its writer continues
+            // after them.
+            let tails = tails.filter(|_| current && !receives_own);
             // The events new to this node, so that each is applied and announced once
             // (`spec/data-api.md §3`).
             let (accepted, deferred): (BTreeMap<(String, u64), events::Event>, _) = match &tails {
@@ -370,6 +496,109 @@ impl Node {
             .map(|app| std::mem::take(&mut app.unfired))
             .unwrap_or_default()
     }
+}
+
+/// How a page of this node's own log compares with its own file.
+enum Compared {
+    /// The page holds bytes other than the file's at the same place.
+    Differs,
+    /// The file holds the whole page; `head` is the page's last envelope.
+    Within { head: u64 },
+    /// The file is a prefix of the page, which goes on past the file's end. The range to
+    /// receive starts `at` bytes into the page: the whole lines after the file's last
+    /// envelope, which the receiver recognizes as held, and what follows them.
+    Beyond { at: usize },
+}
+
+/// Compare `bytes`, a peer's page of this node's own log for `app` after envelope
+/// `after`, with this node's own file from the same envelope on. The file is read up to
+/// its last whole line; one that ends in an unfinished line, or a log in more than one
+/// segment, is refused rather than compared.
+fn compare_own(
+    paths: &crate::Paths,
+    app: &str,
+    own: &str,
+    after: u64,
+    bytes: &[u8],
+    limit: usize,
+) -> Result<Compared> {
+    use std::io::{BufRead as _, BufReader, Read as _, Seek as _, SeekFrom};
+    let reader = crate::log::Reader::open(&paths.app_log_dir(app))?;
+    let segments: Vec<_> = reader.segments_for(own).collect();
+    if segments.len() > 1 {
+        return Err(Error::ForeignLine {
+            problem: "this node's own log has more than one segment",
+        });
+    }
+    let Some(segment) = segments.first() else {
+        if after > 0 {
+            return Err(Error::ForeignLine {
+                problem: "the page does not follow this node's own lines",
+            });
+        }
+        return Ok(Compared::Beyond { at: 0 });
+    };
+    let path = segment.path();
+    let tail = inspect_tail(path, limit)?;
+    if !tail.torn.is_empty() {
+        return Err(Error::PartialLine {
+            path: path.to_path_buf(),
+            offset: tail.complete,
+        });
+    }
+    let mut file = std::fs::File::open(path).map_err(crate::io_at(path))?;
+    // Just past envelope `after`, where the page starts.
+    let mut start = 0;
+    if after > 0 {
+        let mut lines = BufReader::new((&mut file).take(tail.complete));
+        let mut position = 0;
+        let mut found = false;
+        loop {
+            let mut line = Vec::new();
+            let read = lines
+                .read_until(b'\n', &mut line)
+                .map_err(crate::io_at(path))?;
+            if read == 0 {
+                break;
+            }
+            position += read as u64;
+            if envelope_seq(&line, app, own).ok().flatten() == Some(after) {
+                found = true;
+                break;
+            }
+        }
+        if !found {
+            return Err(Error::ForeignLine {
+                problem: "the page does not follow this node's own lines",
+            });
+        }
+        start = position;
+    }
+    let held = usize::try_from(tail.complete - start).map_err(|_| Error::ForeignLine {
+        problem: "this node's own log is too long to compare",
+    })?;
+    let overlap = held.min(bytes.len());
+    let mut stored = vec![0; overlap];
+    file.seek(SeekFrom::Start(start))
+        .map_err(crate::io_at(path))?;
+    file.read_exact(&mut stored).map_err(crate::io_at(path))?;
+    if stored != bytes[..overlap] {
+        return Ok(Compared::Differs);
+    }
+    if bytes.len() <= held {
+        let head = bytes
+            .split_inclusive(|byte| *byte == b'\n')
+            .rev()
+            .find_map(|line| envelope_seq(line, app, own).ok().flatten())
+            .unwrap_or(after);
+        return Ok(Compared::Within { head });
+    }
+    let at = tail.after_seq.max(start) - start;
+    Ok(Compared::Beyond {
+        at: usize::try_from(at).map_err(|_| Error::ForeignLine {
+            problem: "this node's own log is too long to compare",
+        })?,
+    })
 }
 
 /// Where one device's file stood before its range was written, and where it ends after.

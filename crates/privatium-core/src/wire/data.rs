@@ -1363,6 +1363,14 @@ impl Handler {
                         ),
                     );
                 }
+                // The write waits in the page's outbox and is sent again later, as for
+                // every 5xx (`spec/data-api.md §4`).
+                Err(error @ Error::OwnLogHeld { .. }) => {
+                    return refuse(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        format!("503 Service Unavailable: {error}"),
+                    );
+                }
                 Err(error) => {
                     return refuse(
                         StatusCode::INTERNAL_SERVER_ERROR,

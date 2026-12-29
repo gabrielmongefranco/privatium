@@ -130,6 +130,9 @@ pub struct Frame {
     /// `ui.navigation`: whether the frame's main region swaps the app's next page in
     /// place (`spec/lua-api.md §4.1`, `spec/protocol.md §8.3.1`).
     pub navigation: crate::app::manifest::Navigation,
+    /// Why this node saves nothing of its own in the app for now, in the owner's words,
+    /// shown below the bar while it lasts (`spec/protocol.md §4.1`, `§10.2`).
+    pub held: Option<String>,
 }
 
 /// The three pieces the node inserts into a document an app owns (`spec/app-contract.md
@@ -201,6 +204,7 @@ impl Frame {
             static_dir: dir.map(std::path::Path::to_path_buf),
             chrome: manifest.ui.chrome,
             navigation: manifest.ui.navigation,
+            held: None,
         }
     }
 
@@ -455,6 +459,21 @@ fn write_header(out: &mut String, spec: &PageSpec<'_>) {
         let _ = write!(out, "<li><a href=\"{href}\">{label}</a></li>");
     }
     out.push_str("</ul></nav></details>\n</nav>\n</header>\n");
+    if let Some(text) = spec.app.and_then(|(frame, _)| frame.held.as_deref()) {
+        write_held(out, text);
+    }
+}
+
+/// The notice below the bar of an app this node saves nothing of its own in for now:
+/// what happened and what to do, with its tone as an icon as well as a color.
+fn write_held(out: &mut String, text: &str) {
+    let _ = writeln!(
+        out,
+        "<div id=\"pv-held\" class=\"pv-notice {} pv-held\" role=\"status\">{}<div>{}</div></div>",
+        NoticeKind::Warn.class(),
+        NoticeKind::Warn.icon(),
+        escape(text)
+    );
 }
 
 /// The footer of `spec/lua-api.md §4.1`: the project link, the status slot `chrome.js`
@@ -542,6 +561,9 @@ pub fn launcher(cx: &Context<'_>, notice: Option<&Notice>) -> Result<String> {
     let mut body = String::new();
     if let Some(notice) = notice {
         write_notice(&mut body, notice);
+    }
+    if let Some(text) = cx.node.own_records_notice() {
+        write_held(&mut body, &text);
     }
     let welcome = cx.owner && cx.node.welcome_asked();
     if welcome {

@@ -1458,7 +1458,7 @@ impl Node {
     /// route, the limit and what was measured.
     pub fn audit_lua_limit(&mut self, slug: &str, detail: &str) -> Result<()> {
         let at = log::now();
-        self.sys.put(
+        self.sys.put_when_open(
             sys::AUDIT,
             &new_ulid(),
             &sys::AuditRow::warn(&at, sys::KIND_LUA_LIMIT_EXCEEDED, Some(slug), detail),
@@ -1781,6 +1781,8 @@ impl Node {
             let Some(done) = self.sys.set_aside_unfinished_line()? else {
                 return Ok(None);
             };
+            // Rows the node kept while `_sys` was held and the line was still there.
+            self.sys.write_kept_rows()?;
             audit_recovery(&mut self.sys, slug, &done.recovered)?;
             self.refresh_sys(&cutoff)?;
             return Ok(Some(done));
@@ -1791,6 +1793,7 @@ impl Node {
         let Some(done) = app.log.set_aside_unfinished_line()? else {
             return Ok(None);
         };
+        app.log.write_kept_rows()?;
         audit_recovery(&mut self.sys, slug, &done.recovered)?;
         // The file is shorter than the tables recorded, so they are rebuilt from it.
         if self.catch_up_log(slug)? {
@@ -2148,13 +2151,22 @@ impl Node {
             crate::config::create_private_dir_all(&dir).map_err(io_at(&dir))?;
         }
 
-        let (log, recovered) = AppLog::open(
+        let recorded = self.state.get(slug).is_some();
+        let (mut log, recovered) = AppLog::open(
             &self.paths,
             slug,
             self.identity.id(),
             Durability::Sync,
             &self.state,
         )?;
+        // A log a peer showed to differ stays closed however often it is loaded, and one
+        // whose own head is in doubt waits for a pass (`spec/protocol.md §4.1`, `§10.2`).
+        if self.diverged.contains(slug) {
+            log.diverge(0);
+        } else if self.must_confirm(&recovered, recorded)? {
+            log.hold_until_confirmed();
+        }
+        crate::log::report_own_head(slug, &recovered, log.hold().is_some());
         audit_recovery(&mut self.sys, slug, &recovered)?;
         log.save_to(&mut self.state);
         let store = self.open_store(slug, schema, cutoff)?;
@@ -2203,20 +2215,18 @@ impl Node {
             "tier": row.tier,
             "version": row.version,
         }))?;
-        let written = self.sys.batch(|batch| {
-            batch.put(sys::APP, slug, row)?;
-            if installed {
-                batch.put(
-                    sys::AUDIT,
-                    &new_ulid(),
-                    &sys::AuditRow::info(&at, sys::KIND_APP_INSTALLED, Some(slug), &detail),
-                )?;
-            }
-            Ok(())
-        });
+        let mut rows = vec![crate::log::Kept::put(sys::APP, slug, row)?];
+        if installed {
+            rows.push(crate::log::Kept::put(
+                sys::AUDIT,
+                &new_ulid(),
+                &sys::AuditRow::info(&at, sys::KIND_APP_INSTALLED, Some(slug), &detail),
+            )?);
+        }
+        let written = self.sys.write_when_open(rows);
         // No row while `_sys` takes no append (`spec/protocol.md §4.1`); the next load
         // after the owner sets the line aside writes it.
-        unless_sys_closed(&self.sys, written.map(|_| true))
+        unless_sys_closed(&self.sys, written.map(|()| true))
     }
 
     /// `app.load_failed`, bounded to transitions like `audit_restore`: written when the
@@ -2243,7 +2253,7 @@ impl Node {
             "reason": failure.reason,
         }))?;
         let at = log::now();
-        let written = self.sys.put(
+        let written = self.sys.put_when_open(
             sys::AUDIT,
             &new_ulid(),
             &sys::AuditRow::warn(

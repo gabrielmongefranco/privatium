@@ -850,7 +850,8 @@ impl Handler {
                 let chrome = match app.manifest().ui.chrome {
                     Chrome::None => None,
                     Chrome::Standard => {
-                        let frame = shell::Frame::for_app(app.manifest(), mount, None);
+                        let mut frame = shell::Frame::for_app(app.manifest(), mount, None);
+                        frame.held = node.own_log_notice(slug);
                         let label = match api::display_name(&node) {
                             Ok(name) => name.unwrap_or_else(|| node.id().as_str().to_owned()),
                             Err(error) => return Err(Box::new(self.failure(&error))),
@@ -880,11 +881,14 @@ impl Handler {
                     };
                     Plan::Lua(Box::new(LuaPlan {
                         host: Arc::clone(host),
-                        frame: shell::Frame::for_app(
-                            app.manifest(),
-                            mount,
-                            app.dir().map(|dir| dir.join("static")).as_deref(),
-                        ),
+                        frame: shell::Frame {
+                            held: node.own_log_notice(slug),
+                            ..shell::Frame::for_app(
+                                app.manifest(),
+                                mount,
+                                app.dir().map(|dir| dir.join("static")).as_deref(),
+                            )
+                        },
                         node_label: match api::display_name(&node) {
                             Ok(name) => name.unwrap_or_else(|| node.id().as_str().to_owned()),
                             Err(error) => return Err(Box::new(self.failure(&error))),

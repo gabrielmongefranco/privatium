@@ -770,20 +770,21 @@ impl Node {
                 Ok(())
             })?;
         }
-        if retire || node_row.is_some() || device_row.is_some() {
-            self.sys.batch(|batch| {
-                if retire {
-                    batch.del(sys::CLUSTER, &previous)?;
-                }
-                if let Some(row) = &node_row {
-                    batch.put(sys::NODE, &id, row)?;
-                }
-                if let Some(row) = &device_row {
-                    batch.put(sys::DEVICE, &id, row)?;
-                }
-                Ok(())
-            })?;
+        // A re-admitted node whose own head in `_sys` waits for a pass keeps these rows
+        // until that pass, which the new certificate lets it make (`spec/protocol.md
+        // §4.1`). The certificate is in `identity/` already, and the start after a stop
+        // writes its row from there.
+        let mut rows = Vec::new();
+        if retire {
+            rows.push(crate::log::Kept::del(sys::CLUSTER, &previous));
         }
+        if let Some(row) = &node_row {
+            rows.push(crate::log::Kept::put(sys::NODE, &id, row)?);
+        }
+        if let Some(row) = &device_row {
+            rows.push(crate::log::Kept::put(sys::DEVICE, &id, row)?);
+        }
+        self.sys.write_when_open(rows)?;
         let peer = hint.id.clone();
         self.state.remember_peer(hint);
         // The owner's records arrive from the cluster this node joined, so the first-start
@@ -906,6 +907,12 @@ impl Node {
     /// otherwise it is refused with `CertificateError::Expired` and the node waits for
     /// re-admission.
     pub fn renew_certificate_if_due(&mut self, now: jiff::Timestamp) -> Result<bool> {
+        // The renewed certificate is recorded in `_sys`, which waits for a completed pass
+        // while this node's own head there is in doubt (`spec/protocol.md §4.1`); that
+        // pass renews.
+        if self.sys.hold().is_some() {
+            return Ok(false);
+        }
         let dir = self.paths.identity_dir();
         let expired = self.identity.is_expired(now);
         if expired {
@@ -944,10 +951,45 @@ impl Node {
         if self.node_revoked(own)? {
             return Ok(false);
         }
+        Ok(self.other_members()?.is_empty())
+    }
+
+    /// Whether this node's `sys_node` table holds another active member of its cluster
+    /// at `now`: the only nodes a sync pass can confirm this node's own lines with
+    /// (`spec/protocol.md §4.1`).
+    pub(crate) fn has_other_active_member(&self, now: jiff::Timestamp) -> Result<bool> {
+        Ok(!self.active_members(now)?.is_empty())
+    }
+
+    /// Whether `node` is an active member of this node's cluster at `now`.
+    pub(crate) fn is_active_member(&self, node: &str, now: jiff::Timestamp) -> Result<bool> {
+        Ok(self.active_members(now)?.iter().any(|id| id == node))
+    }
+
+    /// Every other node that is an active member of this cluster at `now`: a member as
+    /// [`renews_alone`](Self::renews_alone) counts one, whose certificate has not expired
+    /// by `now`.
+    fn active_members(&self, now: jiff::Timestamp) -> Result<Vec<String>> {
+        let mut active = Vec::new();
+        for (id, expiry) in self.other_members()? {
+            if expiry
+                .and_then(|text| text.parse::<jiff::Timestamp>().ok())
+                .is_none_or(|expires| now < expires)
+            {
+                active.push(id);
+            }
+        }
+        Ok(active)
+    }
+
+    /// Every other member of this cluster in `sys_node`, as
+    /// [`renews_alone`](Self::renews_alone) counts one, with its `cert_expires_at`.
+    fn other_members(&self) -> Result<Vec<(String, Option<String>)>> {
+        let own = self.identity.id().as_str();
         // Grain: one row per other node of this cluster that no revocation names. A node
         // with no `sys_device` row counts, since nothing says it was revoked.
         let sql = format!(
-            "SELECT count(*) FROM {} n LEFT JOIN {} d ON d.id = n.id \
+            "SELECT n.id, n.cert_expires_at FROM {} n LEFT JOIN {} d ON d.id = n.id \
              WHERE n.id <> ?1 AND n.cluster_id = ?2 AND d.revoked_at IS NULL \
              AND n.id NOT IN (SELECT id FROM {}) \
              AND NOT EXISTS (SELECT 1 FROM {} r WHERE r.id = n.id)",
@@ -956,16 +998,17 @@ impl Node {
             sys::REVOCATION,
             sys::DEVICE_REVOCATION
         );
-        let members: i64 = self
-            .store
-            .conn()
-            .query_row(
-                &sql,
+        let sql_error = |error| Error::Store(Box::new(StoreError::Sql(error)));
+        let conn = self.store.conn();
+        let mut statement = conn.prepare(&sql).map_err(sql_error)?;
+        let rows = statement
+            .query_map(
                 rusqlite::params![own, self.identity.cluster_id().as_str()],
-                |row| row.get(0),
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)),
             )
-            .map_err(|error| Error::Store(Box::new(StoreError::Sql(error))))?;
-        Ok(members == 0)
+            .map_err(sql_error)?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(sql_error)
     }
 
     /// Revoke a node (`spec/protocol.md §2.3.4`): its `sys_device` row marked revoked and
@@ -1174,7 +1217,7 @@ impl Node {
         } else {
             sys::AuditRow::info(&at, kind, Some(subject), detail)
         };
-        self.sys.put(sys::AUDIT, &new_ulid(), &row)?;
+        self.sys.put_when_open(sys::AUDIT, &new_ulid(), &row)?;
         Ok(())
     }
 }

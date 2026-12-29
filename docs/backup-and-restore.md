@@ -216,10 +216,11 @@ that is not a real computer.
    portable zip, the `privatium-data` folder is already there.
 3. Copy your backed-up `data/` folder into the data folder. Copy `apps/` in too if you
    backed it up.
-4. Copy `identity/` in beside `data/` only if your copy of `data/` is the newest one.
-   *`identity/` and an older backup* below says how to tell. Otherwise leave `identity/`
-   out. You then get a new node identity and pair your devices again. **Your
-   information is not in `identity/`.**
+4. Copy `identity/` in beside `data/` if your copy of `data/` is the newest one, or if
+   another computer in your cluster still runs Privatium. *`identity/` and an older
+   backup* below says how to tell and what happens. Otherwise leave `identity/` out.
+   You then get a new node identity and pair your devices again. **Your information is
+   not in `identity/`.**
 5. Start Privatium.
 
 If Privatium has already started on the new computer and you have entered nothing
@@ -318,21 +319,45 @@ first, and then make the copy. A copy made last month is most likely not the new
 even if you added nothing since, because Privatium writes lines of its own while it
 runs, such as a record of each weekly snapshot.
 
-Privatium does not check this for you. It numbers the lines this computer writes, in each
-app and in its own records, and on a new computer it continues from the last line in
-your copy. If you put `identity/` back with an older copy, it gives new lines numbers
-that the old computer already gave to other lines. That causes two problems:
+Privatium numbers the lines this computer writes, in each app and in its own records.
+When it starts with `identity/` but without `local/`, it cannot be sure that your copy
+holds every line the old computer wrote. So it checks with the other computers in your
+cluster before it saves anything:
 
-- Another computer in your cluster that holds the old computer's later lines does not
-  finish syncing with this one. The Devices page on each of the two computers says so
-  under the other one. Sync can finish again later, once this computer has
-  written more lines than the old one did, in each app and in its own records. That
-  computer then holds different lines under the same numbers, and nothing warns you.
-- A newer backup that you find later cannot be restored after this computer has written
-  anything new. `privatium restore` stops and writes nothing, because the two copies of
-  this computer's history differ.
+- **Another computer in your cluster still runs Privatium.** This computer saves nothing
+  until it has synced with that computer once. You can read everything meanwhile. Each
+  app's page says that this computer cannot save changes there yet, and the **Apps**
+  page says the same about settings and devices. During the sync, this computer copies
+  back the lines of its own that your copy lacks, and then it carries on after them.
+  Keep the other computer on, and where this one can reach it, such as on the same
+  network, until the message goes away.
+- **The other computer holds different lines under this computer's numbers.** This
+  happens when a computer has already run with an older copy and written new lines.
+  This computer then saves nothing more in that app, and the app's page says that its
+  records here do not match the copy on another computer. The **Devices** page on this
+  computer also says, under that computer, that syncing with it does not finish.
+  Privatium never changes the files to make them match. To fix it, stop Privatium and
+  restore your newest copy of `data/`, or start again without `identity/` as the steps
+  below describe.
+- **Your cluster has no other computer.** There is nothing to check with, so Privatium
+  starts at once and continues from the last line in your copy. That is safe only with
+  the newest copy. With an older copy, it gives new lines numbers that the old computer
+  already gave to other lines. A newer backup that you find later then cannot be
+  restored after this computer has written anything new. `privatium restore` stops and
+  writes nothing, because the two copies of this computer's history differ.
 
-If you are not sure that your copy is the newest, leave `identity/` out:
+A log file can be closed to new changes for both reasons at once: an incomplete line at
+its end, as the section above describes, and a sync that has not happened yet. Then
+Privatium saves nothing there until you have set the line aside and the sync has
+finished. You can do the two in either order.
+
+Lines that the old computer wrote and never sent to another computer are only in your
+backups. If you find a newer backup that holds them, restore it before this computer
+saves anything new.
+
+Leaving `identity/` out always works. Do that when your cluster has no other computer
+and you are not sure that your copy is the newest, or when this computer says that its
+records do not match:
 
 1. Do steps 1 to 3 and step 5 of *On a new machine*, without `identity/`. Privatium
    makes new keys on its first start. Your records are all there, because they are in

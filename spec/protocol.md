@@ -418,11 +418,33 @@ so a recorded number above the app's Lamport counter was never issued. A node MU
 continue after such a number: it continues after its own file, says so on its error
 stream, and records the number it now holds in place of the impossible one.
 
-This protects the numbering, not the lost lines. A peer that already holds them keeps
-them. A peer that never received them cannot get them from this node, and refuses the
-node's later lines until another peer supplies the missing range. A node that has lost
-both its own log file and `local/state.jsonl` has no record to continue from; restoring
-`data/` from a backup (`docs/backup-and-restore.md`) is the way back.
+**A head this node cannot be sure of.** A node cannot be sure that its own head in a log
+is the highest `seq` it has issued there when `local/state.jsonl` holds no record of the
+log, when the record is higher than its own file, or when the record is a number no
+writer could issue (above). The usual cause is a restore: `data/` copied back from a
+backup, with or without `identity/`, and `local/` not copied (§3.1). A node in that state
+MUST NOT append to the log until it has completed a pass (§2.3.1, §10.1) with at least
+one other node that is an active member of its cluster. In that pass a peer that
+holds more of this node's own log serves the missing lines, and this node receives them
+into its own file under §10.2's prefix rule. The node then continues after the highest
+`seq` and `lam` it holds. A node whose `sys_node` table holds no other active member of
+its cluster has no peer to learn its lines from, and MUST NOT wait. It continues as the
+paragraph above says, which is safe only when its `data/` is the newest copy
+(`docs/backup-and-restore.md`). A node key generated at this start has issued nothing,
+so a node with a new identity never waits.
+
+While a log waits, every read of it works as usual, and every write of this node's to it
+MUST be refused with a message that says why and what to do; the data API answers 503
+(`spec/data-api.md §2`), and the app's page says so too. Rows a node writes about itself,
+such as audit rows, MAY be kept in memory and appended when the log opens.
+
+This protects the numbering, not the lost lines. A peer that already holds them gives
+them back as above. A peer that never received them cannot get them from this node, and
+refuses the node's later lines until another peer supplies the missing range. A node
+that has lost both its own log file and `local/state.jsonl` gets its lines back from a
+peer of its cluster, or from the newest copy of `data/`. An older copy continues the
+numbering safely only when a peer holds the rest, or under a new identity
+(`docs/backup-and-restore.md`).
 
 **On `id`.** A ULID is the default, and is what the framework mints when a caller supplies
 no key. It is not the only legal value. `sys_node` and `sys_device` are keyed by Node ID
@@ -1688,6 +1710,11 @@ including `_sys`. A filtered unknown app answers `{}`; unseen devices are omitte
 A pass exchanges the union of both app lists, `_sys` first. Requests and responses
 travel inside the encrypted channel of §8.3, using its existing frames.
 
+For A's own device the pass differs. Where B holds more of A's own log than A does, or
+where A's writer for that log waits for a pass (§4.1), A pulls B's copy from `after=0`
+and compares it with its own file before anything else in that log (§10.2). When the
+two differ, A pushes nothing of that log to B.
+
 ### 10.2 Requirements
 
 - A receiver MUST validate the whole range before writing any of it. On envelope lines,
@@ -1700,12 +1727,26 @@ travel inside the encrypted channel of §8.3, using its existing frames.
   the unchanged durable head, nothing written. The next pass requests the missing range
   from fresh heads. A 409 does not complete a pass.
 - The sync receiver is the ONLY component that appends another device's lines to
-  `data/<app>/log/<origin-dev>.jsonl`. It MUST refuse its own device's file. Only the
-  origin produces those lines; the receiver produces none of its own. A new slug
-  creates its log directory without mounting an app. A peer that holds more of this
-  node's own log than this node does, as after an older `data/` was restored, is
-  refused for that log alone: the pass MUST carry on with the remaining apps and
-  devices, and MUST NOT complete.
+  `data/<app>/log/<origin-dev>.jsonl`. It MUST refuse its own device's file, with one
+  exception. While this node's writer for a log is closed, it MAY receive its own lines
+  that a peer holds, from a page it pulled itself, and only when its own file is a byte
+  prefix of the peer's copy from the first line on. It writes only the part past its
+  file's end, validated as any origin's range is. Only the origin produces those lines;
+  the receiver produces none of its own. A new slug creates its log directory without
+  mounting an app. A push of this node's own file is always refused (403, below).
+- A pass that finds a peer holding more of this node's own log than this node does,
+  as after an older `data/` was restored, closes this node's writer for that log first
+  and then compares the two as above. When the peer's copy differs from this node's own
+  file, because it holds another line under one of this node's `(dev, seq)` or because
+  the file is not a prefix of the copy, the node MUST NOT append to that log for as long
+  as it runs. It MUST NOT change its own file (§3.1). It records the peer's head as a
+  number it has issued (§4.1), so a later start waits for a pass again and finds the
+  same difference. It MUST tell the owner what happened and what to do, which is to
+  restore the newest backup or to start with a new identity and join: on its error
+  stream, on the app's page, and once with a `log.diverged` audit row
+  (`spec/data-dictionary.md §3.10`). For `_sys`'s own log the row cannot be written. The
+  pass with that peer MUST carry on with the remaining apps and devices, and MUST NOT
+  complete.
 - A receiver MUST NOT re-serialize, normalize, or remove anything. It copies the segment
   as the origin holds it, short batches included (§4.1). Each short-batch line has a
   `seq` and counts in heads. Every reader skips the batch by §4.1. The receiver audits
