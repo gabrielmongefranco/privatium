@@ -217,13 +217,16 @@ pub fn run(global: &Global, options: Options) -> Result<u8> {
                 global.verbose || options.dev,
             ));
 
+            // `biased` polls the Ctrl-C branch first, which is when its handler is installed,
+            // so Ctrl-C is caught, and local/port removed, from before the first request.
             let served = tokio::select! {
-                result = adapter::serve(listener, Arc::clone(&handler)) => result.map_err(anyhow::Error::from),
+                biased;
                 signal = tokio::signal::ctrl_c() => {
                     signal.context("waiting for Ctrl-C")?;
                     eprintln!("privatium: stopping");
                     Ok(())
                 }
+                result = adapter::serve(listener, Arc::clone(&handler)) => result.map_err(anyhow::Error::from),
             };
             maintenance.abort();
             drain.abort();
