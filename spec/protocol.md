@@ -427,8 +427,12 @@ MUST NOT append to the log until it has completed a pass (§2.3.1, §10.1) with 
 one other node that is an active member of its cluster. In that pass a peer that
 holds more of this node's own log serves the missing lines, and this node receives them
 into its own file under §10.2's prefix rule. The node then continues after the highest
-`seq` and `lam` it holds. A node whose `sys_node` table holds no other active member of
-its cluster has no peer to learn its lines from, and MUST NOT wait. It continues as the
+`seq` and `lam` it holds. Whether to wait is decided by §2.3.1's count of members,
+whatever another node's recorded `cert_expires_at` says, since those values stopped
+changing while this node's data was away; an owner whose other nodes are gone for good
+revokes them, and the node stops waiting at its next start. A node whose `sys_node` table holds no
+other member of its cluster has no peer to learn its lines from, and MUST NOT wait. It
+continues as the
 paragraph above says, which is safe only when its `data/` is the newest copy
 (`docs/backup-and-restore.md`). A node key generated at this start has issued nothing,
 so a node with a new identity never waits.

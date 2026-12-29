@@ -954,11 +954,13 @@ impl Node {
         Ok(self.other_members()?.is_empty())
     }
 
-    /// Whether this node's `sys_node` table holds another active member of its cluster
-    /// at `now`: the only nodes a sync pass can confirm this node's own lines with
-    /// (`spec/protocol.md §4.1`).
-    pub(crate) fn has_other_active_member(&self, now: jiff::Timestamp) -> Result<bool> {
-        Ok(!self.active_members(now)?.is_empty())
+    /// Whether this node's `sys_node` table holds another member of its cluster, as
+    /// [`renews_alone`](Self::renews_alone) counts one, whatever its recorded
+    /// `cert_expires_at` says (`spec/protocol.md §4.1`). Those expiries stopped changing
+    /// while this node's data was away, so a node that may still hold this node's lines
+    /// counts until the owner revokes it.
+    pub(crate) fn has_other_member(&self) -> Result<bool> {
+        Ok(!self.other_members()?.is_empty())
     }
 
     /// Whether `node` is an active member of this node's cluster at `now`.

@@ -1197,6 +1197,49 @@ fn test_spec_4_1_a_node_with_no_other_active_member_does_not_wait_for_a_pass() {
     assert_eq!(profile_rows(&node), 4);
 }
 
+/// `spec/protocol.md §4.1` — a node that lost `local/state.jsonl` still waits for a pass
+/// when its registry records another node of its cluster whose recorded certificate has
+/// expired: that expiry stopped changing while this node's data was away, so the other
+/// node may still be running and hold this node's later lines.
+#[test]
+fn test_spec_4_1_a_member_with_an_expired_recorded_certificate_still_makes_a_restored_node_wait() {
+    let root = tempfile::tempdir().unwrap();
+    let mut node = node_with_profiles(&root, 3);
+    let cluster = node.identity().cluster_id().as_str().to_owned();
+    node.sys_log_mut()
+        .put(
+            privatium_core::sys::NODE,
+            "q7rr8t5w",
+            &serde_json::json!({
+                "cluster_id": cluster,
+                "cert_expires_at": "2026-01-01T00:00:00.000Z",
+            }),
+        )
+        .unwrap();
+    node.refresh().unwrap();
+    drop(node);
+    fs::remove_dir_all(root.path().join("local")).unwrap();
+
+    let mut node = open(&root);
+    node.open_app(APP, HELLO_DDL).unwrap();
+    assert!(
+        node.own_log_hold(APP).is_some(),
+        "the app's own log waits for a pass"
+    );
+    assert!(
+        node.append(
+            APP,
+            Event::put(
+                "profile",
+                "n1",
+                serde_json::json!({ "display_name": "New" })
+            ),
+        )
+        .is_err(),
+        "no write is taken while the log waits"
+    );
+}
+
 /// `spec/app-contract.md §9` — the seed loads into an app that holds no records and never
 /// over records. An app the owner cleared holds none, so the offer returns and the seed
 /// loads again.

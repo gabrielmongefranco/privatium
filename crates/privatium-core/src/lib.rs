@@ -878,9 +878,9 @@ impl Node {
             renewed_alone: false,
             lock,
         };
-        // A node whose registry holds no other active member of its cluster has no peer
-        // to learn its own lines from, so it does not wait (spec/protocol.md §4.1).
-        if node.sys.hold().is_some() && !node.has_other_active_member(jiff::Timestamp::now())? {
+        // A node whose registry holds no other member of its cluster has no peer to learn
+        // its own lines from, so it does not wait (spec/protocol.md §4.1).
+        if node.sys.hold().is_some() && !node.has_other_member()? {
             node.confirm_sys()?;
         }
         log::report_own_head(sys::SLUG, &recovered, node.sys.hold().is_some());
@@ -1093,11 +1093,11 @@ impl Node {
 
     /// Whether this start must hold an app's own log until a pass confirms it, given what
     /// recovery found and whether `local/state.jsonl` holds a record of the log: the head
-    /// is in doubt and another active member exists to ask (`spec/protocol.md §4.1`).
+    /// is in doubt and another member exists to ask (`spec/protocol.md §4.1`).
     pub(crate) fn must_confirm(&self, recovered: &log::Recovered, recorded: bool) -> Result<bool> {
         Ok(
             own_head_in_doubt(recovered, recorded, self.own_heads_unknown, &self.identity)
-                && self.has_other_active_member(jiff::Timestamp::now())?,
+                && self.has_other_member()?,
         )
     }
 
