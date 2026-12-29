@@ -123,8 +123,8 @@ computer's own `.local` name:
 allowed_hosts = ["notes.example.org", "203.0.113.5:8443"]
 ```
 
-Each entry is a host name or an address, with an optional port. An entry without a port
-matches every port. The node always answers to its own interface addresses, loopback
+Each entry is a host name or an address, with an optional port, and an IPv6 address goes
+in brackets, such as `[2001:db8::5]:8443`. An entry without a port matches every port. The node always answers to its own interface addresses, loopback
 names and the `.local` name it advertises (`spec/protocol.md §6.1`), so those need no
 entry. From another machine, a request that names any other host is refused, the
 pairing page and the WebSocket routes included, and the refusal says to add the name

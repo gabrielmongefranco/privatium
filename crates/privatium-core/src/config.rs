@@ -431,7 +431,8 @@ impl Config {
             return Err(invalid(format!(
                 "[node] allowed_hosts has {entry:?}, which is not a host name. Write the name \
                  alone, with an optional port, such as \"proxy.example.org\" or \
-                 \"proxy.example.org:8443\"."
+                 \"proxy.example.org:8443\". Put an IPv6 address in brackets, such as \
+                 \"[2001:db8::5]\"."
             )));
         }
         if self.node.mode == Mode::Solo && self.node.app.is_none() {
@@ -473,9 +474,28 @@ impl Default for NodeConfig {
 }
 
 /// Whether an `[node] allowed_hosts` entry is a host name or address with an optional
-/// port, and nothing else: no scheme, path, user name or wildcard.
+/// port, and nothing else: no scheme, path, user name or wildcard. An IPv6 address is
+/// written in brackets, as a browser sends it in `Host`, so an entry that could never
+/// match a request does not load.
 fn is_allowed_host_entry(entry: &str) -> bool {
-    crate::wire::is_authority(entry) && !entry.starts_with(':') && !entry.starts_with('.')
+    if !crate::wire::is_authority(entry) || entry.starts_with(['.', ':']) {
+        return false;
+    }
+    let (name_ok, port) = match entry.strip_prefix('[') {
+        Some(rest) => match rest.split_once(']') {
+            Some((address, port)) => (address.parse::<std::net::Ipv6Addr>().is_ok(), port),
+            None => return false,
+        },
+        None => {
+            let (name, port) = entry.split_at(entry.find(':').unwrap_or(entry.len()));
+            (!name.contains(['[', ']']), port)
+        }
+    };
+    name_ok
+        && (port.is_empty()
+            || port
+                .strip_prefix(':')
+                .is_some_and(|port| port.parse::<u16>().is_ok()))
 }
 
 /// `[node] mode` (`spec/app-contract.md §2.1`, `§2.2`).
@@ -869,6 +889,14 @@ mod tests {
             "",
             ":8443",
             "proxy example",
+            "2001:db8::5",
+            "proxy.example.test:",
+            "proxy.example.test:https",
+            "proxy.example.test:99999",
+            "[2001:db8::5",
+            "[2001:db8::5]x",
+            "[proxy.example.test]",
+            "proxy[1].example.test",
         ] {
             std::fs::write(&path, format!("[node]\nallowed_hosts = [{bad:?}]\n")).unwrap();
             let error = Config::load(&path).unwrap_err();
