@@ -902,7 +902,9 @@ impl Store {
             events: read.events,
             deferred: read.deferred,
             segments: read.segments,
-            left_out: leave_out.map(|leave_out| leave_out.names).unwrap_or_default(),
+            left_out: leave_out
+                .map(|leave_out| leave_out.names)
+                .unwrap_or_default(),
         })
     }
 
