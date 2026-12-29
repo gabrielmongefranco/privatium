@@ -865,6 +865,35 @@ mod tests {
         serving.await.unwrap();
         assert_eq!(handler.handshakes.unfinished(), 0);
     }
+
+    /// `spec/protocol.md §8.3`, `spec/data-dictionary.md §3.2b`: a node peer known only by
+    /// the hint remembered at admission, with no `sys_device` row yet, is refused once a
+    /// `sys_device_revocation` row names it.
+    #[test]
+    fn test_spec_8_3_a_device_revocation_row_overrides_a_remembered_peer_hint() {
+        use base64::Engine as _;
+        const PEER: &str = "cccccccc";
+        let root = tempfile::tempdir().unwrap();
+        let mut node = Node::open(root.path()).unwrap();
+        node.state.remember_peer(crate::local::PeerHint {
+            id: PEER.into(),
+            x25519_pub: base64::engine::general_purpose::STANDARD.encode([1u8; 32]),
+            url: None,
+        });
+        assert!(
+            !pins(&node, PEER).unwrap().revoked,
+            "the hint admits the peer"
+        );
+        node.sys
+            .put(
+                crate::sys::DEVICE_REVOCATION,
+                PEER,
+                &serde_json::json!({ "revoked_at": "2026-09-07T00:00:00.000Z" }),
+            )
+            .unwrap();
+        node.refresh().unwrap();
+        assert!(pins(&node, PEER).unwrap().revoked);
+    }
 }
 
 /// Direction-specific message kinds of spec/protocol.md §8.3.

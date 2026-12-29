@@ -472,10 +472,15 @@ The second row is needed because nodes write to a device's row for other reasons
 node notes when it last saw the device, and the owner can relabel a device on any node.
 A node that has not heard of the revocation yet writes the row without `revoked_at`, and
 when the nodes sync, that copy can replace the revoked one. No node writes to the
-revocation row that way, so every node keeps refusing the device. A device revoked by an
-earlier version has `revoked_at` alone, and it still counts as revoked. A node that runs
-an earlier version reads `revoked_at` alone, so in that case it can accept the device
-again. Update every node in the cluster to close that gap.
+revocation row that way, so every node keeps refusing the device.
+
+Two gaps remain while the cluster mixes versions. A node that runs an earlier version
+reads `revoked_at` alone, so it can accept a revoked device again. A device that an
+earlier version revoked has `revoked_at` alone, with no second row. It still counts as
+revoked, but a later write from a node that had not heard of that revocation can bring
+it back. Update every node in the cluster to close the first gap. For the second, open
+the **Devices** page after every node is updated, and revoke again any device you had
+revoked that is listed there.
 
 Revocation is not a delete. The record of what was paired and when survives permanently —
 that history is a security feature.

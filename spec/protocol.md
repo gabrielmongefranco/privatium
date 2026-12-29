@@ -187,8 +187,9 @@ re-admission instead, with one exception. A node whose `sys_node` table holds no
 **active** member of its cluster MUST renew its own expired certificate, at start and at
 the daily check, because no member exists that could re-admit it. Another node's row is
 an active member while its `cluster_id` is this node's cluster, its `cert_expires_at` is
-later than now, its `sys_device` row is not revoked and `sys_node_revocation` does not
-name it. A node whose own ID is in `sys_node_revocation` never renews this way (§2.3.4).
+later than now, it is not revoked as a device (`spec/data-dictionary.md §3.2b`), and
+`sys_node_revocation` does not name it. A node whose own ID is in `sys_node_revocation`
+never renews this way (§2.3.4).
 Deleting `node.cert` renews nothing either: a node that finds it missing beside a cluster
 key it did not create at this start MUST put back the certificate its own `sys_node` row
 records for its current cluster, expired or not, and issues a new one only when there is
@@ -209,10 +210,10 @@ active, with `kind = 'node'`, its `sys_node.cluster_id` the admitter's own clust
 its `sys_node.cert_expires_at` at or before now, re-admits it: no disposability check
 and no new row — the reply carries a fresh certificate and the cluster key the node
 already holds, `node.admitted` says so, and the joiner replaces `node.cert` alone. A
-registered key whose certificate has not expired, whose row is revoked, or whose ID is
-in `sys_node_revocation`, is refused with 4403 as §7.4.2 says, and the refusal tells
-the owner to give the joining node a new key; a node that wants another cluster
-re-founds with a new key first (§2.3.5).
+registered key whose certificate has not expired, whose device is revoked
+(`spec/data-dictionary.md §3.2b`), or whose ID is in `sys_node_revocation`, is refused
+with 4403 as §7.4.2 says, and the refusal tells the owner to give the joining node a new
+key; a node that wants another cluster re-founds with a new key first (§2.3.5).
 
 An expired joiner whose key the admitter's registry does not hold belongs to another
 cluster. The admitter MUST refuse it with 4403 and one audited failure, on whichever
@@ -1297,10 +1298,11 @@ the first case. A device is revoked when its row carries `revoked_at`, or when
 (`spec/data-dictionary.md §3.2b`). A later put of the row that lacks `revoked_at`, from a
 node that had not heard of the revocation, does not make it unrevoked. The node MUST
 apply the same test again before it answers each request on an open channel, so a
-revocation that reaches it by sync refuses the device's next request. The exception is a node peer remembered at admission: while no
-`sys_device` row for its ID exists, its pinned X25519 key in the local peer hint MAY
-admit a node session. Any existing row supersedes the hint, including a malformed,
-non-node, or revoked row; `sys_node_revocation` MUST override both sources.
+revocation that reaches it by sync refuses the device's next request. The exception is
+a node peer remembered at admission: while no `sys_device` row for its ID exists, its
+pinned X25519 key in the local peer hint MAY admit a node session. Any existing row
+supersedes the hint, including a malformed, non-node, or revoked row;
+`sys_node_revocation` and `sys_device_revocation` MUST override both sources.
 A node SHOULD bound the time the handshake may take and close a peer
 that falls silent; the reference node allows ten seconds. A node SHOULD also bound how
 many sockets may be in the handshake at one time, in total and from one source address,

@@ -469,9 +469,9 @@ impl Handler {
                 // written cannot leave the device's channel open.
                 let outcome = self
                     .blocking(move |handler| {
-                        // A node is revoked as a node (`spec/protocol.md §2.3.4`): its
-                        // device row and a `sys_node_revocation` row; any other kind as a
-                        // device.
+                        // A node is revoked as a node (`spec/protocol.md §2.3.4`), which
+                        // revokes it as a device and adds a `sys_node_revocation` row; any
+                        // other kind is revoked as a device.
                         let outcome = {
                             let mut node = handler.lock();
                             if node.device_is_node(&id).unwrap_or(false) {
