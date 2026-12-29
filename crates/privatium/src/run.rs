@@ -315,7 +315,26 @@ fn write_examples_on_first_run(global: &Global) -> Result<()> {
 /// `identity/` folder or the private keys in it, naming them and how to let only the
 /// owner in, or `None`.
 fn open_folder_warning(paths: &Paths) -> Option<String> {
-    open_warning(paths, &paths.open_to_others(), cfg!(windows))
+    let open = paths.open_to_others();
+    if !open.is_empty() && !paths.keeps_files_private() {
+        return Some(drive_warning(paths));
+    }
+    open_warning(paths, &open, cfg!(windows))
+}
+
+/// The warning for a data folder on a drive that cannot keep files from other accounts,
+/// such as a USB drive formatted as FAT32 or exFAT on Windows. Such a drive has no access
+/// list to change, so the warning says to move the folder instead.
+fn drive_warning(paths: &Paths) -> String {
+    format!(
+        "privatium: the drive that holds {} cannot limit which accounts open its files, so \
+         every account on this computer can open this space's keys in {}. Drives formatted \
+         as FAT32 or exFAT, as many USB drives are, work this way. To keep the keys private, \
+         stop Privatium and move its data folder to a drive formatted as NTFS, such as the \
+         computer's own drive.",
+        paths.root().display(),
+        paths.identity_dir().display()
+    )
 }
 
 /// The warning for `open`, the paths [`Paths::open_to_others`] listed, or `None` when it is
@@ -698,7 +717,7 @@ mod tests {
 
     #[cfg(unix)]
     use super::open_folder_warning;
-    use super::{bind_failure, open_warning, quoted_for, shell_quoted};
+    use super::{bind_failure, drive_warning, open_warning, quoted_for, shell_quoted};
 
     /// A port the system would not give this program is not blamed on another program,
     /// and a port another program holds is. Both say what the owner can do.
@@ -824,6 +843,27 @@ mod tests {
         assert!(
             two.contains("open them, stop Privatium. Then open the Properties of each one"),
             "{two}"
+        );
+    }
+
+    /// A data folder on a drive that cannot keep files from other accounts is told to
+    /// move, since no access list there can be changed, and the warning names the folder
+    /// and the keys.
+    #[test]
+    fn a_drive_without_access_lists_is_named_with_its_fix() {
+        let paths = privatium_core::Paths::rooted("/srv/My Data");
+        let warning = drive_warning(&paths);
+        assert_eq!(
+            warning,
+            format!(
+                "privatium: the drive that holds {} cannot limit which accounts open its \
+                 files, so every account on this computer can open this space's keys in {}. \
+                 Drives formatted as FAT32 or exFAT, as many USB drives are, work this way. \
+                 To keep the keys private, stop Privatium and move its data folder to a drive \
+                 formatted as NTFS, such as the computer's own drive.",
+                paths.root().display(),
+                paths.identity_dir().display()
+            )
         );
     }
 

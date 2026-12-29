@@ -80,7 +80,9 @@ pub(crate) fn new_file_options() -> fs::OpenOptions {
 
 /// Give `file`, just opened by [`new_file_options`] and still empty, an access list that
 /// gives this account and SYSTEM full control and nobody else anything, and inherits
-/// nothing. Elsewhere the mode was already set when the file was made.
+/// nothing. A Windows drive that keeps no access lists, such as one formatted as FAT32 or
+/// exFAT, has none to set, so the file is left as it is there, and the check at start
+/// says so. Elsewhere the mode was already set when the file was made.
 pub(crate) fn restrict(file: &fs::File) -> io::Result<()> {
     #[cfg(windows)]
     {
@@ -96,8 +98,9 @@ pub(crate) fn restrict(file: &fs::File) -> io::Result<()> {
 /// Whether an account other than this one can open `path`. False when `path` does not
 /// exist or its permissions cannot be read, since nothing can then be said about them.
 ///
-/// On Unix that is any permission for the group or for others. On Windows it is a missing
-/// access list, which lets every account in, or an entry that lets another account read
+/// On Unix that is any permission for the group or for others. On Windows it is a drive
+/// that keeps no access lists ([`keeps_access_lists`]), a missing access list, which lets
+/// every account in, or an entry that lets another account read
 /// the file or list the folder, or change its access list or owner, which would let that
 /// account give itself the same. SYSTEM and the Administrators group are not counted,
 /// because both can already open every file on the computer.
@@ -110,6 +113,9 @@ pub(crate) fn open_to_others(path: &Path) -> bool {
     }
     #[cfg(windows)]
     {
+        if matches!(windows::keeps_access_lists(path), Ok(false)) {
+            return true;
+        }
         match (windows::read_dacl(path), windows::trusted()) {
             (Ok(entries), Ok(trusted)) => others_can_open(entries.as_deref(), &trusted),
             _ => false,
@@ -119,6 +125,23 @@ pub(crate) fn open_to_others(path: &Path) -> bool {
     {
         let _ = path;
         false
+    }
+}
+
+/// Whether the drive that holds `path` can keep a file from other accounts. Always on
+/// Unix. On Windows a drive without access lists, such as one formatted as FAT32 or exFAT,
+/// lets every account open every file on it. True when this cannot be read, so the check
+/// of the file's own permissions decides.
+#[must_use]
+pub(crate) fn keeps_access_lists(path: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        windows::keeps_access_lists(path).unwrap_or(true)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        true
     }
 }
 
@@ -246,9 +269,12 @@ mod windows {
         WinBuiltinAdministratorsSid, WinLocalSystemSid,
     };
     use windows_sys::Win32::Storage::FileSystem::{
-        CreateDirectoryW, FILE_ALL_ACCESS, FILE_FLAG_BACKUP_SEMANTICS, READ_CONTROL,
+        CreateDirectoryW, FILE_ALL_ACCESS, FILE_FLAG_BACKUP_SEMANTICS,
+        GetVolumeInformationByHandleW, READ_CONTROL,
     };
-    use windows_sys::Win32::System::SystemServices::SECURITY_DESCRIPTOR_REVISION;
+    use windows_sys::Win32::System::SystemServices::{
+        FILE_PERSISTENT_ACLS, SECURITY_DESCRIPTOR_REVISION,
+    };
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
     use windows_sys::core::BOOL;
 
@@ -429,6 +455,11 @@ mod windows {
     /// inheriting nothing.
     #[allow(unsafe_code)]
     pub(super) fn restrict(file: &fs::File) -> io::Result<()> {
+        // A drive that cannot say whether it keeps access lists gets one set anyway, so a
+        // failure there is reported instead of skipped.
+        if matches!(volume_keeps_access_lists(file.as_raw_handle()), Ok(false)) {
+            return Ok(());
+        }
         let acl = owner_only_acl(false)?;
         // SAFETY: the handle stays open while `file` is borrowed. `acl` is a valid access
         // list, which the call copies; the owner, group and audit list are left as they
@@ -449,6 +480,38 @@ mod windows {
         } else {
             Err(io::Error::from_raw_os_error(status as i32))
         }
+    }
+
+    /// Whether the drive that holds the file or folder `path` keeps access lists.
+    pub(super) fn keeps_access_lists(path: &Path) -> io::Result<bool> {
+        let file = fs::OpenOptions::new()
+            .access_mode(0)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(path)?;
+        volume_keeps_access_lists(file.as_raw_handle())
+    }
+
+    /// Whether the drive that holds the open file `handle` keeps access lists. FAT32 and
+    /// exFAT do not.
+    #[allow(unsafe_code)]
+    fn volume_keeps_access_lists(handle: HANDLE) -> io::Result<bool> {
+        let mut flags = 0u32;
+        // SAFETY: the caller keeps `handle` open for the call. `flags` is valid for one
+        // `u32` write, and the outputs not wanted are null with a length of zero, which
+        // the call allows.
+        ok(unsafe {
+            GetVolumeInformationByHandleW(
+                handle,
+                null_mut(),
+                0,
+                null_mut(),
+                null_mut(),
+                &mut flags,
+                null_mut(),
+                0,
+            )
+        })?;
+        Ok(flags & FILE_PERSISTENT_ACLS != 0)
     }
 
     /// The entries of the access list of the file or folder `path`, or `None` when it has
@@ -625,6 +688,16 @@ mod tests {
             ..allow(Some(sid(3)), READ_DATA)
         };
         assert!(others_can_open(Some(&[callback]), &[sid(1)]));
+    }
+
+    /// The drive that holds a temporary folder keeps access lists: on Unix every drive
+    /// counts, and Windows keeps its temporary folder on NTFS. A path that cannot be read
+    /// counts too, so the check of its permissions decides.
+    #[test]
+    fn a_drive_that_keeps_access_lists_is_recognized() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(keeps_access_lists(dir.path()));
+        assert!(keeps_access_lists(&dir.path().join("missing")));
     }
 
     /// On Unix a new private file is `0600`, and any permission for the group or for

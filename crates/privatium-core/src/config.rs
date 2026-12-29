@@ -316,6 +316,14 @@ impl Paths {
         Ok(())
     }
 
+    /// Whether the drive that holds `identity/` can keep files from other accounts. Always
+    /// on Unix; on Windows a drive formatted as FAT32 or exFAT cannot, and every account can
+    /// open every file on it (`owner_only::keeps_access_lists`).
+    #[must_use]
+    pub fn keeps_files_private(&self) -> bool {
+        crate::owner_only::keeps_access_lists(&self.identity_dir())
+    }
+
     /// The data root, `identity/`, `node.key` and `cluster.key`, in that order, whichever
     /// of them other accounts on this computer can open: on Unix any permission for the
     /// group or for others, and on Windows an entry in the access list for another account
