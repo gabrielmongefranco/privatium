@@ -217,6 +217,22 @@ struct Candidate {
     manifest: Manifest,
 }
 
+impl Candidate {
+    /// How its CSV files are read. A format this build does not know is never guessed at,
+    /// since reading it as another format would load cells that differ from the log.
+    fn csv_format(&self) -> Result<csv::Format, SkipReason> {
+        csv::Format::from_number(self.manifest.csv_format).ok_or_else(|| {
+            SkipReason::ManifestUnreadable {
+                problem: format!(
+                    "csv_format {} is not a CSV format this version of Privatium can read, so \
+                     the CSV files were not used. A newer version of Privatium may read them.",
+                    self.manifest.csv_format
+                ),
+            }
+        })
+    }
+}
+
 /// What one pass over the tiers found, before any table is rebuilt from the replay.
 struct Attempt {
     /// The tier that loaded every table, if one did.
@@ -437,6 +453,9 @@ impl Store {
         events: &[Event],
         load: bool,
     ) -> Result<(), SkipReason> {
+        if tier == Tier::Csv {
+            candidate.csv_format()?;
+        }
         let mut files = Vec::with_capacity(self.schema().tables.len());
         for table in &self.schema().tables {
             // A name that is not one path component would be read from outside the
@@ -526,7 +545,7 @@ impl Store {
         for (index, (table, path)) in files.iter().enumerate() {
             let loaded = match tier {
                 Tier::Sqlite => copy_attached(&tx, table, &attached[index]),
-                Tier::Csv | Tier::Replay => load_csv(&tx, table, path),
+                Tier::Csv | Tier::Replay => load_csv(&tx, table, path, candidate.csv_format()?),
             };
             loaded.map_err(|problem| unreadable(&table.name, problem))?;
         }
@@ -625,13 +644,14 @@ fn copy_attached(
     .map_err(|e| crate::store::schema::first_line(&e.to_string()))
 }
 
-/// Tier 2: read one table's CSV, typed from `schema.sql` and never inferred.
+/// Tier 2: read one table's CSV in `format`, typed from `schema.sql` and never inferred.
 fn load_csv(
     conn: &Connection,
     table: &crate::store::schema::Table,
     path: &std::path::Path,
+    format: csv::Format,
 ) -> Result<(), String> {
-    let file = csv::read(path)?;
+    let file = csv::read(path, format, &csv::guarded_columns(table))?;
     let mut expected = vec![crate::store::schema::ID_COLUMN.to_owned()];
     expected.extend(table.columns.iter().map(|c| c.name.clone()));
     if file.header != expected {

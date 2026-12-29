@@ -577,6 +577,23 @@ or read a file for a table name that is not a single path component, whether the
 comes from a schema or from a `MANIFEST.json`: it refuses to write the snapshot, and it
 treats a snapshot whose manifest holds such a name as unreadable.
 
+`<table>.csv` is RFC 4180. Its header row names `id` and then the declared columns in
+order, and each record ends with LF. A NULL is an empty field with no quotes, and an empty
+string is `""`. Owners open these files in a spreadsheet, so two more rules apply, and
+`csv_format` 2 in `MANIFEST.json` (§5.2) names them:
+
+1. Each CSV file MUST start with the UTF-8 byte order mark, the bytes `EF BB BF`. Without
+   it, Excel on Windows reads the file in the system code page and shows non-ASCII text
+   wrongly.
+2. A cell of a text or JSON column whose value starts with `=`, `+`, `-`, `@`, a tab, a
+   carriage return or a single quote (`'`) MUST be written with one single quote in front.
+   A spreadsheet runs a cell that starts with one of the first six as a formula, and the
+   quote makes it read the cell as text. A value that already starts with a single quote
+   gets one too, so that removing exactly one quote on reading gives back the value. The
+   text and JSON columns are `id` and every column that `spec/data-dictionary.md §2`
+   stores as `TEXT`, apart from `DECIMAL`. A `DECIMAL`, integer or `BOOLEAN` cell MUST NOT
+   get the quote, because a negative number starts with `-` and must stay a number.
+
 ### 5.2 MANIFEST.json
 
 ```json
@@ -588,6 +605,7 @@ treats a snapshot whose manifest holds such a name as unreadable.
   "hi_lam": 8830,
   "hi_seq": {"k7m2q9xf": 1041, "b3nn8t2q": 87},
   "engine": "sqlite 3.53.2",
+  "csv_format": 2,
   "tables": [
     {"name":"profile","rows":1,
      "sqlite_sha256":"...","csv_sha256":"..."}
@@ -598,6 +616,10 @@ treats a snapshot whose manifest holds such a name as unreadable.
 `engine` is the string `sqlite ` followed by the engine's own reported version. The value
 above is illustrative: it names whichever engine wrote the `.sqlite` files, and a reader
 MUST NOT expect a particular version.
+
+`csv_format` says how the CSV files are written. A writer MUST write `2`, the format §5.1
+describes. Format `1` is RFC 4180 with no byte order mark and no added quotes. A manifest
+without `csv_format` was written before the key existed, and a reader MUST treat it as `1`.
 
 `hi_lam` is the highest `lam` among the events the snapshot's files hold, and `hi_seq` is the
 highest `seq` per device among those same events. The marks MUST NOT cover an event the
@@ -619,6 +641,13 @@ An implementation MUST attempt, in order, and MUST record which tier succeeded:
 Tier 2 MUST create tables from `schema.sql` before loading CSV. Implementations MUST NOT
 use CSV type inference: every value is typed from the declared column
 (`spec/data-dictionary.md §2.1`).
+
+Tier 2 reads the CSV files by the manifest's `csv_format` (§5.2). For `2`, it MUST skip
+the byte order mark at the start of each file and MUST remove exactly one leading single
+quote from each cell of a text or JSON column (§5.1) that has one, so that every loaded
+value is byte for byte the value that was written. For `1`, or a manifest without the key,
+it MUST load every cell exactly as stored. For any other value it MUST NOT read the CSV
+files, and it treats tier 2 as unreadable.
 
 **The log tail.** For a snapshot with high-water marks `hi_lam` and `hi_seq`, the log tail is
 every event that survives §4.4 and has `lam > hi_lam`. A snapshot **applies** to a log only

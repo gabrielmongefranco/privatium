@@ -550,6 +550,7 @@ mod tests {
                 hi_lam: 8830,
                 hi_seq: Default::default(),
                 engine: "sqlite 3.53.2".into(),
+                csv_format: 2,
                 tables: Vec::new(),
             },
             bytes: 4096,

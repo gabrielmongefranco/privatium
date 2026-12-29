@@ -356,7 +356,23 @@ Snapshots are written weekly by default into `data/<app>/snap/`. Each contains:
   Python, R, and anything else that reads SQLite, which is everything
 - `*.csv` — one file per table, opens in Excel or Numbers
 - `schema.sql` — the exact column types, so the CSVs restore correctly
-- `MANIFEST.json` — row counts and checksums
+- `MANIFEST.json` — row counts, checksums, and which CSV format the files use
+
+Privatium writes the CSV files so that they are safe to open in a spreadsheet:
+
+- Each file starts with an invisible marker called the UTF-8 byte order mark. It tells
+  Excel on Windows how to read letters such as é or ñ, so names show correctly.
+- A spreadsheet treats a cell that starts with `=`, `+`, `-` or `@` as a formula and runs
+  it. A record could hold text like that, typed on a paired device or copied from a web
+  page. When a text cell starts with one of those characters, a tab, or a single quote,
+  Privatium puts one single quote (`'`) in front of it. The spreadsheet then treats the
+  cell as text and does not run it. You may see the quote at the start of the cell.
+  Numbers never get the quote, so `-12.50` stays a number.
+
+When Privatium restores from a CSV file, it removes that one quote again, so you get back
+exactly what was stored. If you copy a value out of a CSV file by hand, leave off the
+first `'` of a cell that starts with one. Snapshots made by older versions of Privatium
+have no marker and no added quotes, and Privatium reads them exactly as they are.
 
 Snapshots are a convenience, not a backup. They speed up startup and give you clean exports
 for analysis. Deleting all of them loses nothing.
@@ -379,7 +395,8 @@ sqlite3 data/hello/snap/<snapshot-id>/profile.sqlite 'SELECT * FROM profile'
 less data/hello/log/*.jsonl
 ```
 
-The CSV files open in Excel by double-clicking.
+The CSV files open in Excel by double-clicking. Section 5 explains the single quote you
+may see at the start of some cells.
 
 ## 7. What backup does not protect against
 
