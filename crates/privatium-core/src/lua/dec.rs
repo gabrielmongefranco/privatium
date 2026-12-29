@@ -2,7 +2,7 @@
 // crates/privatium-core/src/lua/dec.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-03
-// Last Modified: 2026-09-03
+// Last Modified: 2026-12-28
 // Summary: pv.dec (spec/lua-api.md §3.2): store::Decimal as a Lua userdata. Construction from a string
 //          or an integer, never a float; + - * and unary minus exact and erroring on overflow
 //          rather than saturating; comparison across scales; `/` at the larger scale of the
@@ -48,8 +48,8 @@ impl Dec {
                 let text = text.to_str()?;
                 Decimal::parse(&text).ok_or_else(|| {
                     mlua::Error::runtime(format!(
-                        "pv.dec: {:?} is not a decimal ([-]digits[.digits])",
-                        &*text
+                        "pv.dec: {}",
+                        crate::store::normalize::NOT_A_DECIMAL
                     ))
                 })
             }

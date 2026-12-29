@@ -1454,7 +1454,7 @@ pv.get('/', function()
     slash_round = tostring(pv.dec('2') / pv.dec('3')),
     slash_zero = err(function() return a / pv.dec('0') end),
     float = err(pv.dec, 0.1),
-    text = err(pv.dec, 'abc'),
+    text = err(pv.dec, 'Synthetic Name 555-0100'),
     zero = err(function() return a:div(pv.dec('0'), 2) end),
     overflow = err(function() local big = pv.dec('1' .. string.rep('0', 35)); return big * big end),
   })
@@ -1501,6 +1501,13 @@ end)
             dec[key]
         );
     }
+    // The refusal reaches standard error when a handler does not catch it, so it names the
+    // problem without repeating the value, which may be a person's form input.
+    assert!(
+        !dec["text"].as_str().unwrap().contains("Synthetic Name"),
+        "{}",
+        dec["text"]
+    );
 }
 
 // ---------------------------------------------------------------------------------------
