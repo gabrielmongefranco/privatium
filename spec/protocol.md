@@ -1746,7 +1746,8 @@ two differ, A pushes nothing of that log to B.
   stream, on the app's page, and once with a `log.diverged` audit row
   (`spec/data-dictionary.md §3.10`). For `_sys`'s own log the row cannot be written. The
   pass with that peer MUST carry on with the remaining apps and devices, and MUST NOT
-  complete.
+  complete. A pass with another peer MUST still compare that peer's copy the same way,
+  and refuses the log only when that copy differs too.
 - A receiver MUST NOT re-serialize, normalize, or remove anything. It copies the segment
   as the origin holds it, short batches included (§4.1). Each short-batch line has a
   `seq` and counts in heads. Every reader skips the batch by §4.1. The receiver audits

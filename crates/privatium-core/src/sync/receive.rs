@@ -93,12 +93,7 @@ impl Node {
     ) -> Result<ReceiveReport> {
         let own = self.id().as_str().to_owned();
         crate::log::foreign::validate_destination(app, &own)?;
-        if !self.hold_own_log(app) {
-            return Err(Error::OwnLogHeld {
-                app: app.to_owned(),
-                hold: Hold::Diverged,
-            });
-        }
+        self.hold_own_log(app);
         let limit = ApiSettings::read(self).max_body;
         match compare_own(&self.paths, app, &own, after, bytes, limit)? {
             Compared::Differs => {
@@ -121,18 +116,16 @@ impl Node {
     }
 
     /// Hold `app`'s own log, which a peer has just shown may lack lines of this node's,
-    /// so nothing is written to it before they are copied back. Returns `false` when the
-    /// log was found to differ from a peer's copy, and nothing may be received into it.
-    fn hold_own_log(&mut self, app: &str) -> bool {
-        if self.diverged.contains(app) {
-            return false;
-        }
+    /// so nothing is written to it before they are copied back. A log found to differ
+    /// from another peer's copy is held already and stays held that way; it is still
+    /// compared with this peer's copy, so a peer that agrees with the file can complete
+    /// its pass.
+    fn hold_own_log(&mut self, app: &str) {
         if app == sys::SLUG {
             self.sys.hold_until_confirmed();
         } else if let Some(loaded) = self.apps.get_mut(app) {
             loaded.log.hold_until_confirmed();
         }
-        true
     }
 
     /// A peer holds other lines under this node's numbers in `app`, up to `peer_head`:
@@ -748,5 +741,52 @@ mod tests {
         assert!(reports[&own].is_err());
         assert_eq!(reports[PEER].as_ref().unwrap().head, 2);
         assert!(stream.try_recv().is_err());
+    }
+
+    /// `spec/protocol.md §10.2` — a log this node found to differ from one peer's copy
+    /// stays closed, but another peer whose copy of this node's own log agrees with the
+    /// file is still compared, so a pass with that peer is not refused for the first
+    /// peer's difference.
+    #[test]
+    fn test_spec_10_2_a_diverged_log_is_still_compared_with_a_peer_that_agrees() {
+        let root = tempfile::tempdir().unwrap();
+        let mut node = Node::open(root.path()).unwrap();
+        node.open_app(
+            APP,
+            "CREATE TABLE profile (id TEXT PRIMARY KEY, display_name TEXT);",
+        )
+        .unwrap();
+        for id in ["one", "two"] {
+            node.append(
+                APP,
+                crate::Event::put("profile", id, serde_json::json!({"display_name": "x"})),
+            )
+            .unwrap();
+        }
+        let own = node.id().to_string();
+        let path = root.path().join(format!("data/{APP}/log/{own}.jsonl"));
+        let file = std::fs::read(&path).unwrap();
+        let first_line = file.iter().position(|byte| *byte == b'\n').unwrap() + 1;
+        let other = format!(
+            "{{\"seq\":2,\"lam\":2,\"ts\":\"2026-09-01T00:00:00.000Z\",\"dev\":\"{own}\",\"app\":\"{APP}\",\"op\":\"put\",\"tbl\":\"profile\",\"id\":\"other\",\"d\":{{\"display_name\":\"y\"}}}}\n"
+        );
+        let differs = [&file[..first_line], other.as_bytes()].concat();
+
+        let refused = node.receive_own(APP, PEER, 0, &differs, 2).unwrap_err();
+        assert!(
+            matches!(
+                refused,
+                Error::OwnLogHeld {
+                    hold: Hold::Diverged,
+                    ..
+                }
+            ),
+            "{refused}"
+        );
+        let agrees = node.receive_own(APP, "cccccccc", 0, &file, 2).unwrap();
+        assert_eq!(agrees.head, 2);
+        assert_eq!(agrees.lines, 0);
+        assert_eq!(node.own_log_hold(APP), Some(Hold::Diverged));
+        assert_eq!(std::fs::read(&path).unwrap(), file);
     }
 }
