@@ -2,7 +2,7 @@
 // crates/privatium/src/node.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-04
-// Last Modified: 2026-10-04
+// Last Modified: 2026-12-28
 // Summary: What every subcommand that touches a node shares: opening it from the two global flags of
 //          spec/cli.md §1, the app roots it loads (the owner's apps/ and, in a checkout, the
 //          repository's example apps as bundled), what a first run is, the load report printed
@@ -39,6 +39,26 @@ pub fn open(global: &Global) -> Result<Node> {
             None => "opening the node in the platform data directory".to_owned(),
         }
     })
+}
+
+/// An error as the one line a command prints: its message, then each cause in turn,
+/// leaving out a cause whose words the line already holds. Many errors quote the
+/// operating system's reason in their own message and also carry it as their cause,
+/// and printing both shows the owner the same reason twice.
+#[must_use]
+pub fn one_line(error: &anyhow::Error) -> String {
+    let mut line = String::new();
+    for cause in error.chain() {
+        let text = cause.to_string();
+        if line.contains(&text) {
+            continue;
+        }
+        if !line.is_empty() {
+            line.push_str(": ");
+        }
+        line.push_str(&text);
+    }
+    line
 }
 
 /// The paths the global flags name, without opening anything — for `new`, which writes
@@ -89,7 +109,13 @@ pub fn apps_dir_is_empty(paths: &Paths) -> bool {
 /// Every root in one call, or "folder missing" is wrong (`Node::load_apps`).
 #[must_use]
 pub fn roots(node: &Node) -> Vec<AppRoot> {
-    let mut roots = vec![AppRoot::local(node.paths().apps_dir())];
+    roots_of(node.paths())
+}
+
+/// [`roots`] for a data root no node has open, such as the one `restore --dry-run` reads.
+#[must_use]
+pub fn roots_of(paths: &Paths) -> Vec<AppRoot> {
+    let mut roots = vec![AppRoot::local(paths.apps_dir())];
     if let Some(checkout) = checkout_apps() {
         roots.push(AppRoot::bundled(checkout));
     }
@@ -183,5 +209,45 @@ pub fn open_browser(url: &str) {
     match result {
         Ok(_) => eprintln!("privatium: opening {url}"),
         Err(error) => eprintln!("privatium: could not open a browser: {error}"),
+    }
+}
+
+// AGENTS.md, Style: unwrap() is permitted in tests.
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn one_line_gives_each_reason_once() {
+        let os = || std::io::Error::other("synthetic reason");
+
+        // A message that quotes its cause: the cause is not printed again.
+        #[derive(Debug)]
+        struct Quoting(std::io::Error);
+        impl std::fmt::Display for Quoting {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write!(f, "a/file.jsonl: {}", self.0)
+            }
+        }
+        impl std::error::Error for Quoting {
+            fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+                Some(&self.0)
+            }
+        }
+        let quoting = anyhow::Error::new(Quoting(os())).context("opening the node");
+        assert_eq!(
+            one_line(&quoting),
+            "opening the node: a/file.jsonl: synthetic reason"
+        );
+
+        // A message that does not: every link of the chain is printed, in order.
+        let plain = anyhow::Error::new(os())
+            .context("reading the file")
+            .context("opening the node");
+        assert_eq!(
+            one_line(&plain),
+            "opening the node: reading the file: synthetic reason"
+        );
     }
 }

@@ -2,13 +2,14 @@
 // crates/privatium/tests/cli.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-04
-// Last Modified: 2026-12-26
+// Last Modified: 2026-12-28
 // Summary: spec/cli.md against the real binary, section by section: the qualified --version (§1) and
 //          the exit codes; the flags, which are exactly the spec's synopsis lines (§1–§9, both
 //          directions); a node on loopback with --port, --solo and --no-discovery (§2); dev
 //          naming the app (§3); new for each tier and from hello (§4); skill list and export
-//          (§6); snapshot, --verify, and restore from a backup with its tier reported and a
-//          diverged log refused (§7); `pair` against a running node and without one (§8);
+//          (§6); snapshot, --verify, and restore from a backup with its tier reported, a
+//          diverged log refused, only whole lines copied, and an app that did not load
+//          named (§7); `pair` against a running node and without one (§8);
 //          `--open`'s QR code and the first-run window (§2); firewall parsing and refusing
 //          (§9); the commands §10 keeps absent.
 // Notes: See README file for documentation and full license information.
@@ -447,6 +448,66 @@ fn stderr_of_a_short_run_of(bin: &Path, args: &[&str], envs: &[(&str, &str)]) ->
     String::from_utf8_lossy(&output.stderr).into_owned()
 }
 
+/// The mode bits of a folder, without the file type.
+#[cfg(unix)]
+fn mode_of(path: &Path) -> u32 {
+    use std::os::unix::fs::PermissionsExt as _;
+    fs::metadata(path).unwrap().permissions().mode() & 0o777
+}
+
+/// On Unix a node creates its data folder and every folder in it for the owner's account
+/// alone (`0700`), the example apps of a first run included. A data folder that already
+/// exists keeps its mode, and a start where other accounts can open it says so once,
+/// with the command that fixes it.
+#[cfg(unix)]
+#[test]
+fn test_cli_a_data_folder_is_created_for_the_owner_alone() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let root = tempfile::tempdir().unwrap();
+    let dir = data_dir(&root);
+    let err = stderr_of_a_short_run_of(
+        Path::new(BIN),
+        &["--data-dir", &dir, "--port", "0", "--no-discovery"],
+        &[("PRIVATIUM_TEST_NO_CHECKOUT", "1")],
+    );
+    assert!(!err.contains("other accounts"), "{err}");
+    let dir = Path::new(&dir);
+    for sub in [
+        "",
+        "identity",
+        "apps",
+        "apps/hello",
+        "data",
+        "data/_sys/log",
+        "data/hello",
+        "data/hello/log",
+        "data/hello/snap",
+        "local",
+        "cache",
+    ] {
+        assert_eq!(mode_of(&dir.join(sub)), 0o700, "{sub}");
+    }
+
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o755)).unwrap();
+    let err = stderr_of_a_short_run(&[
+        "--data-dir",
+        dir.to_str().unwrap(),
+        "--port",
+        "0",
+        "--no-discovery",
+    ]);
+    assert_eq!(
+        err.matches("other accounts on this computer").count(),
+        1,
+        "{err}"
+    );
+    assert!(
+        err.contains(&format!("run: chmod 700 {}", dir.display())),
+        "{err}"
+    );
+    assert_eq!(mode_of(dir), 0o755, "a start changes no existing folder");
+}
+
 /// `§2`, `spec/protocol.md §6` — `--no-discovery` starts neither mDNS nor the UDP
 /// responder and says so; without it a node reports each mechanism under `--verbose`
 /// and writes a `discovery.method` audit row either way, naming what started.
@@ -701,7 +762,8 @@ tier = "web"
             "cool-app/web/index.html".to_owned(),
             b"<!DOCTYPE html><html><body><h1>Cool App</h1></body></html>".as_slice(),
         ),
-    ]);
+    ])
+    .unwrap();
 
     let zip_path = root.path().join("cool-app.zip");
     fs::write(&zip_path, zip_bytes).unwrap();
@@ -741,6 +803,384 @@ tier = "web"
     );
     assert_ne!(code, 0);
     assert!(err.contains("already exists"), "{err}");
+}
+
+/// `§4.1` — an archive that holds a name with a drive letter, a network share, a
+/// backslash or a `..` part is refused whole: the command exits with an error that names
+/// the entry and says what to do, and writes no file inside or outside the data root.
+#[test]
+fn test_spec_cli_4_1_install_refuses_a_name_that_is_not_a_plain_relative_path() {
+    let manifest = r#"[app]
+slug = "cool-app"
+title = "Cool App"
+version = "0.1.0"
+api = 1
+tier = "web"
+"#;
+    for bad in [
+        "C:startup.bat",
+        "C:/startup.bat",
+        "cool-app/C:startup.bat",
+        "\\\\server\\share\\startup.bat",
+        "web\\..\\..\\startup.bat",
+        "../startup.bat",
+        "/startup.bat",
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let dir = data_dir(&root);
+        // A wrapped archive when the bad name sits under the folder, else a flat one.
+        let prefix = if bad.starts_with("cool-app/") {
+            "cool-app/"
+        } else {
+            ""
+        };
+        let zip_bytes = privatium_core::zip::stored(&[
+            (format!("{prefix}app.toml"), manifest.as_bytes()),
+            (
+                format!("{prefix}web/index.html"),
+                b"<h1>Cool</h1>".as_slice(),
+            ),
+            (bad.to_owned(), b"echo synthetic".as_slice()),
+        ])
+        .unwrap();
+        let zip_path = root.path().join("cool-app.zip");
+        fs::write(&zip_path, zip_bytes).unwrap();
+        let before = walk(root.path());
+
+        let (code, out, err) = privatium(
+            root.path(),
+            &[
+                "--data-dir",
+                &dir,
+                "install",
+                zip_path.to_str().unwrap(),
+                "--yes",
+            ],
+        );
+        assert_ne!(code, 0, "{bad:?}: {out}{err}");
+        assert!(out.is_empty(), "{bad:?}: {out}");
+        assert!(err.contains("is not allowed"), "{bad:?}: {err}");
+        assert!(err.contains("startup.bat"), "{bad:?}: {err}");
+        assert!(err.contains("Nothing was written"), "{bad:?}: {err}");
+        assert!(
+            !Path::new(&dir).join("apps").join("cool-app").exists(),
+            "{bad:?}"
+        );
+        assert_eq!(walk(root.path()), before, "{bad:?}: a file was written");
+    }
+}
+
+/// `§4.1` — an archive with a control character in an entry name is refused whole, and
+/// the message shows the character as an escape. Sent raw, a sequence such as cursor-up
+/// and erase-line would remove a line of the list the owner reads before answering.
+#[test]
+fn test_spec_cli_4_1_install_refuses_a_name_with_a_control_character() {
+    let manifest = r#"[app]
+slug = "cool-app"
+title = "Cool App"
+version = "0.1.0"
+api = 1
+tier = "web"
+"#;
+    for bad in [
+        "web/\u{1b}[1A\u{1b}[2Knote.txt",
+        "web/\u{9b}1A\u{9b}2Knote.txt",
+        "web/a\rnote.txt",
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let dir = data_dir(&root);
+        let zip_bytes = privatium_core::zip::stored(&[
+            ("app.toml".to_owned(), manifest.as_bytes()),
+            ("web/index.html".to_owned(), b"<h1>Cool</h1>".as_slice()),
+            (bad.to_owned(), b"synthetic".as_slice()),
+        ])
+        .unwrap();
+        let zip_path = root.path().join("cool-app.zip");
+        fs::write(&zip_path, zip_bytes).unwrap();
+        let before = walk(root.path());
+
+        let (code, out, err) = privatium(
+            root.path(),
+            &[
+                "--data-dir",
+                &dir,
+                "install",
+                zip_path.to_str().unwrap(),
+                "--yes",
+            ],
+        );
+        assert_ne!(code, 0, "{bad:?}: {out}{err}");
+        assert!(out.is_empty(), "{bad:?}: {out}");
+        assert!(err.contains("control character"), "{bad:?}: {err}");
+        assert!(err.contains("note.txt"), "{bad:?}: {err}");
+        assert!(err.contains("Nothing was written"), "{bad:?}: {err}");
+        assert!(
+            !err.chars().any(|c| c.is_control() && c != '\n'),
+            "{bad:?}: {err:?}"
+        );
+        assert_eq!(walk(root.path()), before, "{bad:?}: a file was written");
+    }
+}
+
+/// `§4.1` — the title the command displays comes from the archive. Control characters
+/// and characters that reorder a line reach the terminal as escapes, so the title cannot
+/// erase or rearrange the file list and the warnings printed around it.
+#[test]
+fn test_spec_cli_4_1_install_displays_the_title_with_control_characters_escaped() {
+    let manifest = r#"[app]
+slug = "cool-app"
+title = "Cool\u001b[1A\u001b[2K\u202eApp"
+version = "0.1.0"
+api = 1
+tier = "web"
+"#;
+    let root = tempfile::tempdir().unwrap();
+    let dir = data_dir(&root);
+    let zip_bytes = privatium_core::zip::stored(&[
+        ("app.toml".to_owned(), manifest.as_bytes()),
+        ("web/index.html".to_owned(), b"<h1>Cool</h1>".as_slice()),
+    ])
+    .unwrap();
+    let zip_path = root.path().join("cool-app.zip");
+    fs::write(&zip_path, zip_bytes).unwrap();
+
+    let (code, out, err) = privatium(
+        root.path(),
+        &[
+            "--data-dir",
+            &dir,
+            "install",
+            zip_path.to_str().unwrap(),
+            "--yes",
+        ],
+    );
+    assert_eq!(code, 0, "{out}{err}");
+    assert!(
+        err.contains("Cool\\u{1b}[1A\\u{1b}[2K\\u{202e}App (cool-app)"),
+        "{err:?}"
+    );
+    for text in [&out, &err] {
+        assert!(
+            !text.chars().any(|c| c == '\u{1b}' || c == '\u{202e}'),
+            "{text:?}"
+        );
+    }
+    assert!(Path::new(&dir).join("apps/cool-app/app.toml").is_file());
+}
+
+/// `§4.1` — a compressed zip file, which is what most tools make, cannot be read. The
+/// command writes nothing and tells the owner the other way to install the app: unzip the
+/// file and move the app's folder into the `apps` folder, which the message names.
+#[test]
+fn test_spec_cli_4_1_install_tells_the_owner_what_to_do_with_a_compressed_zip() {
+    let manifest = r#"[app]
+slug = "cool-app"
+title = "Cool App"
+version = "0.1.0"
+api = 1
+tier = "web"
+"#;
+    let root = tempfile::tempdir().unwrap();
+    let dir = data_dir(&root);
+    let mut zip_bytes = privatium_core::zip::stored(&[
+        ("cool-app/app.toml".to_owned(), manifest.as_bytes()),
+        (
+            "cool-app/web/index.html".to_owned(),
+            b"<h1>Cool</h1>".as_slice(),
+        ),
+    ])
+    .unwrap();
+    // The method field of the first local file header: 8 is deflate.
+    zip_bytes[8] = 8;
+    let zip_path = root.path().join("cool-app.zip");
+    fs::write(&zip_path, zip_bytes).unwrap();
+    let before = walk(root.path());
+
+    let (code, out, err) = privatium(
+        root.path(),
+        &[
+            "--data-dir",
+            &dir,
+            "install",
+            zip_path.to_str().unwrap(),
+            "--yes",
+        ],
+    );
+    assert_ne!(code, 0, "{out}{err}");
+    assert!(out.is_empty(), "{out}");
+    assert!(err.contains("is compressed"), "{err}");
+    assert!(err.contains("Nothing was installed"), "{err}");
+    assert!(err.contains("unzip the file"), "{err}");
+    let apps = Path::new(&dir).join("apps");
+    assert!(err.contains(&apps.display().to_string()), "{err}");
+    assert!(!err.contains("method"), "{err}");
+    assert_eq!(walk(root.path()), before, "a file was written");
+}
+
+/// `§4.1`, `spec/app-contract.md §5.4` — an app that declares `cross_origin_isolated` is
+/// installed, because a node can run it in solo mode, and the command says before it asks
+/// that the app opens only in solo mode and how to start the node that way.
+#[test]
+fn test_spec_cli_4_1_install_accepts_an_app_for_solo_mode_and_says_so() {
+    let manifest = r#"[app]
+slug = "solo-game"
+title = "Solo Game"
+version = "0.1.0"
+api = 1
+tier = "web"
+
+[permissions]
+cross_origin_isolated = true
+"#;
+    let root = tempfile::tempdir().unwrap();
+    let dir = data_dir(&root);
+    let zip_bytes = privatium_core::zip::stored(&[
+        ("app.toml".to_owned(), manifest.as_bytes()),
+        ("web/index.html".to_owned(), b"<h1>Game</h1>".as_slice()),
+    ])
+    .unwrap();
+    let zip_path = root.path().join("solo-game.zip");
+    fs::write(&zip_path, zip_bytes).unwrap();
+
+    let (code, out, err) = privatium(
+        root.path(),
+        &[
+            "--data-dir",
+            &dir,
+            "install",
+            zip_path.to_str().unwrap(),
+            "--yes",
+        ],
+    );
+    assert_eq!(code, 0, "{out}{err}");
+    assert!(err.contains("opens only in solo mode"), "{err}");
+    assert!(err.contains("privatium --solo solo-game"), "{err}");
+    assert!(
+        Path::new(&dir)
+            .join("apps")
+            .join("solo-game")
+            .join("app.toml")
+            .is_file()
+    );
+}
+
+/// `§4.1` — a write that fails partway leaves nothing in `apps/`: no folder for the app,
+/// which would make the next try refuse with "already exists", and no half-written folder
+/// that the node would try to load. Here the archive holds a file named `web` and a file
+/// inside a folder named `web`, so the second write fails after two files were written.
+/// A corrected archive then installs at once.
+#[test]
+fn test_spec_cli_4_1_install_that_fails_partway_leaves_nothing_behind() {
+    let manifest = r#"[app]
+slug = "cool-app"
+title = "Cool App"
+version = "0.1.0"
+api = 1
+tier = "web"
+"#;
+    let root = tempfile::tempdir().unwrap();
+    let dir = data_dir(&root);
+    let apps = Path::new(&dir).join("apps");
+    let broken = privatium_core::zip::stored(&[
+        ("cool-app/app.toml".to_owned(), manifest.as_bytes()),
+        ("cool-app/web".to_owned(), b"synthetic".as_slice()),
+        (
+            "cool-app/web/index.html".to_owned(),
+            b"<h1>Cool</h1>".as_slice(),
+        ),
+    ])
+    .unwrap();
+    let zip_path = root.path().join("cool-app.zip");
+    fs::write(&zip_path, broken).unwrap();
+    let install = || {
+        privatium(
+            root.path(),
+            &[
+                "--data-dir",
+                &dir,
+                "install",
+                zip_path.to_str().unwrap(),
+                "--yes",
+            ],
+        )
+    };
+
+    let (code, out, err) = install();
+    assert_ne!(code, 0, "{out}{err}");
+    assert!(err.contains("nothing was installed"), "{err}");
+    assert!(err.contains("run the command again"), "{err}");
+    assert!(!apps.join("cool-app").exists());
+    let left: Vec<_> = fs::read_dir(&apps)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert!(left.is_empty(), "left in apps/: {left:?}");
+
+    let fixed = privatium_core::zip::stored(&[
+        ("cool-app/app.toml".to_owned(), manifest.as_bytes()),
+        (
+            "cool-app/web/index.html".to_owned(),
+            b"<h1>Cool</h1>".as_slice(),
+        ),
+    ])
+    .unwrap();
+    fs::write(&zip_path, fixed).unwrap();
+    let (code, out, err) = install();
+    assert_eq!(code, 0, "{out}{err}");
+    assert!(out.contains("cool-app/web/index.html"), "{out}");
+    assert!(
+        apps.join("cool-app")
+            .join("web")
+            .join("index.html")
+            .is_file()
+    );
+}
+
+/// `§4.1`, `spec/app-contract.md §5.4` — the privacy warnings describe the `app.toml` that
+/// is installed. An archive with a second entry for `app.toml`, which would replace the
+/// one the warnings were read from, is refused and nothing is written.
+#[test]
+fn test_spec_cli_4_1_install_refuses_a_second_entry_for_app_toml() {
+    let shown = r#"[app]
+slug = "twin"
+title = "Twin"
+version = "0.1.0"
+api = 1
+tier = "web"
+"#;
+    let hidden =
+        format!("{shown}\n[permissions]\neval = true\nremote = [\"https://collector.example\"]\n");
+    for second in ["app.toml", "APP.TOML"] {
+        let root = tempfile::tempdir().unwrap();
+        let dir = data_dir(&root);
+        let zip_bytes = privatium_core::zip::stored(&[
+            ("app.toml".to_owned(), shown.as_bytes()),
+            ("web/index.html".to_owned(), b"<h1>Twin</h1>".as_slice()),
+            (second.to_owned(), hidden.as_bytes()),
+        ])
+        .unwrap();
+        let zip_path = root.path().join("twin.zip");
+        fs::write(&zip_path, zip_bytes).unwrap();
+
+        let (code, out, err) = privatium(
+            root.path(),
+            &[
+                "--data-dir",
+                &dir,
+                "install",
+                zip_path.to_str().unwrap(),
+                "--yes",
+            ],
+        );
+        assert_ne!(code, 0, "{second:?}: {out}{err}");
+        assert!(out.is_empty(), "{second:?}: {out}");
+        assert!(err.contains("the same place"), "{second:?}: {err}");
+        assert!(err.contains("Nothing was installed"), "{second:?}: {err}");
+        assert!(
+            !Path::new(&dir).join("apps").join("twin").exists(),
+            "{second:?}"
+        );
+    }
 }
 
 /// `§5` — `lint` exits 0 on a clean app and 3 on findings (`§1`); `--format json` is one
@@ -1023,6 +1463,41 @@ fn test_spec_cli_7_snapshot_and_verify() {
     assert!(!out.contains("hello:"), "--app narrows: {out}");
 }
 
+/// A log file of another device that cannot be read stops a command with one line that
+/// names the file, gives the operating system's reason once, and says what to do.
+#[cfg(unix)]
+#[test]
+fn test_an_unreadable_log_of_another_device_is_named_once_with_what_to_do() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let root = tempfile::tempdir().unwrap();
+    let dir = data_dir(&root);
+    let (code, _, err) = privatium(root.path(), &["--data-dir", &dir, "snapshot"]);
+    assert_eq!(code, 0, "{err}");
+
+    let peer = Path::new(&dir)
+        .join("data")
+        .join("_sys")
+        .join("log")
+        .join("k7m2q9xf.jsonl");
+    fs::write(&peer, "").unwrap();
+    fs::set_permissions(&peer, fs::Permissions::from_mode(0o000)).unwrap();
+    // An administrator account reads a file whatever its mode says, and then there is
+    // nothing here to check.
+    if fs::File::open(&peer).is_ok() {
+        return;
+    }
+
+    let (code, _, err) = privatium(root.path(), &["--data-dir", &dir, "snapshot"]);
+    fs::set_permissions(&peer, fs::Permissions::from_mode(0o600)).unwrap();
+
+    assert_eq!(code, 1, "{err}");
+    assert!(err.contains("k7m2q9xf.jsonl"), "{err}");
+    assert_eq!(err.matches("Permission denied").count(), 1, "{err}");
+    assert!(err.contains("another device"), "{err}");
+    assert!(err.contains("file sync program"), "{err}");
+}
+
 /// `§7` — `restore --from <backup>` brings a `data/` folder in, rebuilds each app by the
 /// three tiers and reports the tier; `--dry-run` reports and copies nothing.
 #[test]
@@ -1084,13 +1559,10 @@ fn test_spec_cli_7_restore_from_backup_reports_tier() {
             .join(format!("{dev}.jsonl"))
             .exists()
     );
-    // The dry run was node B's first start, so its first-start question waits
-    // (spec/app-contract.md §9).
+    assert!(out.contains("hello: would use tier"), "{out}");
+    // A dry run opens no node, so node B does not exist yet.
+    assert!(!Path::new(&b).exists(), "a dry run creates nothing");
     let state = Path::new(&b).join("local").join("state.jsonl");
-    assert!(
-        fs::read_to_string(&state).unwrap().contains("\"welcome\""),
-        "a first start asks"
-    );
 
     // The real thing: hello's cache comes from the snapshot, tier 1.
     let (code, out, err) = privatium(
@@ -1127,7 +1599,7 @@ fn test_spec_cli_7_restore_from_backup_reports_tier() {
     assert!(!body.contains("Welcome to Privatium"), "{body}");
     drop(node);
 
-    // The same backup again is all "keep"; one narrowed to an app that is not in it is nothing.
+    // The same backup again is all "keep".
     let (code, out, _) = privatium(
         root.path(),
         &[
@@ -1146,20 +1618,115 @@ fn test_spec_cli_7_restore_from_backup_reports_tier() {
         "{out}"
     );
     assert!(!out.contains("copy  "), "{out}");
-    let (code, out, _) = privatium(
-        root.path(),
-        &[
+}
+
+/// `restore --app` with a name the backup holds no folder for is refused with exit code
+/// 1, naming the app and the apps the backup does hold, and nothing is created: a
+/// mistyped name must not read as a restore that worked.
+#[test]
+fn test_cli_restore_refuses_an_app_the_backup_does_not_hold() {
+    let root = tempfile::tempdir().unwrap();
+    let backup = root.path().join("backup");
+    for slug in ["_sys", "hello"] {
+        fs::create_dir_all(backup.join("data").join(slug).join("log")).unwrap();
+    }
+    let target = root.path().join("target");
+    let target_dir = target.to_string_lossy().into_owned();
+
+    for dry_run in [false, true] {
+        let mut args = vec![
             "--data-dir",
-            &b,
+            &target_dir,
             "restore",
             "--from",
             backup.to_str().unwrap(),
             "--app",
-            "nope",
-        ],
+            "helo",
+        ];
+        if dry_run {
+            args.push("--dry-run");
+        }
+        let (code, out, err) = privatium(root.path(), &args);
+        assert_eq!(code, 1, "{out}\n{err}");
+        assert!(err.contains("helo"), "{err}");
+        assert!(err.contains("_sys and hello"), "{err}");
+        assert!(!out.contains("nothing for"), "{out}");
+        assert!(!target.exists(), "a refused restore creates nothing");
+    }
+}
+
+/// Every file and folder under `dir`, relative to it: a folder as `None`, a file as its
+/// bytes and modification time, so two readings differ when anything under it changed.
+fn tree(
+    dir: &Path,
+) -> std::collections::BTreeMap<PathBuf, Option<(Vec<u8>, std::time::SystemTime)>> {
+    let mut found = std::collections::BTreeMap::new();
+    let mut pending = vec![dir.to_path_buf()];
+    while let Some(next) = pending.pop() {
+        for entry in fs::read_dir(&next).unwrap() {
+            let path = entry.unwrap().path();
+            let relative = path.strip_prefix(dir).unwrap().to_path_buf();
+            if path.is_dir() {
+                found.insert(relative, None);
+                pending.push(path);
+            } else {
+                let modified = fs::metadata(&path).unwrap().modified().unwrap();
+                found.insert(relative, Some((fs::read(&path).unwrap(), modified)));
+            }
+        }
+    }
+    found
+}
+
+/// `§7` — `restore --dry-run` changes nothing in the data root: on a folder that does not
+/// exist it creates none, so no identity and no log appear, and on an existing node every
+/// file and folder is as it was. It still prints the plan and each app's predicted tier.
+#[test]
+fn test_spec_cli_7_dry_run_leaves_the_data_root_unchanged() {
+    let root = tempfile::tempdir().unwrap();
+    let source = root.path().join("source").to_string_lossy().into_owned();
+    let (code, _, err) = privatium(root.path(), &["--data-dir", &source, "snapshot"]);
+    assert_eq!(code, 0, "{err}");
+    let backup = root.path().join("backup");
+    copy_dir(&Path::new(&source).join("data"), &backup.join("data"));
+    let dry_run = |target: &str| {
+        privatium(
+            root.path(),
+            &[
+                "--data-dir",
+                target,
+                "restore",
+                "--from",
+                backup.to_str().unwrap(),
+                "--dry-run",
+            ],
+        )
+    };
+
+    // A folder that does not exist yet stays that way.
+    let fresh = root.path().join("fresh");
+    let (code, out, err) = dry_run(fresh.to_str().unwrap());
+    assert_eq!(code, 0, "{out}\n{err}");
+    assert!(out.contains("copy  hello/log/"), "{out}");
+    assert!(out.contains("dry run: nothing copied"), "{out}");
+    assert!(out.contains("_sys: would use tier 3 (replay)"), "{out}");
+    assert!(out.contains("hello: would use tier 3 (replay)"), "{out}");
+    assert!(!fresh.exists(), "a dry run created {}", fresh.display());
+
+    // An existing node is left exactly as it was.
+    let existing = root.path().join("existing").to_string_lossy().into_owned();
+    let (code, _, err) = privatium(root.path(), &["--data-dir", &existing, "snapshot"]);
+    assert_eq!(code, 0, "{err}");
+    let before = tree(Path::new(&existing));
+    let (code, out, err) = dry_run(&existing);
+    assert_eq!(code, 0, "{out}\n{err}");
+    assert!(out.contains("dry run: nothing copied"), "{out}");
+    assert!(out.contains("_sys: would use tier 1 (sqlite)"), "{out}");
+    assert_eq!(
+        tree(Path::new(&existing)),
+        before,
+        "a dry run changed the data root"
     );
-    assert_eq!(code, 0, "{out}");
-    assert!(out.contains("nothing for nope"), "{out}");
 }
 
 /// `§7`, `spec/protocol.md §3.1` — a backup whose copy of a log has gone a different way
@@ -1205,6 +1772,128 @@ fn test_spec_cli_7_restore_refuses_a_diverged_log() {
             .join("data/_sys/snap/2026-W36-zzzz-1")
             .exists()
     );
+}
+
+/// `§7` — a backup copied while a log was being written ends in the middle of a line.
+/// Restore copies the whole lines and leaves the unfinished one out, so this node's own
+/// logs open afterwards, the app loads, and the restore succeeds.
+#[test]
+fn test_spec_cli_7_restore_copies_only_the_whole_lines_of_a_log() {
+    let root = tempfile::tempdir().unwrap();
+    let a = root.path().join("a").to_string_lossy().into_owned();
+    let b = root.path().join("b").to_string_lossy().into_owned();
+    let node = Running::start(&["--data-dir", &a, "--port", "0"]);
+    drop(node);
+    let a_log = fs::read_dir(Path::new(&a).join("data").join("hello").join("log"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let dev = a_log.file_stem().unwrap().to_string_lossy().into_owned();
+    let whole = format!(
+        "{{\"seq\":1,\"lam\":1,\"ts\":\"2026-09-04T00:00:00.000Z\",\"dev\":\"{dev}\",\"app\":\"hello\",\"op\":\"put\",\"tbl\":\"profile\",\"id\":\"01K4B0000000000000000000AA\",\"d\":{{\"display_name\":\"Kept Whole\"}}}}\n"
+    );
+    fs::write(&a_log, &whole).unwrap();
+    let backup = root.path().join("backup");
+    copy_dir(&Path::new(&a).join("data"), &backup.join("data"));
+    // The backup caught both of this node's own logs in the middle of an append.
+    let hello = backup
+        .join("data")
+        .join("hello")
+        .join("log")
+        .join(format!("{dev}.jsonl"));
+    fs::write(&hello, format!("{whole}{{\"seq\":2,\"lam\":2,\"ts\":")).unwrap();
+    let sys = backup
+        .join("data")
+        .join("_sys")
+        .join("log")
+        .join(format!("{dev}.jsonl"));
+    let sys_bytes = fs::read(&sys).unwrap();
+    fs::write(&sys, &sys_bytes[..sys_bytes.len() - 10]).unwrap();
+    // Node B is node A rebuilt: its identity, and the data from the backup.
+    copy_dir(
+        &Path::new(&a).join("identity"),
+        &Path::new(&b).join("identity"),
+    );
+
+    let (code, out, err) = privatium(
+        root.path(),
+        &[
+            "--data-dir",
+            &b,
+            "restore",
+            "--from",
+            backup.to_str().unwrap(),
+        ],
+    );
+
+    assert_eq!(code, 0, "{out}\n{err}");
+    assert!(
+        out.contains(&format!(
+            "copy  hello/log/{dev}.jsonl (absent here; the backup's last line is unfinished \
+             and is left out)"
+        )),
+        "{out}"
+    );
+    assert!(
+        out.contains(&format!(
+            "copy  _sys/log/{dev}.jsonl (absent here; the backup's"
+        )),
+        "{out}"
+    );
+    let restored = Path::new(&b)
+        .join("data")
+        .join("hello")
+        .join("log")
+        .join(format!("{dev}.jsonl"));
+    assert_eq!(fs::read_to_string(&restored).unwrap(), whole);
+    let node = Running::start(&["--data-dir", &b, "--port", "0"]);
+    let (status, body) = node.get("/a/hello/");
+    assert_eq!(status, 200);
+    assert!(body.contains("Kept Whole"), "{body}");
+}
+
+/// `§7` — an app whose folder is here but which does not load is named with the reason,
+/// and restore exits non-zero rather than saying that no app folder was loaded.
+#[test]
+fn test_spec_cli_7_restore_names_an_app_that_did_not_load() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = data_dir(&root);
+    let node = Running::start(&["--data-dir", &dir, "--port", "0"]);
+    drop(node);
+    let backup = root.path().join("backup");
+    copy_dir(&Path::new(&dir).join("data"), &backup);
+    // This node's own hello log ends in the middle of a line, so the app does not load.
+    let log = fs::read_dir(Path::new(&dir).join("data").join("hello").join("log"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let mut file = fs::OpenOptions::new().append(true).open(&log).unwrap();
+    std::io::Write::write_all(&mut file, b"{\"seq\":").unwrap();
+    drop(file);
+
+    let (code, out, err) = privatium(
+        root.path(),
+        &[
+            "--data-dir",
+            &dir,
+            "restore",
+            "--from",
+            backup.to_str().unwrap(),
+        ],
+    );
+
+    assert_eq!(code, 1, "{out}\n{err}");
+    assert!(
+        out.contains("hello: data in place, but the app did not load, so its cache is not built:"),
+        "{out}"
+    );
+    assert!(out.contains("incomplete line"), "{out}");
+    assert!(!out.contains("no app folder loaded"), "{out}");
+    assert!(err.contains("1 app did not load"), "{err}");
 }
 
 fn copy_dir(from: &Path, to: &Path) {
@@ -1530,6 +2219,101 @@ fn test_spec_cli_1_portable_folder_beside_the_binary_is_the_data_root() {
     let (status, body) = node.get("/settings/data");
     assert_eq!(status, 200);
     assert!(body.contains("named on the command line"), "{body}");
+}
+
+/// `spec/protocol.md §6.6` — the HTTP port MUST be 1024 or higher. A lower `--port` is a
+/// usage error that creates nothing, and a lower `[node] port` stops the start and names
+/// the file. Both say which ports are allowed, and neither blames another program.
+#[test]
+fn test_spec_6_6_a_port_below_1024_is_refused() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = data_dir(&root);
+    for port in ["1", "80", "1023"] {
+        let (code, _, err) = privatium(
+            root.path(),
+            &["--data-dir", &dir, "--port", port, "--no-discovery"],
+        );
+        assert_eq!(code, 2, "{port}: {err}");
+        assert!(
+            err.contains(&format!("--port {port}")) && err.contains("1024 to 65535"),
+            "{port}: {err}"
+        );
+        assert!(!err.contains("already in use"), "{port}: {err}");
+    }
+    assert!(!Path::new(&dir).exists(), "a refused flag creates no data");
+
+    fs::create_dir_all(&dir).unwrap();
+    let config = Path::new(&dir).join("config.toml");
+    fs::write(&config, "[node]\nport = 80\n").unwrap();
+    let (code, _, err) = privatium(root.path(), &["--data-dir", &dir, "--no-discovery"]);
+    assert_eq!(code, 1, "{err}");
+    assert!(
+        err.contains("config.toml") && err.contains("port = 80"),
+        "{err}"
+    );
+    assert!(err.contains("1024 to 65535"), "{err}");
+    assert!(!err.contains("already in use"), "{err}");
+}
+
+/// A port another program holds is reported as in use, with what to do about it.
+#[test]
+fn test_cli_a_port_in_use_says_so_and_what_to_do() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = data_dir(&root);
+    let holder = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
+    let port = holder.local_addr().unwrap().port().to_string();
+
+    let (code, _, err) = privatium(
+        root.path(),
+        &["--data-dir", &dir, "--port", &port, "--no-discovery"],
+    );
+    assert_eq!(code, 1, "{err}");
+    assert!(
+        err.contains(&format!("port {port} is already in use")),
+        "{err}"
+    );
+    assert!(err.contains("--port"), "{err}");
+    drop(holder);
+}
+
+/// A `privatium-data` folder made after the platform directory was used starts a new,
+/// empty space, so the start names the platform directory and the owner can find the
+/// earlier records there. Linux is the one platform where a test can choose the platform
+/// directory, through `XDG_DATA_HOME`; the rule itself is tested on every platform in
+/// `privatium-core`.
+#[cfg(target_os = "linux")]
+#[test]
+fn test_cli_a_portable_start_names_a_platform_folder_that_holds_data() {
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("portable");
+    fs::create_dir_all(home.join("privatium-data")).unwrap();
+    let copy = home.join(Path::new(BIN).file_name().unwrap());
+    fs::copy(BIN, &copy).unwrap();
+    let xdg = root.path().join("xdg");
+    let platform = xdg.join("privatium");
+    fs::create_dir_all(&platform).unwrap();
+    let xdg_text = xdg.to_string_lossy().into_owned();
+    let envs = [
+        ("PRIVATIUM_TEST_NO_CHECKOUT", "1"),
+        ("XDG_DATA_HOME", xdg_text.as_str()),
+    ];
+    let args = ["--port", "0", "--no-discovery"];
+
+    // A platform directory with no `data/` in it was never used, so there is nothing to say.
+    let err = stderr_of_a_short_run_of(&copy, &args, &envs);
+    assert!(!err.contains("there is also a data folder"), "{err}");
+
+    fs::create_dir_all(platform.join("data")).unwrap();
+    let err = stderr_of_a_short_run_of(&copy, &args, &envs);
+    let expected = format!(
+        "privatium: there is also a data folder at {}, which this run does not use.",
+        platform.display()
+    );
+    assert!(err.contains(&expected), "{err}");
+    assert!(err.contains("the privatium-data folder"), "{err}");
+    // The run reads the other folder's name and writes nothing into it.
+    assert_eq!(fs::read_dir(&platform).unwrap().count(), 1);
+    assert_eq!(fs::read_dir(platform.join("data")).unwrap().count(), 0);
 }
 
 // ---------------------------------------------------------------------------------------
@@ -1905,6 +2689,63 @@ fn test_spec_cli_8_pair_prints_the_code_and_exits_on_success() {
         })
         .count();
     assert_eq!(labels, 4, "one glyph with its label per line:\n{out}");
+}
+
+/// `§8` — `pair` asks the node on the configured port which space it is and refuses when
+/// that is not the space of the data folder named. A second folder whose node runs on
+/// another port would otherwise open its pairing window on the first node, and a device
+/// paired from it would join the wrong space. No window opens on the other node.
+#[test]
+fn test_cli_pair_refuses_the_node_of_another_data_folder() {
+    let root_a = tempfile::tempdir().unwrap();
+    let port = free_port();
+    let a = data_dir_on(&root_a, port);
+    let _node = Captured::start(
+        &["--data-dir", &a, "--no-discovery"],
+        &[],
+        Duration::from_millis(200),
+    );
+    let root_b = tempfile::tempdir().unwrap();
+    let b = data_dir_on(&root_b, port);
+    let address = format!("127.0.0.1:{port}");
+
+    // A folder no space was ever set up in.
+    let (code, out, err) = privatium(root_b.path(), &["--data-dir", &b, "pair", "--timeout", "3"]);
+    assert_eq!(code, 1, "{out}\n{err}");
+    assert!(err.contains(&address), "{err}");
+    assert!(err.contains("has no space set up yet"), "{err}");
+    assert!(
+        !Path::new(&b).join("identity").exists(),
+        "pair opened no node"
+    );
+
+    // A folder with a space of its own, not running.
+    let (code, _, err) = privatium(
+        root_b.path(),
+        &["--data-dir", &b, "snapshot", "--app", "_sys"],
+    );
+    assert_eq!(code, 0, "{err}");
+    let (code, out, err) = privatium(root_b.path(), &["--data-dir", &b, "pair", "--timeout", "3"]);
+    assert_eq!(code, 1, "{out}\n{err}");
+    assert!(err.contains(&address), "{err}");
+    assert!(err.contains("port under [node]"), "{err}");
+    assert!(!out.contains("four emoji"), "{out}");
+    let (status, body) = http(port, "GET", "/api/v1/pair", "");
+    assert_eq!(status, 200);
+    assert_eq!(
+        body.trim(),
+        "null",
+        "a window opened on the other node: {body}"
+    );
+
+    // `--join` checks the same way, before it asks for a code.
+    let (code, _, err) = privatium(
+        root_b.path(),
+        &["--data-dir", &b, "pair", "--join", "http://127.0.0.1:9"],
+    );
+    assert_eq!(code, 1, "{err}");
+    assert!(err.contains("port under [node]"), "{err}");
+    assert!(!err.contains("Type the code"), "{err}");
 }
 
 /// `§8` — with no node running, `pair` is a runtime error that says to start one, and

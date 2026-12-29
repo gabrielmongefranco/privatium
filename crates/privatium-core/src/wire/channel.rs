@@ -2,7 +2,7 @@
 // crates/privatium-core/src/wire/channel.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-05
-// Last Modified: 2026-12-27
+// Last Modified: 2026-12-28
 // Summary: Encrypted WebSocket adapter over core::handle and live pairing (§7.4, §8.3), including a
 //          node's admission in either direction (§2.3.1) and the refusal an expired or revoked
 //          node gives every channel.
@@ -23,7 +23,7 @@
 // with this program. If not, see <https://www.gnu.org/licenses/>.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -39,9 +39,13 @@ use tokio::sync::{broadcast, mpsc};
 use tokio::task::{AbortHandle, JoinHandle, JoinSet};
 
 use super::{ApiSettings, Body, Handler, Peer, Request, Response};
-use crate::http::{auth::Session, headers};
+use crate::http::{
+    auth::{Session, is_this_machine},
+    headers,
+};
+use crate::pair::handshake::Exchange;
 use crate::pair::{Admission, AdmitPending, PairOutcome};
-use crate::session::handshake::{DevicePins, Handshake};
+use crate::session::handshake::{DevicePins, Handshake, MAX_HELLO_BYTES};
 use crate::{Node, identity::NodeId};
 
 // Bound metadata and pending work independently of the owner's body quota. A slow
@@ -50,6 +54,87 @@ const HEAD_LIMIT: usize = 64 * 1024;
 const CHUNK: usize = 64 * 1024;
 const IN_FLIGHT: usize = 64;
 const IDS: usize = 65_536;
+
+// A `/ws` socket accepts a frame as large as a request before the node knows who sent
+// it, so the sockets that have not finished the handshake are few: this many in total,
+// and this many from one address that is not this machine (spec/protocol.md §8.3).
+const HANDSHAKES: usize = 32;
+const HANDSHAKES_PER_ADDRESS: usize = 8;
+/// The reason sent with close code 4429 to a socket past either bound.
+const TOO_MANY_HANDSHAKES: &str = "too many connections are starting; try again in a moment";
+
+/// The `/ws` sockets that have not finished the handshake, counted in total and by
+/// source address. A socket takes its [`Place`] before its hello is read and gives it
+/// back when the handshake ends either way, so a session that is open holds none.
+#[derive(Clone, Default)]
+pub(super) struct Handshakes(Arc<Mutex<Unfinished>>);
+
+#[derive(Default)]
+struct Unfinished {
+    total: usize,
+    /// This machine's own addresses are never entered: a reverse proxy that runs on it
+    /// is the source of every device it carries.
+    by_address: HashMap<IpAddr, usize>,
+}
+
+/// One unfinished handshake's place in [`Handshakes`], given back when it is dropped.
+struct Place {
+    handshakes: Handshakes,
+    address: Option<IpAddr>,
+}
+
+impl Handshakes {
+    /// A place for one more handshake from `peer`, or `None` when the node, or the
+    /// peer's address, already holds as many as it may.
+    fn begin(&self, peer: Peer) -> Option<Place> {
+        // A dual-stack listener reports an IPv4 peer as an IPv4-mapped IPv6 address;
+        // both forms are one address here.
+        let address = peer.0.ip().to_canonical();
+        let address = (!is_this_machine(address)).then_some(address);
+        let mut unfinished = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if unfinished.total >= HANDSHAKES {
+            return None;
+        }
+        if let Some(address) = address {
+            let held = unfinished.by_address.get(&address).copied().unwrap_or(0);
+            if held >= HANDSHAKES_PER_ADDRESS {
+                return None;
+            }
+            unfinished.by_address.insert(address, held + 1);
+        }
+        unfinished.total += 1;
+        Some(Place {
+            handshakes: self.clone(),
+            address,
+        })
+    }
+
+    /// How many handshakes hold a place now.
+    #[cfg(test)]
+    fn unfinished(&self) -> usize {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).total
+    }
+}
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        let mut unfinished = self
+            .handshakes
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        unfinished.total = unfinished.total.saturating_sub(1);
+        let Some(address) = self.address else {
+            return;
+        };
+        if let Some(held) = unfinished.by_address.get_mut(&address) {
+            *held = held.saturating_sub(1);
+            if *held == 0 {
+                unfinished.by_address.remove(&address);
+            }
+        }
+    }
+}
 
 /// How long a peer has to complete a handshake before its socket is closed with nothing
 /// counted (`spec/protocol.md §7.4.2`, `§8.3`). Both exchanges are machine-paced — the
@@ -203,7 +288,7 @@ mod tests {
                 let begun = node
                     .pairing_begin(source, jiff::Timestamp::now(), &start)
                     .unwrap();
-                *device = Some(begun.0.device().to_owned());
+                *device = Some(Counted::of(&begun.0));
                 begun
             })
             .await
@@ -384,7 +469,7 @@ mod tests {
                 let begun = node
                     .pairing_begin(source, jiff::Timestamp::now(), &start)
                     .unwrap();
-                *device = Some(begun.0.device().to_owned());
+                *device = Some(Counted::of(&begun.0));
                 counted_tx.send(()).unwrap();
             });
             let mut begun = Box::pin(begun);
@@ -587,6 +672,198 @@ mod tests {
             );
             serving.await.unwrap();
         });
+    }
+
+    /// A source address reserved for documentation, which no interface of this machine
+    /// holds, with a port of its own for each socket.
+    fn stranger(last: u8, port: u16) -> Peer {
+        Peer(SocketAddr::from(([192, 0, 2, last], port)))
+    }
+
+    fn host() -> HeaderValue {
+        HeaderValue::from_static("192.0.2.2:8420")
+    }
+
+    /// Open `/ws` for `peer` and return the test's end of the socket with the task that
+    /// serves it.
+    fn open(handler: &Handler, peer: Peer) -> (Far, JoinHandle<()>) {
+        let (socket, far) = pipe();
+        let serving = tokio::spawn(channel(handler.clone(), peer, host(), socket));
+        (far, serving)
+    }
+
+    /// Wait until `count` handshakes hold a place. The wait is measured on the system
+    /// clock, so it also ends in a test that has paused the runtime's clock.
+    async fn unfinished(handler: &Handler, count: usize) {
+        let started = std::time::Instant::now();
+        while handler.handshakes.unfinished() != count {
+            assert!(
+                started.elapsed() < BOUND,
+                "{} handshakes hold a place, and {count} were expected",
+                handler.handshakes.unfinished()
+            );
+            tokio::task::yield_now().await;
+        }
+    }
+
+    /// Fill every place for an unfinished handshake from addresses that each stay
+    /// within their own share, and return the sockets that hold them.
+    async fn fill(handler: &Handler) -> Vec<(Far, JoinHandle<()>)> {
+        let mut held = Vec::new();
+        for place in 0..HANDSHAKES {
+            let address = 10 + u8::try_from(place / HANDSHAKES_PER_ADDRESS).unwrap();
+            let port = 40000 + u16::try_from(place).unwrap();
+            held.push(open(handler, stranger(address, port)));
+            unfinished(handler, place + 1).await;
+        }
+        held
+    }
+
+    /// A socket that would be one more unfinished handshake than the node allows is
+    /// closed with 4429 and takes no place, whatever address it comes from. The place a
+    /// peer gives up by leaving is open to the next socket.
+    #[tokio::test(start_paused = true)]
+    async fn a_socket_past_the_bound_on_unfinished_handshakes_is_closed_with_4429() {
+        let root = tempfile::tempdir().unwrap();
+        let (handler, ..) = pairing(&root);
+        let mut held = fill(&handler).await;
+
+        let (mut far, serving) = open(&handler, stranger(200, 40000));
+        // A hello that is already waiting changes nothing: the socket is not read.
+        far.send(Message::Text("{}".into()));
+        assert_eq!(far.closed().await, (4429, TOO_MANY_HANDSHAKES.to_owned()));
+        serving.await.unwrap();
+        assert_eq!(handler.handshakes.unfinished(), HANDSHAKES);
+
+        let (far, serving) = held.pop().unwrap();
+        drop(far);
+        serving.await.unwrap();
+        let (mut far, serving) = open(&handler, stranger(200, 40001));
+        unfinished(&handler, HANDSHAKES).await;
+        far.send(Message::Text("{}".into()));
+        assert_eq!(
+            far.closed().await,
+            (4403, "session refused; pair this device again".to_owned())
+        );
+        serving.await.unwrap();
+    }
+
+    /// One address cannot take every place: past its share its sockets are closed with
+    /// 4429 while another address still gets in. The IPv4-mapped form of an address is
+    /// that same address and earns no second share.
+    #[tokio::test(start_paused = true)]
+    async fn one_address_holds_no_more_than_its_share_of_unfinished_handshakes() {
+        let root = tempfile::tempdir().unwrap();
+        let (handler, ..) = pairing(&root);
+        let mut held = Vec::new();
+        for place in 0..HANDSHAKES_PER_ADDRESS {
+            let port = 40000 + u16::try_from(place).unwrap();
+            held.push(open(&handler, stranger(7, port)));
+            unfinished(&handler, place + 1).await;
+        }
+
+        let (mut far, serving) = open(&handler, stranger(7, 41000));
+        assert_eq!(far.closed().await, (4429, TOO_MANY_HANDSHAKES.to_owned()));
+        serving.await.unwrap();
+        let mapped = std::net::Ipv4Addr::new(192, 0, 2, 7).to_ipv6_mapped();
+        let (mut far, serving) = open(&handler, Peer(SocketAddr::from((mapped, 41001))));
+        assert_eq!(far.closed().await, (4429, TOO_MANY_HANDSHAKES.to_owned()));
+        serving.await.unwrap();
+        assert_eq!(handler.handshakes.unfinished(), HANDSHAKES_PER_ADDRESS);
+
+        held.push(open(&handler, stranger(8, 40000)));
+        unfinished(&handler, HANDSHAKES_PER_ADDRESS + 1).await;
+    }
+
+    /// This machine's own addresses have no share of their own, because a reverse proxy
+    /// on this machine is the source address of every device it carries.
+    #[tokio::test(start_paused = true)]
+    async fn sockets_from_this_machine_are_bounded_only_in_total() {
+        let root = tempfile::tempdir().unwrap();
+        let (handler, ..) = pairing(&root);
+        let mut held = Vec::new();
+        for place in 0..=HANDSHAKES_PER_ADDRESS {
+            let port = 40000 + u16::try_from(place).unwrap();
+            let peer = Peer(SocketAddr::from(([127, 0, 0, 1], port)));
+            held.push(open(&handler, peer));
+            unfinished(&handler, place + 1).await;
+        }
+    }
+
+    /// A peer that falls silent holds its place only until the handshake's time limit,
+    /// so sockets that never speak cannot keep devices out for longer than that.
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_socket_gives_its_place_back_when_the_handshake_times_out() {
+        let root = tempfile::tempdir().unwrap();
+        let (handler, ..) = pairing(&root);
+        let held = fill(&handler).await;
+
+        tokio::time::advance(handler.timeouts.handshake + Duration::from_secs(1)).await;
+        for (mut far, serving) in held {
+            assert_eq!(
+                far.closed().await,
+                (4403, "session refused; pair this device again".to_owned())
+            );
+            serving.await.unwrap();
+        }
+        assert_eq!(handler.handshakes.unfinished(), 0);
+    }
+
+    /// A handshake that succeeds gives its place back at once: an open session counts
+    /// against nothing, so a device's own tabs never use up its address's share.
+    #[test]
+    fn a_session_that_is_open_holds_no_place_among_unfinished_handshakes() {
+        use crate::session::handshake::{ClientHandshake, NodePins};
+        let root = tempfile::tempdir().unwrap();
+        let (handler, peer, client, start) = pairing(&root);
+        current_thread().block_on(async {
+            let (socket, mut far) = pipe();
+            let pairing = tokio::spawn(pair(handler.clone(), peer, socket));
+            let (paired, client_sealed) = far.pair_up_to_the_sealed_message(client, start).await;
+            far.send(Message::Binary(client_sealed.into()));
+            assert_eq!(far.closed().await, (1000, "paired".to_owned()));
+            pairing.await.unwrap();
+
+            let (mut far, serving) = open(&handler, peer);
+            unfinished(&handler, 1).await;
+            let (pending, hello) = ClientHandshake::start(
+                &paired.device,
+                x25519_dalek::StaticSecret::from(paired.x25519.to_bytes()),
+                NodePins {
+                    id: paired.node_id.clone(),
+                    cluster: paired.cluster_pub,
+                    x25519: paired.node_x25519,
+                },
+            )
+            .unwrap();
+            far.send(Message::Text(hello.into()));
+            let Message::Text(reply) = far.next().await else {
+                panic!("the node answers the hello with text");
+            };
+            let (_, confirm) = pending.finish(&reply, jiff::Timestamp::now()).unwrap();
+            far.send(Message::Binary(confirm.into()));
+            unfinished(&handler, 0).await;
+            // The session is open: nothing closed the socket and the task still serves it.
+            assert!(!serving.is_finished());
+            assert!(far.from_node.try_recv().is_err());
+            serving.abort();
+        });
+    }
+
+    /// A hello longer than the handshake allows is refused with the same close as any
+    /// other hello the node does not accept, and its socket gives its place back.
+    #[tokio::test(start_paused = true)]
+    async fn a_hello_longer_than_the_handshake_allows_is_refused() {
+        let root = tempfile::tempdir().unwrap();
+        let (handler, peer, ..) = pairing(&root);
+        let (mut far, serving) = open(&handler, peer);
+        far.send(Message::Text("x".repeat(MAX_HELLO_BYTES + 1).into()));
+        assert_eq!(
+            far.closed().await,
+            (4403, "session refused; pair this device again".to_owned())
+        );
+        serving.await.unwrap();
+        assert_eq!(handler.handshakes.unfinished(), 0);
     }
 }
 
@@ -1037,6 +1314,12 @@ async fn channel(handler: Handler, peer: Peer, host: HeaderValue, mut socket: im
         .await;
         return;
     }
+    // Nothing has been read from the socket yet, so a socket that is refused here made
+    // the node hold none of its bytes.
+    let Some(place) = handler.handshakes.begin(peer) else {
+        close(&mut socket, 4429, TOO_MANY_HANDSHAKES).await;
+        return;
+    };
     // Listening starts before the handshake checks the device for the last time. A
     // revocation written after that check sends its notice to a receiver that already
     // exists, however long the steps between the check and the loop below take.
@@ -1045,6 +1328,11 @@ async fn channel(handler: Handler, peer: Peer, host: HeaderValue, mut socket: im
         let Message::Text(hello) = receive(&mut socket).await? else {
             return Err(());
         };
+        // Checked here as well as by the parser, so that a hello that is too long is
+        // refused without the node being refreshed for it.
+        if hello.len() > MAX_HELLO_BYTES {
+            return Err(());
+        }
         // Nothing is kept from this step outside the closure, so a handshake that times
         // out while it runs loses nothing.
         let (pending, reply, node_id, authenticated_key) = handler
@@ -1088,9 +1376,9 @@ async fn channel(handler: Handler, peer: Peer, host: HeaderValue, mut socket: im
             .ok_or(())?;
         Ok((crypto, session))
     };
-    let Ok(Ok((mut crypto, session))) =
-        tokio::time::timeout(handler.timeouts.handshake, handshake).await
-    else {
+    let outcome = tokio::time::timeout(handler.timeouts.handshake, handshake).await;
+    drop(place);
+    let Ok(Ok((mut crypto, session))) = outcome else {
         close(&mut socket, 4403, "session refused; pair this device again").await;
         return;
     };
@@ -1256,11 +1544,28 @@ async fn send_response(response: Response, id: u64, tx: mpsc::Sender<Frame>) -> 
 /// are held.
 #[derive(Default)]
 struct Pending {
-    /// The device of a counted attempt the node has not yet audited an outcome for.
-    /// Empty while a step holds it on a blocking thread.
-    device: Option<String>,
+    /// The counted attempt the node has not yet audited an outcome for. Empty while a
+    /// step holds it on a blocking thread.
+    device: Option<Counted>,
     /// The socket's task has left the attempt; whoever holds `device` audits it.
     gone: bool,
+}
+
+/// A counted attempt (`spec/protocol.md §7.5`): the device, and the window the attempt
+/// was counted against, which is the one an abandonment is charged to (`§7.4.2`).
+pub(crate) struct Counted {
+    device: String,
+    window: String,
+}
+
+impl Counted {
+    /// The attempt the node accepted as `exchange`.
+    pub(crate) fn of(exchange: &Exchange) -> Self {
+        Self {
+            device: exchange.device().to_owned(),
+            window: exchange.window().to_owned(),
+        }
+    }
 }
 
 /// One pairing attempt on `/ws/pair`. Each step that reads or writes the node runs on a
@@ -1280,14 +1585,16 @@ pub(crate) struct Attempt {
 struct Abandon {
     handler: Handler,
     peer: Peer,
-    device: Option<String>,
+    device: Option<Counted>,
 }
 
 impl Abandon {
     /// Write the row with the node already in hand.
     fn record(&mut self, node: &mut Node) {
-        if let Some(device) = self.device.take()
-            && node.pairing_abandon(&device, self.peer.0.ip()).is_err()
+        if let Some(counted) = self.device.take()
+            && node
+                .pairing_abandon(&counted.device, &counted.window, self.peer.0.ip())
+                .is_err()
         {
             eprintln!("privatium: could not record an abandoned pairing attempt");
         }
@@ -1320,7 +1627,7 @@ struct Running {
     handler: Handler,
     peer: Peer,
     state: Arc<Mutex<Pending>>,
-    device: Option<String>,
+    device: Option<Counted>,
     settled: bool,
 }
 
@@ -1388,7 +1695,7 @@ impl Attempt {
     /// or is audited as abandoned when the attempt has already been left.
     pub(crate) async fn step<T: Send + 'static>(
         &self,
-        work: impl FnOnce(&mut Node, &mut Option<String>) -> T + Send + 'static,
+        work: impl FnOnce(&mut Node, &mut Option<Counted>) -> T + Send + 'static,
     ) -> T {
         let device = self
             .state
@@ -1533,7 +1840,7 @@ async fn pair(handler: Handler, peer: Peer, mut socket: impl Wire) {
         let (exchange, reply) = attempt
             .step(move |node, device| {
                 let begun = node.pairing_begin(source, jiff::Timestamp::now(), &start)?;
-                *device = Some(begun.0.device().to_owned());
+                *device = Some(Counted::of(&begun.0));
                 Ok::<_, crate::Error>(begun)
             })
             .await?;

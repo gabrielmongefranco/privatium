@@ -2,7 +2,7 @@
 // crates/privatium-core/tests/devices.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-06
-// Last Modified: 2026-12-07
+// Last Modified: 2026-12-28
 // Summary: The owner's surfaces through core::handle: the pairing API of spec/protocol.md §9.2 and the
 //          manifest's pair flag, the code page with the §7.7 disclosure, the devices page with
 //          its label and revoke forms, the display-name form of §6.1, the hourly last_seen_at
@@ -37,7 +37,9 @@ use axum::http::{Method, StatusCode};
 use common::a11y::{self, Unit};
 use common::{at, audit_rows, sys_row};
 use privatium_core::http::pairing::DISCLOSURE;
+use privatium_core::pair::PairOutcome;
 use privatium_core::pair::handshake::Client;
+use privatium_core::pair::join::JoinStep;
 use privatium_core::{AppRoot, Body, Handler, Node, Peer, Request, Response, sys};
 use serde_json::{Value, json};
 
@@ -364,6 +366,104 @@ async fn test_spec_7_7_plain_http_pairing_page_discloses_the_gap() {
     assert_eq!(bootstrap, before, "the bootstrap carries no window state");
     assert!(!bootstrap.contains(&format!("{} {}", words[0], words[1])));
     assert!(!bootstrap.contains(&window.glyphs().map(|g| g.glyph).concat()));
+}
+
+/// The element with `id` in `root`, which the page must have.
+fn by_id<'a>(root: &'a a11y::Element, id: &str) -> &'a a11y::Element {
+    root.descendants()
+        .into_iter()
+        .find(|e| e.attr("id") == Some(id))
+        .unwrap_or_else(|| panic!("no element with id {id}"))
+}
+
+/// The open pairing card polls every five seconds without replacing anything a person
+/// operates or listens to. The polled region holds the code and the time left and no
+/// control. The one status region and the button sit outside it, with stable ids: the
+/// poll updates the status region's text in place, and replaces the button only when
+/// the window closes, when the button that replaces it takes the same id and focus.
+#[tokio::test]
+async fn test_the_pairing_poll_replaces_neither_the_button_nor_the_status_region() {
+    let root = tempfile::tempdir().unwrap();
+    let h = handler(&root);
+    h.handle(form(&h, "/settings/devices/pair", "")).await;
+    let page = body_of(
+        h.handle(owner(Method::GET, "/settings/devices/pairing"))
+            .await,
+    )
+    .await;
+    let parsed = a11y::parse(&page);
+    let card = by_id(&parsed, "pv-pairing");
+    assert!(
+        card.attr("hx-get").is_none(),
+        "the card itself is not replaced"
+    );
+    let polled: Vec<_> = card
+        .descendants()
+        .into_iter()
+        .filter(|e| e.attr("hx-trigger").is_some())
+        .collect();
+    assert_eq!(polled.len(), 1, "{page}");
+    let polled = polled[0];
+    assert_eq!(polled.attr("id"), Some("pv-pairing-code"));
+    assert_eq!(polled.attr("hx-trigger"), Some("every 5s"));
+    assert_eq!(polled.attr("hx-select"), Some("#pv-pairing-code"));
+    assert_eq!(polled.attr("hx-swap"), Some("outerHTML"));
+    assert_eq!(
+        polled.attr("hx-select-oob"),
+        Some("#pv-pairing-status:innerHTML,#pv-pairing-actions")
+    );
+    for inside in polled.descendants() {
+        assert!(
+            !["a", "button", "form", "input"].contains(&inside.name.as_str()),
+            "a control inside the polled region: {page}"
+        );
+        assert_ne!(inside.attr("role"), Some("status"), "{page}");
+    }
+    // The steps that refer to the code go with it, so a poll that finds the window
+    // closed removes them as well as the code.
+    assert!(
+        polled
+            .visible_text()
+            .contains("type the two words shown here"),
+        "{page}"
+    );
+    let statuses: Vec<_> = card
+        .descendants()
+        .into_iter()
+        .filter(|e| e.attr("role") == Some("status"))
+        .collect();
+    assert_eq!(statuses.len(), 1, "{page}");
+    assert_eq!(statuses[0].attr("id"), Some("pv-pairing-status"));
+    let actions = by_id(card, "pv-pairing-actions");
+    let action = by_id(actions, "pv-pairing-action");
+    assert!(action.visible_text().contains("Close pairing"), "{page}");
+    // Only these two regions are left alone by a poll that would not change them.
+    assert!(statuses[0].attr("data-pv-quiet").is_some(), "{page}");
+    assert!(actions.attr("data-pv-quiet").is_some(), "{page}");
+
+    // The card a poll finds once the window has closed carries the same two targets, so
+    // the status words change in place and focus moves to the button that takes over.
+    h.handle(form(&h, "/settings/devices/pairing/close", ""))
+        .await;
+    let closed = body_of(
+        h.handle(owner(Method::GET, "/settings/devices/pairing"))
+            .await,
+    )
+    .await;
+    let parsed = a11y::parse(&closed);
+    let status = by_id(&parsed, "pv-pairing-status");
+    assert_eq!(status.attr("role"), Some("status"));
+    assert!(status.attr("data-pv-quiet").is_some(), "{closed}");
+    let actions = by_id(&parsed, "pv-pairing-actions");
+    assert!(actions.attr("data-pv-quiet").is_some(), "{closed}");
+    let action = by_id(actions, "pv-pairing-action");
+    assert!(action.visible_text().contains("Open pairing"), "{closed}");
+    assert!(
+        !closed.contains("hx-trigger"),
+        "a closed card does not poll"
+    );
+    assert_clean("/settings/devices/pairing open", &page);
+    assert_clean("/settings/devices/pairing closed", &closed);
 }
 
 fn lan_html(path: &str) -> Request {
@@ -1232,6 +1332,210 @@ async fn test_spec_2_3_4_the_devices_page_revokes_a_node_as_a_node() {
     assert_eq!(audit_rows(&node, "node.revoked").len(), 1);
 }
 
+/// Open a window for a node on the handler's node and run the exchange from `dialer` up
+/// to and including both sealed messages, which is where the window is consumed.
+fn seal_node_window(
+    h: &Handler,
+    dialer: &mut Node,
+    source: std::net::IpAddr,
+) -> (PairOutcome, privatium_core::pair::join::JoinExchange) {
+    let mut node = h.node().lock().unwrap();
+    let now = jiff::Timestamp::now();
+    node.pair_node_at(Duration::from_secs(120), now).unwrap();
+    let hello = node.pairing_hello(now);
+    let code = node.pairing().unwrap().code();
+    let (mut joining, start) = dialer
+        .join_start_at("http://192.0.2.1:8420", code, &hello, now)
+        .unwrap();
+    let (attempt, reply) = node.pairing_begin(source, now, &start).unwrap();
+    let confirm = joining.reply(&reply).unwrap();
+    let (sealed, node_sealed) = node.pairing_confirm(attempt, &confirm, now).unwrap();
+    let (decided, client_sealed) = joining.finish(&node_sealed, now).unwrap();
+    let outcome = node.pairing_finish(sealed, &client_sealed, now).unwrap();
+    (outcome, decided)
+}
+
+async fn pairing_card_of(h: &Handler) -> String {
+    body_of(
+        h.handle(owner(Method::GET, "/settings/devices/pairing"))
+            .await,
+    )
+    .await
+}
+
+/// `spec/protocol.md §9.2` — `GET /api/v1/pair` and the pairing card report an admission
+/// only once it has ended. While it is pending the card keeps following the window and
+/// names no success; a failed one says what happened and what to do next, lists nothing
+/// as admitted and offers a new window for a node; a finished one says which space
+/// joined which.
+#[tokio::test]
+async fn test_spec_9_2_the_pairing_card_reports_an_admission_only_once_it_ends() {
+    let source = |last: u8| std::net::IpAddr::V4(std::net::Ipv4Addr::new(192, 0, 2, last));
+    let (root, fresh_root) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let h = handler(&root);
+    with_device(&h, "Pixel 9", "synthetic agent");
+    let mut fresh = Node::open(fresh_root.path()).unwrap();
+    let fresh_id = fresh.id().as_str().to_owned();
+
+    // Both sealed messages have crossed and nothing else has.
+    let (outcome, _decided) = seal_node_window(&h, &mut fresh, source(31));
+    assert!(matches!(outcome, PairOutcome::Admit(_)));
+    let (_, window) = json_of(h.handle(owner(Method::GET, "/api/v1/pair")).await).await;
+    assert_eq!(window["consumed_by"], fresh_id.as_str());
+    assert_eq!(window["outcome"], "pending");
+    let card = pairing_card_of(&h).await;
+    assert!(
+        card.contains("hx-trigger=\"every 5s\""),
+        "a pending admission is still followed: {card}"
+    );
+    assert!(!card.contains("Admitted"), "{card}");
+    assert!(!card.contains("devices page"), "{card}");
+    assert!(card.contains("Finishing"), "{card}");
+    assert_clean("pairing card, admission pending", &card);
+
+    // The other space goes away before `joined`.
+    let window_id = window["id"].as_str().unwrap().to_owned();
+    h.node()
+        .lock()
+        .unwrap()
+        .pairing_abandon(&fresh_id, &window_id, source(31))
+        .unwrap();
+    let (_, window) = json_of(h.handle(owner(Method::GET, "/api/v1/pair")).await).await;
+    assert_eq!(window["outcome"], "failed");
+    assert!(window["failure"].is_string(), "{window}");
+    let card = pairing_card_of(&h).await;
+    assert!(card.contains("did not finish"), "{card}");
+    assert!(card.contains("Admit a space"), "the next step: {card}");
+    assert!(
+        card.contains("action=\"/settings/devices/admit\""),
+        "{card}"
+    );
+    assert!(!card.contains("Admitted"), "{card}");
+    assert!(!card.contains("hx-trigger"), "a failed card does not poll");
+    assert_clean("pairing card, admission failed", &card);
+    assert!(sys_row(&h.node().lock().unwrap(), "sys_device", &fresh_id).is_none());
+
+    // A new window, carried through: this space admitted the other.
+    let (outcome, decided) = seal_node_window(&h, &mut fresh, source(32));
+    let (PairOutcome::Admit(admission), JoinStep::AwaitAdmit(mut awaiting)) =
+        (outcome, decided.next(jiff::Timestamp::now()).unwrap())
+    else {
+        panic!("the established node admits the fresh one");
+    };
+    {
+        let mut node = h.node().lock().unwrap();
+        let now = jiff::Timestamp::now();
+        let (pending, admit) = node.pairing_admit(admission, now).unwrap();
+        let applied = awaiting.verify(&admit, now).unwrap();
+        fresh.join_apply_at(applied, now).unwrap();
+        let joined = awaiting.joined().unwrap();
+        node.pairing_admitted(pending, &joined, now).unwrap();
+    }
+    let (_, window) = json_of(h.handle(owner(Method::GET, "/api/v1/pair")).await).await;
+    assert_eq!(window["outcome"], "admitted");
+    let card = pairing_card_of(&h).await;
+    assert!(card.contains("Admitted"), "{card}");
+    assert!(card.contains(&fresh_id), "{card}");
+    assert!(!card.contains("hx-trigger"), "{card}");
+    assert_clean("pairing card, admitted", &card);
+
+    // The window's own space is the new one: it joined the dialer's cluster, and the
+    // card says so and does not say it admitted anyone.
+    let (new_root, established_root) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let new = handler(&new_root);
+    let mut established = Node::open(established_root.path()).unwrap();
+    established
+        .sys_log_mut()
+        .put(
+            sys::DEVICE,
+            DEVICE,
+            &device_row("Pixel 9", "synthetic agent"),
+        )
+        .unwrap();
+    established.refresh().unwrap();
+    let established_id = established.id().as_str().to_owned();
+    let (outcome, decided) = seal_node_window(&new, &mut established, source(33));
+    let (PairOutcome::Join(admission), JoinStep::SendAdmit { bytes, pending }) =
+        (outcome, decided.next(jiff::Timestamp::now()).unwrap())
+    else {
+        panic!("the fresh node joins the established one");
+    };
+    {
+        let mut node = new.node().lock().unwrap();
+        let now = jiff::Timestamp::now();
+        let (_, joined) = node.pairing_adopt(admission, &bytes, now).unwrap();
+        let applied = pending.admitted(&joined).unwrap();
+        established.join_apply_at(applied, now).unwrap();
+    }
+    let (_, window) = json_of(new.handle(owner(Method::GET, "/api/v1/pair")).await).await;
+    assert_eq!(window["outcome"], "joined");
+    let card = pairing_card_of(&new).await;
+    assert!(card.contains("This space joined the cluster of"), "{card}");
+    assert!(card.contains(&established_id), "{card}");
+    assert!(!card.contains("Admitted"), "{card}");
+    assert!(!card.contains("hx-trigger"), "{card}");
+    assert_clean("pairing card, joined", &card);
+}
+
+/// `spec/protocol.md §2.3.1` — the Space settings page names the way back an expired
+/// space has: re-admission while another space of its cluster is active, and its own
+/// renewal at the next start or daily check once it is the only active space.
+#[tokio::test]
+async fn test_spec_2_3_1_the_space_page_names_the_way_back_for_an_expired_space() {
+    let root = tempfile::tempdir().unwrap();
+    {
+        let mut node = Node::open(root.path()).unwrap();
+        let cluster = node.identity().cluster_id().as_str().to_owned();
+        let until = jiff::Timestamp::now() + jiff::SignedDuration::from_hours(24 * 100);
+        node.sys_log_mut()
+            .put(
+                sys::NODE,
+                "c4mm9t3r",
+                &json!({
+                    "cluster_id": cluster,
+                    "cert_expires_at": privatium_core::log::format_ts(until),
+                }),
+            )
+            .unwrap();
+        let cert = node
+            .identity()
+            .sign_certificate(
+                &node.identity().verifying_key(),
+                jiff::Timestamp::now() - jiff::SignedDuration::from_hours(24 * 181),
+            )
+            .unwrap();
+        std::fs::write(
+            node.paths().identity_dir().join("node.cert"),
+            serde_json::to_vec(&cert).unwrap(),
+        )
+        .unwrap();
+    }
+    let h = handler(&root);
+    let page = body_of(h.handle(owner(Method::GET, "/settings")).await).await;
+    assert!(page.contains("until it is re-admitted"), "{page}");
+    assert!(!page.contains("only active space"), "{page}");
+    // The other space is revoked, so this one is the only active space of its cluster.
+    {
+        let mut node = h.node().lock().unwrap();
+        node.sys_log_mut()
+            .put(
+                sys::REVOCATION,
+                "c4mm9t3r",
+                &json!({ "revoked_at": "2026-09-07T00:00:00.000Z", "revoked_by": "as3nn9tm" }),
+            )
+            .unwrap();
+        node.refresh().unwrap();
+    }
+    let page = body_of(h.handle(owner(Method::GET, "/settings")).await).await;
+    assert!(page.contains("only active space in its cluster"), "{page}");
+    assert!(page.contains("restart Privatium"), "{page}");
+    assert!(!page.contains("until it is re-admitted"), "{page}");
+    assert_clean(
+        "/settings for an expired space with no other active space",
+        &page,
+    );
+}
+
 /// `spec/cli.md §5.1` PV401–PV407, over the join form, the *Admit a space* button and
 /// the node page's two lists (`tests/common/a11y.rs`): the node page for the owner and
 /// for a session, the devices page with the button, and the code page for a node window.
@@ -1272,4 +1576,120 @@ async fn test_spec_cli_5_pv4xx_join_form_admit_button_and_node_page() {
     .await;
     assert!(code_page.contains("id=\"pv-pairing\""), "{code_page}");
     assert!(code_page.contains("hx-trigger=\"every 5s\""), "{code_page}");
+}
+
+/// Every byte outside `A-Za-z0-9` percent-encoded, as a browser sends a form field.
+fn form_field(text: &str) -> String {
+    text.bytes()
+        .map(|b| {
+            if b.is_ascii_alphanumeric() {
+                (b as char).to_string()
+            } else {
+                format!("%{b:02X}")
+            }
+        })
+        .collect()
+}
+
+/// Post the join form with `url` and `code` typed, and answer the status and the page.
+async fn post_join(h: &Handler, url: &str, code: &str) -> (StatusCode, String) {
+    let fields = format!("url={}&code={}", form_field(url), form_field(code));
+    let response = h.handle(form(h, "/settings/join", &fields)).await;
+    (response.status(), body_of(response).await)
+}
+
+/// One field of the join form as a page renders it: whether it is marked invalid,
+/// whether it takes the focus, and the text of the error its `aria-describedby` names.
+fn join_field(page: &str, id: &str) -> (bool, bool, Option<String>) {
+    let root = a11y::parse(page);
+    let all = root.descendants();
+    let field = all
+        .iter()
+        .find(|e| e.attr("id") == Some(id))
+        .unwrap_or_else(|| panic!("no #{id}: {page}"));
+    let error = field.attr("aria-describedby").and_then(|ids| {
+        ids.split_whitespace()
+            .filter(|named| named.ends_with("-error"))
+            .find_map(|named| all.iter().find(|e| e.attr("id") == Some(named)))
+            .map(|e| e.all_text())
+    });
+    (
+        field.attr("aria-invalid") == Some("true"),
+        field.attr("autofocus").is_some(),
+        error,
+    )
+}
+
+/// The join form after a failed join (`spec/protocol.md §2.3.1`) keeps the address the
+/// owner typed and never shows the code again. The error sits beside the field it is
+/// about, tied to it with `aria-describedby` and `aria-invalid`, and that field takes the
+/// focus. An address typed without `http://` is read as one, an address nothing answers
+/// at says what to check, and markup typed into the address comes back as text.
+#[tokio::test]
+async fn test_settings_join_form_keeps_the_address_and_ties_the_error_to_its_field() {
+    let root = tempfile::tempdir().unwrap();
+    let h = handler(&root);
+
+    // A bare address is accepted, so the code that is not one is the error.
+    let (status, page) = post_join(&h, "192.0.2.5:8420", "nonsense words").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(page.contains("value=\"192.0.2.5:8420\""), "{page}");
+    assert!(
+        !page.contains("nonsense"),
+        "the code is never sent back: {page}"
+    );
+    let (invalid, focused, error) = join_field(&page, "join-code");
+    assert!(invalid && focused, "{page}");
+    assert!(
+        error
+            .as_deref()
+            .is_some_and(|e| e.contains("not recognized")),
+        "{error:?}"
+    );
+    assert_eq!(join_field(&page, "join-url"), (false, false, None));
+    assert!(page.contains("did not join"), "{page}");
+    assert_clean("node page after a refused code", &page);
+
+    // An address that is not one is the error, and the code is not echoed.
+    let (status, page) = post_join(&h, "https://192.0.2.5:8420", "abyss acid").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(page.contains("value=\"https://192.0.2.5:8420\""), "{page}");
+    assert!(!page.contains("abyss acid"), "{page}");
+    let (invalid, focused, error) = join_field(&page, "join-url");
+    assert!(invalid && focused, "{page}");
+    assert!(
+        error
+            .as_deref()
+            .is_some_and(|e| e.contains("http://192.0.2.5:8420")),
+        "{error:?}"
+    );
+    assert_eq!(join_field(&page, "join-code"), (false, false, None));
+    assert_clean("node page after a refused address", &page);
+
+    // Nothing answers at the address: the owner is told what to check.
+    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = closed.local_addr().unwrap().port();
+    drop(closed);
+    let typed = format!("127.0.0.1:{port}");
+    let (status, page) = post_join(&h, &typed, "abyss acid").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(page.contains(&format!("value=\"{typed}\"")), "{page}");
+    let (invalid, focused, error) = join_field(&page, "join-url");
+    assert!(invalid && focused, "{page}");
+    let error = error.unwrap_or_default();
+    assert!(error.contains("Could not reach that address"), "{error}");
+    assert!(!error.contains("os error"), "{error}");
+    assert_clean("node page after an unreachable address", &page);
+
+    // Markup typed into the address is escaped where it is kept.
+    let (_, page) = post_join(&h, "\"><b>x</b>", "abyss acid").await;
+    assert!(!page.contains("\"><b>x"), "{page}");
+    assert!(page.contains("&quot;&gt;&lt;b&gt;x"), "{page}");
+    assert_clean("node page after markup in the address", &page);
+
+    // A page with no failure marks nothing.
+    let page = body_of(h.handle(owner(Method::GET, "/settings")).await).await;
+    assert_eq!(join_field(&page, "join-url"), (false, false, None));
+    assert_eq!(join_field(&page, "join-code"), (false, false, None));
+    assert!(h.node().lock().unwrap().is_disposable().unwrap());
 }

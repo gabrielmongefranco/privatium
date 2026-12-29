@@ -2,7 +2,7 @@
 // crates/privatium-core/src/store/restore.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-02
-// Last Modified: 2026-12-26
+// Last Modified: 2026-12-28
 // Summary: spec/protocol.md §5.3 — the three-tier read. The snapshot's SQLite files plus the log tail,
 //          then CSV plus schema.sql plus the tail, then the full replay; which tier succeeded,
 //          and why the ones before it did not.
@@ -231,8 +231,10 @@ impl Store {
     ///
     /// **Unconditional** (`docs/plans/phase-1.md §2.5`): nothing in the existing cache is
     /// trusted or kept. The tiers decide where the rows come from, not whether the rebuild
-    /// is partial. The tombstone set and the rank table are rebuilt from the whole log on
-    /// every tier, because a snapshot never carries them (`materialize::rebuild_winners`).
+    /// is partial, and every tier first drops what `schema.sql` no longer declares
+    /// ([`drop_undeclared`](Self::drop_undeclared)). The tombstone set and the rank table
+    /// are rebuilt from the whole log on every tier, because a snapshot never carries them
+    /// (`materialize::rebuild_winners`).
     ///
     /// The log is read once, here, and every tier and check works from that reading.
     pub fn restore(&mut self, cutoff: &str) -> Result<Restored, StoreError> {
@@ -434,6 +436,15 @@ impl Store {
     ) -> Result<(), SkipReason> {
         let mut files = Vec::with_capacity(self.schema().tables.len());
         for table in &self.schema().tables {
+            // A name that is not one path component would be read from outside the
+            // snapshot folder, so no file is opened for it.
+            if !snapshot::is_file_stem(&table.name) {
+                return Err(SkipReason::Unreadable {
+                    table: table.name.clone(),
+                    problem: "the table name is not a file name, so no snapshot file was read"
+                        .to_owned(),
+                });
+            }
             let entry = candidate
                 .manifest
                 .tables
@@ -505,6 +516,8 @@ impl Store {
         let tx = conn
             .unchecked_transaction()
             .map_err(|error| unreadable("", error.to_string()))?;
+        self.drop_undeclared()
+            .map_err(|error| unreadable("", error.to_string()))?;
         materialize::create_tables(&tx, &self.schema().tables)
             .map_err(|error| unreadable("", error.to_string()))?;
         for (index, (table, path)) in files.iter().enumerate() {
@@ -546,19 +559,39 @@ impl Store {
 
 /// Tier 1: attach one table's SQLite file read-only under `alias`.
 fn attach(conn: &Connection, alias: &str, path: &std::path::Path) -> Result<(), String> {
-    let uri = format!(
-        "file:{}?mode=ro",
-        path.display()
-            .to_string()
-            .replace('\\', "/")
-            .replace('?', "%3F")
-    );
+    let uri = format!("file:{}?mode=ro", uri_path(path));
     conn.execute(
         &format!("ATTACH DATABASE ? AS {alias}"),
         rusqlite::params![uri],
     )
     .map(|_| ())
     .map_err(|e| crate::store::schema::first_line(&e.to_string()))
+}
+
+/// A file path as the path part of an SQLite `file:` address.
+///
+/// SQLite reads `?` as the start of the options, `#` as the end of the file name and `%`
+/// as the start of an escape, so each of them is written as its escape, and so is a
+/// control character. Left as they are, a `#` in a folder name would drop `mode=ro` and
+/// make SQLite create an empty file named by the text before it. A backslash becomes a
+/// slash, which is how such an address spells a Windows path.
+fn uri_path(path: &std::path::Path) -> String {
+    use std::fmt::Write as _;
+    let text = path.display().to_string();
+    let mut out = String::with_capacity(text.len());
+    for character in text.chars() {
+        match character {
+            '\\' => out.push('/'),
+            '%' | '#' | '?' => {
+                let _ = write!(out, "%{:02X}", u32::from(character));
+            }
+            control if control.is_ascii_control() => {
+                let _ = write!(out, "%{:02X}", u32::from(control));
+            }
+            other => out.push(other),
+        }
+    }
+    out
 }
 
 /// Detach what [`attach`] attached; nothing to report if one is already gone.

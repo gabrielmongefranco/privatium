@@ -2,7 +2,7 @@
 // crates/privatium-core/tests/pair.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-05
-// Last Modified: 2026-12-07
+// Last Modified: 2026-12-28
 // Summary: Pairing against spec/protocol.md §7: the code and its renderings, the SPAKE2 vectors both
 //          languages read, the six messages of /ws/pair through the node, the window's TTL,
 //          attempt cap and rate limit, the audit rows, and the device row a success writes.
@@ -101,7 +101,7 @@ fn run(
     let confirm = match client.reply(&reply) {
         Ok(confirm) => confirm,
         Err(error) => {
-            node.pairing_abandon(client.device(), source)?;
+            node.pairing_abandon(client.device(), exchange.window(), source)?;
             return Err(error.into());
         }
     };
@@ -422,6 +422,8 @@ fn test_spec_7_4_pairing_completes_and_writes_the_device_row() {
         after.consumed_at.as_deref(),
         Some("2026-09-05T12:00:05.000Z")
     );
+    assert_eq!(after.outcome, Some("paired"), "the row is written");
+    assert_eq!(after.failure, None);
     assert!(!node.pairing_open(later(6)));
 }
 
@@ -704,7 +706,9 @@ fn test_spec_7_5_code_expires_at_120s_and_five_attempts_issue_a_new_one() {
     let detail: Value = serde_json::from_str(exhausted[0]["detail"].as_str().unwrap()).unwrap();
     assert_eq!(detail["new_code"], true);
     // A peer that goes away is reported by the transport and counts as a failure.
-    node.pairing_abandon("b3nn8t2q", source(6)).unwrap();
+    let window = node.pairing().unwrap().id().to_owned();
+    node.pairing_abandon("b3nn8t2q", &window, source(6))
+        .unwrap();
     assert_eq!(audit_rows(&mut node, "pair.failed").len(), 2);
 }
 
@@ -1042,9 +1046,10 @@ fn test_spec_7_1_a_device_window_refuses_a_node_and_a_node_window_refuses_a_devi
     for (n, kind) in ["browser", "desktop", "mobile"].into_iter().enumerate() {
         let when = later(3 + n as i64);
         let (_, start) = Client::start(&node.pairing_hello(when), code, kind).unwrap();
-        node.pairing_begin(source(2 + n as u8), when, &start)
+        let (exchange, _) = node
+            .pairing_begin(source(2 + n as u8), when, &start)
             .unwrap();
-        node.pairing_abandon("b3nn8t2q", source(2 + n as u8))
+        node.pairing_abandon("b3nn8t2q", exchange.window(), source(2 + n as u8))
             .unwrap();
     }
     let (_, start) = Client::start(&node.pairing_hello(now()), code, "toaster").unwrap();
@@ -1392,6 +1397,63 @@ fn test_spec_7_5_an_attempt_begun_before_a_rotation_cannot_finish_after_it() {
     run(&mut node, current, source(20), later(20)).unwrap();
 }
 
+/// `spec/protocol.md §7.5` — a `cA` that cannot be read is a failed attempt like a wrong
+/// one: the fifth replaces the code at once, and on a window's last code it closes the
+/// window and writes `pair.expired`, without waiting for another `pA` to notice.
+#[test]
+fn test_spec_7_5_a_malformed_confirmation_is_a_failed_attempt() {
+    const MALFORMED: [&str; 5] = [
+        "",
+        "{}",
+        "[1]",
+        r#"{"cA":"not base64"}"#,
+        r#"{"cA":"AAAA"}"#,
+    ];
+    let malformed_attempts = |node: &mut Node, kind: &str, first: u8| {
+        let code = code_of(node);
+        for (n, text) in MALFORMED.into_iter().enumerate() {
+            let when = later(i64::from(first) + n as i64);
+            let (_, start) = Client::start(&node.pairing_hello(when), code, kind).unwrap();
+            let (exchange, _) = node
+                .pairing_begin(source(first + n as u8), when, &start)
+                .unwrap();
+            let refused = node.pairing_confirm(exchange, text, when).unwrap_err();
+            assert!(
+                matches!(refused, Error::Pair(PairError::Format)),
+                "{text}: {refused}"
+            );
+        }
+    };
+
+    // A window for devices goes on with a new code.
+    let root = tempfile::tempdir().unwrap();
+    let mut node = open(&root);
+    node.pair_at(Duration::from_secs(120), now()).unwrap();
+    let first = code_of(&node);
+    malformed_attempts(&mut node, "browser", 1);
+    let window = node.refresh_pairing(later(6)).unwrap().unwrap();
+    assert_eq!((window.attempts, window.generation), (0, 1));
+    assert_ne!(code_of(&node), first, "the code was replaced");
+    let failed = audit_rows(&mut node, "pair.failed");
+    assert_eq!(failed.len(), MALFORMED.len(), "one row per attempt");
+    let detail = last_failure(&mut node);
+    assert_eq!(detail["reason"], "invalid confirmation message");
+    assert_eq!(detail["new_code"], true);
+
+    // A window for a node, which has one code, closes.
+    let root = tempfile::tempdir().unwrap();
+    let mut node = open(&root);
+    let opened = node.pair_node_at(Duration::from_secs(120), now()).unwrap();
+    malformed_attempts(&mut node, "node", 1);
+    assert!(!node.pairing_open(later(6)));
+    let window = node.refresh_pairing(later(6)).unwrap().unwrap();
+    assert_eq!(window.closed, Some("attempts"));
+    let closed = audit_rows(&mut node, "pair.expired");
+    assert_eq!(closed.len(), 1);
+    assert_eq!(closed[0]["subject"], opened.id);
+    assert_eq!(last_failure(&mut node)["new_code"], false);
+}
+
 /// `spec/protocol.md §7.4` step 6, `§7.4.2` — a window is consumed by its first success
 /// and closes at its expiry; an attempt still in flight at either moment cannot finish.
 /// At `cA` it is refused with 4404 before anything is sealed; after `cA`, at the sealed
@@ -1483,6 +1545,115 @@ fn test_spec_7_4_a_second_attempt_cannot_finish_once_the_window_is_consumed_or_e
         "still the first device alone"
     );
     assert!(node.pairing().is_some_and(|w| !w.is_open(later(420))));
+}
+
+/// The detail of the last `pair.failed` row.
+fn last_failure(node: &mut Node) -> Value {
+    let failed = audit_rows(node, "pair.failed");
+    serde_json::from_str(failed.last().unwrap()["detail"].as_str().unwrap()).unwrap()
+}
+
+/// `spec/protocol.md §7.4.2` — an accepted `pA` is an attempt against its own window and
+/// no other. When the owner closes that window and opens another, of either kind, while
+/// the attempt is in flight, its `cA` and its sealed message are refused with 4404 as for
+/// a closed window, each audited once, and the new window is neither consumed nor charged
+/// a failure, not even when the attempt's peer goes away.
+#[test]
+fn test_spec_7_4_2_an_attempt_cannot_finish_in_a_window_opened_after_its_own() {
+    let root = tempfile::tempdir().unwrap();
+    let mut node = open(&root);
+
+    // The cA arrives after the owner replaced the device window with one for a node.
+    node.pair_at(Duration::from_secs(120), now()).unwrap();
+    let first = code_of(&node);
+    let (_, held, held_confirm) = begin(&mut node, first, source(1), later(1));
+    node.close_pairing(later(2)).unwrap();
+    node.pair_node_at(Duration::from_secs(120), later(3))
+        .unwrap();
+    let failed_before = audit_rows(&mut node, "pair.failed").len();
+    let refused = node
+        .pairing_confirm(held, &held_confirm, later(4))
+        .unwrap_err();
+    assert!(
+        matches!(refused, Error::Pair(PairError::Closed)),
+        "{refused}"
+    );
+    assert_eq!(
+        audit_rows(&mut node, "pair.failed").len(),
+        failed_before + 1
+    );
+    let detail = last_failure(&mut node);
+    assert_eq!(detail["reason"], "window closed before confirmation");
+    assert_eq!(detail["new_code"], false);
+    assert!(node.pairing_open(later(4)), "the node window is still open");
+    assert_eq!(node.pairing().unwrap().attempts(), 0);
+
+    // The sealed message arrives after the owner replaced the window with another.
+    node.close_pairing(later(5)).unwrap();
+    node.pair_at(Duration::from_secs(120), later(6)).unwrap();
+    let second = code_of(&node);
+    let (client, timely, timely_confirm) = begin(&mut node, second, source(2), later(7));
+    let device = client.device().to_owned();
+    let (sealed, node_sealed) = node
+        .pairing_confirm(timely, &timely_confirm, later(8))
+        .unwrap();
+    let (_, client_sealed) = client
+        .finish(
+            &node_sealed,
+            Some("Synthetic phone"),
+            None,
+            jiff::Timestamp::now(),
+        )
+        .unwrap();
+    node.close_pairing(later(9)).unwrap();
+    node.pair_at(Duration::from_secs(120), later(10)).unwrap();
+    let failed_before = audit_rows(&mut node, "pair.failed").len();
+    let refused = node
+        .pairing_finish(sealed, &client_sealed, later(11))
+        .unwrap_err();
+    assert!(
+        matches!(refused, Error::Pair(PairError::Closed)),
+        "{refused}"
+    );
+    assert_eq!(
+        audit_rows(&mut node, "pair.failed").len(),
+        failed_before + 1
+    );
+    assert_eq!(
+        last_failure(&mut node)["reason"],
+        "window closed before registration"
+    );
+    assert!(node.pairing_open(later(11)), "the new window is still open");
+    assert!(node.pairing().unwrap().consumed_by().is_none());
+    assert!(sys_row(&node, "sys_device", &device).is_none());
+    assert!(audit_rows(&mut node, "pair.success").is_empty());
+
+    // A peer that goes away after its window was replaced charges the new window nothing,
+    // even once the new code has had its five attempts.
+    let third = code_of(&node);
+    let (gone, gone_exchange, _) = begin(&mut node, third, source(3), later(12));
+    let gone_window = gone_exchange.window().to_owned();
+    node.close_pairing(later(13)).unwrap();
+    node.pair_at(Duration::from_secs(120), later(14)).unwrap();
+    let current = code_of(&node);
+    for n in 0..5u8 {
+        let when = later(15 + i64::from(n));
+        let (_, start) = Client::start(&node.pairing_hello(when), current, "browser").unwrap();
+        node.pairing_begin(source(20 + n), when, &start).unwrap();
+    }
+    let failed_before = audit_rows(&mut node, "pair.failed").len();
+    node.pairing_abandon(gone.device(), &gone_window, source(3))
+        .unwrap();
+    assert_eq!(
+        audit_rows(&mut node, "pair.failed").len(),
+        failed_before + 1
+    );
+    let detail = last_failure(&mut node);
+    assert_eq!(detail["reason"], "abandoned after the window closed");
+    assert_eq!(detail["new_code"], false);
+    let window = node.refresh_pairing(later(21)).unwrap().unwrap();
+    assert_eq!((window.attempts, window.generation), (5, 0));
+    assert_eq!(code_of(&node), current, "the code was not replaced");
 }
 
 // -------------------------------------------------------------------------------------

@@ -108,16 +108,23 @@ is appended. Apps MUST NOT implement their own deduplication, transaction identi
 acknowledgement protocol — all three indicate a misreading of the merge rule, and all three
 can introduce the divergence they were meant to prevent.
 
-An entry the node refuses — a 4xx other than 429, such as `§4.6`'s reused id — is dropped
-and reported through `pv.on('rejected')`, as is one the helper refuses: a conflict, whose
+An entry the node refuses — a 4xx answer to that entry's own POST other than 403, 404, 408
+and 429, such as `§4.6`'s reused id — is dropped and reported through `pv.on('rejected')`,
+as is one the helper refuses: a body larger than the `max_body` of `/api/node`, which
+the helper answers with 413 itself and never sends (§4); a conflict, whose
 error carries `status` 409 and `conflict: { tbl, id }`; an entry queued while the mount
 served another app, which a solo node's `/` can across an `app.toml` change; an entry
 queued against another node — a different data root answering on the same port — which
 the node refuses itself from the `node` and `app` every POST carries (§2); and an entry
 queued before the helper knew which app the mount serves — a solo page loaded while the
 node was unreachable with nothing cached, since a host-mode mount names its app in the
-path. A 429, a 5xx or a node that cannot be reached keeps the entry for the next replay and
-ends this one. Nothing else about a replay is remembered.
+path. A 403 or a 404 to the entry's POST keeps it in the outbox, counted in `pv.waiting`,
+because both describe something that can change: a 404 means the app is not loaded, and a
+403 that the device is not allowed right now. Every other failure keeps the entry as well:
+a 408, a 429, a 5xx, an answer the helper cannot read, and a node that cannot be reached.
+A kept entry ends this replay, and the entries behind it wait with it for the next one. A
+replay whose request to `/api/node` fails, for any reason, keeps every entry, sends none
+and ends. Nothing else about a replay is remembered.
 
 Endpoint selection and failover are handled by the client runtime
 (`spec/protocol.md §10.4`), not by the app. In a browser there is exactly one endpoint — the

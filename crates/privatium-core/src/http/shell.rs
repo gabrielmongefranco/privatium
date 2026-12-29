@@ -2,7 +2,7 @@
 // crates/privatium-core/src/http/shell.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-03
-// Last Modified: 2026-12-26
+// Last Modified: 2026-12-28
 // Summary: The framework's own pages — launcher, settings, errors — and the frame a Tier 1 view
 //          renders inside, as server-rendered HTML with HTMX and inlined Bootstrap Icons
 //          (docs/architecture.md §2.5, docs/icons.md). The frame is the standard chrome of
@@ -214,9 +214,11 @@ impl Frame {
         };
         let app_dir = dir.parent().map(std::path::Path::to_path_buf);
         for asset in self.styles.iter_mut().chain(self.scripts.iter_mut()) {
-            let path = app_dir.as_ref().map(|app| app.join(&asset.entry));
-            asset.integrity = path
-                .and_then(|path| std::fs::read(path).ok())
+            // A file behind a link out of the app folder is not read; it is not served
+            // either (`docs/security.md §7`).
+            asset.integrity = app_dir
+                .as_ref()
+                .and_then(|app| crate::app::folder::read(app, &app.join(&asset.entry)).ok())
                 .map(|bytes| crate::http::assets::integrity_of(&bytes));
         }
     }
@@ -543,6 +545,7 @@ pub fn launcher(cx: &Context<'_>, notice: Option<&Notice>) -> Result<String> {
     }
     let welcome = cx.owner && cx.node.welcome_asked();
     if welcome {
+        other_folder_notice(cx, &mut body);
         welcome_section(cx, &mut body);
     }
     body.push_str("<h2>Apps</h2>\n");
@@ -607,6 +610,38 @@ pub fn launcher(cx: &Context<'_>, notice: Option<&Notice>) -> Result<String> {
     body.push_str("</ul>\n");
     examples_section(cx, &offers, &mut body);
     node_layout(cx, "Apps", Active::Launcher, false, &body)
+}
+
+/// A warning above the first-start question when this space is new in the portable
+/// folder and the platform data directory holds data: the owner's earlier records are in
+/// that directory, and answering the question would add example records beside none of
+/// them. It names both folders and the two ways to get the records back. Nothing is
+/// written when there is no such directory.
+fn other_folder_notice(cx: &Context<'_>, body: &mut String) {
+    let paths = cx.node.paths();
+    let Some(other) = paths.unused_platform_root() else {
+        return;
+    };
+    let _ = writeln!(
+        body,
+        "<div id=\"pv-other-folder\" class=\"pv-notice {class}\" role=\"status\">{icon}<div>\
+         <p><strong>This computer has another Privatium data folder.</strong> It is at \
+         <code>{other}</code>, and this space does not use it. This space is new and keeps \
+         its files in <code>{root}</code>.</p>\
+         <p>If you have used Privatium on this computer before, your records are in the other \
+         folder, so do not answer the question below. Close Privatium, do one of these two \
+         things, and start it again:</p>\
+         <ul><li>To use the other folder again, rename or remove the \
+         <code>{portable}</code> folder.</li>\
+         <li>To keep your records in the <code>{portable}</code> folder, delete what is \
+         inside it and move everything from the other folder into it.</li></ul>\
+         </div></div>",
+        class = NoticeKind::Warn.class(),
+        icon = NoticeKind::Warn.icon(),
+        other = escape(&other.display().to_string()),
+        root = escape(&paths.root().display().to_string()),
+        portable = crate::PORTABLE_DIR,
+    );
 }
 
 /// The first-start question of `spec/app-contract.md §9`, as one form with a button for
@@ -694,7 +729,7 @@ fn write_notice(body: &mut String, notice: &Notice) {
 pub fn settings(cx: &Context<'_>, page: SettingsPage, notice: Option<&Notice>) -> Result<String> {
     let mut body = String::new();
     match page {
-        SettingsPage::Node => node_page(cx, &mut body)?,
+        SettingsPage::Node => node_page(cx, &mut body, None)?,
         SettingsPage::Apps => apps_page(cx, &mut body)?,
         SettingsPage::Data => data_page(cx, &mut body),
         SettingsPage::Devices => crate::http::devices::page(cx, &mut body)?,
@@ -734,7 +769,33 @@ pub fn settings_frame(
     node_layout(cx, title, Active::Settings, solo, &body)
 }
 
-fn node_page(cx: &Context<'_>, body: &mut String) -> Result<()> {
+/// The node page after a join from its form failed: a notice at the top that points to
+/// the form, and the form with the address kept and the error beside its field.
+pub fn node_page_after_join(
+    cx: &Context<'_>,
+    failure: &crate::http::devices::JoinFailure,
+) -> Result<String> {
+    let mut body = String::new();
+    node_page(cx, &mut body, Some(failure))?;
+    let notice = Notice {
+        kind: NoticeKind::Warn,
+        text: "This space did not join a cluster. The Join a cluster form below says why."
+            .to_owned(),
+    };
+    settings_frame(
+        cx,
+        SettingsPage::Node,
+        SettingsPage::Node.title(),
+        Some(&notice),
+        &body,
+    )
+}
+
+fn node_page(
+    cx: &Context<'_>,
+    body: &mut String,
+    join: Option<&crate::http::devices::JoinFailure>,
+) -> Result<()> {
     let node = cx.node;
     let config = &node.config().node;
     let row = query(
@@ -790,7 +851,7 @@ fn node_page(cx: &Context<'_>, body: &mut String) -> Result<()> {
     );
     crate::http::devices::listening_rows(cx, body);
     body.push_str("</dl></div>\n");
-    crate::http::devices::node_section(cx, body);
+    crate::http::devices::node_section(cx, body, join);
 
     // §3.10: alerts MUST surface in the UI, not only in the log.
     let alerts = query(
@@ -952,22 +1013,32 @@ fn apps_page(cx: &Context<'_>, body: &mut String) -> Result<()> {
         }
         body.push_str("</dl>\n");
 
-        // Clear data is a link to its own page, which asks for the app's name
-        // (`clear_page`); the owner alone can clear, so a session is not shown the link.
-        body.push_str("<div class=\"pv-actions\">");
-        body.push_str(&backup_link(&row.slug));
-        if cx.owner && loaded.is_some() {
-            let _ = write!(
-                body,
-                "<a href=\"/settings/apps/{slug}/clear\" class=\"pv-btn pv-btn-danger\">{} Clear \
-                 data<span class=\"pv-visually-hidden\"> for {title}</span></a>",
-                icon("trash"),
-                slug = escape(&row.slug),
-                title = escape(row.title.as_deref().unwrap_or(&row.slug))
-            );
+        // Both actions are the owner's alone, so a session is shown neither. Backup data
+        // copies files, so it is offered for an app that did not load as long as the app
+        // has a data folder. Clear data writes to the app, so it needs the app loaded; it
+        // is a link to its own page, which asks for the app's name (`clear_page`).
+        let backup = cx.owner && cx.node.can_back_up(&row.slug);
+        let clear = cx.owner && loaded.is_some();
+        if backup || clear {
+            body.push_str("<div class=\"pv-actions\">");
+            if backup {
+                body.push_str(&backup_link(&row.slug));
+            }
+            if clear {
+                let _ = write!(
+                    body,
+                    "<a href=\"/settings/apps/{slug}/clear\" class=\"pv-btn pv-btn-danger\">{} \
+                     Clear data<span class=\"pv-visually-hidden\"> for {title}</span></a>",
+                    icon("trash"),
+                    slug = escape(&row.slug),
+                    title = escape(row.title.as_deref().unwrap_or(&row.slug))
+                );
+            }
+            body.push_str("</div>\n");
         }
-        body.push_str("</div>\n");
-        body.push_str(&backup_note(&row.slug));
+        if backup {
+            body.push_str(&backup_note(&row.slug));
+        }
 
         // Permission widenings read as a privacy warning (`spec/app-contract.md §5.4`);
         // warnings about the app's shape keep their own box, so the two are not confused.
@@ -1061,7 +1132,9 @@ fn app_type(tier: Option<&str>) -> String {
 /// A page of its own instead of a browser confirm box, so it works without scripts and
 /// says what clearing does before the owner agrees: how many records go, that paired
 /// devices and spaces lose them too, and that the history files keep the old records
-/// (`spec/protocol.md §4.6`). The owner types the app's title to confirm. `error` is
+/// (`spec/protocol.md §4.6`). The backup it offers is a copy to read: restoring it here
+/// keeps the newer log, which holds the deletions, so it cannot undo clearing on this
+/// node (`spec/cli.md §7`). The owner types the app's title to confirm. `error` is
 /// tied to the field with `aria-describedby` and `aria-invalid`.
 pub fn clear_page(cx: &Context<'_>, slug: &str, error: Option<&str>) -> Result<String> {
     let app = cx
@@ -1133,7 +1206,9 @@ pub fn clear_page(cx: &Context<'_>, slug: &str, error: Option<&str>) -> Result<S
         "<p class=\"pv-help\">The old records stay in the history files in this space's data \
          folder until you delete that folder. Anyone who can read the folder can still read \
          them.</p>\
-         <p>Save a copy first if you might want the records later.</p>\
+         <p>If you might want these records later, choose <strong>Backup data</strong> first. \
+         You can read the saved copy, or open it in a separate data folder. It cannot undo \
+         <strong>Clear data</strong> on this computer.</p>\
          <div class=\"pv-actions\">{}</div>{}",
         backup_link(slug),
         backup_note(slug)
@@ -1225,18 +1300,36 @@ fn data_page(cx: &Context<'_>, body: &mut String) {
          {}.</p>\n</div>\n",
         escape(paths.source().describe())
     );
+    // The folder is shown as text with a copy button, not as a `file:` link: a browser does
+    // not follow a `file:` link from a page served over HTTP. The two rules are the ones a
+    // copy can break with no message at the time (`docs/backup-and-restore.md §2`), so they
+    // are stated where the advice is given.
     let _ = write!(
         body,
         "<h3>Backup</h3>\n\
-         <p><strong>To backup your data, simply copy the {} folder.</strong></p>\n\
-         <p>Point Syncthing, Dropbox, OneDrive, or a monthly USB stick at the folder above.</p>\n\
+         <p><strong>To back up your data, copy the <code>data</code> folder.</strong> It is \
+         here:</p>\n\
+         <p><code id=\"data-folder-path\">{path}</code> \
+         <button type=\"button\" class=\"pv-btn\" data-pv-copy=\"data-folder-path\" hidden>\
+         {clipboard} Copy folder path</button></p>\n\
+         <p>Syncthing, Dropbox, OneDrive, or a monthly USB stick can each keep a copy of the \
+         <code>data</code> folder.</p>\n\
+         <p>Two rules keep your data safe when you copy it:</p>\n<ul>\n\
+         <li>Do not share the <code>data</code> folder with a file-sync program between two \
+         computers that you joined into one cluster. Those computers already sync over the \
+         network, and two programs would then write the same files.</li>\n\
+         <li>Never run Privatium on a second computer from a copy of the whole App Directory, \
+         which includes the <code>identity</code> folder. Both computers would then write \
+         under the same name.</li>\n</ul>\n\
+         <p><a href=\"{PROJECT_URL}/blob/main/docs/backup-and-restore.md#2-choosing-a-method\">Why \
+         these two rules matter, and what to do if one was broken</a>.</p>\n\
          <p>Snapshots under <code>data/&lt;app&gt;/snap/</code> and the SQLite files under \
          <code>cache/</code> are caches. Deleting every one of them loses no data.</p>\n\
          <p>Backups are plain text by design.</p>\n\
          <p class=\"pv-muted\">For more information, see \
-         <a href=\"{}/blob/main/docs/backup-and-restore.md\">Backup and Restore</a>.</p>\n",
-        folder_link(&paths.data_dir(), "data"),
-        PROJECT_URL
+         <a href=\"{PROJECT_URL}/blob/main/docs/backup-and-restore.md\">Backup and Restore</a>.</p>\n",
+        path = escape(&data_dir.display().to_string()),
+        clipboard = icon("clipboard")
     );
 }
 
@@ -1355,39 +1448,6 @@ fn format_directory_size(bytes: u64) -> String {
 /// the binary, so a page an owner reads under stress points at the copy that is always
 /// there rather than at a path that may not exist on this machine.
 const PROJECT_URL: &str = "https://github.com/gabrielmongefranco/privatium";
-
-/// A folder as a link the owner's file manager can open, with `text` as the link's words.
-/// A `file:` URL is built from the path's components rather than from its display form, so
-/// a Windows backslash and a space both arrive intact; a path that cannot be encoded is
-/// rendered as plain code instead of a link that would go nowhere.
-fn folder_link(path: &std::path::Path, text: &str) -> String {
-    let Some(url) = file_url(path) else {
-        return format!("<code>{}</code>", escape(text));
-    };
-    format!(
-        "<a href=\"{}\"><code>{}</code></a>",
-        escape(&url),
-        escape(text)
-    )
-}
-
-/// `file:///…` for an absolute path, percent-encoding everything outside the unreserved
-/// set of RFC 3986 §2.3 so no character in a folder name can end the URL early.
-fn file_url(path: &std::path::Path) -> Option<String> {
-    let text = path.to_str()?;
-    let mut out = String::from("file:///");
-    for byte in text.replace('\\', "/").trim_start_matches('/').bytes() {
-        match byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' | b'/' | b':' => {
-                out.push(char::from(byte));
-            }
-            _ => {
-                let _ = write!(out, "%{byte:02X}");
-            }
-        }
-    }
-    Some(out)
-}
 
 /// The 404 page.
 #[must_use]

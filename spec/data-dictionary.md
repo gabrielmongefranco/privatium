@@ -3,7 +3,7 @@ This file is part of Privatium
 spec/data-dictionary.md
 Author(s): Gabriel Mongefranco
 Created: 2026-08-28
-Last Modified: 2026-12-23
+Last Modified: 2026-12-28
 Summary: NORMATIVE. System tables, app index, type mappings, and field definitions.
 Notes: See README file for documentation and full license information.
 
@@ -140,7 +140,7 @@ A node's `sys_device` row is what makes it revocable (§3.1c) and what carries i
 | `build` | `VARCHAR` | `official` \| `custom` \| `fork:<name>` |
 | `cluster_id` | `VARCHAR` | → `sys_cluster.id` |
 | `cert` | `VARCHAR` | This node's cluster-signed certificate, base64 |
-| `cert_expires_at` | `TIMESTAMPTZ` | Renewed on every successful sync |
+| `cert_expires_at` | `TIMESTAMPTZ` | Moves on at each renewal: at start, daily and after a completed sync (`spec/protocol.md §2.3.1`) |
 
 ### 3.1b `sys_cluster`
 
@@ -232,8 +232,10 @@ was paired MUST survive.
 | `created_at` | `TIMESTAMPTZ` | |
 | `expires_at` | `TIMESTAMPTZ` | `created_at` + 120s |
 | `attempts` | `INTEGER` | Max 5 |
-| `consumed_by` | `VARCHAR` | Device ID, nullable |
+| `consumed_by` | `VARCHAR` | Device ID, nullable. Set at the client's sealed message, which for a node is before its admission ends; `outcome` says how it ended |
 | `consumed_at` | `TIMESTAMPTZ` | Nullable |
+| `outcome` | `VARCHAR` | Nullable — set when the window is consumed: `pending`, then `paired`, `admitted`, `joined` or `failed` (`spec/protocol.md §9.2`). The first outcome after `pending` stands |
+| `failure` | `VARCHAR` | Nullable — one sentence saying why, when `outcome` is `failed` |
 | `generation` | `INTEGER` | Codes issued after the first, when five attempts exhausted one (`spec/protocol.md §7.5`); a surface showing the code compares it to notice a new one. At most 2 for a window for devices and 0 for a window for a node |
 | `closed` | `VARCHAR` | Nullable — `attempts` once the window's last code was exhausted and the window closed (`spec/protocol.md §7.5`) |
 | `node` | `BOOLEAN` | Whether the window was opened for a node (`spec/protocol.md §7.1`); `false` is a window for devices |
@@ -345,8 +347,8 @@ data directory, tunnel credentials) live in `config.toml` and the OS keyring, no
 | `ui.date_format` | `iso` | `iso` \| `us` \| `eu` |
 | `api.sql_rate` | `20` | Ad-hoc SQL requests per second per session (`spec/data-api.md §7`) |
 | `api.max_batch` | `1000` | Events per `POST /api/events` |
-| `api.max_body` | `4194304` | Bytes per data API request |
-| `api.max_rows` | `10000` | The most a query returns; a larger `limit` is clamped |
+| `api.max_body` | `4194304` | Bytes per data API request, and the most the rows of one `/api/sql` or `Node::query` result may come to as JSON (`spec/data-api.md §7`) |
+| `api.max_rows` | `10000` | The most a query returns: a larger `limit` on `/api/q` or `/api/events` is clamped, and a larger `/api/sql` or `Node::query` result is refused |
 | `api.max_streams` | `8` | Open `/api/stream` connections per device |
 
 ### 3.7 `sys_peer` — **local store only**
@@ -532,6 +534,7 @@ Normative for both system and app tables.
 |---|---|
 | Table names singular, `snake_case` | `fill`, not `fills` |
 | System tables prefixed `sys_` | `sys_device` |
+| Names starting `pv_` belong to the framework | `pv_tombstone` |
 | Views prefixed `v_` | `v_upcoming_refill` |
 | Primary key is always `id` | |
 | Foreign keys are `<table>_id` | `device_id` |
@@ -539,6 +542,11 @@ Normative for both system and app tables.
 | Booleans read as assertions, no `is_` prefix | `enabled`, not `is_enabled` |
 | Money columns end `_amount`, currency in a sibling `_currency` | `copay_amount` |
 | No column named `date`, `time`, `order`, `group`, `user` | reserved words |
+
+The framework keeps tables of its own in each app's cache, such as `pv_tombstone` and
+`pv_rank`, and creates them again on every rebuild. A `schema.sql` that declares a table,
+view or index whose name starts with `pv_`, in any letter case, MUST be refused at load,
+with a message that names it.
 
 ---
 

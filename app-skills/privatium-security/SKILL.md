@@ -23,8 +23,8 @@ Applies to every tier. Load alongside the tier skill.
    non-GET request beneath the mount — the `_csrf` field or the `X-CSRF-Token` header —
    and answers 403 without it; the page frame gives htmx the header for free. The data
    API takes no token and needs none: a POST is read only as `application/json` and a
-   request another site made (`Sec-Fetch-Site: cross-site`) is refused on every route
-   (`spec/data-api.md §2.1`). Never add a CORS header to open it.
+   request another site made (`Sec-Fetch-Site: cross-site`) is refused on every data API
+   route (`spec/data-api.md §2.1`). Never add a CORS header to open it.
 5. **Never trust an event's origin.** Events arrive via sync from other devices. Validate
    on read as well as on write.
 6. **Never claim data is deleted.** `del` writes a tombstone; the original line stays in the
@@ -49,7 +49,9 @@ The SQLite connection your SQL runs on is read-only, `query_only`, and behind an
 authorizer that refuses every write, every `PRAGMA`, `ATTACH` and extension loading. This
 is not adjustable hardening — a connection that could `ATTACH` could read
 `identity/node.key`. It is a connection of its own, opened for your request and closed
-with it; the framework writes through a separate handle while yours reads. Nothing you
+with it; the framework writes through a separate handle. `BEGIN` and `SAVEPOINT` are
+refused too: each statement reads on its own, so a read never holds the cache file after
+it ends and a write by the framework never waits on your handler. Nothing you
 can write in SQL reaches the filesystem: no `ATTACH`, no `VACUUM INTO`, no
 `load_extension()`. Read your data from your tables and views; a write is a Lua error
 you may catch, and it changed nothing.
@@ -114,6 +116,9 @@ Before recommending an owner install anything:
 - [ ] Grep for `<?raw`, `innerHTML`, `eval`, string-concatenated SQL
 - [ ] Does it read `sys.v_*` views beyond what its function needs?
 - [ ] Tier 3? Then it is unsandboxed native code — treat accordingly
+- [ ] Any symbolic links? The node neither reads nor serves a file behind a link whose
+      target is outside the app folder, and names each such link as a load warning, but a
+      link aimed at `identity/` or a home folder says something about the author
 - [ ] `privatium lint` clean?
 
 Tell the owner in plain terms: **installing an app means running someone else's code on
@@ -203,10 +208,11 @@ never by the first row or an assumption that the whole registry has one row. A p
 record alone grants no cluster trust and cannot replace pairing, admission or pinned-key
 verification.
 
-A node renews its own certificate at startup only while it is unexpired and fewer than
-ninety days remain (`spec/protocol.md §2.3.1`). An expired certificate requires
-re-admission; do not bypass expiry by signing a replacement. Node admission is not built
-yet, so the current build refuses an expired certificate.
+A node renews its own certificate when fewer than ninety days remain: at start, once a
+day while it runs, and after each completed sync (`spec/protocol.md §2.3.1`). An expired
+certificate requires re-admission, unless the node's `sys_node` table holds no other
+active member of its cluster; that node renews its own certificate, because nobody could
+re-admit it. Do not bypass expiry in any other way, such as by signing a replacement.
 
 The cluster private key lives in `identity/cluster.key` on nodes only. It MUST NOT be sent to
 a phone, tablet, or browser, and MUST NOT appear in any event, log, snapshot, or backup
@@ -217,8 +223,10 @@ every node holds the key. That is the accepted trade — the alternative is node
 failing whenever one particular machine is off. Nodes are machines the owner physically
 controls; devices are not.
 
-Revocation is bounded by the 180-day certificate lifetime, not instant. An owner needing a
-hard cut must rotate the cluster and re-pair everything.
+Revocation is bounded by the 180-day certificate lifetime, not instant. A revoked node
+that has not heard of its revocation and finds no other active member renews its own
+certificate, so the bound does not hold for it. An owner needing a hard cut must rotate
+the cluster and re-pair everything.
 
 ## Discovery and relays
 

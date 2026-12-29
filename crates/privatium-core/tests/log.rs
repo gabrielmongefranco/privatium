@@ -2,7 +2,7 @@
 // crates/privatium-core/tests/log.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-01
-// Last Modified: 2026-12-06
+// Last Modified: 2026-12-28
 // Summary: The event log against spec/protocol.md §4 — the envelope, gapless `seq`, a reader that
 //          tolerates a gap, the Lamport clock across a restart, §4.4 clock hygiene, and what a
 //          batch can promise on a file that must stay appendable by `echo`.
@@ -675,6 +675,222 @@ fn test_spec_3_1_never_writes_other_device_log() {
         Writer::create(foreign, APP, session.node.id(), Durability::Os),
         Err(Error::LogNotOurs { .. })
     ));
+}
+
+/// `spec/protocol.md §4.1` — `dev` MUST equal the log filename, so a line that names a
+/// device other than its file's moves no head.
+///
+/// The negative half of one writer per file: another device's file holds bytes this node
+/// did not write. A line there that claims this node's ID and the highest `seq` there is
+/// must not become the number this node continues from, and a line in this node's file
+/// that names a peer must not become that peer's head. Neither reaches
+/// `local/state.jsonl`.
+#[test]
+fn test_spec_4_1_line_naming_another_device_than_its_file_moves_no_head() {
+    let root = tempfile::tempdir().unwrap();
+
+    let mut session = Session::open(root.path());
+    let dev = session.dev();
+    let own = session.log_path();
+    let log_dir = session.log.log_dir().to_path_buf();
+    for n in 0..2 {
+        session
+            .log
+            .put("note", &format!("mine-{n}"), &serde_json::json!({"n": n}))
+            .unwrap();
+    }
+    session.close();
+
+    let foreign_dev = "k7m2q9xf";
+    let foreign = log_dir.join(format!("{foreign_dev}.jsonl"));
+    let ts = ts_offset_secs(-60);
+    hand_append(
+        &foreign,
+        &format!(
+            r#"{{"seq":1,"lam":40,"ts":"{ts}","dev":"{foreign_dev}","app":"{APP}","op":"put","tbl":"note","id":"theirs","d":{{}}}}"#
+        ),
+    );
+    hand_append(
+        &foreign,
+        &format!(
+            r#"{{"seq":{},"lam":41,"ts":"{ts}","dev":"{dev}","app":"{APP}","op":"put","tbl":"note","id":"forged","d":{{}}}}"#,
+            u64::MAX
+        ),
+    );
+    hand_append(
+        &own,
+        &format!(
+            r#"{{"seq":900,"lam":42,"ts":"{ts}","dev":"{foreign_dev}","app":"{APP}","op":"put","tbl":"note","id":"misfiled","d":{{}}}}"#
+        ),
+    );
+
+    let mut session = Session::open(root.path());
+    assert_eq!(
+        session.log.seq(),
+        2,
+        "this node continues from its own file's lines only"
+    );
+    assert_eq!(session.recovered.own_missing_after, None);
+    assert_eq!(session.recovered.heads.get(&dev), Some(&2));
+    assert_eq!(session.recovered.heads.get(foreign_dev), Some(&1));
+    assert_eq!(
+        session.recovered.malformed.len(),
+        2,
+        "each line that names the wrong device is reported"
+    );
+    assert!(session.recovered.rejected.is_empty());
+
+    // The next event takes the next number, where it used to overflow.
+    let seq = session
+        .log
+        .put("note", "mine-2", &serde_json::json!({"n": 2}))
+        .unwrap();
+    assert_eq!(seq, 3);
+    session.close();
+
+    let state = State::load(&root.path().join("local").join("state.jsonl")).unwrap();
+    let saved = &state.get(APP).unwrap().heads;
+    assert_eq!(saved.get(&dev), Some(&3));
+    assert_eq!(saved.get(foreign_dev), Some(&1));
+}
+
+/// A log file of another device that this node cannot read stops the scan with an error
+/// that says whose file it is and what the owner can do, and the scan succeeds again
+/// once the file can be read.
+#[cfg(unix)]
+#[test]
+fn test_an_unreadable_log_of_another_device_says_what_to_do() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let root = tempfile::tempdir().unwrap();
+    let session = Session::open(root.path());
+    let peer = session.log_path().with_file_name("k7m2q9xf.jsonl");
+    session.close();
+
+    hand_append(
+        &peer,
+        &format!(
+            r#"{{"seq":1,"lam":1,"ts":"{}","dev":"k7m2q9xf","app":"{APP}","op":"put","tbl":"note","id":"n1","d":{{}}}}"#,
+            ts_offset_secs(-60)
+        ),
+    );
+    fs::set_permissions(&peer, fs::Permissions::from_mode(0o000)).unwrap();
+    // An administrator account reads a file whatever its mode says, and then there is
+    // nothing here to check.
+    if fs::File::open(&peer).is_ok() {
+        return;
+    }
+
+    let error = Session::try_open(root.path()).unwrap_err();
+    fs::set_permissions(&peer, fs::Permissions::from_mode(0o600)).unwrap();
+
+    assert!(
+        matches!(error, Error::ForeignUnreadable { .. }),
+        "{error:?}"
+    );
+    let message = error.to_string();
+    assert!(message.contains("k7m2q9xf.jsonl"), "{message}");
+    assert!(message.contains("another device"), "{message}");
+    assert!(message.contains("file sync program"), "{message}");
+    assert!(message.contains("Then try again"), "{message}");
+
+    let session = Session::open(root.path());
+    assert_eq!(session.recovered.heads.get("k7m2q9xf"), Some(&1));
+}
+
+/// This node's own log file is not described as another device's when it cannot be read.
+#[cfg(unix)]
+#[test]
+fn test_an_unreadable_own_log_is_not_called_another_devices() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let root = tempfile::tempdir().unwrap();
+    let mut session = Session::open(root.path());
+    session
+        .log
+        .put("note", "n1", &serde_json::json!({}))
+        .unwrap();
+    let own = session.log_path();
+    session.close();
+
+    fs::set_permissions(&own, fs::Permissions::from_mode(0o000)).unwrap();
+    if fs::File::open(&own).is_ok() {
+        return;
+    }
+
+    let error = Session::try_open(root.path()).unwrap_err();
+    fs::set_permissions(&own, fs::Permissions::from_mode(0o600)).unwrap();
+
+    assert!(matches!(error, Error::Io { .. }), "{error:?}");
+    assert!(!error.to_string().contains("another device"), "{error}");
+}
+
+/// A log whose only event names another device than its file's is not an empty log: no
+/// head counts the line, and the tables still show its row.
+#[test]
+fn test_a_log_holding_only_a_line_under_the_wrong_device_is_not_empty() {
+    let root = tempfile::tempdir().unwrap();
+
+    let session = Session::open(root.path());
+    let own = session.log_path();
+    assert!(session.log.holds_no_event());
+    session.close();
+
+    hand_append(
+        &own,
+        &format!(
+            r#"{{"seq":1,"lam":1,"ts":"{}","dev":"k7m2q9xf","app":"{APP}","op":"put","tbl":"note","id":"misfiled","d":{{}}}}"#,
+            ts_offset_secs(-60)
+        ),
+    );
+
+    let session = Session::open(root.path());
+    assert!(session.recovered.heads.is_empty());
+    assert_eq!(session.recovered.misfiled, 1);
+    assert!(!session.log.holds_no_event());
+}
+
+/// `spec/protocol.md §4.1` — a writer MUST NOT issue a `seq` it has issued before. At the
+/// highest number there is, the next one would wrap to a number already used, so the
+/// append is refused with an error that names the log, and nothing is written.
+#[test]
+fn test_spec_4_1_writer_at_the_highest_seq_refuses_to_append() {
+    let root = tempfile::tempdir().unwrap();
+
+    let session = Session::open(root.path());
+    let path = session.log_path();
+    let id = session.node.id().clone();
+    session.close();
+
+    let mut writer = Writer::open(path.clone(), APP, &id, u64::MAX, Durability::Os).unwrap();
+    let mut lam = privatium_core::log::Lamport::new(7);
+    let before = fs::read(&path).unwrap();
+
+    let put = writer.put(&mut lam, "note", "one", &serde_json::json!({}));
+    assert!(
+        matches!(&put, Err(Error::SeqExhausted { path: named, .. }) if *named == path),
+        "expected the refusal to name the log, got {put:?}"
+    );
+    assert!(matches!(
+        writer.del(&mut lam, "note", "one"),
+        Err(Error::SeqExhausted { .. })
+    ));
+    let batch = writer.batch(&mut lam, |batch| {
+        batch.put("note", "two", &serde_json::json!({}))?;
+        batch.del("note", "two")
+    });
+    assert!(matches!(batch, Err(Error::SeqExhausted { .. })));
+
+    assert_eq!(fs::read(&path).unwrap(), before, "a refused append wrote");
+    assert_eq!(writer.seq(), u64::MAX);
+    assert_eq!(lam.get(), 7, "a refused append consumed no `lam`");
+
+    let message = put.unwrap_err().to_string();
+    assert!(message.contains(&path.display().to_string()));
+    assert!(
+        message.contains("cannot repair"),
+        "the message says that nothing the owner does to the node repairs it"
+    );
 }
 
 // ---------------------------------------------------------------------------------------

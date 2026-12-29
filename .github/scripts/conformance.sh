@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Project:  Privatium™  |  File: .github/scripts/conformance.sh
 # Authors:  Gabriel Mongefranco (@gabrielmongefranco)
-# Created:  2026-09-05  |  Modified: 2026-12-27
+# Created:  2026-09-05  |  Modified: 2026-12-28
 # Summary:  The conformance checklist of spec/protocol.md §13, asserted by test name: every
 #           item this build can satisfy, plus the two docs/roadmap.md bullets that are easy
 #           to lose (every route through core::handle; bodies stream both ways). The test
@@ -14,17 +14,22 @@ set -euo pipefail
 # run <package> <test binary> <test name>...: every name, exactly, and as many passes.
 run() {
   local package="$1" binary="$2"
+  : "$package"
   shift 2
   local expected=$#
   local out
   local target=(--test "$binary")
   [ "$binary" = lib ] && target=(--lib)
-  out="$(cargo test -p "$package" --locked "${target[@]}" -- --exact "$@" 2>&1)" || {
+  # The whole workspace is selected, as the test step selects it, so cargo reuses the
+  # binaries that step built. With `-p` alone, features are resolved for that package
+  # only and every test binary is compiled a second time. The package still names
+  # where the tests live; a name that runs in no binary fails the count below.
+  out="$(cargo test --workspace --locked "${target[@]}" -- --exact "$@" 2>&1)" || {
     echo "$out"
     exit 1
   }
   local passed
-  passed="$(grep -o '[0-9]* passed' <<<"$out" | tail -n 1 | cut -d' ' -f1)"
+  passed="$(grep -o '[0-9]* passed' <<<"$out" | awk '{ total += $1 } END { print total + 0 }')"
   if [[ "$passed" != "$expected" ]]; then
     echo "$out"
     echo "conformance: $binary: expected $expected named tests to run, $passed passed"
@@ -254,5 +259,80 @@ run privatium cluster \
   test_spec_10_2_push_refuses_invalid_ranges_atomically_over_the_channel \
   test_spec_10_2_a_log_that_cannot_be_offered_does_not_stop_the_apps_after_it \
   test_sync_wakes_an_idle_drain_and_debounces_local_appends
+
+# Fixes from the December 2026 review, each a MUST of the section its name carries.
+# Snapshot file names stay inside the snapshot folder and stop below a held-back event
+# (§5.1, §5.2); app SQL names are plain identifiers, pv_ names are reserved and app SQL
+# opens no transaction (app contract §4.5, §7, data dictionary §5).
+run privatium-core snapshot \
+  test_spec_5_1_a_manifest_name_outside_the_snapshot_folder_is_not_read \
+  test_spec_5_1_a_table_name_that_is_not_one_path_component_is_never_written \
+  test_spec_5_2_a_snapshot_stops_below_an_event_held_back_for_its_date
+run privatium-core store \
+  test_spec_app_contract_4_5_a_name_that_is_not_a_plain_identifier_is_refused_at_load \
+  test_spec_app_contract_7_app_sql_cannot_open_a_transaction \
+  test_spec_data_dictionary_5_a_name_starting_pv_is_refused_at_load
+run privatium-core lib \
+  store::events::tests::test_spec_10_5_a_listed_segment_gone_or_shorter_when_read_is_an_error \
+  sync::engine::tests::test_spec_10_2_a_push_never_sends_a_batch_the_writer_is_still_writing \
+  wire::router::tests::test_spec_9_1_url_stays_on_the_node \
+  config::tests::test_spec_lua_5_a_limit_outside_its_range_is_refused_naming_the_setting
+# Certificates: a day of clock difference, renewal for a lone node, rotation with new
+# keys, and changes during an exchange (§2.3, §2.3.1, §2.3.2, §2.3.5).
+run privatium-core admission \
+  test_spec_2_3_1_a_deleted_certificate_is_restored_from_the_record_and_never_renewed \
+  test_spec_2_3_1_an_admitter_whose_registry_changed_during_the_exchange_writes_no_row \
+  test_spec_2_3_1_an_expired_node_with_another_active_member_still_needs_readmission \
+  test_spec_2_3_1_an_expired_node_with_no_other_active_member_renews_its_own_certificate \
+  test_spec_2_3_2_a_join_between_clocks_two_days_apart_is_refused_as_a_clock_problem \
+  test_spec_2_3_2_a_join_succeeds_when_the_admitters_clock_is_a_few_seconds_ahead \
+  test_spec_2_3_5_a_node_refounded_with_its_old_key_is_told_to_join_with_a_new_one \
+  test_spec_2_3_5_rotation_gives_each_node_a_new_key_and_two_synced_nodes_join_again \
+  test_spec_2_3_a_joiner_that_changed_during_the_exchange_adopts_nothing
+run privatium-core identity \
+  test_spec_2_3_2_a_certificate_up_to_a_day_ahead_verifies_and_further_is_a_clock_problem \
+  test_spec_2_3_2_startup_reports_a_certificate_dated_too_far_ahead_as_a_clock_problem
+run privatium-core devices \
+  test_spec_2_3_1_the_space_page_names_the_way_back_for_an_expired_space
+# Pairing windows: an attempt stays in its own window, and a malformed confirmation
+# counts as a failed attempt (§7.4.2, §7.5).
+run privatium-core pair \
+  test_spec_7_4_2_an_attempt_cannot_finish_in_a_window_opened_after_its_own \
+  test_spec_7_5_a_malformed_confirmation_is_a_failed_attempt
+# Cross-site requests, the tier a stranger is held to, and result limits (data API §2.1,
+# §7; protocol §8.4); deletions are per table (§4.6).
+run privatium-core channel \
+  test_spec_8_4_a_stranger_is_held_to_the_tier_the_app_is_served_as \
+  test_spec_data_2_1_a_cross_site_fetch_to_a_page_is_refused \
+  test_spec_data_2_1_a_cross_site_navigation_to_the_data_api_is_refused \
+  test_spec_data_2_1_a_cross_site_post_is_refused \
+  test_spec_data_2_1_a_link_from_another_site_opens_the_page
+run privatium-core data \
+  test_spec_4_6_a_deletion_leaves_the_same_id_free_in_another_table \
+  test_spec_data_7_sql_refuses_a_result_past_max_body \
+  test_spec_data_7_sql_refuses_a_result_past_max_rows
+run privatium-core embedded \
+  test_spec_data_7_query_refuses_a_result_past_the_limits
+# Sync: a range cut short is completed, and one app that did not reload holds back no
+# other app's callbacks (§10.2, Lua API §3.4); a range received after a line appended by
+# hand leaves the counters past that line (§4.1, §4.3); a peer ahead on this node's own
+# log stops only that log (§10.2).
+run privatium-core sync \
+  test_spec_10_2_a_range_cut_short_after_a_line_without_seq_is_completed_not_repeated \
+  test_spec_lua_3_4_an_app_that_did_not_reload_does_not_hold_back_other_apps_callbacks \
+  test_spec_4_3_a_range_received_after_a_hand_appended_line_keeps_the_counters_past_it
+run privatium cluster \
+  test_spec_10_2_a_peer_ahead_on_this_nodes_own_log_does_not_stop_the_other_logs
+# Lua limits: an append loop fails its request, and rawset on the environment lasts one
+# request (Lua API §5).
+run privatium-core lua \
+  test_spec_lua_5_an_append_handler_loop_fails_the_request_not_the_node \
+  test_spec_lua_5_rawset_on_the_environment_lasts_one_request
+# Install and restore (cli §4.1, §7).
+run privatium cli \
+  test_spec_cli_4_1_install_accepts_an_app_for_solo_mode_and_says_so \
+  test_spec_cli_4_1_install_that_fails_partway_leaves_nothing_behind \
+  test_spec_cli_7_restore_copies_only_the_whole_lines_of_a_log \
+  test_spec_cli_7_restore_names_an_app_that_did_not_load
 
 echo "conformance: storage, identity, pairing, channel, discovery, admission and LAN sync items hold by name"

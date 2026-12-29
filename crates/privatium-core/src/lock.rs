@@ -2,7 +2,7 @@
 // crates/privatium-core/src/lock.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-05
-// Last Modified: 2026-09-05
+// Last Modified: 2026-12-28
 // Summary: The one-process rule of spec/protocol.md §3.1: whoever has a data root open holds an
 //          exclusive OS lock on local/lock, and a second process is refused rather than let
 //          mint `seq` beside the first. A node, `snapshot`, `restore` and anything else that
@@ -54,7 +54,7 @@ impl DataLock {
     /// same root in this one — holds it.
     pub fn acquire(paths: Paths) -> Result<Self> {
         let dir = paths.local_dir();
-        fs::create_dir_all(&dir).map_err(io_at(&dir))?;
+        crate::config::create_private_dir_all(&dir).map_err(io_at(&dir))?;
         let path = paths.local_lock();
         let file = fs::OpenOptions::new()
             .create(true)

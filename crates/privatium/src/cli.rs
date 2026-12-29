@@ -2,7 +2,7 @@
 // crates/privatium/src/cli.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-04
-// Last Modified: 2026-10-15
+// Last Modified: 2026-12-28
 // Summary: The argument grammar of spec/cli.md, by hand. The surface is eight commands and twenty flags
 //          fixed by a normative document, and the help text is that document's synopsis lines
 //          — so there is no derive layer to drift from it, no dependency to carry for it, and
@@ -28,6 +28,7 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 
 use privatium_core::app::manifest::Tier;
+use privatium_core::config;
 
 /// `spec/cli.md`, one synopsis per section, in the spec's order and spelling. Printed by
 /// `--help` and after every usage error; the flag names in it are the CLI's whole surface.
@@ -375,9 +376,21 @@ fn flags(
     }
 }
 
+/// The value of `--port`: a port from 1024 up (`spec/protocol.md §6.6`), or 0, which
+/// asks the operating system for a free one.
 fn port_value(text: &str) -> Result<u16, Usage> {
-    text.parse::<u16>()
-        .map_err(|_| usage(format!("--port {text:?}: not a port number")))
+    let port = text
+        .parse::<u16>()
+        .map_err(|_| usage(format!("--port {text:?}: not a port number")))?;
+    if !config::is_allowed_port(port) {
+        return Err(usage(format!(
+            "--port {port}: this port is not allowed. Use a port from {} to {}, such as {}.",
+            config::MIN_PORT,
+            u16::MAX,
+            config::DEFAULT_PORT
+        )));
+    }
+    Ok(port)
 }
 
 fn no_positional(command: &str) -> impl FnMut(String) -> Result<(), Usage> {

@@ -3,7 +3,7 @@ This file is part of Privatium
 spec/protocol.md
 Author(s): Gabriel Mongefranco
 Created: 2026-08-28
-Last Modified: 2026-12-23
+Last Modified: 2026-12-28
 Summary: NORMATIVE. Wire formats, event log, discovery, pairing, session crypto, sync.
 Notes: See README file for documentation and full license information.
 
@@ -160,9 +160,17 @@ on receiving `joined`. An `admit` that draws no `joined` writes no row: the join
 disposable, is joined again against a new window. The joiner writes no `sys_cluster` row
 for the cluster it joined; that row is the founder's and arrives by sync.
 
-`expires_at` MUST be `issued_at + 180 days`. Certificates renew automatically whenever two
-nodes complete a sync, so an in-use node never expires. A node offline longer than 180 days
-MUST be re-admitted.
+Each side reads its own flags, its cluster and its registry's word on the other when the
+exchange begins, and checks them again just before it writes. A joiner that has changed
+clusters since then, or that is not being re-admitted and has paired a device or
+admitted a node since then, adopts nothing and sends no `joined`. An admitter that has changed clusters, or whose registry now says something
+else about the joiner, such as a revocation, writes no row. The side that owns the window
+audits either refusal as one failure and closes with 4403 (§7.4.2).
+
+`expires_at` MUST be `issued_at + 180 days`. A running node renews its own certificate at
+start, once a day and after every completed sync (below), so a node in use never expires,
+whether or not it has another node to sync with. A node offline longer than 180 days MUST
+be re-admitted, unless no other active member of its cluster exists (below).
 
 The signed message is the JSON object `{"node_id","node_pub","cluster_id","issued_at",
 "expires_at"}` with the keys in that order, no whitespace, UTF-8 — `node_pub` in base64,
@@ -170,20 +178,31 @@ the two instants spelled as §4.1 spells `ts`. `sig` is the base64 Ed25519 signa
 those bytes, and the certificate is that object with `sig` added; `sys_node.cert` holds it
 base64-encoded (`spec/data-dictionary.md §3.1`). Every node holds the cluster key, so a
 node renews its own **unexpired** certificate whenever fewer than ninety days remain —
-at start, and after every **completed** sync: heads exchanged for every app, every range
-this node asked for arrived whole, and every range it offered accepted. A refusal is not
-a completion: a 409 means the peer's head moved, so the pass stops and the next trigger
-starts from fresh heads (§10.2). A pass that stopped early renews nothing. At or after
-`expires_at`, it MUST refuse self-renewal and require re-admission instead.
+at start, once a day while it runs, and after every **completed** sync: heads exchanged
+for every app, every range this node asked for arrived whole, and every range it offered
+accepted. A refusal is not a completion: a 409 means the peer's head moved, so the pass
+stops and the next trigger starts from fresh heads (§10.2). A pass that stopped early
+renews nothing. At or after `expires_at`, it MUST refuse self-renewal and require
+re-admission instead, with one exception. A node whose `sys_node` table holds no other
+**active** member of its cluster MUST renew its own expired certificate, at start and at
+the daily check, because no member exists that could re-admit it. Another node's row is
+an active member while its `cluster_id` is this node's cluster, its `cert_expires_at` is
+later than now, its `sys_device` row is not revoked and `sys_node_revocation` does not
+name it. A node whose own ID is in `sys_node_revocation` never renews this way (§2.3.4).
+Deleting `node.cert` renews nothing either: a node that finds it missing beside a cluster
+key it did not create at this start MUST put back the certificate its own `sys_node` row
+records for its current cluster, expired or not, and issues a new one only when there is
+no such record, as after a first start that stopped before writing the file.
 
 **The expired state.** A node whose own certificate has expired still starts, for its
 owner alone: it answers loopback and in-process callers as the owner (§8.4), presents no
 certificate on `/ws` — every non-loopback handshake is refused with close code 4403 —
 opens no channel to a peer, opens no pairing window for devices, advertises with
 `pair = 0`, records `cert.expired` once (`spec/data-dictionary.md §3.10`) and says so on
-its settings page. Re-admission is the only way out: the node is joined to its own
-cluster again, from either side as reachability allows, and keeps its key, its row and
-its cluster.
+its settings page. For a node with another active member, re-admission is the only way
+out: the node is joined to its own cluster again, from either side as reachability
+allows, and keeps its key, its row and its cluster. A node with no other active member
+renews its own certificate instead, as above, and its settings page says so.
 
 **Re-admission.** An admitter that finds the joiner's key already in `sys_device`,
 active, with `kind = 'node'`, its `sys_node.cluster_id` the admitter's own cluster and
@@ -191,8 +210,15 @@ its `sys_node.cert_expires_at` at or before now, re-admits it: no disposability 
 and no new row — the reply carries a fresh certificate and the cluster key the node
 already holds, `node.admitted` says so, and the joiner replaces `node.cert` alone. A
 registered key whose certificate has not expired, whose row is revoked, or whose ID is
-in `sys_node_revocation`, is refused with 4403 as §7.4.2 says; a node that wants
-another cluster re-founds first (§2.3.5).
+in `sys_node_revocation`, is refused with 4403 as §7.4.2 says, and the refusal tells
+the owner to give the joining node a new key; a node that wants another cluster
+re-founds with a new key first (§2.3.5).
+
+An expired joiner whose key the admitter's registry does not hold belongs to another
+cluster. The admitter MUST refuse it with 4403 and one audited failure, on whichever
+side it admits, and MUST NOT run an ordinary admission for it. An expired joiner MUST
+make the same check from its own side: it accepts an `admit` only when the cluster key
+in it is the key of the cluster it is already in, and it adopts nothing otherwise.
 
 #### 2.3.2 What devices pin
 
@@ -208,6 +234,16 @@ and any future node without further ceremony.
 
 A cluster-key mismatch is handled identically to a node-key mismatch (§8.1): full-screen
 refusal, no override.
+
+A certificate is dated by the clock of the node that issued it, and two computers' clocks
+never agree exactly. Every verifier, whether a device at a connection, a node checking a
+peer at pairing or admission, or a node reading its own `node.cert` at start, MUST accept
+a certificate whose `issued_at` is up to 24 hours later than its own clock, and MUST
+refuse one dated further ahead. That refusal MUST say that the two computers disagree
+about the date and time, not that the certificate or the identity files are invalid. The
+date is checked only once the signature has verified, so a forged certificate is refused
+as forged and never reported as a clock problem. Expiry is decided by `expires_at` alone,
+which stays exactly `issued_at + 180 days` (§2.3.1).
 
 #### 2.3.3 Trade-off, stated plainly
 
@@ -234,8 +270,10 @@ tells its owner on its settings page. Its key is never admitted again — a regi
 key is refused at pairing (§7.4.2) — and it is re-initialized instead (§2.4).
 
 There is no CRL and no online check. The gap is bounded by the 180-day certificate lifetime:
-a revoked node stays trusted by a device that never syncs, for at most that long. An owner
-who needs a hard cut MUST rotate the cluster (§2.3.5).
+a revoked node stays trusted by a device that never syncs, for at most that long. One case
+has no bound: a revoked node that has not heard of its revocation and finds no other active
+member in its own `sys_node` table renews its own certificate (§2.3.1). An owner who needs
+a hard cut MUST rotate the cluster (§2.3.5).
 
 #### 2.3.5 Cluster rotation
 
@@ -243,14 +281,17 @@ Generating a new cluster keypair and re-admitting the good nodes invalidates eve
 outstanding certificate. All devices must re-pair. This is the nuclear option and the only
 one available in `pv/1`.
 
-It is a procedure, not a command. On each good node, stop it, delete
-`identity/cluster.key`, `cluster.pub` and `node.cert`, and start it again: each founds
-a cluster of its own and is disposable (§2.3). Open a window for a node on one of them
-and join every other to it (§2.3.1). Then, from the devices page, revoke every device
-row the old cluster had paired, nodes included: a `sys_device` row's keys are accepted
-by every node that holds the row, whatever cluster it was paired into, and a `pv/1`
-node cannot tell an old cluster's row from a new one by itself. Devices then pair
-again.
+It is a procedure, not a command. On each good node, stop it, delete its whole
+`identity/` folder, and start it again. The folder holds `node.key` as well as
+`cluster.key`, `cluster.pub` and `node.cert`, so each node starts with a new node key,
+and so a new Node ID, founds a cluster of its own and is disposable (§2.3). The new key
+is needed because every node still holds the others' old rows, and a registered key
+whose certificate has not expired is refused at admission (§2.3.1). Open a window for a
+node on one of them and join every other to it (§2.3.1); each joins as a new node. Then,
+from the devices page, revoke every device row the old cluster had paired, the good
+nodes' old IDs included: a `sys_device` row's keys are accepted by every node that holds
+the row, whatever cluster it was paired into, and a `pv/1` node cannot tell an old
+cluster's row from a new one by itself. Devices then pair again.
 
 ### 2.4 Key rotation
 
@@ -530,6 +571,12 @@ The high-water `lam` in the name means the read predicate is derivable from a di
 listing alone. `<week>` is two digits, zero-padded, as ISO 8601 spells it — `W05`,
 never `W5`.
 
+`<table>` is the table's name, which is a plain identifier (`spec/app-contract.md §4.5`),
+so every file sits directly inside the snapshot folder. An implementation MUST NOT write
+or read a file for a table name that is not a single path component, whether the name
+comes from a schema or from a `MANIFEST.json`: it refuses to write the snapshot, and it
+treats a snapshot whose manifest holds such a name as unreadable.
+
 ### 5.2 MANIFEST.json
 
 ```json
@@ -551,6 +598,13 @@ never `W5`.
 `engine` is the string `sqlite ` followed by the engine's own reported version. The value
 above is illustrative: it names whichever engine wrote the `.sqlite` files, and a reader
 MUST NOT expect a particular version.
+
+`hi_lam` is the highest `lam` among the events the snapshot's files hold, and `hi_seq` is the
+highest `seq` per device among those same events. The marks MUST NOT cover an event the
+files leave out. An event that §4.4 holds back for its `ts` is left out, so while the log
+holds such an event a snapshot MUST hold only the events whose `lam` is below the lowest
+`lam` held back. Every later event then stays in the log tail (§5.3), and the held-back
+event joins the tail when the clock reaches it.
 
 ### 5.3 Read precedence
 
@@ -960,7 +1014,8 @@ client → sealed {"x25519":"<base64>","label":"Pixel 9","ua":"<user agent, or a
 - The client verifies `cB` before sending `cA`; a `cB` that does not verify is the
   wrong code, and the client says so and closes without sending `cA`. The node verifies
   `cA` before it sends anything sealed; a `cA` that does not verify is audited as a
-  failure and closed with 4401.
+  failure and closed with 4401, and one that cannot be read is a failure in the same
+  way, closed with 4400. Either can be the fifth failure that replaces the code (§7.5).
 - An attempt (§7.5) is counted when the node accepts a `pA`, before it answers: the
   answer already tells the client whether its code matched, so a client that never sends
   `cA` has still spent a guess. A code whose five attempts are spent is replaced before
@@ -973,11 +1028,13 @@ client → sealed {"x25519":"<base64>","label":"Pixel 9","ua":"<user agent, or a
   attempt, and the transport reports it as one.
 - An accepted `pA` is an attempt against that code and that window and no other. A `cA`
   that arrives after five failures replaced the code is refused with 4429, and one that
-  arrives after another device consumed the window, after the window expired, or after
-  the window closed for attempts (§7.5) is refused with 4404 — in each case before the message is read and before anything is
-  sealed; a sealed message that arrives after the window closed is refused the same
-  way, before it is opened, and writes no row. Each such refusal is audited as one
-  failed attempt.
+  arrives after another device consumed the window, after the window expired, after the
+  owner closed it, or after the window closed for attempts (§7.5) is refused with 4404,
+  whatever window is open by then — in each case before the message is read and before
+  anything is sealed; a sealed message that arrives after the window closed is refused
+  the same way, before it is opened, and writes no row. Each such refusal is audited as
+  one failed attempt. A client that goes away after its window closed is audited the
+  same way, and neither counts against a window opened since.
 - A node SHOULD bound the time a handshake may take and close a peer that falls silent,
   counting nothing and writing no audit row for it: the exchange is machine-paced, since
   the person has already typed the code when the socket opens. The reference node
@@ -987,6 +1044,10 @@ client → sealed {"x25519":"<base64>","label":"Pixel 9","ua":"<user agent, or a
   `user_agent`, `label` — then marks the code consumed and closes the window. A device
   key already in `sys_device`, active or revoked, is refused with 4403: a key is never
   registered twice, and a device that lost its pairing generates a new one (§7.6).
+- Once the row is written the node closes the socket with code 1000. That close is the
+  client's only sign that it is paired, because a refusal can still follow its sealed
+  message. The reference client stores its pairing (§7.6) only on code 1000 and keeps
+  nothing of an attempt that ends any other way.
 
 The code, either rendering of it, and `w` appear in no message. An implementation MUST
 be able to show that from a transcript.
@@ -1022,7 +1083,8 @@ joiner   → sealed {"joined":true}
   silent is dropped by the same bound as before and audited as abandoned.
 - `joined` is sent only after the joiner has verified `admit` — the certificate under
   the public half of `cluster_key`, that half against the `cluster_pub` it was sent when
-  the node admits, `cert.node_id` its own — and adopted the cluster. The admitter closes
+  the node admits, and against its own cluster's key when the joiner is expired
+  (§2.3.1), `cert.node_id` its own — and adopted the cluster. The admitter closes
   with code 1000 once it has written the row.
 
 The cluster private key crosses a network here and nowhere else, under `K_pair`, to a
@@ -1201,7 +1263,13 @@ the first case. The exception is a node peer remembered at admission: while no
 admit a node session. Any existing row supersedes the hint, including a malformed,
 non-node, or revoked row; `sys_node_revocation` MUST override both sources.
 A node SHOULD bound the time the handshake may take and close a peer
-that falls silent; the reference node allows ten seconds. The client MUST verify `cert`
+that falls silent; the reference node allows ten seconds. A node SHOULD also bound how
+many sockets may be in the handshake at one time, in total and from one source address,
+because a socket can send a frame as large as a request (below) before the node knows
+who sent it. A socket past the bound is closed with code 4429 before its hello is read,
+and its client MAY open a new connection later. The reference node allows 32 in total,
+and 8 from one address that is not its own machine; a session that is open counts
+toward neither. It refuses a hello or a confirm longer than 8192 bytes. The client MUST verify `cert`
 against its pinned cluster public key before it sends the confirm, and MUST treat a
 failure as §8.1. The session is the connection: no cookie carries it, and a new
 connection is a new handshake.
@@ -1235,6 +1303,16 @@ chosen by the client and unique for the life of the connection, and `kind`:
 | `chunk` | s2c | — | a piece of the body, in order |
 | `end` | s2c | — | none |
 | `cancel` | c2s | — | none; the node abandons that response |
+
+A node closes the connection on a message larger than `api.max_body` plus 65556 bytes,
+the most a head and the framing around it can add, and answers a `req` that fits but
+whose body is larger than `api.max_body` with 413. A browser therefore refuses a request
+whose body is larger than `api.max_body` before it sends it, and answers that request
+with a 413 of its own, so the connection and the other requests on it go on. It learns the
+value as `max_body` from the `/api/node` of the app the request is for
+(`spec/data-api.md §4`). A `req` whose head and body together are at most 65536 bytes
+always reaches the node whatever its `api.max_body`, so a browser that does not know the
+value yet MAY send it and leave the 413 to the node.
 
 A `req` is answered by one `res`, zero or more `chunk`s and one `end`. Answers to
 different ids MAY interleave, which is what lets a stream (`spec/data-api.md §3`) share a
@@ -1406,6 +1484,13 @@ implementations MUST NOT reintroduce them.
 In solo mode the mount prefix is absent and the app owns `/` directly, which is why every
 internal link MUST go through `url()` or `pv.url()` rather than a literal path.
 
+The result of `url(path)` MUST stay on the node, whatever `path` holds. Both functions drop
+the slashes, backslashes, spaces and control characters at the start of `path`, because a
+browser reads `\` as `/` and ignores a tab or a newline, so in solo mode
+`url('\\other.example')` would otherwise be `//other.example`, another site. An app can
+then pass a value from a request, such as a page to return to, through `url()` without
+sending the browser to another site.
+
 ### 9.2 API routes
 
 | Method | Path | Auth | Purpose |
@@ -1413,7 +1498,7 @@ internal link MUST go through `url()` or `pv.url()` rather than a literal path.
 | GET | `/api/v1/health` | none | Liveness. Returns `{"v":1,"id":"..."}` only. |
 | GET | `/api/v1/manifest` | none | Node ID, display name, app index, `pair` flag (below). No data. |
 | POST | `/api/v1/pair` | owner | Open a pairing window: `{"ttl": seconds, "node": false}` in, both optional; the code in both renderings, the URL, `expires_at` and `node` out (§7.1, `spec/cli.md §8`) |
-| GET | `/api/v1/pair` | owner | The open window, the same object — or `null`. A window that closed for attempts carries `"closed": "attempts"` until its expiry (§7.5), and its `emoji`, `labels` and `words` hold empty strings |
+| GET | `/api/v1/pair` | owner | The open window, the same object — or `null`. A window that closed for attempts carries `"closed": "attempts"` until its expiry (§7.5), and its `emoji`, `labels` and `words` hold empty strings. A consumed window carries `consumed_by`, `consumed_at` and `outcome`: `paired` for a device; for a node `pending` from the client's sealed message until the admission ends (§7.4.2), then `admitted` when this node admitted the other, `joined` when this node joined the other's cluster, or `failed` with `failure`, one sentence saying why. A surface that follows the window MUST NOT report a success while `outcome` is `pending` or `failed` |
 | POST | `/api/v1/join` | owner | Join a cluster: `{"url": "http://host:port", "code": "<two words, or four labels>"}` in; the outcome — the cluster ID, the peer, which side joined — out, or the refusal by name (§2.3.1, `spec/cli.md §8`). Read as `application/json`, bounded as `/api/v1/pair`'s body is; the code never appears in a URL, a log or an error |
 | GET | `/ws/pair` | code | Pairing handshake |
 | GET | `/ws` | session | Encrypted application channel |
@@ -1514,7 +1599,10 @@ travel inside the encrypted channel of §8.3, using its existing frames.
 - The sync receiver is the ONLY component that appends another device's lines to
   `data/<app>/log/<origin-dev>.jsonl`. It MUST refuse its own device's file. Only the
   origin produces those lines; the receiver produces none of its own. A new slug
-  creates its log directory without mounting an app.
+  creates its log directory without mounting an app. A peer that holds more of this
+  node's own log than this node does, as after an older `data/` was restored, is
+  refused for that log alone: the pass MUST carry on with the remaining apps and
+  devices, and MUST NOT complete.
 - A receiver MUST NOT re-serialize, normalize, or remove anything. It copies the segment
   as the origin holds it, short batches included (§4.1). Each short-batch line has a
   `seq` and counts in heads. Every reader skips the batch by §4.1. The receiver audits
@@ -1526,6 +1614,11 @@ travel inside the encrypted channel of §8.3, using its existing frames.
   prefix of the full line received from the origin. Append only the missing suffix.
   Otherwise refuse without writing and report the segment and offset to the owner;
   never truncate or expose an internal path to a channel client.
+- A range starts with the lines without a `seq` that follow the receiver's head
+  envelope. A write that stopped part-way can leave some of them whole in the copy.
+  The receiver writes only the part of the range it does not already hold byte for
+  byte, and looks for a torn line's full form after those lines, so its copy stays the
+  origin's bytes.
 - `pull` with `after=0` begins at the first envelope. A data page consists of the
   envelope lines with `seq` in `(after, pv-next]`, plus every line without a `seq`
   before or between them in file order. `pv-head` is the origin head at the frozen read
@@ -1541,11 +1634,20 @@ travel inside the encrypted channel of §8.3, using its existing frames.
 - A log written before that bound, or by hand, may still hold a range no page can offer
   and no request body can hold. It is refused for that log alone: the pass MUST carry on
   with the remaining apps and devices, and MUST NOT complete (§2.3.1), so nothing renews
-  on it. A refusal names the operation, never a line's contents.
+  on it. A complete line beyond the bound still counts in heads. A log whose head cannot
+  be read, such as one that ends in an unfinished line of `api.max_body` bytes or more,
+  is left out of heads and refused in the same way by the node that holds it. A refusal
+  names the operation, never a line's contents.
 - A client MUST refuse a non-progressing page (`pv-next <= after`), an inconsistent
   head, heads JSON beyond 1 MiB, or more than 1024 pages for an app/device in a pass.
   Repeat pulls until `pv-next == pv-head`. Reads freeze the complete-line boundary of
-  each segment, so concurrent appends do not extend an in-flight response.
+  each segment, so concurrent appends do not extend an in-flight response. The node
+  freezes it between its own writes, for a page it pushes as for one it serves, so a
+  page never ends inside a batch that is still being written.
+- The reference node gives one peer at most five minutes of a pass, so a peer that
+  answers slowly cannot hold up the others. A peer that has not finished by then is
+  refused, and the pass does not complete. The ranges already received are kept, and
+  the next pass continues from fresh heads.
 - A push MUST be `application/x-ndjson` (otherwise 415), at most `api.max_body` bytes
   (otherwise 413), and newline terminated. Empty input is a no-op. Success answers
   200 with `{"head": seq}` after durable receipt. Invalid or missing query values
@@ -1553,10 +1655,13 @@ travel inside the encrypted channel of §8.3, using its existing frames.
 - Received ranges MUST update caches from replay order (§4.5), fold accepted Lamport
   counters (§4.3), and publish each accepted event to app subscribers. Short batches
   and rejected future events produce no app callbacks or append frames.
-- Peer heads and endpoint attempts are node-local, in memory in the reference node,
-  rebuilt at start. They MUST NOT be events or sync. The receive inbox holds at most
-  64 pages/control items and drains `_sys` before apps. No outbox dedupe table,
-  transaction ID, or second cursor is involved.
+- Peer heads, endpoint attempts and where served pages ended are node-local, in memory
+  in the reference node, rebuilt at start. They MUST NOT be events or sync. A page that
+  follows another starts where that one ended, after checking that the line there is
+  still the envelope it ended with, so a catch-up does not read the log from its start
+  for every page. The receive inbox holds at most 64 items (received pages, control
+  records, and requests to freeze a log the node is about to push) and drains `_sys`
+  before apps. No outbox dedupe table, transaction ID, or second cursor is involved.
 
 ### 10.3 Multi-node clusters
 
@@ -1588,6 +1693,9 @@ rebuilds it in memory from local hints and discovery at start:
 `kind` is one of `lan-mdns`, `lan-udp`, `lan-ip`, `pkarr`, `dns`, `ddns`, `tunnel`,
 `vpn`, `p2p`, `relay`, `static`, in that order. The reference node bounds the list to
 64 candidates per peer; only LAN discovery and remembered URLs are implemented.
+Discovery answers are not authenticated, so a full list makes room for a new address
+by dropping the one offered longest ago among those that never answered. An address
+that never answered and was not offered again for six hours is dropped too.
 
 Requirements:
 
@@ -1597,7 +1705,8 @@ Requirements:
   quickly rather than hanging. Total attempt budget across all candidates SHOULD be ≤ 10 s.
 - A node re-attempts on discovery, explicit `sync_now`, and a sixty-second timer after
   a peer has answered. Automatic sync also runs at startup and one second after local
-  appends settle; discovery is checked every five seconds. Network-change and foreground
+  appends settle, or five seconds after the first of them when they do not settle;
+  discovery is checked every five seconds. Network-change and foreground
   triggers are a native client's responsibility (Phase 4).
   A client MUST NOT rely on a background timer alone.
 - After exhausting candidates, enter offline mode (§10.6) rather than blocking the UI.
@@ -1834,7 +1943,7 @@ An implementation claiming `pv/1` conformance MUST satisfy all of:
 - [ ] Sync rejects `seq` gaps (§10.2)
 - [ ] Refuses apps declaring a higher `api` (§12)
 - [ ] Cluster private key never leaves nodes; devices receive the public key only (§2.3.3)
-- [ ] Node certificates expire at 180 days and renew on sync (§2.3.1)
+- [ ] Node certificates expire at 180 days and renew at start, daily and on sync (§2.3.1)
 - [ ] A device pinned to a cluster trusts a node it has never met, if signed (§2.3.2)
 - [ ] Cluster-key mismatch has no override path (§2.3.2, §8.1)
 - [ ] Discovery filters by TXT `cl` once paired (§6.1)

@@ -2,7 +2,7 @@
 // crates/privatium-core/src/config.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-01
-// Last Modified: 2026-09-06
+// Last Modified: 2026-12-28
 // Summary: Where the node's data lives (spec/protocol.md §3) and what config.toml may say about it.
 //          Both halves are here because --data-dir picks the root and --config defaults to a
 //          file inside it, so neither resolves without the other.
@@ -32,6 +32,19 @@ use crate::{Error, Result, io_at};
 
 /// `spec/cli.md §2`. Ports below 1024 are never used (`AGENTS.md` 8).
 pub const DEFAULT_PORT: u16 = 8420;
+
+/// The lowest HTTP port a node listens on (`spec/protocol.md §6.6`). Most systems keep
+/// the ports below it for programs with administrator rights.
+pub const MIN_PORT: u16 = 1024;
+
+/// Whether `port` may be named as the node's HTTP port: [`MIN_PORT`] or higher, or 0.
+///
+/// Port 0 is not a port to listen on. It asks the operating system to choose a free
+/// port, and the ranges systems choose from are all above [`MIN_PORT`].
+#[must_use]
+pub fn is_allowed_port(port: u16) -> bool {
+    port == 0 || port >= MIN_PORT
+}
 
 /// The XDG directory name, which is also the crate name, the binary name, and the mDNS
 /// service type (`docs/naming.md`).
@@ -74,6 +87,7 @@ pub struct Paths {
     root: PathBuf,
     config: PathBuf,
     source: RootSource,
+    unused_platform_root: Option<PathBuf>,
 }
 
 impl Paths {
@@ -96,17 +110,37 @@ impl Paths {
         config: Option<&Path>,
         beside: Option<&Path>,
     ) -> Result<Self> {
-        let (root, source) = match data_dir {
-            Some(explicit) => (explicit.to_path_buf(), RootSource::Flag),
+        Self::resolve_among(data_dir, config, beside, default_root)
+    }
+
+    /// [`resolve_beside`](Self::resolve_beside) with the platform data directory supplied
+    /// as well, so a test can hold the rules to folders of its own. `platform` is asked
+    /// only when no `--data-dir` was given.
+    pub(crate) fn resolve_among(
+        data_dir: Option<&Path>,
+        config: Option<&Path>,
+        beside: Option<&Path>,
+        platform: impl FnOnce() -> Result<PathBuf>,
+    ) -> Result<Self> {
+        let (root, source, unused_platform_root) = match data_dir {
+            Some(explicit) => (explicit.to_path_buf(), RootSource::Flag, None),
             None => match beside.map(|dir| dir.join(PORTABLE_DIR)) {
-                Some(portable) if portable.is_dir() => (portable, RootSource::Portable),
-                _ => (default_root()?, RootSource::Platform),
+                Some(portable) if portable.is_dir() => {
+                    // A platform directory that cannot be found is not an error here:
+                    // the portable folder is the root either way.
+                    let unused = platform()
+                        .ok()
+                        .filter(|other| *other != portable && other.join("data").is_dir());
+                    (portable, RootSource::Portable, unused)
+                }
+                _ => (platform()?, RootSource::Platform, None),
             },
         };
         Ok(Self {
             config: config.map_or_else(|| root.join("config.toml"), Path::to_path_buf),
             root,
             source,
+            unused_platform_root,
         })
     }
 
@@ -118,6 +152,7 @@ impl Paths {
             config: root.join("config.toml"),
             root,
             source: RootSource::Flag,
+            unused_platform_root: None,
         }
     }
 
@@ -131,6 +166,17 @@ impl Paths {
     #[must_use]
     pub fn source(&self) -> RootSource {
         self.source
+    }
+
+    /// The platform data directory, when the root is the portable folder and the
+    /// platform directory holds a `data/` folder of its own; `None` in every other case.
+    ///
+    /// An owner who makes the portable folder after using the program gets a new, empty
+    /// space, and their earlier records stay in the platform directory. A start and the
+    /// launcher name this folder so the owner can find them.
+    #[must_use]
+    pub fn unused_platform_root(&self) -> Option<&Path> {
+        self.unused_platform_root.as_deref()
     }
 
     /// `config.toml`. May be outside the root if `--config` said so.
@@ -232,16 +278,46 @@ impl Paths {
     /// Per-app `data/<slug>/` directories belong to the app loader. `_sys` is the one
     /// exception, because the framework's own log must exist before any app is read
     /// (`docs/plans/phase-1.md §2.6`).
+    ///
+    /// Every folder it adds is the owner's alone ([`create_private_dir_all`]); one that
+    /// already exists keeps its mode, and [`open_to_others`](Self::open_to_others) is how a
+    /// start finds out that other accounts can open it.
     pub fn create_tree(&self) -> Result<()> {
-        create_dir(&self.root)?;
-        create_private_dir(&self.identity_dir())?;
-        create_dir(&self.apps_dir())?;
-        create_dir(&self.data_dir())?;
-        create_dir(&self.app_log_dir(crate::sys::SLUG))?;
-        create_dir(&self.app_snap_dir(crate::sys::SLUG))?;
-        create_dir(&self.local_dir())?;
-        create_dir(&self.cache_dir())?;
+        for dir in [
+            self.root.clone(),
+            self.identity_dir(),
+            self.apps_dir(),
+            self.data_dir(),
+            self.app_log_dir(crate::sys::SLUG),
+            self.app_snap_dir(crate::sys::SLUG),
+            self.local_dir(),
+            self.cache_dir(),
+        ] {
+            create_private_dir_all(&dir).map_err(io_at(&dir))?;
+        }
         Ok(())
+    }
+
+    /// The data root and `identity/`, whichever of the two other accounts on this
+    /// computer can open: any permission for the group or for others. Unix only, since
+    /// Windows folders carry access lists instead; a folder that does not exist is not
+    /// listed.
+    #[must_use]
+    pub fn open_to_others(&self) -> Vec<PathBuf> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            [self.root.clone(), self.identity_dir()]
+                .into_iter()
+                .filter(|dir| {
+                    fs::metadata(dir).is_ok_and(|meta| meta.permissions().mode() & 0o077 != 0)
+                })
+                .collect()
+        }
+        #[cfg(not(unix))]
+        {
+            Vec::new()
+        }
     }
 }
 
@@ -260,17 +336,16 @@ fn default_root() -> Result<PathBuf> {
     Ok(base.data_local_dir().join(DIR_NAME))
 }
 
-fn create_dir(path: &Path) -> Result<()> {
-    fs::create_dir_all(path).map_err(io_at(path))
-}
-
-/// `identity/` holds the node's private key, so it is `0700` where that means anything.
+/// Create `path` and every missing folder above it, each `0700` on Unix, so only the
+/// account that runs Privatium can open what is kept there. A folder that already exists
+/// keeps the mode it has.
 ///
-/// `spec/protocol.md §2.1` pins the mode of `node.key` and says nothing about its
-/// directory; this is defence in depth around that requirement, and matches
-/// `docs/backup-and-restore.md §1`, which tells owners to back `identity/` up
-/// "separately and privately".
-fn create_private_dir(path: &Path) -> Result<()> {
+/// Every folder a node creates in its data root goes through here: records are plain text
+/// by design, and the data root may sit where other accounts can reach it, such as a
+/// portable folder or a `--data-dir` outside the home folder. `spec/protocol.md §2.1`
+/// pins only the mode of `node.key`; the folders are defence in depth around that, and
+/// `docs/security.md §1` tells owners what the modes do and do not prevent.
+pub fn create_private_dir_all(path: &Path) -> std::io::Result<()> {
     let mut builder = fs::DirBuilder::new();
     builder.recursive(true);
 
@@ -280,7 +355,7 @@ fn create_private_dir(path: &Path) -> Result<()> {
         builder.mode(0o700);
     }
 
-    builder.create(path).map_err(io_at(path))
+    builder.create(path)
 }
 
 /// `config.toml` (`spec/app-contract.md §2`, `spec/lua-api.md §5`).
@@ -319,19 +394,32 @@ impl Config {
         Ok(config)
     }
 
-    /// The one way this file can be internally inconsistent.
+    /// What this file can get wrong on its own: solo mode with no app named, an HTTP
+    /// port below the lowest one allowed (`spec/protocol.md §6.6`), and a `[lua]` limit
+    /// outside its range.
     ///
     /// Whether the named app exists, whether its slug is well formed, and whether it is a
     /// reserved slug (`spec/protocol.md §1.1`) are all questions for the app loader, which
     /// is the only thing that can answer them.
     fn validate(&self, path: &Path) -> Result<()> {
-        if self.node.mode == Mode::Solo && self.node.app.is_none() {
-            return Err(Error::ConfigInvalid {
-                path: path.to_path_buf(),
-                problem: "[node] mode = \"solo\" requires [node] app = \"<slug>\"".into(),
-            });
+        let invalid = |problem: String| Error::ConfigInvalid {
+            path: path.to_path_buf(),
+            problem,
+        };
+        if !is_allowed_port(self.node.port) {
+            return Err(invalid(format!(
+                "[node] port = {} is not allowed. Use a port from {MIN_PORT} to {}, such \
+                     as {DEFAULT_PORT}.",
+                self.node.port,
+                u16::MAX
+            )));
         }
-        Ok(())
+        if self.node.mode == Mode::Solo && self.node.app.is_none() {
+            return Err(invalid(
+                "[node] mode = \"solo\" requires [node] app = \"<slug>\"".into(),
+            ));
+        }
+        self.lua.validate().map_err(invalid)
     }
 }
 
@@ -345,6 +433,7 @@ pub struct NodeConfig {
     /// The single app, in solo mode.
     pub app: Option<String>,
     /// HTTP port. `spec/cli.md §2` defaults it to 8420; `--port` overrides for one run.
+    /// 1024 or higher (`spec/protocol.md §6.6`), or 0 for a port the system chooses.
     pub port: u16,
 }
 
@@ -389,8 +478,65 @@ impl Default for LuaConfig {
             max_instructions: 50_000_000,
             max_memory_mb: 64,
             max_seconds: 5,
-            pool_size: std::thread::available_parallelism().map_or(1, |cpus| cpus.get()),
+            pool_size: std::thread::available_parallelism()
+                .map_or(1, |cpus| cpus.get())
+                .min(LuaConfig::MAX_POOL_SIZE),
         }
+    }
+}
+
+impl LuaConfig {
+    /// The longest wall clock a request may have: an hour.
+    pub const MAX_SECONDS: u64 = 3_600;
+    /// The most memory one VM may have, in megabytes: 64 GiB.
+    pub const MAX_MEMORY_MB: u64 = 65_536;
+    /// The most VMs one app's pool may hold. The node builds them all when the app loads.
+    pub const MAX_POOL_SIZE: usize = 1_024;
+
+    /// Each limit inside its range. Zero is refused everywhere: it would stop every request
+    /// at once, build no VM, or (for memory) remove the limit `spec/lua-api.md §5` requires.
+    /// A value past an upper bound is almost always a typing mistake, and a wall clock too
+    /// large for the platform's clock used to stop the node at start.
+    fn validate(&self) -> std::result::Result<(), String> {
+        let outside = |key: &str, value: &dyn std::fmt::Display, range: &str, default: &str| {
+            format!(
+                "[lua] {key} = {value} is not allowed. Use {range}, or delete the line to use \
+                 the default of {default}."
+            )
+        };
+        if !(1..=Self::MAX_SECONDS).contains(&self.max_seconds) {
+            return Err(outside(
+                "max_seconds",
+                &self.max_seconds,
+                &format!("a number from 1 to {} seconds", Self::MAX_SECONDS),
+                "5 seconds",
+            ));
+        }
+        if !(1..=Self::MAX_MEMORY_MB).contains(&self.max_memory_mb) {
+            return Err(outside(
+                "max_memory_mb",
+                &self.max_memory_mb,
+                &format!("a number from 1 to {} megabytes", Self::MAX_MEMORY_MB),
+                "64 megabytes",
+            ));
+        }
+        if self.max_instructions == 0 {
+            return Err(outside(
+                "max_instructions",
+                &self.max_instructions,
+                "a number of 1 or more",
+                "50000000",
+            ));
+        }
+        if !(1..=Self::MAX_POOL_SIZE).contains(&self.pool_size) {
+            return Err(outside(
+                "pool_size",
+                &self.pool_size,
+                &format!("a number from 1 to {}", Self::MAX_POOL_SIZE),
+                "the number of processor cores",
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -426,6 +572,59 @@ mod tests {
             toml::from_str("[node]\nmode = \"solo\"\napp  = \"medtracker\"\n").unwrap();
         assert_eq!(config.node.mode, Mode::Solo);
         assert_eq!(config.node.app.as_deref(), Some("medtracker"));
+    }
+
+    /// Write `text` as a config file and load it.
+    fn load_text(text: &str) -> Result<Config> {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, text).unwrap();
+        Config::load(&path)
+    }
+
+    /// `spec/lua-api.md §5` — a `[lua]` value outside its range stops the node at start
+    /// with a message naming the setting and the range, never a panic.
+    #[test]
+    fn test_spec_lua_5_a_limit_outside_its_range_is_refused_naming_the_setting() {
+        for (line, key, range) in [
+            (
+                "max_seconds = 18446744073709551615",
+                "max_seconds",
+                "1 to 3600",
+            ),
+            ("max_seconds = 0", "max_seconds", "1 to 3600"),
+            ("max_seconds = 3601", "max_seconds", "1 to 3600"),
+            ("max_memory_mb = 0", "max_memory_mb", "1 to 65536"),
+            ("max_memory_mb = 65537", "max_memory_mb", "1 to 65536"),
+            ("max_instructions = 0", "max_instructions", "1 or more"),
+            ("pool_size = 0", "pool_size", "1 to 1024"),
+            ("pool_size = 100000", "pool_size", "1 to 1024"),
+        ] {
+            let error = load_text(&format!("[lua]\n{line}\n")).unwrap_err();
+            let text = error.to_string();
+            assert!(
+                matches!(error, Error::ConfigInvalid { .. }),
+                "{line}: {text}"
+            );
+            assert!(text.contains(&format!("[lua] {key}")), "{line}: {text}");
+            assert!(text.contains(range), "{line}: {text}");
+            assert!(text.contains("config.toml"), "{line}: {text}");
+        }
+    }
+
+    #[test]
+    fn the_lua_limits_at_their_bounds_and_the_defaults_load() {
+        let config = load_text(
+            "[lua]\nmax_seconds = 3600\nmax_memory_mb = 65536\n\
+             max_instructions = 18446744073709551615\npool_size = 1024\n",
+        )
+        .unwrap();
+        assert_eq!(config.lua.max_seconds, 3600);
+        let config =
+            load_text("[lua]\nmax_seconds = 1\nmax_memory_mb = 1\npool_size = 1\n").unwrap();
+        assert_eq!(config.lua.pool_size, 1);
+        let defaults = load_text("[node]\nport = 9000\n").unwrap();
+        assert_eq!(defaults.lua, LuaConfig::default());
     }
 
     #[test]
@@ -474,6 +673,60 @@ mod tests {
         assert_eq!(Paths::rooted("/tmp/root").source(), RootSource::Flag);
     }
 
+    /// The mode bits of a folder, without the file type.
+    #[cfg(unix)]
+    fn mode_of(path: &Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    /// On Unix every folder the tree adds is `0700`, the root among them, so other
+    /// accounts on the computer cannot open what the node keeps there.
+    #[cfg(unix)]
+    #[test]
+    fn the_tree_is_created_for_the_owner_alone() {
+        let parent = tempfile::tempdir().unwrap();
+        let paths = Paths::rooted(parent.path().join("root"));
+        paths.create_tree().unwrap();
+        for dir in [
+            paths.root().to_path_buf(),
+            paths.identity_dir(),
+            paths.apps_dir(),
+            paths.data_dir(),
+            paths.app_log_dir(crate::sys::SLUG),
+            paths.app_snap_dir(crate::sys::SLUG),
+            paths.local_dir(),
+            paths.cache_dir(),
+        ] {
+            assert_eq!(mode_of(&dir), 0o700, "{}", dir.display());
+        }
+        assert!(paths.open_to_others().is_empty());
+    }
+
+    /// A folder that already exists keeps its mode, and one other accounts can open is
+    /// reported, so a start can say so instead of changing it.
+    #[cfg(unix)]
+    #[test]
+    fn an_existing_root_keeps_its_mode_and_is_reported_when_open() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let parent = tempfile::tempdir().unwrap();
+        let root = parent.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let paths = Paths::rooted(&root);
+        paths.create_tree().unwrap();
+        assert_eq!(mode_of(&root), 0o755, "an existing folder keeps its mode");
+        assert_eq!(paths.open_to_others(), vec![root.clone()]);
+
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(paths.identity_dir(), std::fs::Permissions::from_mode(0o750))
+            .unwrap();
+        assert_eq!(paths.open_to_others(), vec![paths.identity_dir()]);
+        std::fs::set_permissions(paths.identity_dir(), std::fs::Permissions::from_mode(0o700))
+            .unwrap();
+        assert!(paths.open_to_others().is_empty());
+    }
+
     #[test]
     fn paths_follow_the_section_3_layout() {
         let paths = Paths::rooted("/tmp/root");
@@ -490,5 +743,74 @@ mod tests {
                 .app_log("hello", &id)
                 .ends_with(format!("data/hello/log/{id}.jsonl"))
         );
+    }
+
+    /// A portable folder made after the platform folder was used starts a new, empty
+    /// space. The platform folder is reported then, and only then, so a start and the
+    /// launcher can say where the earlier records are.
+    #[test]
+    fn the_portable_root_reports_a_platform_folder_that_holds_data() {
+        let beside = tempfile::tempdir().unwrap();
+        let platform = tempfile::tempdir().unwrap();
+        let named = tempfile::tempdir().unwrap();
+        let resolve = |data_dir: Option<&Path>| {
+            Paths::resolve_among(data_dir, None, Some(beside.path()), || {
+                Ok(platform.path().to_path_buf())
+            })
+            .unwrap()
+        };
+
+        std::fs::create_dir(platform.path().join("data")).unwrap();
+        let in_use = resolve(None);
+        assert_eq!(in_use.source(), RootSource::Platform);
+        assert_eq!(in_use.root(), platform.path());
+        assert_eq!(in_use.unused_platform_root(), None);
+
+        std::fs::create_dir(beside.path().join(PORTABLE_DIR)).unwrap();
+        let portable = resolve(None);
+        assert_eq!(portable.source(), RootSource::Portable);
+        assert_eq!(portable.unused_platform_root(), Some(platform.path()));
+        assert_eq!(resolve(Some(named.path())).unused_platform_root(), None);
+
+        // A platform folder with no `data/` in it was never a space, and a file named
+        // `data` is not a folder of records.
+        std::fs::remove_dir(platform.path().join("data")).unwrap();
+        assert_eq!(resolve(None).unused_platform_root(), None);
+        std::fs::write(platform.path().join("data"), "not a folder").unwrap();
+        assert_eq!(resolve(None).unused_platform_root(), None);
+
+        // With no platform directory to find, the portable folder still resolves.
+        let unknown =
+            Paths::resolve_among(None, None, Some(beside.path()), || Err(Error::NoDataDir))
+                .unwrap();
+        assert_eq!(unknown.source(), RootSource::Portable);
+        assert_eq!(unknown.unused_platform_root(), None);
+        assert_eq!(Paths::rooted("/tmp/root").unused_platform_root(), None);
+    }
+
+    /// `spec/protocol.md §6.6` — the HTTP port MUST be 1024 or higher. A `config.toml`
+    /// that names a lower one does not load, and the error names the file, the value and
+    /// the ports that are allowed. Port 0 is not a port to listen on: it asks the
+    /// operating system to choose one.
+    #[test]
+    fn test_spec_6_6_config_refuses_an_http_port_below_1024() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        for port in [1u16, 80, 1023] {
+            std::fs::write(&path, format!("[node]\nport = {port}\n")).unwrap();
+            let error = Config::load(&path).unwrap_err();
+            assert!(matches!(error, Error::ConfigInvalid { .. }), "{error:?}");
+            let text = error.to_string();
+            assert!(text.contains("config.toml"), "{text}");
+            assert!(text.contains(&format!("port = {port}")), "{text}");
+            assert!(text.contains("1024 to 65535"), "{text}");
+        }
+        for port in [0u16, 1024, 8420, 65535] {
+            std::fs::write(&path, format!("[node]\nport = {port}\n")).unwrap();
+            assert_eq!(Config::load(&path).unwrap().node.port, port);
+        }
+        assert!(!is_allowed_port(1023));
+        assert!(is_allowed_port(MIN_PORT));
+        assert!(is_allowed_port(0));
     }
 }

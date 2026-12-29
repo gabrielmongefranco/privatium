@@ -2,7 +2,7 @@
 // crates/privatium-core/tests/embedded.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-05
-// Last Modified: 2026-12-23
+// Last Modified: 2026-12-28
 // Summary: spec/app-contract.md §2.3 and §6 against the crate as a library: a node opened with no app
 //          folders, an app this binary owns with its schema inline, append, append_batch,
 //          query with bound parameters and the data API's typing, subscribe, snapshot and
@@ -482,6 +482,47 @@ fn test_spec_app_contract_7_query_cannot_write() {
         Value::String(node.id().as_str().to_owned())
     );
     assert_eq!(devices[0]["kind"], json!("node"));
+}
+
+/// `spec/data-api.md §7` — `query` holds a result to `api.max_rows` and `api.max_body` as
+/// `/api/sql` does: a result past either is refused whole, naming the limit, and one
+/// within both is returned.
+#[test]
+fn test_spec_data_7_query_refuses_a_result_past_the_limits() {
+    let root = tempfile::tempdir().unwrap();
+    let mut node = open(root.path());
+    let at = privatium_core::log::now();
+    for (key, value) in [("api.max_rows", "2"), ("api.max_body", "1024")] {
+        node.sys_log_mut()
+            .put(
+                privatium_core::sys::SETTING,
+                key,
+                &json!({ "value": value, "updated_at": at }),
+            )
+            .unwrap();
+    }
+    node.refresh().unwrap();
+    let count = "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < ?) \
+                 SELECT x FROM c";
+    assert_eq!(node.query(APP, count, &[json!(2)]).unwrap().len(), 2);
+
+    let refused = node.query(APP, count, &[json!(3)]).unwrap_err();
+    assert!(
+        matches!(&refused, Error::Sql { app, .. } if app == APP),
+        "{refused}"
+    );
+    assert!(refused.to_string().contains("api.max_rows"), "{refused}");
+    assert!(refused.to_string().contains("LIMIT"), "{refused}");
+
+    let refused = node
+        .query(APP, "SELECT zeroblob(4096) AS b", &[])
+        .unwrap_err();
+    assert!(
+        matches!(&refused, Error::Sql { app, .. } if app == APP),
+        "{refused}"
+    );
+    assert!(refused.to_string().contains("too large"), "{refused}");
+    assert!(refused.to_string().contains("api.max_body"), "{refused}");
 }
 
 /// `§2.3` — `examples/embedded.rs` is the spec's shape in

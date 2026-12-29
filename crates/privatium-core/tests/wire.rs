@@ -2,7 +2,7 @@
 // crates/privatium-core/tests/wire.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-03
-// Last Modified: 2026-12-26
+// Last Modified: 2026-12-28
 // Summary: core::handle against spec/protocol.md §9 and ADR 0003 — every route reachable with no
 //          listener, the headers of §9.3 on every response, nothing leaked unauthenticated
 //          (§9.2), solo mode at `/` with the framework prefixes winning (§9.1), Tier 2 served
@@ -40,8 +40,8 @@ use std::pin::Pin;
 
 use axum::body::{HttpBody as _, to_bytes};
 use axum::http::header::{
-    CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, ETAG, HOST, IF_NONE_MATCH, LOCATION,
-    REFERRER_POLICY, X_CONTENT_TYPE_OPTIONS,
+    CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_SECURITY_POLICY, CONTENT_TYPE, ETAG, HOST,
+    IF_NONE_MATCH, LOCATION, REFERRER_POLICY, X_CONTENT_TYPE_OPTIONS,
 };
 use axum::http::{Method, StatusCode};
 use common::a11y::{self, Unit};
@@ -448,6 +448,83 @@ async fn test_tier2_index_at_mount_and_nothing_outside_web() {
         let text = body_of(response).await;
         assert!(!text.contains("[app]"), "{outside} leaked the manifest");
         assert!(!text.contains("[workspace]"), "{outside}");
+    }
+}
+
+/// `docs/security.md §7` — under a Tier 2 app's `web/`, a link whose real target lies
+/// outside the app folder is a 404, whether it is the file asked for, a folder on the way
+/// to it, or the folder whose `index.html` a trailing slash asks for. A link that stays
+/// inside the folder is served, and the load names each link that does not.
+#[cfg(unix)]
+#[tokio::test]
+async fn test_tier2_link_out_of_the_app_folder_is_not_served() {
+    use std::os::unix::fs::symlink;
+    let root = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    fs::write(
+        outside.path().join("secret.txt"),
+        "SYNTHETIC-OUTSIDE-LINE\n",
+    )
+    .unwrap();
+    fs::write(
+        outside.path().join("index.html"),
+        "SYNTHETIC-OUTSIDE-INDEX\n",
+    )
+    .unwrap();
+    let apps = privatium_core::Paths::rooted(root.path()).apps_dir();
+    let dir = write_web_app(&apps, "webln", &[("web/page.txt", "inside page\n")]);
+    symlink("../../../identity/node.key", dir.join("web/k.bin")).unwrap();
+    symlink(outside.path(), dir.join("web/shared")).unwrap();
+    symlink("page.txt", dir.join("web/alias.txt")).unwrap();
+
+    let (node, report) = open(&root);
+    let key = fs::read(node.paths().node_key()).unwrap();
+    let named: Vec<&str> = report
+        .warnings
+        .iter()
+        .filter_map(|warning| match warning {
+            Warning::LinkOutsideApp { slug, file } if slug == "webln" => Some(file.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(named, ["web/k.bin", "web/shared"]);
+    // A linked folder is named as a link, not as a file.
+    let folder_warning = report
+        .warnings
+        .iter()
+        .map(ToString::to_string)
+        .find(|text| text.contains("web/shared"))
+        .unwrap();
+    assert!(
+        folder_warning.contains("web/shared is a link that points outside the app folder"),
+        "{folder_warning}"
+    );
+    assert!(
+        !folder_warning.contains("a file outside"),
+        "{folder_warning}"
+    );
+    let handler = Handler::new(node, report);
+
+    let alias = handler.handle(get("/a/webln/alias.txt")).await;
+    assert_eq!(alias.status(), StatusCode::OK);
+    assert_eq!(body_of(alias).await, "inside page\n");
+    for path in [
+        "/a/webln/k.bin",
+        "/a/webln/shared/secret.txt",
+        "/a/webln/shared/",
+        "/a/webln/shared/index.html",
+    ] {
+        let refused = handler.handle(get(path)).await;
+        assert_eq!(refused.status(), StatusCode::NOT_FOUND, "{path}");
+        let bytes = to_bytes(refused.into_body(), usize::MAX).await.unwrap();
+        assert!(
+            !bytes.windows(key.len()).any(|w| w == key.as_slice()),
+            "{path}"
+        );
+        assert!(
+            !String::from_utf8_lossy(&bytes).contains("SYNTHETIC-OUTSIDE"),
+            "{path}"
+        );
     }
 }
 
@@ -1053,6 +1130,12 @@ async fn test_settings_clear_data_needs_the_typed_app_name() {
     assert!(!page.contains("aria-invalid"), "{page}");
     assert!(page.contains("/settings/apps/cleared/backup.zip"), "{page}");
     assert!(page.contains("stay in the history files"), "{page}");
+    // The backup is a copy to read, and the page says it cannot undo clearing here.
+    assert!(
+        page.contains("It cannot undo <strong>Clear data</strong> on this computer."),
+        "{page}"
+    );
+    assert!(!page.contains("Save a copy first"), "{page}");
     assert!(page.contains(&format!("action=\"{CLEAR}\"")), "{page}");
     assert!(page.contains("name=\"_csrf\""), "{page}");
     // Reading the page deletes nothing.
@@ -1154,6 +1237,70 @@ async fn test_settings_backup_data_is_described_by_a_plain_text_warning() {
     }
 }
 
+/// An app that did not load still has its files, and that is when the owner most needs a
+/// copy. **Backup data** is offered for it and downloads the same history file. An app
+/// with no data folder has nothing to save, so it has no button and its address is 404.
+#[tokio::test]
+async fn test_settings_backup_data_saves_an_app_that_did_not_load() {
+    let root = tempfile::tempdir().unwrap();
+    let (first, log) = write_cleared(&root);
+    let history = fs::read(&log).unwrap();
+    let apps = first.node().lock().unwrap().paths().apps_dir();
+    drop(first);
+
+    // The manifest no longer parses, so the app is listed but not loaded. A second folder
+    // that never loaded has a row on the page and no data.
+    fs::write(apps.join("cleared").join("app.toml"), "not toml at all [").unwrap();
+    write_app(&apps, "nodata", Some("not toml at all ["), &[]);
+    let handler = handler(&root);
+    assert!(handler.node().lock().unwrap().app("cleared").is_none());
+
+    let page = body_of(handler.handle(get("/settings/apps")).await).await;
+    let findings = a11y::check(&page, Unit::Document);
+    assert!(findings.is_empty(), "{findings:#?}");
+    assert!(page.contains("Not loaded at startup"), "{page}");
+    assert!(
+        page.contains("href=\"/settings/apps/cleared/backup.zip\""),
+        "{page}"
+    );
+    assert!(page.contains("id=\"backup-note-cleared\""), "{page}");
+    assert!(page.contains("id=\"app-nodata\""), "{page}");
+    assert!(!page.contains("/settings/apps/nodata/backup.zip"), "{page}");
+    // Clearing writes to the app, so it stays unavailable until the app loads.
+    assert!(!page.contains("/settings/apps/cleared/clear"), "{page}");
+
+    let response = handler
+        .handle(get("/settings/apps/cleared/backup.zip"))
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        header(&response, &axum::http::header::CONTENT_DISPOSITION),
+        "attachment; filename=\"cleared-backup.zip\""
+    );
+    let zip = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    // The zip stores files uncompressed, so the history file is in it byte for byte.
+    assert!(
+        zip.windows(history.len()).any(|window| window == history),
+        "the history file is in the zip"
+    );
+
+    let none = handler
+        .handle(get("/settings/apps/nodata/backup.zip"))
+        .await;
+    assert_eq!(none.status(), StatusCode::NOT_FOUND);
+    let none = body_of(none).await;
+    assert!(none.contains("has no saved data"), "{none}");
+    // A name that is not an app's, such as the node's own records, is never zipped.
+    for path in [
+        "/settings/apps/_sys/backup.zip",
+        "/settings/apps/..%2F..%2Fidentity/backup.zip",
+        "/settings/apps/never-installed/backup.zip",
+    ] {
+        let status = handler.handle(get(path)).await.status();
+        assert_eq!(status, StatusCode::NOT_FOUND, "{path}");
+    }
+}
+
 /// A name that does not match deletes nothing. The page comes back with 422 and the
 /// reason beside the field, tied to it for a screen reader.
 #[tokio::test]
@@ -1222,6 +1369,189 @@ async fn test_settings_clear_data_refuses_a_missing_csrf_token() {
             .status(),
         StatusCode::NOT_FOUND
     );
+}
+
+// ---------------------------------------------------------------------------------------
+// Backup data
+// ---------------------------------------------------------------------------------------
+
+/// The download for the app `write_cleared` makes.
+const BACKUP: &str = "/settings/apps/cleared/backup.zip";
+
+/// Every file under `dir`, keyed by its path below `dir` with `/` between the parts.
+fn files_below(dir: &std::path::Path) -> std::collections::BTreeMap<String, Vec<u8>> {
+    fn walk(
+        dir: &std::path::Path,
+        prefix: &str,
+        out: &mut std::collections::BTreeMap<String, Vec<u8>>,
+    ) {
+        for entry in fs::read_dir(dir).unwrap() {
+            let entry = entry.unwrap();
+            let name = format!("{prefix}{}", entry.file_name().to_string_lossy());
+            if entry.file_type().unwrap().is_dir() {
+                walk(&entry.path(), &format!("{name}/"), out);
+            } else {
+                out.insert(name, fs::read(entry.path()).unwrap());
+            }
+        }
+    }
+    let mut out = std::collections::BTreeMap::new();
+    walk(dir, "", &mut out);
+    out
+}
+
+/// What **Backup data** must answer when it could not make a complete file: the Apps
+/// page with a warning that names `path` and says no file was made, and nothing that a
+/// browser would save as a download.
+#[cfg(unix)]
+async fn assert_no_backup_was_made(handler: &Handler, path: &std::path::Path) {
+    let response = handler.handle(get(BACKUP)).await;
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(
+        response.headers().get(CONTENT_DISPOSITION).is_none(),
+        "an incomplete backup must not download"
+    );
+    assert!(header(&response, &CONTENT_TYPE).starts_with("text/html"));
+    let page = body_of(response).await;
+    assert!(page.contains("pv-notice-warn"), "{page}");
+    assert!(page.contains(&path.display().to_string()), "{page}");
+    assert!(page.contains("did not make a backup file"), "{page}");
+    assert!(page.contains("choose Backup data again"), "{page}");
+    assert!(page.contains(BACKUP), "the Apps page: {page}");
+    let findings = a11y::check(&page, Unit::Document);
+    assert!(findings.is_empty(), "{findings:#?}");
+
+    let head = handler.handle(request(Method::HEAD, BACKUP)).await;
+    assert_eq!(head.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(head.headers().get(CONTENT_DISPOSITION).is_none());
+}
+
+/// **Backup data** downloads a zip that holds every file under the app's folder in
+/// `data/`, byte for byte, at the path it has there.
+#[tokio::test]
+async fn test_backup_data_holds_every_file_of_the_app() {
+    let root = tempfile::tempdir().unwrap();
+    let (handler, log) = write_cleared(&root);
+    let app_data = log.parent().unwrap().parent().unwrap().to_path_buf();
+    fs::create_dir_all(app_data.join("snap").join("deep")).unwrap();
+    fs::write(app_data.join("snap").join("deep").join("extra.txt"), "kept").unwrap();
+
+    let response = handler.handle(get(BACKUP)).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(header(&response, &CONTENT_TYPE), "application/zip");
+    assert_eq!(
+        header(&response, &CONTENT_DISPOSITION),
+        "attachment; filename=\"cleared-backup.zip\""
+    );
+    let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    let zipped: std::collections::BTreeMap<String, Vec<u8>> = privatium_core::zip::entries(&bytes)
+        .unwrap()
+        .into_iter()
+        .collect();
+    let on_disk = files_below(&app_data);
+    assert!(
+        on_disk.contains_key("snap/deep/extra.txt"),
+        "{:?}",
+        on_disk.keys()
+    );
+    assert!(on_disk.keys().any(|name| name.starts_with("log/")));
+    assert_eq!(zipped, on_disk);
+}
+
+/// A file that cannot be read is not left out of the zip in silence: no file downloads,
+/// and the page names the file and says what to do.
+#[cfg(unix)]
+#[tokio::test]
+async fn test_backup_data_makes_no_file_when_a_file_cannot_be_read() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let root = tempfile::tempdir().unwrap();
+    let (handler, log) = write_cleared(&root);
+    let app_data = log.parent().unwrap().parent().unwrap().to_path_buf();
+    fs::create_dir_all(app_data.join("snap")).unwrap();
+    let locked = app_data.join("snap").join("keep-me.txt");
+    fs::write(&locked, "kept").unwrap();
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+    if fs::read(&locked).is_ok() {
+        eprintln!("skipped: this user reads a file whatever its mode says");
+        return;
+    }
+
+    assert_no_backup_was_made(&handler, &locked).await;
+
+    // Once the file can be read again, the same button makes the whole backup.
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o600)).unwrap();
+    let response = handler.handle(get(BACKUP)).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    let zipped = privatium_core::zip::entries(&bytes).unwrap();
+    assert!(
+        zipped
+            .iter()
+            .any(|(name, data)| name == "snap/keep-me.txt" && data == b"kept"),
+        "{:?}",
+        zipped.iter().map(|(name, _)| name).collect::<Vec<_>>()
+    );
+}
+
+/// A folder that cannot be listed stops the backup in the same way as a file that
+/// cannot be read.
+#[cfg(unix)]
+#[tokio::test]
+async fn test_backup_data_makes_no_file_when_a_folder_cannot_be_read() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let root = tempfile::tempdir().unwrap();
+    let (handler, log) = write_cleared(&root);
+    let app_data = log.parent().unwrap().parent().unwrap().to_path_buf();
+    let locked = app_data.join("snap").join("closed");
+    fs::create_dir_all(&locked).unwrap();
+    fs::write(locked.join("inside.txt"), "kept").unwrap();
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+    if fs::read_dir(&locked).is_ok() {
+        eprintln!("skipped: this user lists a folder whatever its mode says");
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
+        return;
+    }
+
+    assert_no_backup_was_made(&handler, &locked).await;
+
+    // The temporary folder can only be removed once this one can be listed again.
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+/// A symbolic link is neither followed nor left out in silence. Following it could put a
+/// file from outside the app's folder into the download, and leaving it out would make
+/// a backup that looks whole and is not.
+#[cfg(unix)]
+#[tokio::test]
+async fn test_backup_data_refuses_a_link_instead_of_following_or_skipping_it() {
+    let root = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let (handler, log) = write_cleared(&root);
+    let app_data = log.parent().unwrap().parent().unwrap().to_path_buf();
+    fs::create_dir_all(app_data.join("snap")).unwrap();
+    let target = outside.path().join("elsewhere.txt");
+    fs::write(&target, "outside-the-app-folder").unwrap();
+    let link = app_data.join("snap").join("link.txt");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+
+    assert_no_backup_was_made(&handler, &link).await;
+    let page = body_of(handler.handle(get(BACKUP)).await).await;
+    assert!(page.contains("neither a file nor a folder"), "{page}");
+    assert!(!page.contains("outside-the-app-folder"), "{page}");
+}
+
+/// An app this node does not have gets the not-found page, as before, and no download.
+#[tokio::test]
+async fn test_backup_data_answers_an_unknown_app_with_not_found() {
+    let root = tempfile::tempdir().unwrap();
+    let (handler, _log) = write_cleared(&root);
+    let response = handler
+        .handle(get("/settings/apps/nowhere/backup.zip"))
+        .await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    assert!(response.headers().get(CONTENT_DISPOSITION).is_none());
 }
 
 // ---------------------------------------------------------------------------------------
@@ -1318,16 +1648,68 @@ async fn test_settings_pages_render_the_node() {
         data_page.contains(&privatium_core::icons::escape(&data_dir)),
         "{data_page}"
     );
-    assert!(
-        data_page.contains("simply copy the <a href=\"file:///"),
-        "the data folder is a link: {data_page}"
-    );
     assert!(data_page.contains(">Backup and Restore</a>"), "{data_page}");
 
     let devices = body_of(handler.handle(get("/settings/devices")).await).await;
     assert!(devices.contains(&id), "{devices}");
     assert!(devices.contains("this space"), "{devices}");
     assert!(devices.contains("Pair a device"), "{devices}");
+}
+
+/// The Backup section of the Data page names the `data` folder and shows where it is as
+/// text with a copy button, never as a `file:` link, which a browser does not follow from
+/// a page served over HTTP. It states the two rules that keep two programs from writing
+/// one log, and links to the part of the backup guide that explains them.
+#[tokio::test]
+async fn test_settings_data_page_names_the_data_folder_and_the_two_copy_rules() {
+    let root = tempfile::tempdir().unwrap();
+    let handler = handler(&root);
+    let data_dir = {
+        let node = handler.node().lock().unwrap();
+        node.paths().data_dir().display().to_string()
+    };
+
+    let page = body_of(handler.handle(get("/settings/data")).await).await;
+    let findings = a11y::check(&page, Unit::Document);
+    assert!(findings.is_empty(), "{findings:#?}");
+    let backup = page
+        .split("<h3>Backup</h3>")
+        .nth(1)
+        .unwrap_or_else(|| panic!("no Backup section: {page}"));
+
+    assert!(!page.contains("href=\"file:"), "{page}");
+    assert!(
+        backup.contains("copy the <code>data</code> folder"),
+        "{backup}"
+    );
+    assert!(!backup.contains("the folder above"), "{backup}");
+    assert!(
+        backup.contains(&format!(
+            "<code id=\"data-folder-path\">{}</code>",
+            privatium_core::icons::escape(&data_dir)
+        )),
+        "{backup}"
+    );
+    // The button is a real button that starts hidden: chrome.js shows it only where the
+    // browser can copy, so the page never offers a control that does nothing.
+    assert!(
+        backup.contains(
+            "<button type=\"button\" class=\"pv-btn\" data-pv-copy=\"data-folder-path\" hidden>"
+        ),
+        "{backup}"
+    );
+    assert!(backup.contains("Copy folder path</button>"), "{backup}");
+
+    assert!(backup.contains("joined into one cluster"), "{backup}");
+    assert!(
+        backup.contains("Never run Privatium on a second computer from a copy"),
+        "{backup}"
+    );
+    assert!(backup.contains("<code>identity</code>"), "{backup}");
+    assert!(
+        backup.contains("docs/backup-and-restore.md#2-choosing-a-method"),
+        "{backup}"
+    );
 }
 
 /// `spec/protocol.md §8.4` — a request from this machine's own interface address is the

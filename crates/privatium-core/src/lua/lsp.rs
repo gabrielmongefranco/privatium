@@ -2,7 +2,7 @@
 // crates/privatium-core/src/lua/lsp.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-03
-// Last Modified: 2026-10-04
+// Last Modified: 2026-12-28
 // Summary: LSP templates (spec/lua-api.md §4). The compiler turns views/<name>.lsp — HTML with <? ?>,
 //          <?= ?>, <?raw ?> and <?-- --?> — into a Lua chunk plus a line map, so a traceback
 //          names the .lsp line the author wrote. The compiled source is shared by every VM of
@@ -404,7 +404,8 @@ impl Candidate {
 /// the same broken files are not recompiled on every request, only the next edit.
 #[derive(Debug)]
 pub struct Templates {
-    views_dir: PathBuf,
+    /// The app folder; the templates are its `views/*.lsp`.
+    app_dir: PathBuf,
     current: RwLock<Arc<ViewMap>>,
     generation: AtomicU64,
     failed: RwLock<Option<BTreeMap<String, Stat>>>,
@@ -416,10 +417,9 @@ impl Templates {
     /// Compile every `views/*.lsp` under `app_dir`. A template that does not compile
     /// fails the app's load naming the file and line (`spec/app-contract.md §8`).
     pub fn load(app_dir: &Path) -> Result<Self, String> {
-        let views_dir = app_dir.join("views");
-        let views = compile_dir(&views_dir, &HashMap::new(), 1)?;
+        let views = compile_dir(app_dir, &HashMap::new(), 1)?;
         Ok(Self {
-            views_dir,
+            app_dir: app_dir.to_path_buf(),
             current: RwLock::new(Arc::new(views)),
             generation: AtomicU64::new(1),
             failed: RwLock::new(None),
@@ -443,7 +443,7 @@ impl Templates {
     /// worth compiling again until it changes. A stat per file, no reads.
     #[must_use]
     pub fn changed(&self) -> bool {
-        let Ok(on_disk) = scan_views(&self.views_dir) else {
+        let Ok(on_disk) = scan_views(&self.app_dir) else {
             return true;
         };
         if self
@@ -469,8 +469,8 @@ impl Templates {
     pub fn prepare(&self) -> Result<Candidate, String> {
         let generation = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
         let previous = self.snapshot();
-        let stat = scan_views(&self.views_dir)?;
-        match compile_dir(&self.views_dir, &previous, generation) {
+        let stat = scan_views(&self.app_dir)?;
+        match compile_dir(&self.app_dir, &previous, generation) {
             Ok(views) => Ok(Candidate {
                 views: Arc::new(views),
                 stat,
@@ -520,11 +520,21 @@ fn rewrite_with(views: &ViewMap, message: &str) -> String {
     text
 }
 
-/// `views/*.lsp` by name with their `(mtime, len)`. A missing `views/` is an app with no
-/// templates, which is fine.
-fn scan_views(views_dir: &Path) -> Result<BTreeMap<String, Stat>, String> {
+/// `views/*.lsp` of the app folder `app_dir` by name with their `(mtime, len)`. A missing
+/// `views/` is an app with no templates, which is fine. A template behind a link out of the
+/// app folder is not one (`docs/security.md §7`): the load names the link, and a render of
+/// it finds no such view.
+fn scan_views(app_dir: &Path) -> Result<BTreeMap<String, Stat>, String> {
+    let views_dir = app_dir.join("views");
     let mut found = BTreeMap::new();
-    let entries = match fs::read_dir(views_dir) {
+    // Checked once for the folder and then only for an entry that is a link, since this
+    // runs before every request.
+    if crate::app::folder::real_path_within(app_dir, &views_dir)
+        .is_err_and(|error| crate::app::folder::is_outside(&error))
+    {
+        return Ok(found);
+    }
+    let entries = match fs::read_dir(&views_dir) {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(found),
         Err(error) => return Err(format!("views/: {error}")),
@@ -532,7 +542,11 @@ fn scan_views(views_dir: &Path) -> Result<BTreeMap<String, Stat>, String> {
     for entry in entries {
         let entry = entry.map_err(|error| format!("views/: {error}"))?;
         let path = entry.path();
-        if path.extension().is_none_or(|ext| ext != "lsp") || !path.is_file() {
+        let is_template = entry.file_type().is_ok_and(|kind| {
+            kind.is_file()
+                || (kind.is_symlink() && crate::app::folder::is_file_within(app_dir, &path))
+        });
+        if path.extension().is_none_or(|ext| ext != "lsp") || !is_template {
             continue;
         }
         let Some(name) = path.file_stem().and_then(|stem| stem.to_str()) else {
@@ -546,18 +560,18 @@ fn scan_views(views_dir: &Path) -> Result<BTreeMap<String, Stat>, String> {
     Ok(found)
 }
 
-fn compile_dir(views_dir: &Path, previous: &ViewMap, generation: u64) -> Result<ViewMap, String> {
+fn compile_dir(app_dir: &Path, previous: &ViewMap, generation: u64) -> Result<ViewMap, String> {
     let mut views = HashMap::new();
-    for (name, (mtime, len)) in scan_views(views_dir)? {
+    for (name, (mtime, len)) in scan_views(app_dir)? {
         if let Some(view) = previous.get(&name)
             && (view.mtime, view.len) == (mtime, len)
         {
             views.insert(name, Arc::clone(view));
             continue;
         }
-        let path = views_dir.join(format!("{name}.lsp"));
-        let source =
-            fs::read_to_string(&path).map_err(|error| format!("views/{name}.lsp: {error}"))?;
+        let path = app_dir.join("views").join(format!("{name}.lsp"));
+        let source = crate::app::folder::read_to_string(app_dir, &path)
+            .map_err(|error| format!("views/{name}.lsp: {error}"))?;
         let compiled = compile(&source)
             .map_err(|error| format!("views/{name}.lsp:{}: {}", error.line, error.message))?;
         views.insert(

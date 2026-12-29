@@ -2,7 +2,7 @@
 // crates/privatium-core/src/lua/limits.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-03
-// Last Modified: 2026-09-03
+// Last Modified: 2026-12-28
 // Summary: The per-request resource limits of spec/lua-api.md §5, all four from [lua] in config.toml:
 //          the instruction count and the wall clock in one debug hook installed before any app
 //          code runs, the memory limit in the allocator, and the same deadline handed to
@@ -76,6 +76,7 @@ impl fmt::Display for LimitKind {
 pub struct Limits {
     max_instructions: u64,
     max_seconds: u64,
+    max_memory_mb: u64,
     /// Instructions executed since `arm`, in units of [`TICK`].
     executed: AtomicU64,
     deadline: Mutex<Instant>,
@@ -89,6 +90,7 @@ impl Limits {
         Self {
             max_instructions: config.max_instructions,
             max_seconds: config.max_seconds,
+            max_memory_mb: config.max_memory_mb,
             executed: AtomicU64::new(0),
             deadline: Mutex::new(Instant::now()),
             tripped: Mutex::new(None),
@@ -98,8 +100,14 @@ impl Limits {
     /// Start a run: reset the count, set the deadline, forget any earlier verdict.
     pub fn arm(&self) {
         self.executed.store(0, Ordering::Relaxed);
-        *self.deadline.lock().unwrap_or_else(PoisonError::into_inner) =
-            Instant::now() + Duration::from_secs(self.max_seconds);
+        let now = Instant::now();
+        // `config.toml` caps the wall clock at an hour, but a `LuaConfig` built in code is
+        // not checked. A value past what the clock can hold leaves a century, never a panic.
+        let deadline = now
+            .checked_add(Duration::from_secs(self.max_seconds))
+            .or_else(|| now.checked_add(Duration::from_secs(100 * 365 * 24 * 3_600)))
+            .unwrap_or(now);
+        *self.deadline.lock().unwrap_or_else(PoisonError::into_inner) = deadline;
         *self.tripped.lock().unwrap_or_else(PoisonError::into_inner) = None;
     }
 
@@ -133,6 +141,16 @@ impl Limits {
     #[must_use]
     pub fn max_seconds(&self) -> u64 {
         self.max_seconds
+    }
+
+    /// `lua.max_memory_mb` in bytes: the most the VM may allocate. Zero sets no limit on
+    /// the VM, so it is no limit here either.
+    #[must_use]
+    pub fn max_memory_bytes(&self) -> usize {
+        match usize::try_from(self.max_memory_mb) {
+            Ok(0) | Err(_) => usize::MAX,
+            Ok(megabytes) => megabytes.saturating_mul(1024 * 1024),
+        }
     }
 
     fn deadline(&self) -> Instant {
@@ -225,5 +243,26 @@ pub fn is_memory_error(error: &mlua::Error) -> bool {
         mlua::Error::MemoryError(_) => true,
         mlua::Error::CallbackError { cause, .. } => is_memory_error(cause),
         _ => false,
+    }
+}
+
+// AGENTS.md, Style: unwrap() is permitted in tests. The crate-level deny reaches unit
+// tests inside src/, so each one opts out where it is declared.
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An embedder can build a `LuaConfig` without `config.toml`'s range check, so arming
+    /// with a wall clock too large for the platform's clock must not panic.
+    #[test]
+    fn arming_with_a_huge_wall_clock_does_not_panic() {
+        let limits = Limits::new(&LuaConfig {
+            max_seconds: u64::MAX,
+            ..LuaConfig::default()
+        });
+        limits.arm();
+        assert!(!limits.over_time());
+        assert_eq!(limits.tripped(), None);
     }
 }

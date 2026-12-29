@@ -2,7 +2,7 @@
 // crates/privatium-core/tests/data.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-03
-// Last Modified: 2026-12-22
+// Last Modified: 2026-12-28
 // Summary: The data API against spec/data-api.md, every test through core::handle with no listener: the
 //          client's four fields and nothing stamped (§2, PV304), batches all or nothing with
 //          the offending index, the limits, ad-hoc SQL behind its permission with bound
@@ -464,6 +464,54 @@ async fn test_spec_4_6_tombstoned_minted_id_refused() {
     let (status, _) = json_of(handler.handle(post(vec![stroke(Some(&ulid()))])).await).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(raw_lines(&handler, "sketch").len(), 5);
+}
+
+/// `spec/protocol.md §4.6` — a row is its table and its id (`§4.5`), so a batch that
+/// deletes one table's row and puts the same id in another table is accepted, as the same
+/// two writes sent one after the other are. A put back into the table the row was deleted
+/// from, in the same batch, is still 409.
+#[tokio::test]
+async fn test_spec_4_6_a_deletion_leaves_the_same_id_free_in_another_table() {
+    let root = tempfile::tempdir().unwrap();
+    let handler = handler(&root);
+    let post = |events: Vec<Value>| post_json("/a/sketch/api/events", &json!({ "events": events }));
+    let in_table = |tbl: &str, id: &str| {
+        let mut event = stroke(Some(id));
+        event["tbl"] = Value::String(tbl.to_owned());
+        event
+    };
+
+    let x = ulid();
+    let (status, _) = json_of(handler.handle(post(vec![stroke(Some(&x))])).await).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, body) = json_of(
+        handler
+            .handle(post(vec![
+                json!({ "op": "del", "tbl": "stroke", "id": x }),
+                in_table("archive", &x),
+            ]))
+            .await,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["appended"], 2, "{body}");
+
+    let y = ulid();
+    let (status, _) = json_of(handler.handle(post(vec![stroke(Some(&y))])).await).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, body) = json_of(
+        handler
+            .handle(post(vec![
+                json!({ "op": "del", "tbl": "stroke", "id": y }),
+                in_table("archive", &y),
+                stroke(Some(&y)),
+            ]))
+            .await,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["index"], 2, "{body}");
+    assert_eq!(raw_lines(&handler, "sketch").len(), 4);
 }
 
 /// `spec/data-api.md §2` — a POST may name the node and the app it is for, and one that
@@ -1153,6 +1201,123 @@ async fn test_api_events_ndjson_byte_identical_and_row() {
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
 }
 
+/// A log file the node can no longer read fails the request: `/api/events`, `/api/row`,
+/// a stream's backlog and a replay's check each answer 500 with a message that names no
+/// file, rather than answering from part of the history. The replay appends nothing.
+#[cfg(unix)]
+#[tokio::test]
+async fn test_api_an_unreadable_log_file_fails_the_request() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let root = tempfile::tempdir().unwrap();
+    let handler = handler(&root);
+    let x = ulid();
+    let post = |body: Value| post_json("/a/sketch/api/events", &body);
+    let (status, _) = json_of(
+        handler
+            .handle(post(json!({ "events": [stroke(Some(&x))] })))
+            .await,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = json_of(
+        handler
+            .handle(post(json!({ "events": [stroke(Some(&x))] })))
+            .await,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let path = log_path(&handler, "sketch");
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+    if fs::File::open(&path).is_ok() {
+        // A user who can read a file with no permissions, such as root, cannot run this.
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        return;
+    }
+    let file_name = path.file_name().unwrap().to_str().unwrap().to_owned();
+    let refused = |status: StatusCode, body: &Value, what: &str| {
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{what}: {body}");
+        let error = body["error"].as_str().unwrap_or_default();
+        assert!(
+            !error.contains(&file_name),
+            "{what} names the file: {error}"
+        );
+        assert!(!error.contains("jsonl"), "{what} names the file: {error}");
+    };
+
+    let (status, body) = json_of(handler.handle(get("/a/sketch/api/events")).await).await;
+    refused(status, &body, "/api/events");
+    let (status, body) = json_of(
+        handler
+            .handle(get(&format!("/a/sketch/api/row/stroke/{x}")))
+            .await,
+    )
+    .await;
+    refused(status, &body, "/api/row");
+    let (status, body) = json_of(handler.handle(get("/a/sketch/api/stream?after=0")).await).await;
+    refused(status, &body, "/api/stream");
+    // The row moved after mark 1, so the replay is judged against the log, which it
+    // cannot read; it must not be taken as a fresh write.
+    let mut changed = stroke(Some(&x));
+    changed["d"]["width"] = json!(9);
+    let (status, body) = json_of(
+        handler
+            .handle(post(json!({ "events": [changed], "since": 1 })))
+            .await,
+    )
+    .await;
+    refused(status, &body, "a replay");
+
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+    assert_eq!(raw_lines(&handler, "sketch").len(), 2, "nothing appended");
+    let response = handler.handle(get("/a/sketch/api/events")).await;
+    assert_eq!(response.status(), StatusCode::OK);
+}
+
+/// Another device's segment that ends in the middle of a line, such as a file copy still
+/// in progress, is read up to its last whole line: the whole lines are served and the
+/// unfinished one is left out, as the tables leave it out.
+#[tokio::test]
+async fn test_api_another_devices_unfinished_line_is_left_out() {
+    let root = tempfile::tempdir().unwrap();
+    let handler = handler(&root);
+    let x = ulid();
+    let (status, _) = json_of(
+        handler
+            .handle(post_json(
+                "/a/sketch/api/events",
+                &json!({ "events": [stroke(Some(&x))] }),
+            ))
+            .await,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let own = log_path(&handler, "sketch");
+    let whole = fs::read_to_string(&own).unwrap();
+    let y = ulid();
+    let ts = ts_offset_secs(0);
+    fs::write(
+        own.with_file_name("zq7m2k9x.jsonl"),
+        format!(
+            "{{\"seq\":1,\"lam\":5,\"ts\":\"{ts}\",\"dev\":\"zq7m2k9x\",\"app\":\"sketch\",\"op\":\"put\",\"tbl\":\"stroke\",\"id\":\"{y}\",\"d\":{{}}}}\n{{\"seq\":2,\"lam\":6,\"ts\""
+        ),
+    )
+    .unwrap();
+
+    let response = handler.handle(get("/a/sketch/api/events")).await;
+    let status = response.status();
+    let body = body_of(response).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let served: Vec<&str> = body.lines().collect();
+    assert_eq!(served.len(), 2, "{body}");
+    assert_eq!(format!("{}\n", served[0]), whole);
+    assert!(served[1].contains(&y), "{body}");
+    let response = handler
+        .handle(get(&format!("/a/sketch/api/row/stroke/{y}")))
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+}
+
 /// `spec/protocol.md §4.1`, `spec/data-api.md §1`, `§2` — a batch the API appended is
 /// one batch of the log, its first line carrying the count; and a batch that reached the
 /// disk short — the node crashed between the write and the disk, then restarted — is
@@ -1303,6 +1468,21 @@ async fn test_api_schema_and_node() {
     }
 }
 
+/// `spec/data-api.md §4` — `/api/node` names the largest request body the node accepts,
+/// so a browser can refuse a larger one before it sends anything; the value follows
+/// `api.max_body`.
+#[tokio::test]
+async fn test_api_node_announces_the_request_body_limit() {
+    let root = tempfile::tempdir().unwrap();
+    let handler = handler(&root);
+    let (status, node) = json_of(handler.handle(get("/a/sketch/api/node")).await).await;
+    assert_eq!(status, StatusCode::OK, "{node}");
+    assert_eq!(node["max_body"], 4 * 1024 * 1024, "{node}");
+    set_setting(&handler, "api.max_body", "1000");
+    let (_, node) = json_of(handler.handle(get("/a/sketch/api/node")).await).await;
+    assert_eq!(node["max_body"], 1000, "{node}");
+}
+
 /// `spec/data-api.md §7` — `api.sql_rate` per session, 429 with `Retry-After` past it.
 #[tokio::test]
 async fn test_api_sql_rate_limited() {
@@ -1323,6 +1503,85 @@ async fn test_api_sql_rate_limited() {
     // A refused request wrote nothing and read nothing; the bucket refills.
     std::thread::sleep(Duration::from_millis(600));
     assert_eq!(handler.handle(query()).await.status(), StatusCode::OK);
+}
+
+/// A recursive query that counts from 1 to its one parameter, then applies `tail`.
+fn count_to(n: u64, tail: &str) -> Request {
+    post_json(
+        "/a/meds/api/sql",
+        &json!({
+            "sql": format!(
+                "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < ?) \
+                 SELECT x, printf('%040d', x) AS padded FROM c {tail}"
+            ),
+            "params": [n],
+        }),
+    )
+}
+
+/// `spec/data-api.md §7` — `/api/sql` returns at most `api.max_rows` rows. A result with
+/// more is refused whole, with an error that names the limit and says to add a LIMIT; a
+/// result of exactly that many is answered, and so is the same query with a LIMIT.
+#[tokio::test]
+async fn test_spec_data_7_sql_refuses_a_result_past_max_rows() {
+    let root = tempfile::tempdir().unwrap();
+    let handler = with_meds(&root);
+    set_setting(&handler, "api.max_rows", "3");
+
+    let (status, body) = json_of(handler.handle(count_to(3, "")).await).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["rows"].as_array().unwrap().len(), 3);
+
+    let (status, body) = json_of(handler.handle(count_to(4, "")).await).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    let error = body["error"].as_str().unwrap();
+    assert!(error.contains("more than 3 rows"), "{error}");
+    assert!(error.contains("api.max_rows"), "{error}");
+    assert!(error.contains("LIMIT"), "{error}");
+    assert!(body.get("rows").is_none(), "nothing is cut short: {body}");
+
+    let (status, body) = json_of(handler.handle(count_to(100, "LIMIT 3")).await).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["rows"].as_array().unwrap().len(), 3);
+
+    set_setting(&handler, "api.max_rows", "1");
+    let (status, body) = json_of(handler.handle(count_to(2, "")).await).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    let error = body["error"].as_str().unwrap();
+    assert!(error.contains("more than 1 row,"), "{error}");
+}
+
+/// `spec/data-api.md §7` — `/api/sql` refuses a result whose rows come to more than
+/// `api.max_body` bytes as JSON, whether one value is too large or many small rows add
+/// up, with an error that says the result is too large and names the limit. A smaller
+/// result is answered.
+#[tokio::test]
+async fn test_spec_data_7_sql_refuses_a_result_past_max_body() {
+    let root = tempfile::tempdir().unwrap();
+    let handler = with_meds(&root);
+    set_setting(&handler, "api.max_body", "4096");
+
+    let (status, body) = json_of(handler.handle(count_to(20, "")).await).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["rows"].as_array().unwrap().len(), 20);
+
+    let (status, body) = json_of(handler.handle(count_to(200, "")).await).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    let error = body["error"].as_str().unwrap();
+    assert!(error.contains("too large"), "{error}");
+    assert!(error.contains("api.max_body"), "{error}");
+    assert!(body.get("rows").is_none(), "nothing is cut short: {body}");
+
+    let blob = post_json(
+        "/a/meds/api/sql",
+        &json!({ "sql": "SELECT zeroblob(100000) AS b" }),
+    );
+    let (status, body) = json_of(handler.handle(blob).await).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(
+        body["error"].as_str().unwrap().contains("too large"),
+        "{body}"
+    );
 }
 
 /// `spec/data-dictionary.md §4`, `docs/plans/phase-1.md §2.7` — `cache/_sys.sqlite` is

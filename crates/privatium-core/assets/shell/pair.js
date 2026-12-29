@@ -1,6 +1,6 @@
 // Project:  Privatium™  |  File: crates/privatium-core/assets/shell/pair.js
 // Authors:  Gabriel Mongefranco (@gabrielmongefranco)
-// Created:  2026-09-05  |  Modified: 2026-12-07
+// Created:  2026-09-05  |  Modified: 2026-12-28
 // Summary:  The browser's side of pairing (spec/protocol.md §7): the code in both
 //           renderings and their parser, SPAKE2 as RFC 9382 spells it over the vendored
 //           curve, the six messages of /ws/pair, and the record kept under `pv:device`,
@@ -25,6 +25,14 @@ const MAX_USER_AGENT_CHARS = 512;
 
 /** Where the reference client keeps its keys and pins (spec/protocol.md §7.6). */
 export const STORAGE_KEY = 'pv:device';
+
+/**
+ * How long, in milliseconds, the pairing screen waits for the whole exchange. A little
+ * longer than the thirty seconds the node allows (spec/protocol.md §7.4.2), so a node
+ * that is still answering is never cut off, and a connection that went quiet without
+ * closing does not leave the person waiting until the network gives up.
+ */
+export const PAIR_TIMEOUT_MS = 35000;
 
 /**
  * The sixteen glyphs of spec/protocol.md §7.3, in index order — wire meaning. The two
@@ -277,24 +285,38 @@ export function closeReason(code) {
     case 4401: return 'the pairing code did not match; check the code on the node and try again';
     case 4429: return 'too many attempts, or the code was replaced; read the code on the node now and try again in a moment';
     case 4403: return 'cannot pair: the node refused this device; if it was paired before, forget that pairing and pair again';
+    case 4400: return 'pairing could not finish; open pairing on the node and try again';
     default: return `cannot pair: the node ended the connection (${code})`;
   }
 }
 
-/** Wrap a WebSocket-shaped object so its messages can be awaited in order. */
+/**
+ * Wrap a WebSocket-shaped object so its messages can be awaited in order. `next()`
+ * resolves to the next message and `ended()` to the close code once the socket closes.
+ * `stop(reason)` gives up on the socket at once: every wait, current or later, rejects
+ * with `reason`.
+ */
 function inbox(socket) {
-  const queue = [], waiters = [];
-  let failure = null;
-  const settle = () => { while (waiters.length && (queue.length || failure)) {
-    const waiter = waiters.shift();
-    if (queue.length) waiter.resolve(queue.shift()); else waiter.reject(failure);
-  } };
-  const closed = code => { failure ??= error(closeReason(code)); settle(); };
+  const queue = [], waiters = [], enders = [];
+  let failure = null, end = null;
+  const settle = () => {
+    while (waiters.length && (queue.length || failure)) {
+      const waiter = waiters.shift();
+      if (queue.length) waiter.resolve(queue.shift()); else waiter.reject(failure);
+    }
+    while (enders.length && end) {
+      const ender = enders.shift();
+      if ('code' in end) ender.resolve(end.code); else ender.reject(end.reason);
+    }
+  };
+  const closed = code => { failure ??= error(closeReason(code)); end ??= { code }; settle(); };
   socket.addEventListener('message', event => { queue.push(event.data); settle(); });
   socket.addEventListener('close', event => closed(event?.code ?? 'closed'));
   socket.addEventListener('error', () => closed('error'));
   return {
     next: () => new Promise((resolve, reject) => { waiters.push({ resolve, reject }); settle(); }),
+    ended: () => new Promise((resolve, reject) => { enders.push({ resolve, reject }); settle(); }),
+    stop: reason => { failure ??= reason; end ??= { reason }; settle(); },
   };
 }
 
@@ -345,13 +367,18 @@ async function keptHandles(holder) {
  * page has a key holder that can keep them, the two private keys are handles in its
  * store under the device ID, the record carries `signed_sessions: true` and no private
  * key, and the client declares signed sessions to the node (§7.4.2). Everywhere else the
- * record carries both private keys as bytes. The handles of any earlier pairing are
- * removed only once the new record is stored, and a pairing that fails removes its own.
+ * record carries both private keys as bytes. The record is stored, and the handles of
+ * any earlier pairing removed, only once the node has closed the socket with code 1000
+ * after the last message, which it does once it has registered the device (§7.4.2). A
+ * pairing that fails removes its own handles and leaves the earlier record alone.
  *
  * Rejects — and sends nothing further — when pairing is closed, when the code is wrong
  * (the node's confirmation fails before this side sends its own, §7.4.2), when storage
- * is unavailable (checked before any message is sent), and on any malformed or
- * unverifiable message. Never sends the code or `w`.
+ * is unavailable (checked before any message is sent), on any malformed or unverifiable
+ * message, when the node closes with any other code after the last message, and when
+ * the exchange has not ended `timeout` milliseconds after the call (an option, default
+ * `PAIR_TIMEOUT_MS`), in which case it also closes the socket. Never sends the code or
+ * `w`.
  */
 export async function pair(socket, code, options = {}) {
   const value = typeof code === 'string' ? parseCode(code) : code;
@@ -365,23 +392,30 @@ export async function pair(socket, code, options = {}) {
   const holder = options.keys === undefined ? keyHolder() : options.keys;
   const messages = inbox(socket);
   if ('binaryType' in socket) socket.binaryType = 'arraybuffer';
-
-  const hello = parseJson(await messages.next());
-  if (hello.v !== 1) throw error('cannot pair: the node speaks another protocol version; use a pv/1 client');
-  if (hello.open !== true) throw error('pairing is closed on the node; open it there and try again');
-  if (!validId(hello.id)) throw error('cannot pair: the node sent an invalid message');
-  const nodePublic = decode64(hello.pub, 32);
-  if (nodeId(nodePublic) !== hello.id || Point.fromBytes(nodePublic).isSmallOrder()) throw error('cannot pair: the node sent an invalid message');
-
-  const handles = holder ? await keptHandles(holder) : null;
+  const timer = setTimeout(() => {
+    messages.stop(error('cannot pair: the node stopped answering; check that you are on its network and try again'));
+    try { socket.close(); } catch { /* A socket that cannot close is given up on all the same. */ }
+  }, options.timeout ?? PAIR_TIMEOUT_MS);
   try {
-    const record = await exchange(socket, messages, value, hello, handles, holder, { ...options, storage, random, now });
-    // Only this pairing's handles are of use now; a browser that keeps a stale one loses nothing.
-    if (holder) await (handles ? holder.keepOnly(handles.device) : holder.clear()).catch(() => {});
-    return record;
-  } catch (failure) {
-    if (handles) await holder.remove(handles.device).catch(() => {});
-    throw failure;
+    const hello = parseJson(await messages.next());
+    if (hello.v !== 1) throw error('cannot pair: the node speaks another protocol version; use a pv/1 client');
+    if (hello.open !== true) throw error('pairing is closed on the node; open it there and try again');
+    if (!validId(hello.id)) throw error('cannot pair: the node sent an invalid message');
+    const nodePublic = decode64(hello.pub, 32);
+    if (nodeId(nodePublic) !== hello.id || Point.fromBytes(nodePublic).isSmallOrder()) throw error('cannot pair: the node sent an invalid message');
+
+    const handles = holder ? await keptHandles(holder) : null;
+    try {
+      const record = await exchange(socket, messages, value, hello, handles, holder, { ...options, storage, random, now });
+      // Only this pairing's handles are of use now; a browser that keeps a stale one loses nothing.
+      if (holder) await (handles ? holder.keepOnly(handles.device) : holder.clear()).catch(() => {});
+      return record;
+    } catch (failure) {
+      if (handles) await holder.remove(handles.device).catch(() => {});
+      throw failure;
+    }
+  } finally {
+    clearTimeout(timer);
   }
 }
 
@@ -424,6 +458,10 @@ async function exchange(socket, messages, value, hello, handles, holder, options
   if (handles) out.signed_sessions = true;
   socket.send(frames.send.seal(utf8.encode(JSON.stringify(out))));
   frames.send.close(); frames.receive.close();
+  // The node may still refuse after reading the message above, for example when another
+  // device used the window first. It closes with 1000 only once the device is registered.
+  const closed = await messages.ended();
+  if (closed !== 1000) throw error(closeReason(closed));
 
   const record = {
     v: 1,

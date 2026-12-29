@@ -27,7 +27,8 @@ be, at minimum:
 1. **Opened read-only** at the file (`SQLITE_OPEN_READONLY`).
 2. **`PRAGMA query_only = 1`**, so no statement that writes can run.
 3. **Behind an authorizer** that refuses every write, every `PRAGMA`, `ATTACH` and
-   `DETACH`, `VACUUM`, and `load_extension()`, and allows `SELECT`, reads, and the
+   `DETACH`, `VACUUM`, `load_extension()`, and every transaction statement (`BEGIN`,
+   `COMMIT`, `ROLLBACK`, `SAVEPOINT`, `RELEASE`), and allows `SELECT`, reads, and the
    framework's own functions. Extension loading is also disabled at the API, so the
    refusal by name is a second fence, not the only one.
 
@@ -42,10 +43,13 @@ function a view's `$name` placeholder becomes (`spec/data-api.md §1`).
 
 **The boundary is the connection.** The framework's own connection — the one that reads the
 log, materializes, restores and writes snapshots — is a separate handle on the same file and
-is never handed to app code. SQLite's locking lets the two coexist: the framework writes
-while an app reads, and a rebuild is an ordinary transaction that a reader sees whole or not
-at all. There is no privileged window to open and close, and an implementation MUST NOT
-give app code the framework's handle under any setting.
+is never handed to app code. SQLite's locking lets the two coexist. An app's statement holds
+the file only while it runs, and a write by the framework waits for that statement to end. A
+rebuild is an ordinary transaction that a reader sees whole or not at all. App SQL cannot
+open a transaction, because a read inside one would hold the file after its statement ended
+and every write by the framework would wait on it. There is no privileged window to open
+and close, and an implementation MUST NOT give app code the framework's handle under any
+setting.
 
 Applying a newly appended event is `DELETE` plus `INSERT` over values the framework already
 holds, on the framework's connection.

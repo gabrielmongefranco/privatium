@@ -2,7 +2,7 @@
 // crates/privatium-core/src/identity.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-01
-// Last Modified: 2026-09-07
+// Last Modified: 2026-12-28
 // Summary: Node and cluster keys, canonical membership certificates, startup renewal, and
 //          purpose-separated CSRF and X25519 derivations (spec/protocol.md §2, §8).
 // Notes: See README file for documentation and full license information.
@@ -65,6 +65,11 @@ const ADOPT_COMMITTED: &str = "adopt";
 /// A certificate with fewer than this many days left is renewed (`§2.3.1`).
 const RENEWAL_WINDOW: jiff::SignedDuration = jiff::SignedDuration::from_secs(90 * 86_400);
 
+/// How far a certificate's `issued_at` may be ahead of the clock checking it
+/// (`spec/protocol.md §2.3.2`): it is dated by the clock of the node that issued it, and
+/// two computers' clocks never agree exactly.
+const CLOCK_ALLOWANCE: jiff::SignedDuration = jiff::SignedDuration::from_secs(86_400);
+
 /// A Node ID: the first 40 bits of `SHA-256(public_key)` rendered as 8 characters of
 /// lowercase Crockford Base32 (`spec/protocol.md §2.1`).
 ///
@@ -106,6 +111,19 @@ impl NodeId {
         Self(id)
     }
 
+    /// The Node ID of a public key given as its 32 raw bytes, which is what
+    /// `identity/node.pub` holds, or `None` when the bytes are not an Ed25519 public key.
+    ///
+    /// For a program that talks to a running node and must check that the node answering
+    /// is the one whose data folder it was given, without opening that folder's node.
+    #[must_use]
+    pub fn of_public_key_bytes(bytes: &[u8]) -> Option<Self> {
+        let raw: [u8; KEY_LEN] = bytes.try_into().ok()?;
+        VerifyingKey::from_bytes(&raw)
+            .ok()
+            .map(|key| Self::derive(&key))
+    }
+
     /// The ID as it appears in `dev`, in a log filename, and in `sys_node.id`.
     #[must_use]
     pub fn as_str(&self) -> &str {
@@ -136,6 +154,9 @@ pub struct Identity {
     certificate: Certificate,
     renewed: bool,
     founded: bool,
+    /// Whether `node.cert` was missing beside a cluster key this start did not create.
+    /// [`settle_certificate`](Self::settle_certificate) writes the one held meanwhile.
+    certificate_missing: bool,
 }
 
 impl Identity {
@@ -149,25 +170,37 @@ impl Identity {
 
     /// Load or found an identity in `dir`, evaluating certificate validity at `now`.
     /// The caller must exclusively own the directory. Completes a swap a crash left half
-    /// done (`spec/protocol.md §2.3`), writes keys and public files on first use, and
-    /// renews a valid certificate with fewer than ninety days left. Refuses malformed
+    /// done (`spec/protocol.md §2.3`), writes keys and public files on first use, writes
+    /// `node.pub` again when it does not match `node.key`, and renews a valid certificate with fewer than ninety days left. Refuses malformed
     /// keys, invalid certificates and filesystem failures; an expired certificate is
-    /// kept, since re-admission needs a running node (`§2.3.1`).
+    /// kept, since re-admission needs a running node (`§2.3.1`). A `node.cert` missing
+    /// beside a cluster key this start did not create is issued in memory and written by
+    /// [`settle_certificate`](Self::settle_certificate), which `Node::open` calls once it
+    /// has read the certificate this node recorded, so deleting the file renews nothing.
     pub fn load_or_create_at(dir: &Path, now: jiff::Timestamp) -> Result<Self> {
         complete_adoption(dir)?;
         let key_path = dir.join("node.key");
 
-        let signing = if key_path.try_exists().map_err(io_at(&key_path))? {
-            load_signing_key(&key_path)?
+        let (signing, generated) = if key_path.try_exists().map_err(io_at(&key_path))? {
+            (load_signing_key(&key_path)?, false)
         } else {
             let signing = SigningKey::generate(&mut rand::rng());
             write_private(&key_path, signing.as_bytes())?;
-            signing
+            (signing, true)
         };
 
+        // `node.pub` is derived from the key, and a program that checks which node answers
+        // on a port reads it instead of the key. A copy that does not match, such as one
+        // left behind when `node.key` alone was replaced, as when the owner deletes it to
+        // give a node a new key (spec/protocol.md §2.3.5), is written again from the key.
         let public_path = dir.join("node.pub");
-        if !public_path.exists() {
-            let public = signing.verifying_key();
+        let public = signing.verifying_key();
+        let stale = match read_bounded(&public_path, KEY_LEN as u64) {
+            Ok(bytes) => bytes != public.as_bytes(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+            Err(error) => return Err(io_at(&public_path)(error)),
+        };
+        if generated || stale {
             fs::write(&public_path, public.as_bytes()).map_err(io_at(&public_path))?;
         }
 
@@ -206,6 +239,7 @@ impl Identity {
             Err(error) => return Err(io_at(&cluster_public_path)(error)),
         }
         let path = dir.join("node.cert");
+        let mut certificate_missing = false;
         let (certificate, renewed, write) = match read_bounded(&path, MAX_CERT_BYTES) {
             Ok(bytes) => {
                 let old = Certificate::from_json(&bytes)?;
@@ -232,11 +266,16 @@ impl Identity {
                     (old, false, false)
                 }
             }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => (
-                Certificate::issue(&cluster, &signing.verifying_key(), now)?,
-                false,
-                true,
-            ),
+            // Written now only for a cluster this start founded. Otherwise the node may
+            // have recorded a certificate, expired or not, that it must keep (§2.3.1).
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                certificate_missing = !founded;
+                (
+                    Certificate::issue(&cluster, &signing.verifying_key(), now)?,
+                    false,
+                    founded,
+                )
+            }
             Err(error) => return Err(io_at(&path)(error)),
         };
         if write {
@@ -250,7 +289,43 @@ impl Identity {
             certificate,
             renewed,
             founded,
+            certificate_missing,
         })
+    }
+
+    /// Write the `node.cert` that load found missing (`spec/protocol.md §2.3.1`):
+    /// `recorded`, the certificate this node's own `sys_node` row holds, when it verifies
+    /// for this node under this cluster's key at `now`, expired or not; otherwise the one
+    /// issued at load, as for a first start that stopped before writing the file. Does
+    /// nothing when the file was not missing. An unusable record cannot be told from no
+    /// record, which is acceptable because whoever can change both files can read the
+    /// cluster key and sign any certificate.
+    pub(crate) fn settle_certificate(
+        &mut self,
+        dir: &Path,
+        recorded: Option<Certificate>,
+        now: jiff::Timestamp,
+    ) -> Result<()> {
+        if !self.certificate_missing {
+            return Ok(());
+        }
+        if let Some(recorded) = recorded.filter(|cert| {
+            matches!(
+                cert.verify(&self.cluster.verifying_key(), now),
+                Ok(()) | Err(CertificateError::Expired)
+            ) && cert.node_id == self.id.as_str()
+                && cert.node_pub == STANDARD.encode(self.signing.verifying_key().as_bytes())
+        }) {
+            self.certificate = recorded;
+        }
+        write_certificate(dir, &self.certificate)?;
+        self.certificate_missing = false;
+        Ok(())
+    }
+
+    /// Whether `node.cert` was missing at load and has not been written since.
+    pub(crate) fn certificate_missing(&self) -> bool {
+        self.certificate_missing
     }
 
     /// Whether this start generated the cluster key — the one case a node founds a
@@ -272,7 +347,8 @@ impl Identity {
     /// Renew this node's own certificate at runtime when fewer than ninety days remain
     /// (`spec/protocol.md §2.3.1`), writing `node.cert` as startup does. `Ok(false)` when
     /// it is not due; refused with [`CertificateError::Expired`] at or after expiry, since
-    /// possession of the cluster key does not permit self-renewal then.
+    /// possession of the cluster key does not permit self-renewal then. The one exception,
+    /// a node with no other active member, is `Node::renew_certificate_if_due`'s to judge.
     pub fn renew(&mut self, dir: &Path, now: jiff::Timestamp) -> Result<bool> {
         if self.is_expired(now) {
             return Err(CertificateError::Expired.into());
@@ -280,11 +356,22 @@ impl Identity {
         if self.certificate.expires()?.duration_since(now) >= RENEWAL_WINDOW {
             return Ok(false);
         }
+        self.renew_alone(dir, now)?;
+        Ok(true)
+    }
+
+    /// Issue and write this node's certificate at `now`, whatever its expiry.
+    /// [`renew`](Self::renew) calls it when the certificate is due, and
+    /// `Node::renew_certificate_if_due` calls it for an expired certificate only after
+    /// checking that no other active member of the cluster could re-admit this node
+    /// (`spec/protocol.md §2.3.1`).
+    pub(crate) fn renew_alone(&mut self, dir: &Path, now: jiff::Timestamp) -> Result<()> {
         let certificate = Certificate::issue(&self.cluster, &self.signing.verifying_key(), now)?;
         write_certificate(dir, &certificate)?;
         self.certificate = certificate;
         self.renewed = true;
-        Ok(true)
+        self.certificate_missing = false;
+        Ok(())
     }
 
     /// Adopt the cluster an admitter handed this node (`spec/protocol.md §2.3.1`): its
@@ -319,7 +406,7 @@ impl Identity {
             if staging.try_exists().map_err(io_at(&staging))? {
                 fs::remove_dir_all(&staging).map_err(io_at(&staging))?;
             }
-            fs::create_dir(&staging).map_err(io_at(&staging))?;
+            crate::config::create_private_dir_all(&staging).map_err(io_at(&staging))?;
             write_private(&staging.join("cluster.key"), cluster.as_bytes())?;
             let public_path = staging.join("cluster.pub");
             crate::durable::write_synced(&public_path, public.as_bytes())
@@ -339,6 +426,7 @@ impl Identity {
         self.certificate = certificate;
         self.renewed = false;
         self.founded = false;
+        self.certificate_missing = false;
         Ok(())
     }
 
@@ -477,6 +565,12 @@ pub enum CertificateError {
         "cannot verify node certificate: identity mismatch; restore the matching identity files"
     )]
     Identity,
+    /// Dated more than a day ahead of the clock checking it (`spec/protocol.md §2.3.2`):
+    /// the computer that issued it and this one disagree about the date and time.
+    #[error(
+        "cannot verify node certificate: it is dated more than a day ahead of this computer's clock, so the two computers disagree about the date and time; correct the clock that is wrong and try again"
+    )]
+    Clock,
 }
 
 /// Cluster-signed node membership (`spec/protocol.md §2.3.1`). All fields are public.
@@ -555,7 +649,9 @@ impl Certificate {
     }
 
     /// Verify signature, key-derived IDs, canonical encodings, and validity at `now`.
-    /// Refuses malformed, unauthentic, not-yet-valid, or expired certificates. No I/O.
+    /// Refuses malformed, unauthentic, or expired certificates, and one dated more than a
+    /// day ahead of `now` as [`CertificateError::Clock`] (`spec/protocol.md §2.3.2`).
+    /// No I/O.
     pub fn verify(
         &self,
         cluster_pub: &VerifyingKey,
@@ -575,10 +671,11 @@ impl Certificate {
         }
         let issued = parse_instant(&self.issued_at)?;
         let expires = self.expires()?;
-        if expires.duration_since(issued) != jiff::SignedDuration::from_secs(180 * 86_400)
-            || now < issued
-        {
+        if expires.duration_since(issued) != jiff::SignedDuration::from_secs(180 * 86_400) {
             return Err(CertificateError::Format);
+        }
+        if issued.duration_since(now) > CLOCK_ALLOWANCE {
+            return Err(CertificateError::Clock);
         }
         if now >= expires {
             return Err(CertificateError::Expired);
@@ -672,8 +769,12 @@ fn complete_adoption(dir: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Read at most `limit + 1` bytes of `path`, one more than any valid content, so an
+/// oversized file shows as too long without being loaded whole.
 fn read_bounded(path: &Path, limit: u64) -> std::io::Result<Vec<u8>> {
-    let mut bytes = Vec::new();
+    // Sized for the bound, so reading a private key never reallocates and leaves no
+    // unwiped copy of it behind.
+    let mut bytes = Vec::with_capacity(usize::try_from(limit.saturating_add(1)).unwrap_or(0));
     fs::File::open(path)?
         .take(limit + 1)
         .read_to_end(&mut bytes)?;
@@ -761,10 +862,15 @@ impl fmt::Debug for Identity {
 ///
 /// `SigningKey` zeroizes itself on drop; these buffers are ours, so they are wiped here.
 fn load_signing_key(path: &Path) -> Result<SigningKey> {
-    let mut raw = fs::read(path).map_err(io_at(path))?;
+    // Bounded, so a wrong file copied into `identity/` is refused without being read whole.
+    let mut raw = read_bounded(path, KEY_LEN as u64).map_err(io_at(path))?;
 
     if raw.len() != KEY_LEN {
-        let found = raw.len();
+        // The read stops one byte past a key, so the message takes the length on disk.
+        let found = fs::metadata(path)
+            .ok()
+            .and_then(|metadata| usize::try_from(metadata.len()).ok())
+            .map_or(raw.len(), |length| length.max(raw.len()));
         raw.zeroize();
         return Err(Error::KeyLength {
             path: path.to_path_buf(),
@@ -781,16 +887,32 @@ fn load_signing_key(path: &Path) -> Result<SigningKey> {
     Ok(signing)
 }
 
-/// Write `identity/node.key` with mode `0600` (`spec/protocol.md §2.1`).
+/// Write a private key such as `identity/node.key` with mode `0600`
+/// (`spec/protocol.md §2.1`). The caller has checked that no key exists at `path`, and the
+/// root's lock keeps any other process from creating one meanwhile.
+///
+/// The bytes go to `<name>.tmp` first and are flushed before the rename gives them the
+/// key's name, so a power cut leaves either no key or a whole one, never an empty file
+/// that every later start would refuse. A temporary file an earlier write left behind is
+/// removed first; it never held a key that was used.
 ///
 /// The mode is set in the `open` call rather than by a `set_permissions` afterwards: the
 /// two-step version leaves a window in which the key exists and is world-readable.
-/// `create_new` means this can never overwrite an existing key.
+/// `create_new` refuses to open through a link planted at the temporary name.
 ///
 /// Windows has no mode. The file inherits the ACL of its parent, which under
 /// `%LOCALAPPDATA%` is already restricted to the owning user; there is no cross-platform
 /// equivalent to set, and inventing one would be worse than relying on that.
 fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(".tmp");
+    let temp = path.with_file_name(name);
+    match fs::remove_file(&temp) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(io_at(&temp)(error)),
+    }
+
     let mut options = fs::OpenOptions::new();
     options.write(true).create_new(true);
 
@@ -800,9 +922,12 @@ fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
         options.mode(0o600);
     }
 
-    let mut file = options.open(path).map_err(io_at(path))?;
-    file.write_all(bytes).map_err(io_at(path))?;
-    file.sync_all().map_err(io_at(path))?;
+    let mut file = options.open(&temp).map_err(io_at(&temp))?;
+    file.write_all(bytes).map_err(io_at(&temp))?;
+    file.sync_all().map_err(io_at(&temp))?;
+    // Windows cannot rename a file that is still open.
+    drop(file);
+    fs::rename(&temp, path).map_err(io_at(path))?;
     // The key's *name* has to survive a power cut too, or a first run that flushed the
     // bytes can come back without a key and mint a second identity.
     if let Some(dir) = path.parent() {

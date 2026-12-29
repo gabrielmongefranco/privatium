@@ -3,7 +3,7 @@ This file is part of Privatium
 docs/deployment.md
 Author(s): Gabriel Mongefranco
 Created: 2026-08-28
-Last Modified: 2026-12-26
+Last Modified: 2026-12-28
 Summary: Topologies, the always-on node, and per-OS firewall behaviour.
 Notes: See README file for documentation and full license information.
 
@@ -28,7 +28,8 @@ The node advertises itself on the local network over mDNS and answers UDP probes
 `discovery.mdns` and `discovery.udp` settings turn each off durably. A phone pairs by
 scanning the QR code `--open` or `privatium pair` prints, or the one on the devices
 page. A second node is admitted with one pairing (§3.1). Admitted nodes sync over the
-LAN on discovery, on a timer, and one second after writes settle. Remote transports,
+LAN on discovery, on a timer, and one second after writes settle, or five seconds after
+the first write when they keep coming. Remote transports,
 tunnels and certificates below remain planned; each is marked where it appears.
 
 ## 1. Topologies
@@ -124,7 +125,8 @@ would otherwise sync into your real ones, and opens the page with the join form.
    words — and the address to use, and waits up to two minutes.
 2. On the other, run `privatium pair --join http://<that address>` and type the code
    when asked, or open **Settings › Space › Join a cluster** and enter the address and
-   the code there.
+   the code there. The form accepts the address with or without `http://`, and if the
+   join fails it keeps the address and says which field to fix.
 
 Which machine joins which is decided by the exchange, not by which command you ran: a
 machine that has paired nothing and admitted nobody joins the other's cluster and gives
@@ -218,18 +220,23 @@ containing folder inside the archive.
 |---|---|---|
 | macOS | `privatium-mac.zip` | `privatium` |
 | Windows | `privatium-windows.zip` | `privatium.exe` |
-| Windows, portable | `privatium-windows-portable.zip` | `privatium.exe`, a `README.txt`, and a `privatium-data` folder holding the three example apps, so everything stays in one folder (`spec/cli.md §1`) |
+| Windows, portable | `privatium-windows-portable.zip` | `privatium.exe`, a `README.txt`, and a `privatium-data` folder holding the four example apps, so everything stays in one folder (`spec/cli.md §1`) |
 | Linux | `privatium-linux.tar.gz` | `privatium` |
 
 These are native builds on GitHub's `macos-latest`, `windows-latest` and
 `ubuntu-latest` runners, respectively. The shorter names do not imply universal
-architecture support. The binary includes Lua, SQLite and the three example apps, which
+architecture support. The binary includes Lua, SQLite and the four example apps, which
 it writes into an empty `apps/` folder on its first run; the portable zip carries them
 as files beside the program instead. Installers, AppImage, Flatpak and signed or
 notarized packages are not built yet.
 
 > [!NOTE]
 > **Windows SmartScreen:** When running the downloaded Windows executable for the first time, you may see a "Windows protected your PC" warning. This is because the executable is not yet signed. Click **More info** and then **Run anyway**. This does not require administrator rights.
+
+If you start `privatium.exe` by double-clicking it and it cannot start, its window stays
+open and says why, for example that another program is using its port. Press Enter to
+close the window. Started from a terminal, it prints the same message and returns to the
+prompt.
 
 ### 6.1 Publishing binaries
 

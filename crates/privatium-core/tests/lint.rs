@@ -2,7 +2,7 @@
 // crates/privatium-core/tests/lint.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-05
-// Last Modified: 2026-10-04
+// Last Modified: 2026-12-28
 // Summary: The linter against its corpus (spec/cli.md §5.4): every rule's pass fixture is clean and its
 //          fail fixture trips the rule, a rule with no pair fails the suite, the reference
 //          apps lint clean, every finding's spec reference resolves against this checkout
@@ -133,6 +133,7 @@ rule_tests! {
     PV109 => (test_lint_rule_pv109_passes, test_lint_rule_pv109_fails),
     PV110 => (test_lint_rule_pv110_passes, test_lint_rule_pv110_fails),
     PV111 => (test_lint_rule_pv111_passes, test_lint_rule_pv111_fails),
+    PV112 => (test_lint_rule_pv112_passes, test_lint_rule_pv112_fails),
     PV201 => (test_lint_rule_pv201_passes, test_lint_rule_pv201_fails),
     PV202 => (test_lint_rule_pv202_passes, test_lint_rule_pv202_fails),
     PV203 => (test_lint_rule_pv203_passes, test_lint_rule_pv203_fails),
@@ -189,6 +190,23 @@ fn test_spec_4_1_pv111_reports_a_script_or_stylesheet_in_a_view_of_a_swap_app() 
         .filter(|f| f.id == RuleId::PV110 && f.message.contains("navigation = \"swap\""))
         .count();
     assert_eq!(swap_on_web, 1);
+}
+
+/// `spec/app-contract.md §4.5`: a `DEFAULT` is reported as a warning that names the
+/// column, on the line that declares it, because the framework never applies one.
+#[test]
+fn test_pv112_names_the_column_with_a_default_as_a_warning() {
+    let findings = lint_corpus("fail", RuleId::PV112);
+    let pv112: Vec<&Finding> = findings.iter().filter(|f| f.id == RuleId::PV112).collect();
+    assert_eq!(pv112.len(), 1, "{}", describe(&findings));
+    assert_eq!(pv112[0].severity, lint::Severity::Warn);
+    assert!(
+        pv112[0].message.contains("`task.status`"),
+        "{}",
+        pv112[0].message
+    );
+    assert!(pv112[0].file.ends_with("schema.sql"), "{}", pv112[0].file);
+    assert_eq!(pv112[0].line, 27, "{}", pv112[0].message);
 }
 
 /// The meta-test: every rule has a pass and a fail fixture, and the pair of tests above.
@@ -420,6 +438,60 @@ fn app_with(dir: &Path, slug: &str, lua: &str, views: &[(&str, &str)]) {
     for (name, body) in views {
         fs::write(dir.join("views").join(format!("{name}.lsp")), body).unwrap();
     }
+}
+
+/// `spec/lua-api.md §3.2`: SQL that a value was joined into is rejected, whether the
+/// string was built in the call, in a name assigned again, by `table.concat`, or by a
+/// method called on a string. SQL with bound parameters stays clean.
+#[test]
+fn test_spec_lua_3_2_sql_built_from_a_value_is_rejected_however_it_is_built() {
+    let scratch = tempfile::tempdir().unwrap();
+    let app = |name: &str, body: &str| -> Vec<Finding> {
+        let dir = scratch.path().join(name);
+        let lua = format!(
+            "local pv = require 'privatium'\npv.get('/', function(req)\n{body}\n  return pv.render('index', {{ rows = rows }})\nend)\n"
+        );
+        app_with(&dir, name, &lua, &[("index", "<h1>Rows</h1>\n")]);
+        fs::write(
+            dir.join("schema.sql"),
+            "CREATE TABLE note (id VARCHAR PRIMARY KEY, text VARCHAR);\n",
+        )
+        .unwrap();
+        lint::lint_app(&dir, name, &Options::default())
+    };
+    let built = [
+        (
+            "inline",
+            "  local rows = pv.query('SELECT id FROM note WHERE text = \\'' .. req.query.q .. '\\'')",
+        ),
+        (
+            "again",
+            "  local q = 'SELECT id FROM note WHERE id = '\n  q = q .. req.query.q\n  local rows = pv.query(q)",
+        ),
+        (
+            "joined",
+            "  local rows = pv.query(table.concat({ 'SELECT id FROM note WHERE id = ', req.query.q }))",
+        ),
+        (
+            "method",
+            "  local rows = pv.query(('SELECT id FROM note WHERE id = %s'):format(req.query.q))",
+        ),
+    ];
+    for (name, body) in built {
+        let findings = app(name, body);
+        let hit: Vec<&Finding> = findings.iter().filter(|f| f.id == RuleId::PV201).collect();
+        assert_eq!(hit.len(), 1, "{name}:\n{}", describe(&findings));
+        assert_eq!(hit[0].severity, lint::rule(RuleId::PV201).severity);
+    }
+    let findings = app(
+        "bound",
+        "  local q = 'SELECT id FROM note WHERE id = ?'\n  local rows = pv.query(q, { req.query.q })",
+    );
+    assert!(
+        !ids(&findings).contains(&RuleId::PV201),
+        "{}",
+        describe(&findings)
+    );
 }
 
 /// `spec/cli.md §5.1` (`PV404`, plan §3 row 68) — the unit is the page as rendered: a

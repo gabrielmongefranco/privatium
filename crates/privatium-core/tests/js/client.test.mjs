@@ -1,6 +1,6 @@
 // Project:  Privatium™  |  File: crates/privatium-core/tests/js/client.test.mjs
 // Authors:  Gabriel Mongefranco (@gabrielmongefranco)
-// Created:  2026-09-05  |  Modified: 2026-12-26
+// Created:  2026-09-05  |  Modified: 2026-12-28
 // Summary:  Browser channel framing, streaming, cancellation and origin confinement (§8.3),
 //           what the frame does with a swapped page: focus, title and menu (§8.3.1), and
 //           a session opened with key handles in place of key bytes (§7.6, §8.3), and the
@@ -161,6 +161,72 @@ test('test_spec_8_3_browser_with_key_handles_signs_the_confirm_and_sends_none_on
   } finally { Date.now = clock; }
 });
 
+/** A paired record for the fixture's node that holds the device's X25519 private key as bytes. */
+function bytesRecord() {
+  const node = JSON.parse(session.handshake.node_hello);
+  return { v: 1, dev: 'b3nn8t2q', x25519: { secret: b64(new Uint8Array(32).fill(5)) },
+    node: { id: node.id, ed25519: b64(new Uint8Array(32).fill(1)), x25519: session.handshake.node_static_public, cert: node.cert },
+    cluster: { id: 'abcdefgh', pub: session.handshake.cluster_public }, paired_at: session.handshake.now };
+}
+
+/** The error `channel()` rejects with when the socket ends with `ending` before the node's hello. */
+async function handshakeEndedBy(ending) {
+  class Socket extends EventTarget {
+    readyState = 1; sent = [];
+    constructor() { super(); setTimeout(() => { this.dispatchEvent(new Event('open')); this.dispatchEvent(ending); }); }
+    send(data) { this.sent.push(data); }
+    close() { this.readyState = 3; }
+  }
+  globalThis.WebSocket = Socket;
+  globalThis.location = { href: 'http://192.0.2.1:8420/a/hello/', origin: 'http://192.0.2.1:8420', protocol: 'http:', host: '192.0.2.1:8420' };
+  globalThis.localStorage = { getItem: () => JSON.stringify(bytesRecord()) };
+  return channel().then(() => assert.fail('a refused handshake opened a session'), error => error);
+}
+const closed = (code, reason) => Object.assign(new Event('close'), { code, reason });
+const nodeSource = readFileSync(new URL('../../src/wire/channel.rs', import.meta.url), 'utf8');
+
+test('test_a_device_the_space_refuses_learns_that_it_has_to_pair_again', async () => {
+  const reason = 'session refused; pair this device again';
+  assert.ok(nodeSource.includes(`"${reason}"`), 'the node still closes a refused handshake with this reason');
+  const error = await handshakeEndedBy(closed(4403, reason));
+  assert.equal(error.refused, 'device');
+  assert.equal(error.unpaired, undefined, 'the stored pairing is kept until the person forgets it');
+  assert.match(error.message, /did not accept this device/);
+  assert.match(error.message, /forget this pairing/);
+});
+
+test('test_a_space_that_serves_its_owner_alone_does_not_send_the_device_to_pair_again', async () => {
+  const reason = 'this node serves its owner alone until it is re-admitted';
+  assert.ok(nodeSource.includes(`"${reason}"`), 'the node still closes with this reason while it is expired or revoked');
+  const error = await handshakeEndedBy(closed(4403, reason));
+  assert.equal(error.refused, 'space');
+  assert.match(error.message, /Pairing this device again will not help/);
+});
+
+test('test_a_refusal_never_shows_the_text_the_peer_sent', async () => {
+  const error = await handshakeEndedBy(closed(4403, 'synthetic <b>peer</b> text'));
+  assert.equal(error.refused, 'device');
+  assert.ok(!error.message.includes('synthetic'));
+  assert.ok(!JSON.stringify({ ...error }).includes('synthetic'));
+});
+
+test('test_a_handshake_that_ends_any_other_way_is_not_called_a_refusal', async () => {
+  for (const ending of [closed(1006, ''), closed(1000, 'session refused; pair this device again'), new Event('error')]) {
+    const error = await handshakeEndedBy(ending);
+    assert.equal(error.refused, undefined);
+    assert.match(error.message, /Encrypted channel failed/);
+  }
+});
+
+test('test_a_space_with_too_many_connections_starting_asks_the_person_to_wait', async () => {
+  assert.ok(nodeSource.includes('4429, TOO_MANY_HANDSHAKES'), 'the node still closes a socket past its bound with this code');
+  const error = await handshakeEndedBy(closed(4429, 'synthetic <b>peer</b> text'));
+  assert.equal(error.refused, undefined, 'the device was not turned away, so nothing offers to forget its pairing');
+  assert.match(error.message, /too many connections/);
+  assert.match(error.message, /Wait a moment, then reload this page/);
+  assert.ok(!error.message.includes('synthetic'), 'the text the peer sent is never shown');
+});
+
 test('test_spec_8_3_browser_bounds_unread_body_and_refuses_future_frames', async () => {
   const { socket, transport } = connection();
   const promise = transport.fetch('/api/events'); await tick();
@@ -201,6 +267,114 @@ test('test_spec_8_3_browser_streams_interleaved_responses_and_cancels', async ()
   await reader.cancel();
   assert.equal(socket.sent.at(-1).head.kind, 'cancel');
   socket.reply({ id: 1, kind: 'chunk' }, 'already in flight');
+  transport.close();
+});
+
+test('test_a_request_made_while_earlier_data_is_still_being_sent_is_refused_alone', async () => {
+  const { socket, transport } = connection();
+  const upload = transport.fetch('/a/hello/api/drawing', { method: 'POST', body: 'synthetic' });
+  await tick();
+  // The upload's frame has not left the browser yet.
+  socket.bufferedAmount = 2 * 1048576;
+  await assert.rejects(transport.fetch('/a/hello/api/node'), /was not sent[^]*try again/);
+  assert.equal(transport.closed, false, 'a backlog does not end the session');
+  assert.equal(socket.readyState, 1);
+  assert.equal(socket.sent.length, 1, 'nothing is added to the backlog');
+  // The upload is still answered once its frame has gone.
+  socket.reply({ id: 1, kind: 'res', status: 204, headers: {} }); socket.reply({ id: 1, kind: 'end' });
+  assert.equal((await upload).status, 204);
+  socket.bufferedAmount = 0;
+  const abort = new AbortController();
+  const next = transport.fetch('/a/hello/api/events', { signal: abort.signal });
+  await tick();
+  assert.equal(socket.sent.at(-1).head.id, 2, 'the refused request used no request ID');
+  // Giving up on a request while data waits to be sent tells the node and keeps the session.
+  socket.bufferedAmount = 2 * 1048576;
+  abort.abort();
+  await assert.rejects(next);
+  assert.deepEqual(socket.sent.at(-1).head, { id: 2, kind: 'cancel' });
+  assert.equal(transport.closed, false);
+  transport.close();
+});
+
+/** Answer request `id` with JSON, as the node's `/api/node` would. */
+function answerJson(socket, id, value, status = 200) {
+  socket.reply({ id, kind: 'res', status, headers: { 'content-type': 'application/json' } });
+  socket.reply({ id, kind: 'chunk' }, JSON.stringify(value));
+  socket.reply({ id, kind: 'end' });
+}
+
+test('test_a_request_larger_than_the_space_accepts_is_answered_413_before_it_is_sent', async () => {
+  const { socket, transport } = connection();
+  const upload = transport.fetch('/a/hello/api/events', { method: 'POST', body: new Uint8Array(150000) });
+  await tick();
+  // A body this large needs the limit: the transport asks the app's /api/node once.
+  assert.deepEqual(socket.sent.map(frame => [frame.head.method, frame.head.path]), [['GET', '/a/hello/api/node']]);
+  answerJson(socket, 1, { id: 'k7m2q9xf', app: 'hello', max_body: 100000 });
+  const refused = await upload;
+  assert.equal(refused.status, 413);
+  assert.match(await refused.text(), /413 Payload Too Large/);
+  assert.equal(socket.sent.length, 1, 'the body never left the browser');
+  assert.equal(transport.closed, false, 'the session stays open');
+  // A large body within the limit is sent, with no second question.
+  const fits = transport.fetch('/a/hello/api/events', { method: 'POST', body: new Uint8Array(80000) });
+  await tick();
+  assert.equal(socket.sent.length, 2);
+  assert.equal(socket.sent[1].head.path, '/a/hello/api/events');
+  assert.equal(socket.sent[1].payload.length, 80000);
+  socket.reply({ id: 2, kind: 'res', status: 204, headers: {} }); socket.reply({ id: 2, kind: 'end' });
+  assert.equal((await fits).status, 204);
+  // Once the limit is known, a small body over it is refused here too.
+  const known = connection();
+  const first = known.transport.fetch('/a/hello/api/events', { method: 'POST', body: new Uint8Array(70000) });
+  await tick();
+  answerJson(known.socket, 1, { id: 'k7m2q9xf', app: 'hello', max_body: 10 });
+  assert.equal((await first).status, 413);
+  assert.equal((await known.transport.fetch('/a/hello/api/events', { method: 'POST', body: 'more than ten bytes' })).status, 413);
+  assert.equal(known.socket.sent.length, 1);
+  transport.close(); known.transport.close();
+});
+
+test('test_a_small_body_is_sent_at_once_and_a_large_one_without_a_known_limit_is_left_to_the_space', async () => {
+  const { socket, transport } = connection();
+  // Head and body within 64 KiB always reach the node, which answers 413 itself if needed.
+  const small = transport.fetch('/a/hello/api/events', { method: 'POST', body: new Uint8Array(60000) });
+  await tick();
+  assert.deepEqual(socket.sent.map(frame => frame.head.path), ['/a/hello/api/events']);
+  socket.reply({ id: 1, kind: 'res', status: 204, headers: {} }); socket.reply({ id: 1, kind: 'end' });
+  await small;
+  // A framework page has no /api/node; the request goes as it is and the node decides.
+  const large = transport.fetch('/settings/data', { method: 'POST', body: new Uint8Array(70000) });
+  await tick();
+  assert.equal(socket.sent.at(-1).head.path, '/api/node');
+  answerJson(socket, 2, { error: '404 Not Found' }, 404);
+  await tick();
+  assert.equal(socket.sent.at(-1).head.path, '/settings/data');
+  assert.equal(socket.sent.at(-1).payload.length, 70000);
+  socket.reply({ id: 3, kind: 'res', status: 413, headers: {} }); socket.reply({ id: 3, kind: 'end' });
+  assert.equal((await large).status, 413);
+  assert.equal(transport.closed, false);
+  transport.close();
+});
+
+test('test_a_limit_the_node_did_not_give_is_asked_for_again_by_the_next_large_request', async () => {
+  const { socket, transport } = connection();
+  // The node could not answer /api/node this time; the body goes as it is and the node decides.
+  const first = transport.fetch('/a/hello/api/events', { method: 'POST', body: new Uint8Array(70000) });
+  await tick();
+  answerJson(socket, 1, { error: '503 Service Unavailable' }, 503);
+  await tick();
+  assert.equal(socket.sent.at(-1).head.path, '/a/hello/api/events');
+  socket.reply({ id: 2, kind: 'res', status: 204, headers: {} }); socket.reply({ id: 2, kind: 'end' });
+  assert.equal((await first).status, 204);
+  // That answer named no limit, so the next large request asks again and is refused here.
+  const second = transport.fetch('/a/hello/api/events', { method: 'POST', body: new Uint8Array(70000) });
+  await tick();
+  assert.deepEqual([socket.sent.at(-1).head.method, socket.sent.at(-1).head.path], ['GET', '/a/hello/api/node']);
+  answerJson(socket, 3, { id: 'k7m2q9xf', app: 'hello', max_body: 1000 });
+  assert.equal((await second).status, 413);
+  assert.equal(socket.sent.length, 3, 'the second body never left the browser');
+  assert.equal(transport.closed, false);
   transport.close();
 });
 
@@ -471,6 +645,7 @@ test('test_spec_7_2_pad_and_word_field_yield_the_same_sixteen_bits', async () =>
     ['too many attempts, or the code was replaced; read the code on the node now and try again in a moment', /too many tries, or a new code/],
     ['cannot pair: the node ended the connection (1006)', /^cannot pair: the space ended the connection \(1006\)$/],
     ['cannot pair: this browser will not keep the pairing; enable site storage and try again', /site storage/],
+    ['cannot pair: the node stopped answering; check that you are on its network and try again', /^cannot pair: the space stopped answering/],
   ]) {
     const failing = pairingScreen({ doc, pair: async () => { throw new Error(thrown); } });
     doc.byId['pv-words'].value = words;
@@ -485,6 +660,41 @@ test('test_spec_7_2_pad_and_word_field_yield_the_same_sixteen_bits', async () =>
   doc.byId['pv-words'].value = 'not a code at all';
   assert.equal(await empty.submit(), false);
   assert.match(doc.byId['pv-pair-status'].textContent, /not recognized/);
+});
+
+test('the_pairing_screen_gives_pair_back_when_the_space_falls_silent', async () => {
+  const { pairingScreen } = await import('../../assets/shell/client.js');
+  const { encodeCode } = await import('../../assets/shell/pair.js');
+  const saved = { WebSocket: globalThis.WebSocket, location: globalThis.location, localStorage: globalThis.localStorage, isSecureContext: globalThis.isSecureContext };
+  try {
+    globalThis.location = { href: 'http://192.0.2.1:8420/', origin: 'http://192.0.2.1:8420', protocol: 'http:', host: '192.0.2.1:8420' };
+    const values = new Map();
+    globalThis.localStorage = { getItem: key => values.get(key) ?? null, setItem: (key, value) => values.set(key, value), removeItem: key => values.delete(key) };
+    globalThis.isSecureContext = false;
+    const opened = [];
+    // A socket that never opens, and one that opens and then sends nothing.
+    for (const [opens, expected] of [[false, /^cannot pair: the space did not answer/], [true, /^cannot pair: the space stopped answering/]]) {
+      globalThis.WebSocket = class extends EventTarget {
+        constructor(url) {
+          super(); this.url = url; this.closes = 0; opened.push(this);
+          if (opens) setTimeout(() => this.dispatchEvent(new Event('open')), 0);
+        }
+        send() {}
+        close() { this.closes++; }
+      };
+      const doc = pairingDocument();
+      const screen = pairingScreen({ doc, timeout: 50, onPaired() { assert.fail('nothing paired'); } });
+      doc.byId['pv-words'].value = encodeCode(0x7F2E).words.join(' ');
+      assert.equal(await screen.submit(), false);
+      assert.match(doc.byId['pv-pair-status'].textContent, expected);
+      assert.equal(doc.byId['pv-pair-submit'].disabled, false, 'Pair can be pressed again');
+      assert.equal(opened.at(-1).url, 'ws://192.0.2.1:8420/ws/pair');
+      assert.equal(opened.at(-1).closes, 1, 'the socket is closed once');
+      assert.equal(values.get('pv:device'), undefined);
+    }
+  } finally {
+    Object.assign(globalThis, saved);
+  }
 });
 
 test('test_spec_7_7_pairing_screen_lifts_the_bootstraps_quiet_delay', async () => {
@@ -562,6 +772,50 @@ test('test_spec_8_1_forgetting_a_pairing_deletes_its_key_handles_before_the_relo
   forget.fire('click');
   await reloaded(2);
   assert.equal(reloads, 2);
+});
+
+test('test_a_refused_device_is_offered_the_one_action_that_lets_it_pair_again', async () => {
+  const { showFailure } = await import('../../assets/shell/client.js');
+  const error = await handshakeEndedBy(closed(4403, 'session refused; pair this device again'));
+  const doc = pairingDocument();
+  const removed = [];
+  showFailure(error, doc, { removeItem: key => removed.push(key) }, null);
+  const [main] = doc.body.children;
+  assert.equal(main.focused, true);
+  const [title, message] = main.children;
+  assert.equal(title.textContent, 'This space did not accept this device');
+  assert.equal(message.getAttribute('role'), 'alert');
+  assert.equal(message.textContent, error.message);
+  const buttons = main.children.filter(child => child.tagName === 'BUTTON');
+  assert.equal(buttons.length, 1);
+  assert.equal(buttons[0].textContent, 'Forget this pairing and pair again');
+  assert.ok(!main.children.some(child => child.tagName === 'DL'), 'no fingerprints: the space was verified or never answered');
+  globalThis.sessionStorage = { removeItem() {} };
+  globalThis.location = { reload() { doc.reloaded = true; } };
+  buttons[0].fire('click');
+  assert.deepEqual(removed, ['pv:device']);
+  assert.equal(doc.reloaded, true, 'the reload finds no pairing and shows the pairing screen');
+});
+
+test('test_a_space_that_serves_its_owner_alone_offers_no_button_that_would_lose_the_pairing', async () => {
+  const { showFailure } = await import('../../assets/shell/client.js');
+  const error = await handshakeEndedBy(closed(4403, 'this node serves its owner alone until it is re-admitted'));
+  const doc = pairingDocument();
+  showFailure(error, doc, { removeItem() { assert.fail('nothing is removed'); } }, null);
+  const [main] = doc.body.children;
+  const [title, message] = main.children;
+  assert.equal(title.textContent, 'This space is not answering devices');
+  assert.equal(message.textContent, error.message);
+  assert.equal(main.children.filter(child => child.tagName === 'BUTTON').length, 0);
+});
+
+test('test_any_other_failure_keeps_the_plain_screen_with_no_forget_button', async () => {
+  const { showFailure } = await import('../../assets/shell/client.js');
+  const doc = pairingDocument();
+  showFailure(await handshakeEndedBy(closed(1006, '')), doc, { removeItem() { assert.fail('nothing is removed'); } }, null);
+  const [main] = doc.body.children;
+  assert.equal(main.children[0].textContent, 'Cannot open this app');
+  assert.equal(main.children.filter(child => child.tagName === 'BUTTON').length, 0);
 });
 
 test('test_spec_8_3_1_after_a_swap_focus_lands_on_the_new_heading_and_the_menu_follows', () => {

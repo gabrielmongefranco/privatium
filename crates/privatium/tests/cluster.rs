@@ -2,7 +2,7 @@
 // crates/privatium/tests/cluster.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-07
-// Last Modified: 2026-12-27
+// Last Modified: 2026-12-28
 // Summary: Nodes of one cluster over real sockets: admission as two child binaries (spec/cli.md §8,
 //          spec/protocol.md §2.3.1) — `pair --node` on one and `pair --join` on the other, in
 //          both directions, a wrong code and the usage error — and synchronization between
@@ -95,6 +95,70 @@ async fn a_join_left_while_the_cluster_is_adopted_still_tells_the_other_node() {
     }
 }
 
+/// A code that does not match, typed into the join form against a real node, is the
+/// code field's error: the page marks that field, ties the error to it, keeps the
+/// address and never sends the code back. A wrong code is found by the joining node
+/// itself, before it sends anything, so it arrives as a refused join and not as the
+/// other node's refusal.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_wrong_code_on_the_join_form_is_shown_beside_the_code_field() {
+    let a = common::Fixture::new().await;
+    let b = common::Fixture::new().await;
+    let shown = {
+        let mut node = a.handler.node().lock().unwrap();
+        node.pair_node(Duration::from_secs(120))
+            .unwrap()
+            .words
+            .join(" ")
+    };
+    let wrong = std::iter::repeat_with(privatium_core::pair::Code::random)
+        .map(|code| code.words().join(" "))
+        .find(|words| *words != shown)
+        .unwrap();
+    let typed = format!("127.0.0.1:{}", a.port);
+    let token = b.handler.csrf().token("/settings/join");
+    let field = |text: &str| -> String {
+        text.bytes()
+            .map(|byte| {
+                if byte.is_ascii_alphanumeric() {
+                    (byte as char).to_string()
+                } else {
+                    format!("%{byte:02X}")
+                }
+            })
+            .collect()
+    };
+    let request = axum::http::Request::builder()
+        .method("POST")
+        .uri("/settings/join")
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body(privatium_core::Body::from(format!(
+            "url={}&code={}&_csrf={token}",
+            field(&typed),
+            field(&wrong)
+        )))
+        .unwrap();
+    let (status, page) = owner_request(&b, request).await;
+    assert_eq!(status, 400, "{page}");
+    assert!(page.contains(&format!("value=\"{typed}\"")), "{page}");
+    assert!(
+        !page.contains(&wrong),
+        "the code is never sent back: {page}"
+    );
+    assert!(
+        page.contains("aria-invalid=\"true\" aria-describedby=\"join-code-error\""),
+        "the code field is marked: {page}"
+    );
+    let error = page
+        .split("id=\"join-code-error\"")
+        .nth(1)
+        .and_then(|rest| rest.split("</p>").next())
+        .unwrap_or_else(|| panic!("no error beside the code field: {page}"));
+    assert!(error.contains("did not match"), "{error}");
+    assert!(!page.contains("join-url-error"), "{page}");
+    assert!(!page.contains("id=\"join-error\""), "{page}");
+}
+
 /// `spec/protocol.md §10.2`, `§10.4`: a node with nobody looking at it still applies
 /// what arrives, and a write on one machine reaches the other without anyone asking.
 /// The system log crosses before any app, so a peer is known before its rows are.
@@ -176,6 +240,70 @@ async fn test_sync_wakes_an_idle_drain_and_debounces_local_appends() {
         assert_eq!(unsynced, 0);
     }
     drain.abort();
+}
+
+/// `spec/protocol.md §10.4`: writes that never pause for a second still leave the node.
+/// A pass starts five seconds after the first of them at the latest, so a busy node's
+/// rows reach its peers while the writing goes on, not only once it stops.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_local_appends_that_never_settle_still_start_a_pass() {
+    let a = common::Fixture::new().await;
+    let b = common::Fixture::new().await;
+    b.join(&a).await;
+    a.append("initial", "before the burst");
+    let mut wake = {
+        let mut node = b.handler.node().lock().unwrap();
+        node.start_sync().unwrap();
+        node.sync_events().unwrap()
+    };
+    let handler = b.handler.clone();
+    let drain = tokio::spawn(async move {
+        while wake.changed().await.is_ok() {
+            handler.drain_sync().await.unwrap();
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while b.rows().is_empty() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the pass at startup brings the first row");
+    let writing = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let writer = {
+        let handler = b.handler.clone();
+        let writing = writing.clone();
+        tokio::spawn(async move {
+            let mut n = 0;
+            while writing.load(std::sync::atomic::Ordering::Relaxed) {
+                handler
+                    .node()
+                    .lock()
+                    .unwrap()
+                    .append(
+                        common::APP,
+                        privatium_core::Event::put(
+                            "item",
+                            format!("burst-{n:04}"),
+                            serde_json::json!({"value":"burst"}),
+                        ),
+                    )
+                    .unwrap();
+                n += 1;
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        })
+    };
+    let arrived = tokio::time::timeout(Duration::from_secs(12), async {
+        while a.rows().len() < 2 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    writing.store(false, std::sync::atomic::Ordering::Relaxed);
+    writer.await.unwrap();
+    drain.abort();
+    arrived.expect("rows written during the burst reach the peer while the burst goes on");
 }
 
 /// `spec/protocol.md §10.3`: a machine that was off is not a special case. What was
@@ -470,6 +598,171 @@ async fn test_spec_10_2_a_log_that_cannot_be_offered_does_not_stop_the_apps_afte
     // The app after the refused one crossed anyway.
     assert_eq!(a.rows(), vec![("one".to_owned(), "synthetic".to_owned())]);
     assert!(!a.root.path().join("data/blocked/log").exists());
+}
+
+/// Write `bytes` as this node's own log of an app named `blocked` that nothing mounts.
+/// The slug sorts before the mounted app's, so a pass meets it first.
+fn write_blocked_log(fixture: &common::Fixture, bytes: &[u8]) {
+    let dir = fixture.root.path().join("data/blocked/log");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join(format!("{}.jsonl", fixture.id())), bytes).unwrap();
+}
+
+/// One synthetic envelope line of the `blocked` app whose value is `width` bytes long.
+fn blocked_line(dev: &str, seq: u64, width: usize) -> String {
+    let ts = privatium_core::log::now();
+    let value = "x".repeat(width);
+    format!(
+        "{{\"seq\":{seq},\"lam\":{seq},\"ts\":\"{ts}\",\"dev\":\"{dev}\",\"app\":\"blocked\",\"op\":\"put\",\"tbl\":\"item\",\"id\":\"wide-{seq}\",\"d\":{{\"value\":\"{value}\"}}}}\n"
+    )
+}
+
+/// `spec/protocol.md §10.2`, `§2.3.1`: a log whose last line is longer than the bound is
+/// refused on its own. Both nodes still say how far every log goes, the apps after it
+/// still sync, and the pass is not completed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_spec_10_2_an_over_long_last_line_is_refused_for_its_log_alone() {
+    let a = common::Fixture::new().await;
+    let b = common::Fixture::new().await;
+    b.join(&a).await;
+    for fixture in [&a, &b] {
+        common::set_body_bound(fixture, 8 * 1024);
+    }
+    b.append("one", "synthetic");
+    let dev = b.id();
+    write_blocked_log(
+        &b,
+        [blocked_line(&dev, 1, 16), blocked_line(&dev, 2, 16 * 1024)]
+            .concat()
+            .as_bytes(),
+    );
+
+    let report = b.pass().await;
+    let peer = &report.peers[0];
+    assert!(!peer.completed, "{report:?}");
+    assert_eq!(
+        peer.refusals,
+        ["local log cannot form a bounded page"],
+        "{report:?}"
+    );
+    assert_eq!(a.rows(), vec![("one".to_owned(), "synthetic".to_owned())]);
+    assert!(!a.root.path().join("data/blocked/log").exists());
+
+    // The node that holds the log still answers a peer that asks how far its logs go,
+    // and refuses only the range it cannot offer.
+    let mut client = b.node_connection(&a).await;
+    let (status, _, body) = client.request("GET", "/api/v1/sync/heads", b"").await;
+    assert_eq!(status, 200);
+    let heads: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(heads["blocked"][&dev], 2);
+    assert_eq!(heads[common::APP][&dev], 1);
+    let pull = format!("/api/v1/sync/pull?app=blocked&dev={dev}&after=0");
+    assert_eq!(client.request("GET", &pull, b"").await.0, 409);
+}
+
+/// `spec/protocol.md §10.2`, `§2.3.1`: a log this node cannot read to its head is left
+/// out of what the node says it holds and is refused on its own. Here the file is one
+/// unfinished line longer than the bound, which no later line can complete.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_spec_10_2_a_log_whose_head_cannot_be_read_does_not_stop_the_other_logs() {
+    let a = common::Fixture::new().await;
+    let b = common::Fixture::new().await;
+    b.join(&a).await;
+    for fixture in [&a, &b] {
+        common::set_body_bound(fixture, 8 * 1024);
+    }
+    b.append("one", "synthetic");
+    let dev = b.id();
+    write_blocked_log(&b, &vec![b'x'; 16 * 1024]);
+
+    let report = b.pass().await;
+    let peer = &report.peers[0];
+    assert!(!peer.completed, "{report:?}");
+    assert_eq!(
+        peer.refusals,
+        ["local log head could not be read"],
+        "{report:?}"
+    );
+    assert_eq!(a.rows(), vec![("one".to_owned(), "synthetic".to_owned())]);
+
+    let mut client = b.node_connection(&a).await;
+    let (status, _, body) = client.request("GET", "/api/v1/sync/heads", b"").await;
+    assert_eq!(status, 200);
+    let heads: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(heads["blocked"], serde_json::json!({}));
+    assert_eq!(heads[common::APP][&dev], 1);
+    let (status, _, body) = client
+        .request("GET", "/api/v1/sync/heads?app=blocked", b"")
+        .await;
+    assert_eq!((status, body.as_slice()), (200, b"{}".as_slice()));
+}
+
+/// A peer that pulls a long log page by page is served each page from where the page
+/// before it ended, so a catch-up reads each page's own bytes rather than the whole log
+/// up to it. Damaging a line the first page already sent shows whether it was read again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_a_pulled_page_starts_where_the_page_before_it_ended() {
+    let a = common::Fixture::new().await;
+    let b = common::Fixture::new().await;
+    b.join(&a).await;
+    for fixture in [&a, &b] {
+        common::set_body_bound(fixture, 8 * 1024);
+    }
+    let dev = b.id();
+    let lines: Vec<String> = (1..=4)
+        .map(|seq| blocked_line(&dev, seq, 3 * 1024))
+        .collect();
+    write_blocked_log(&b, lines.concat().as_bytes());
+    let pull = |after: u64| format!("/api/v1/sync/pull?app=blocked&dev={dev}&after={after}");
+    let mut client = b.node_connection(&a).await;
+    let (status, headers, body) = client.request("GET", &pull(0), b"").await;
+    assert_eq!(status, 200);
+    let next: usize = headers["pv-next"].parse().unwrap();
+    assert_eq!(next, 2);
+    assert_eq!(body, lines[..next].concat().as_bytes());
+
+    let path = b.root.path().join(format!("data/blocked/log/{dev}.jsonl"));
+    let mut bytes = std::fs::read(&path).unwrap();
+    let damaged = lines[0].replace(&dev, "zzzzzzzz");
+    bytes[..damaged.len()].copy_from_slice(damaged.as_bytes());
+    std::fs::write(&path, &bytes).unwrap();
+
+    let (status, headers, body) = client.request("GET", &pull(next as u64), b"").await;
+    assert_eq!(status, 200);
+    assert_eq!(headers["pv-next"], "4");
+    assert_eq!(body, lines[next..].concat().as_bytes());
+}
+
+/// `spec/protocol.md §10.2`, `§2.3.1`: a peer that holds more of this node's own log
+/// than this node does, as after an older copy of `data/` was restored, is refused for
+/// that log alone. The other logs still sync, and the pass is not completed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_spec_10_2_a_peer_ahead_on_this_nodes_own_log_does_not_stop_the_other_logs() {
+    let a = common::Fixture::new().await;
+    let b = common::Fixture::new().await;
+    b.join(&a).await;
+    let dev = b.id();
+    let lines: Vec<String> = (1..=3).map(|seq| blocked_line(&dev, seq, 16)).collect();
+    write_blocked_log(&b, lines.concat().as_bytes());
+    let report = b.pass().await;
+    assert!(report.peers[0].completed, "{report:?}");
+    let copy = a.root.path().join(format!("data/blocked/log/{dev}.jsonl"));
+    assert_eq!(std::fs::read(&copy).unwrap(), lines.concat().as_bytes());
+
+    // An older copy of the log takes the place of the newer one, as a restore does.
+    write_blocked_log(&b, lines[0].as_bytes());
+    b.append("one", "synthetic");
+
+    let report = b.pass().await;
+    let peer = &report.peers[0];
+    assert!(!peer.completed, "{report:?}");
+    assert_eq!(
+        peer.refusals,
+        ["peer advertises missing lines for this node's own log"],
+        "{report:?}"
+    );
+    assert_eq!(a.rows(), vec![("one".to_owned(), "synthetic".to_owned())]);
+    assert_eq!(std::fs::read(&copy).unwrap(), lines.concat().as_bytes());
 }
 
 /// `spec/protocol.md §2.3.2`: a phone pairs with the cluster, not with one machine.
@@ -1200,7 +1493,10 @@ fn test_spec_cli_8_pair_join_admits_this_node() {
     let pair_out = String::from_utf8_lossy(&output.stdout);
     assert_eq!(output.status.code(), Some(0), "{pair_out}");
     assert!(pair_out.contains("privatium pair --join"), "{pair_out}");
-    assert!(pair_out.contains(&b.id()), "{pair_out}");
+    assert!(
+        pair_out.contains(&format!("admitted space {}", b.id())),
+        "{pair_out}"
+    );
     assert_eq!(b.cluster_pub(), a.cluster_pub());
     let (status, page) = http(a.port, "GET", "/settings/devices", "");
     assert_eq!(status, 200);
@@ -1226,7 +1522,17 @@ fn test_spec_cli_8_pair_join_from_the_established_node_admits_the_dialed_one() {
         "{out}"
     );
     let output = pair.wait_with_output().unwrap();
-    assert_eq!(output.status.code(), Some(0));
+    let pair_out = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(output.status.code(), Some(0), "{pair_out}");
+    // The window's own node is the one that joined, and the command says so.
+    assert!(
+        pair_out.contains(&format!(
+            "this space joined the cluster of space {}",
+            established.id()
+        )),
+        "{pair_out}"
+    );
+    assert!(!pair_out.contains("admitted space"), "{pair_out}");
     assert_eq!(
         established.cluster_pub(),
         before,
@@ -1235,6 +1541,58 @@ fn test_spec_cli_8_pair_join_from_the_established_node_admits_the_dialed_one() {
     assert_eq!(fresh.cluster_pub(), before, "the dialed node joined it");
     let (_, page) = http(established.port, "GET", "/settings/devices", "");
     assert!(page.contains(&fresh.id()), "{page}");
+}
+
+/// `spec/cli.md §8`, `spec/protocol.md §9.2` — a node that sends its sealed message and
+/// then goes away has consumed the window and was not admitted: `pair --node` says the
+/// admission did not finish and what to do next, exits 1, and names no success.
+#[test]
+fn test_spec_cli_8_pair_node_reports_an_admission_that_did_not_finish() {
+    use futures_util::SinkExt as _;
+    use privatium_core::pair::Code;
+    use tokio_tungstenite::tungstenite::Message;
+    let root = tempfile::tempdir().unwrap();
+    let a = Running::start(&root, "a");
+    pair_a_browser(a.port);
+    let (pair, words) = a.open_node_window();
+    let code = Code::parse(&words.join(" ")).unwrap();
+    let joiner_root = tempfile::tempdir().unwrap();
+    let mut joiner = privatium_core::Node::open(joiner_root.path()).unwrap();
+    let joiner_id = joiner.id().as_str().to_owned();
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        let (mut socket, _) =
+            tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{}/ws/pair", a.port))
+                .await
+                .unwrap();
+        let hello = next(&mut socket, "hello").await.into_text().unwrap();
+        let now = jiff::Timestamp::now();
+        let (mut joining, start) = joiner.join_start_at(&a.url(), code, &hello, now).unwrap();
+        socket.send(Message::Text(start.into())).await.unwrap();
+        let reply = next(&mut socket, "reply").await.into_text().unwrap();
+        let confirm = joining.reply(&reply).unwrap();
+        socket.send(Message::Text(confirm.into())).await.unwrap();
+        let sealed = next(&mut socket, "sealed message").await.into_data();
+        let (_decided, finish) = joining.finish(&sealed, jiff::Timestamp::now()).unwrap();
+        socket.send(Message::Binary(finish.into())).await.unwrap();
+        // The node answers with `admit`; this side leaves without sending `joined`.
+        let _ = next(&mut socket, "admit").await;
+        drop(socket);
+    });
+    let output = pair.wait_with_output().unwrap();
+    let (out, err) = (
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+    assert_eq!(output.status.code(), Some(1), "{out}\n{err}");
+    assert!(!out.contains("admitted space"), "{out}");
+    assert!(err.contains("did not finish"), "{err}");
+    assert!(err.contains(&joiner_id), "{err}");
+    assert!(
+        err.contains("Run this command again"),
+        "the next step: {err}"
+    );
+    let (_, page) = http(a.port, "GET", "/settings/devices", "");
+    assert!(!page.contains(&joiner_id), "nothing was admitted: {page}");
 }
 
 /// `§8` — a wrong code exits 1 by name and leaves this node's identity untouched; the

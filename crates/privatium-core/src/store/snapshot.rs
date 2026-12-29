@@ -2,7 +2,7 @@
 // crates/privatium-core/src/store/snapshot.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-02
-// Last Modified: 2026-09-05
+// Last Modified: 2026-12-28
 // Summary: spec/protocol.md §5.1, §5.2 and §5.4 — the snapshot id, MANIFEST.json, the writer that
 //          produces one snapshot directory from the log (a SQLite file and a CSV per table),
 //          checksum verification (spec/cli.md §7), retention, and the weekly policy of
@@ -26,7 +26,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::str::FromStr;
 
 use jiff::Timestamp;
@@ -55,6 +55,11 @@ pub const MANIFEST_VERSION: u32 = 1;
 /// manifest are on disk, so a crash mid-write leaves a `.part` that nothing reads rather
 /// than a snapshot whose checksums fail.
 const PART_SUFFIX: &str = ".part";
+
+/// A snapshot directory that a new one with the same id is replacing. Kept under this name
+/// until the new directory is in place, so a crash between the two renames leaves the old
+/// snapshot on disk for the next write to put back.
+const OLD_SUFFIX: &str = ".old";
 
 /// Anything that can go wrong with a snapshot directory short of the engine refusing.
 #[derive(Debug, Error)]
@@ -97,6 +102,17 @@ pub enum SnapshotError {
     /// An ISO week that does not name a date.
     #[error("{0}: not an ISO week")]
     Week(String),
+
+    /// A table name that cannot be the name of a file inside a snapshot folder (`§5.1`).
+    #[error(
+        "the table name {table:?} cannot be used as a file name in a snapshot, so no snapshot \
+         was written. Rename the table in schema.sql so that its name holds only letters, \
+         digits and underscores."
+    )]
+    TableName {
+        /// The table.
+        table: String,
+    },
 }
 
 impl SnapshotError {
@@ -382,6 +398,22 @@ fn hex(bytes: &[u8]) -> String {
     out
 }
 
+/// Whether `table` can name a file directly inside a snapshot folder (`§5.1`): exactly one
+/// ordinary path component, with no separator of any platform.
+///
+/// `Path::join` replaces the folder when it is given an absolute path and leaves it when
+/// it is given `..`, so a name that fails this is never joined. A colon is refused as well
+/// because Windows reads one as a drive or as a named stream of another file.
+pub(crate) fn is_file_stem(table: &str) -> bool {
+    let mut components = Path::new(table).components();
+    !table.contains(['/', '\\', ':', '\0'])
+        && matches!(
+            components.next(),
+            Some(Component::Normal(part)) if part == std::ffi::OsStr::new(table)
+        )
+        && components.next().is_none()
+}
+
 /// The name of one table's SQLite file.
 pub(crate) fn sqlite_file(table: &str) -> String {
     format!("{table}.sqlite")
@@ -426,6 +458,16 @@ pub fn verify(dir: &Path) -> Result<Verification, SnapshotError> {
     let id: SnapshotId = manifest.snapshot_id.parse()?;
     let mut tables = Vec::with_capacity(manifest.tables.len());
     for table in &manifest.tables {
+        // The manifest is a file anyone can edit; a name in it is not followed out of `dir`.
+        if !is_file_stem(&table.name) {
+            return Err(SnapshotError::Manifest {
+                path: dir.join(MANIFEST_FILE),
+                problem: format!(
+                    "the table name {:?} is not a file name, so its files were not checked",
+                    table.name
+                ),
+            });
+        }
         let hashes_to = |file: &str, expected: &str| {
             sha256_file(&dir.join(file)).is_ok_and(|actual| actual == expected)
         };
@@ -614,20 +656,37 @@ impl SnapshotJob {
     /// (`spec/protocol.md §5.1`, `§5.2`).
     ///
     /// Into `<id>.part` first — every file synced, the manifest last, the directory
-    /// flushed — then one rename, so a crash leaves a directory [`list`] ignores rather
-    /// than a snapshot whose manifest names files that never made it. An existing
+    /// flushed — then one rename, so a crash leaves a directory [`list`] ignores and the
+    /// next write removes, rather than a snapshot whose manifest names files that never
+    /// made it. A write that fails removes the directory itself. An existing
     /// directory with the same id is replaced: the id names a log state, and a second
     /// snapshot of the same state — after a `schema.sql` change, say — is the one that
-    /// should survive.
+    /// should survive. The old directory is renamed to `<id>.old` first and removed only
+    /// once the new one is in place, so no moment leaves that id with no snapshot at all.
     pub fn write(self) -> Result<Snapshot, StoreError> {
-        let events = events::read_log_upto(&self.segments, &self.slug, &self.cutoff)?;
+        // Before anything is created: every table name is about to become two file names.
+        if let Some(table) = self.schema.tables.iter().find(|t| !is_file_stem(&t.name)) {
+            return Err(SnapshotError::TableName {
+                table: table.name.clone(),
+            }
+            .into());
+        }
+        let (mut events, held_back) =
+            events::read_log_upto(&self.segments, &self.slug, &self.cutoff)?;
+        // `§5.2`: an event `§4.4` holds back for its date is not in the files, so the
+        // marks must not cover it. The snapshot stops below the lowest such `lam`; what
+        // lies above is the tail, and the held-back event joins it when it comes due.
+        if let Some(lam) = held_back {
+            events.retain(|event| event.lam < lam);
+        }
         let hi_lam = events::hi_lam(&events);
         let hi_seq = events::hi_seq(&events);
         let id = SnapshotId::new(self.now, &self.dev, hi_lam);
         let winners = winners(&events);
+        clean_up_interrupted_writes(&self.snap_dir)?;
         let part = self.snap_dir.join(format!("{id}{PART_SUFFIX}"));
-        remove_if_present(&part)?;
-        fs::create_dir_all(&part).map_err(SnapshotError::io(&part))?;
+        crate::config::create_private_dir_all(&part).map_err(SnapshotError::io(&part))?;
+        let mut unfinished = Unfinished::new(&part);
 
         let mut tables = Vec::with_capacity(self.schema.tables.len());
         for table in &self.schema.tables {
@@ -692,9 +751,27 @@ impl SnapshotJob {
 
         let bytes = dir_bytes(&part)?;
         let dir = self.snap_dir.join(id.to_string());
-        remove_if_present(&dir)?;
-        fs::rename(&part, &dir).map_err(SnapshotError::io(&dir))?;
+        let old = self.snap_dir.join(format!("{id}{OLD_SUFFIX}"));
+        let replacing = match fs::rename(&dir, &old) {
+            Ok(()) => true,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+            Err(error) => return Err(SnapshotError::io(&dir)(error).into()),
+        };
+        if let Err(error) = fs::rename(&part, &dir) {
+            if replacing {
+                // Put the old snapshot back under its id; if that fails too, the next
+                // write does it.
+                let _ = fs::rename(&old, &dir);
+            }
+            return Err(SnapshotError::io(&dir)(error).into());
+        }
+        unfinished.finished();
         crate::durable::sync_dir(&self.snap_dir).map_err(SnapshotError::io(&self.snap_dir))?;
+        if replacing {
+            // The new snapshot is in place and on disk. A folder that cannot be removed
+            // now is removed by the next write.
+            let _ = fs::remove_dir_all(&old);
+        }
 
         Ok(Snapshot {
             id,
@@ -792,6 +869,85 @@ fn engine_string(conn: &Connection) -> Result<String, StoreError> {
         .query_row("SELECT sqlite_version()", [], |row| row.get(0))
         .map_err(StoreError::Sql)?;
     Ok(format!("sqlite {version}"))
+}
+
+/// The `<id>.part` folder of a write in progress, removed when this is dropped unless
+/// the write reached its rename.
+///
+/// A write that stops part-way would otherwise keep every byte it wrote: [`list`] and
+/// [`prune`] pass over a `.part` name, and the next attempt usually has another id. On
+/// a disk too full for one snapshot each attempt would then use up the space the owner
+/// had just freed.
+struct Unfinished {
+    part: Option<PathBuf>,
+}
+
+impl Unfinished {
+    fn new(part: &Path) -> Self {
+        Self {
+            part: Some(part.to_path_buf()),
+        }
+    }
+
+    /// The folder was renamed to its final name; there is nothing left to remove.
+    fn finished(&mut self) {
+        self.part = None;
+    }
+}
+
+impl Drop for Unfinished {
+    fn drop(&mut self) {
+        if let Some(part) = self.part.take() {
+            // The error that stopped the write is the one the caller reports. A folder
+            // that cannot be removed now is removed by the next write.
+            let _ = fs::remove_dir_all(part);
+        }
+    }
+}
+
+/// Tidy what a write that was stopped by a crash or a power cut left in `snap_dir`.
+///
+/// Every `<id>.part` folder is removed. An `<id>.old` folder is the snapshot a write was
+/// replacing: it is removed when `<id>` is there, and renamed back to `<id>` when it is
+/// not, because then the new snapshot never reached its name.
+///
+/// One job at a time writes an app's snapshots, so no such folder is in use when a
+/// write begins. A name that is not a snapshot id before the suffix is not something
+/// the writer made, and is left alone.
+fn clean_up_interrupted_writes(snap_dir: &Path) -> Result<(), SnapshotError> {
+    let entries = match fs::read_dir(snap_dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(SnapshotError::io(snap_dir)(error)),
+    };
+    for entry in entries {
+        let entry = entry.map_err(SnapshotError::io(snap_dir))?;
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if name
+            .strip_suffix(PART_SUFFIX)
+            .is_some_and(|id| id.parse::<SnapshotId>().is_ok())
+        {
+            remove_if_present(&path)?;
+        } else if let Some(id) = name
+            .strip_suffix(OLD_SUFFIX)
+            .filter(|id| id.parse::<SnapshotId>().is_ok())
+        {
+            let dir = snap_dir.join(id);
+            if dir.is_dir() {
+                remove_if_present(&path)?;
+            } else {
+                fs::rename(&path, &dir).map_err(SnapshotError::io(&dir))?;
+            }
+        }
+    }
+    Ok(())
 }
 
 fn remove_if_present(dir: &Path) -> Result<(), SnapshotError> {

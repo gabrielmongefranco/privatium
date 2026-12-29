@@ -2,7 +2,7 @@
 // crates/privatium-core/src/lint/html.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-05
-// Last Modified: 2026-09-06
+// Last Modified: 2026-12-28
 // Summary: A small tolerant HTML tree — shared with tests/common/a11y.rs, which holds the shell's
 //          rendered pages to it — and the element-level checks of the PV4xx rules (spec/cli.md
 //          §5.1) that a template, a Tier 2 document and a rendered page all answer to: PV401
@@ -359,7 +359,11 @@ fn open_tag(html: &str, at: usize) -> (Element, bool, usize) {
                     i += 1;
                 }
                 value = html[value_start..i.min(bytes.len())].to_owned();
-                i += 1;
+                // Step past the closing quote only when there is one, so a file that ends
+                // inside a value never yields an index past its end.
+                if i < bytes.len() {
+                    i += 1;
+                }
             } else {
                 let value_start = i;
                 while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'>' {
@@ -721,6 +725,25 @@ mod tests {
         assert_eq!(ps[1].line, 3);
         assert_eq!(root.find_all("input")[0].line, 4);
         assert_eq!(root.find_all("div")[0].find_all("p").len(), 2);
+    }
+
+    #[test]
+    fn a_file_that_ends_inside_a_quoted_attribute_parses() {
+        let root = parse("<a href='x");
+        assert_eq!(root.find_all("a")[0].attr("href"), Some("x"));
+        assert_eq!(
+            parse("<img alt=\"").find_all("img")[0].attr("alt"),
+            Some("")
+        );
+    }
+
+    #[test]
+    fn every_truncation_of_a_document_parses() {
+        let html = "<!doctype html><!-- note --><p class='a b' id=\"c\">Text é<br/>\
+                    <script>if (a < b) {}</script><input value=x disabled></p></div>";
+        for (end, _) in html.char_indices() {
+            assert_eq!(parse(&html[..end]).name, "#document");
+        }
     }
 
     #[test]

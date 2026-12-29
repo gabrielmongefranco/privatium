@@ -1,11 +1,12 @@
 /*
  * Project:  Privatium™  |  File: crates/privatium-core/assets/shell/pv.js
  * Authors:  Gabriel Mongefranco (@gabrielmongefranco)
- * Created:  2026-09-03  |  Modified: 2026-10-04
+ * Created:  2026-09-03  |  Modified: 2026-12-28
  * Summary:  The data API helper of spec/data-api.md §5, served at /static/pv.js. Uses the
  *           encrypted channel when present. Queued writes carry their high-water mark,
  *           observed row ranks, app and node; the node judges replay against the log
- *           (spec/protocol.md §10.6). DECIMAL stays a string. Connection and outbox
+ *           (spec/protocol.md §10.6). A body past the node's max_body is answered 413
+ *           here and never sent. DECIMAL stays a string. Connection and outbox
  *           changes are reported twice over: to pv.on() handlers, and as pv:online,
  *           pv:offline and pv:outbox events on the document, which the page frame's
  *           status slot listens for (spec/app-contract.md §5.2).
@@ -65,7 +66,10 @@ function status(text) {
   if (slot) slot.textContent = String(text ?? '');
 }
 function noteLam(lam) { if (typeof lam === 'number' && lam > state.lam) state.lam = lam; }
-function url(path) { return MOUNT + String(path == null ? '' : path).replace(/^\/+/, ''); }
+// Leading slashes, backslashes, spaces and control characters are dropped, as the node's
+// url() does: a browser reads `\` as `/` and ignores tabs and newlines, so in solo mode
+// any of them could turn a path into `//other.site`.
+function url(path) { return MOUNT + String(path == null ? '' : path).replace(/^[\/\\\x00-\x20\x7f]+/, ''); }
 function qs(params) {
   const q = new URLSearchParams();
   for (const [k, v] of Object.entries(params || {})) if (v != null) q.set(k, v);
@@ -73,13 +77,25 @@ function qs(params) {
   return s ? '?' + s : '';
 }
 
+// The data API's own answer to a body past `max_body`, given here without sending the body,
+// which would otherwise close the encrypted channel (spec/data-api.md §4).
+function tooLarge(limit) {
+  const error = '413 Payload Too Large: a request body is at most ' + limit + ' bytes (api.max_body)';
+  return new Response(JSON.stringify({ error }), { status: 413, statusText: 'Payload Too Large', headers: { 'content-type': 'application/json' } });
+}
+const utf8 = new TextEncoder();
+
 async function call(method, path, body) {
   const init = { method, credentials: 'same-origin', headers: {} };
   if (body !== undefined) { init.headers['content-type'] = 'application/json'; init.body = JSON.stringify(body); }
+  const limit = state.node?.max_body;
   let res;
-  try { res = await (globalThis.__pv_channel?.fetch || fetch)(url('api/' + path), init); }
-  catch (e) { setOnline(false); throw new PvOffline(e.message); }
-  setOnline(true);
+  if (init.body !== undefined && Number.isSafeInteger(limit) && utf8.encode(init.body).length > limit) res = tooLarge(limit);
+  else {
+    try { res = await (globalThis.__pv_channel?.fetch || fetch)(url('api/' + path), init); }
+    catch (e) { setOnline(false); throw new PvOffline(e.message); }
+    setOnline(true);
+  }
   if (!res.ok) {
     let detail = null;
     try { detail = await res.json(); } catch { /* not JSON */ }
@@ -136,16 +152,23 @@ adopt();
 // The POST body: the events, and the node and the app they are for when known (§2).
 function body(events, node, app) { const b = { events }; if (node) b.node = node; if (app) b.app = app; return b; }
 function refuse(message) { const err = new Error(message); err.status = 409; throw err; }
+// Answers to an entry's own POST that keep it waiting (§6): 403 and 404 say the device is
+// not allowed or the app is not loaded right now, and 408 and 429 ask for a later try.
+const KEPT = new Set([403, 404, 408, 429]);
+// Only a 4xx that judges the entry itself drops it; anything else ends the replay.
+function refused(e) { return !(e instanceof PvOffline) && e.status >= 400 && e.status < 500 && !KEPT.has(e.status); }
 let flushing = null;
 function flush() {
   if (flushing) return flushing;
   const run = (async () => {
     adopt();
-    let learned = false;
+    if (!queue.length) return;
+    // Who serves this origin now, not at load. Without an answer no entry can be judged,
+    // whatever the reason, so every entry waits for the next replay.
+    try { await learn(); } catch { return; }
     while (queue.length) {
       const entry = queue[0];
       try {
-        if (!learned) { await learn(); learned = true; }   // who serves this origin now, not at load
         if (!entry.app) refuse('queued before the app at this mount was known; not replayed');
         if (entry.app !== state.app) refuse('queued for app ' + entry.app + '; this origin now serves ' + state.app);
         if (entry.node && entry.node !== state.nodeId) refuse('queued for node ' + entry.node + '; this origin now serves ' + state.nodeId);
@@ -154,8 +177,8 @@ function flush() {
         const out = await (await call('POST', 'events', { ...body(entry.events, entry.node, entry.app), since: entry.lam })).json();
         noteLam(out.lam); wrote(entry.events, out);
       } catch (e) {
-        // Unreachable, or the node's trouble rather than the entry's: keep it for next time.
-        if (e instanceof PvOffline || e.status >= 500 || e.status === 429 || e.status === 408) break;
+        // Unreachable, or not the entry's fault: keep it, and the ones behind it, for next time.
+        if (!refused(e)) break;
         emit('rejected', { id: entry.id, events: entry.events, error: e });   // refused: nothing to retry
       }
       forget(entry); queue.shift(); notifyOutbox();

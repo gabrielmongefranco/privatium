@@ -2,7 +2,7 @@
 // crates/privatium-core/src/store/normalize.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-03
-// Last Modified: 2026-09-03
+// Last Modified: 2026-12-28
 // Summary: Typed writes (spec/data-dictionary.md §2.1, spec/lua-api.md §3.3): the values of a `d` about
 //          to be appended, checked and normalized against the column each names — BIGINT and
 //          DECIMAL as digit strings at the declared scale, BOOLEAN as true/false, and DATE,
@@ -28,6 +28,7 @@
 use serde_json::{Map, Value};
 
 use crate::store::Decimal;
+use crate::store::decimal::MAX_DIGITS;
 use crate::store::schema::{Column, Kind, Table};
 
 /// Which way round `3/9/2026` reads when neither number is past twelve.
@@ -58,7 +59,10 @@ impl DateOrder {
 pub struct Refused {
     /// The column.
     pub column: String,
-    /// What was wrong, naming the value and the spellings that would have worked.
+    /// What was wrong, naming the type the column expects and the spellings that would
+    /// have worked. Never the value itself: it may be a name or a phone number typed into
+    /// the wrong field, and this text reaches standard error and the error page
+    /// (`skills/project-preferences/SKILL.md`, Security expectations).
     pub problem: String,
 }
 
@@ -102,26 +106,41 @@ fn normalize_value(column: &Column, value: &Value, order: DateOrder) -> Result<V
     }
 }
 
-/// `BIGINT`: a JSON integer or a string of digits, as the digits (`§2.1`).
+/// `BIGINT`: a JSON integer or a string of digits, as the digits (`§2.1`). Signed 64-bit,
+/// as SQLite stores it and the cache reads it back; a whole number past that range would
+/// reach the log and then show as NULL, so it is refused.
 fn integer(value: &Value) -> Result<String, String> {
+    const NOT_AN_INTEGER: &str =
+        "the value is not an integer; a BIGINT column holds a whole number";
+    let out_of_range = || {
+        format!(
+            "the value is outside the range a BIGINT column holds, {} to {}",
+            i64::MIN,
+            i64::MAX
+        )
+    };
     match value {
         Value::Number(n) => {
             if let Some(i) = n.as_i64() {
                 return Ok(i.to_string());
             }
-            if let Some(u) = n.as_u64() {
-                return Ok(u.to_string());
+            if n.is_u64() {
+                return Err(out_of_range());
             }
-            Err(format!("{n} is not an integer; a BIGINT is a whole number"))
+            Err(NOT_AN_INTEGER.to_owned())
         }
-        Value::String(text) => text
-            .trim()
-            .parse::<i64>()
-            .map(|i| i.to_string())
-            .map_err(|_| format!("{text:?} is not an integer; a BIGINT is a whole number")),
-        other => Err(format!(
-            "{other} is not an integer; a BIGINT is a whole number"
-        )),
+        Value::String(text) => {
+            let text = text.trim();
+            if let Ok(i) = text.parse::<i64>() {
+                return Ok(i.to_string());
+            }
+            let digits = text.strip_prefix(['-', '+']).unwrap_or(text);
+            if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(out_of_range());
+            }
+            Err(NOT_AN_INTEGER.to_owned())
+        }
+        _ => Err(NOT_AN_INTEGER.to_owned()),
     }
 }
 
@@ -136,17 +155,39 @@ fn decimal(value: &Value, scale: u8) -> Result<String, String> {
         // `12.5`; a computed float that is not exact arrives with its noise and is refused
         // below for having too many places, which is the right answer for it.
         Value::Number(n) => n.to_string(),
-        other => return Err(format!("{other} is not a decimal")),
+        _ => return Err(NOT_A_DECIMAL.to_owned()),
     };
-    let parsed = Decimal::parse(&text)
-        .ok_or_else(|| format!("{text:?} is not a decimal ([-]digits[.digits])"))?;
-    let scaled = parsed.with_scale(scale);
+    let parsed = Decimal::parse(&text).ok_or_else(|| NOT_A_DECIMAL.to_owned())?;
+    // Checked, because a padding that saturates would be written as a different number,
+    // and one past `MAX_DIGITS` would read back from the log as NULL.
+    let scaled = parsed.checked_with_scale(scale).ok_or_else(|| {
+        let before_point = MAX_DIGITS.saturating_sub(usize::from(scale));
+        format!(
+            "the value is too long for this column; at {} it holds at most {} before the \
+             decimal point",
+            count(usize::from(scale), "decimal place", "decimal places"),
+            count(before_point, "digit", "digits")
+        )
+    })?;
     if scaled.compare(parsed) != std::cmp::Ordering::Equal {
         return Err(format!(
-            "{text:?} has more than {scale} decimal place(s), which this column cannot hold"
+            "the value has more than {}, which this column cannot hold",
+            count(usize::from(scale), "decimal place", "decimal places")
         ));
     }
     Ok(scaled.to_string())
+}
+
+const NOT_A_DECIMAL: &str = "the value is not a decimal; write digits, with a minus sign or a \
+                             decimal point if needed, such as -12.50";
+
+/// `n` and the noun that goes with it: `1 decimal place`, `2 decimal places`.
+fn count(n: usize, one: &str, many: &str) -> String {
+    if n == 1 {
+        format!("{n} {one}")
+    } else {
+        format!("{n} {many}")
+    }
 }
 
 /// `BOOLEAN`: `true`/`false`, the words people type, or `1`/`0`.
@@ -156,16 +197,18 @@ fn boolean(value: &Value) -> Result<bool, String> {
         Value::Number(n) => match n.as_i64() {
             Some(1) => Ok(true),
             Some(0) => Ok(false),
-            _ => Err(format!("{n} is not a boolean; write true or false")),
+            _ => Err(NOT_A_BOOLEAN.to_owned()),
         },
         Value::String(text) => match text.trim().to_ascii_lowercase().as_str() {
             "true" | "1" | "yes" | "on" | "y" => Ok(true),
             "false" | "0" | "no" | "off" | "n" | "" => Ok(false),
-            _ => Err(format!("{text:?} is not a boolean; write true or false")),
+            _ => Err(NOT_A_BOOLEAN.to_owned()),
         },
-        other => Err(format!("{other} is not a boolean; write true or false")),
+        _ => Err(NOT_A_BOOLEAN.to_owned()),
     }
 }
+
+const NOT_A_BOOLEAN: &str = "the value is not a boolean; write true or false";
 
 /// `DATE`: any of the spellings [`parse_date`] accepts, as `YYYY-MM-DD`.
 fn date(value: &Value, order: DateOrder) -> Result<String, String> {
@@ -178,20 +221,20 @@ fn date(value: &Value, order: DateOrder) -> Result<String, String> {
         _ => None,
     };
     parsed.map(|d| d.to_string()).ok_or_else(|| {
-        format!("{value} is not a date; write 2026-09-03, 3/9/2026, 3 September 2026 or 09-SEP-26")
+        "the value is not a date; write 2026-09-03, 3/9/2026, 3 September 2026 or 09-SEP-26"
+            .to_owned()
     })
 }
 
 /// `TIME`: `HH:MM`, `HH:MM:SS`, or a 12-hour clock with am/pm, as `HH:MM:SS`.
 fn time(value: &Value) -> Result<String, String> {
+    const NOT_A_TIME: &str = "the value is not a time; write 14:03, 14:03:11 or 2:03 pm";
     let Value::String(text) = value else {
-        return Err(format!(
-            "{value} is not a time; write 14:03, 14:03:11 or 2:03 pm"
-        ));
+        return Err(NOT_A_TIME.to_owned());
     };
     parse_time(text)
         .map(|t| format!("{:02}:{:02}:{:02}", t.hour(), t.minute(), t.second()))
-        .ok_or_else(|| format!("{text:?} is not a time; write 14:03, 14:03:11 or 2:03 pm"))
+        .ok_or_else(|| NOT_A_TIME.to_owned())
 }
 
 /// `TIMESTAMPTZ`: RFC 3339 with `Z` or an offset, a date and time without a zone (read as
@@ -204,10 +247,8 @@ fn timestamp(value: &Value, order: DateOrder) -> Result<String, String> {
         _ => None,
     };
     parsed.map(crate::log::format_ts).ok_or_else(|| {
-        format!(
-            "{value} is not a timestamp; write 2026-09-03T14:03:11Z, 2026-09-03 14:03, \
-                 or a date"
-        )
+        "the value is not a timestamp; write 2026-09-03T14:03:11Z, 2026-09-03 14:03, or a date"
+            .to_owned()
     })
 }
 
@@ -229,10 +270,22 @@ fn epoch(n: i64) -> Option<jiff::Timestamp> {
 #[must_use]
 pub fn parse_date(text: &str, order: DateOrder) -> Option<jiff::civil::Date> {
     let text = text.trim();
+    if let Some(date) = date_alone(text, order) {
+        return Some(date);
+    }
+    // A timestamp gives the date it was written on, before any offset moves it:
+    // `2026-09-03T23:30:00-05:00` is the third. Its time has to parse as well, or the
+    // date would be taken from a value that is not a timestamp at all.
+    let date = iso_date(text.get(..10)?)?;
+    parse_timestamp(text, order).map(|_| date)
+}
+
+/// A date with nothing after it, in any spelling [`parse_date`] accepts.
+fn date_alone(text: &str, order: DateOrder) -> Option<jiff::civil::Date> {
+    let text = text.trim();
     if text.is_empty() {
         return None;
     }
-    // `YYYY-MM-DD`, alone or as the start of a timestamp.
     if let Some(date) = iso_date(text) {
         return Some(date);
     }
@@ -312,12 +365,10 @@ pub fn parse_date(text: &str, order: DateOrder) -> Option<jiff::civil::Date> {
     None
 }
 
+/// `YYYY-MM-DD`, and nothing after it.
 fn iso_date(text: &str) -> Option<jiff::civil::Date> {
     let bytes = text.as_bytes();
-    if bytes.len() < 10 || bytes[4] != b'-' || bytes[7] != b'-' {
-        return None;
-    }
-    if bytes.len() > 10 && !matches!(bytes[10], b'T' | b't' | b' ') {
+    if bytes.len() != 10 || bytes[4] != b'-' || bytes[7] != b'-' {
         return None;
     }
     ymd(&text[..4], &text[5..7], &text[8..10])
@@ -408,7 +459,20 @@ pub fn parse_time(text: &str) -> Option<jiff::civil::Time> {
         None => return None,
     };
     let second: u32 = match parts.next() {
-        Some(s) => s.trim().split('.').next()?.parse().ok()?,
+        Some(s) => {
+            let s = s.trim();
+            // Fractional seconds are dropped, but only digits count as them.
+            let whole = match s.split_once('.') {
+                None => s,
+                Some((whole, fraction))
+                    if !fraction.is_empty() && fraction.bytes().all(|b| b.is_ascii_digit()) =>
+                {
+                    whole
+                }
+                Some(_) => return None,
+            };
+            whole.parse().ok()?
+        }
         None => 0,
     };
     if parts.next().is_some() {
@@ -461,24 +525,37 @@ pub fn parse_timestamp(text: &str, order: DateOrder) -> Option<jiff::Timestamp> 
     if text.bytes().all(|b| b.is_ascii_digit()) && matches!(text.len(), 10 | 13) {
         return text.parse::<i64>().ok().and_then(epoch);
     }
-    // A date alone: midnight UTC.
-    if let Some(date) = parse_date(text, order) {
-        return date.to_zoned(utc()).ok().map(|z| z.timestamp());
+    // A date with nothing after it: midnight UTC. A date followed by a time that does not
+    // parse is not this, so that time refuses the value rather than becoming midnight.
+    if let Some(date) = date_alone(text, order) {
+        return in_utc(date, jiff::civil::Time::midnight());
     }
-    // A date, a space, a time — `3/9/2026 2:30 pm`. Try every split.
+    // An ISO date, a `T` and a time the ISO parse above does not read, such as a one-digit
+    // hour or a 12-hour clock: `2026-09-03T9:30`.
+    if let Some(date) = text.get(..10).and_then(iso_date)
+        && matches!(text.as_bytes().get(10), Some(b'T' | b't'))
+        && let Some(time) = parse_time(&text[11..])
+    {
+        return in_utc(date, time);
+    }
+    // A date, a space, a time: `2026-09-03 9:30`, `3/9/2026 2:30 pm`. Try every split.
     for (index, _) in text.match_indices(' ') {
         if let (Some(date), Some(time)) = (
-            parse_date(&text[..index], order),
+            date_alone(&text[..index], order),
             parse_time(&text[index + 1..]),
         ) {
-            return date
-                .to_datetime(time)
-                .to_zoned(utc())
-                .ok()
-                .map(|z| z.timestamp());
+            return in_utc(date, time);
         }
     }
     None
+}
+
+/// `date` at `time`, read as UTC.
+fn in_utc(date: jiff::civil::Date, time: jiff::civil::Time) -> Option<jiff::Timestamp> {
+    date.to_datetime(time)
+        .to_zoned(utc())
+        .ok()
+        .map(|z| z.timestamp())
 }
 
 // AGENTS.md, Style: unwrap() is permitted in tests. The crate-level deny reaches unit
@@ -544,7 +621,23 @@ mod tests {
         assert_eq!(t("12:30 am"), "00:30:00");
         assert_eq!(t("12 pm"), "12:00:00");
         assert_eq!(t("9am"), "09:00:00");
-        for bad in ["", "25:00", "14", "13 pm", "1:2:3:4", "noon"] {
+        assert_eq!(
+            t("14:03:11.412"),
+            "14:03:11",
+            "fractional seconds are dropped"
+        );
+        for bad in [
+            "",
+            "25:00",
+            "14",
+            "13 pm",
+            "1:2:3:4",
+            "noon",
+            "14:03:11.not-a-time",
+            "14:03:11.",
+            "14:03:11.5x",
+            "14:03:11.5.6",
+        ] {
             assert_eq!(t(bad), "none", "{bad}");
         }
     }
@@ -565,6 +658,41 @@ mod tests {
         assert_eq!(ts("1756000000"), "2025-08-24T01:46:40.000Z");
         assert_eq!(ts("1756000000412"), "2025-08-24T01:46:40.412Z");
         assert_eq!(ts("soon"), "none");
+    }
+
+    /// A date followed by a time keeps that time, on a 12-hour clock or with a one-digit
+    /// hour too. A time that does not parse refuses the value rather than being dropped,
+    /// which would write midnight. A DATE takes a timestamp's own date, and refuses one
+    /// whose time does not parse.
+    #[test]
+    fn a_date_with_a_time_keeps_the_time_or_is_refused() {
+        let us = DateOrder::MonthFirst;
+        let ts = |text: &str| {
+            parse_timestamp(text, us)
+                .map(crate::log::format_ts)
+                .unwrap_or_else(|| "none".to_owned())
+        };
+        assert_eq!(ts("2026-09-03 9:30"), "2026-09-03T09:30:00.000Z");
+        assert_eq!(ts("2026-09-03 2:30 pm"), "2026-09-03T14:30:00.000Z");
+        assert_eq!(ts("2026-09-03T9:30"), "2026-09-03T09:30:00.000Z");
+        assert_eq!(d("2026-09-03 14:03", us), "2026-09-03");
+        assert_eq!(d("2026-09-03 2:30 pm", us), "2026-09-03");
+        assert_eq!(
+            d("2026-09-03T23:30:00-05:00", us),
+            "2026-09-03",
+            "the date as written, before the offset moves it"
+        );
+        for bad in [
+            "2026-09-03T25:00:00Z",
+            "2026-09-03T14:03:99",
+            "2026-09-03Tgarbage",
+            "2026-09-03 junk",
+            "2026-09-03T14:00 2:30 pm",
+            "3/9/2026 25:00",
+        ] {
+            assert_eq!(ts(bad), "none", "{bad}");
+            assert_eq!(d(bad, us), "none", "{bad}");
+        }
     }
 
     fn column(name: &str, ty: &str) -> Column {
@@ -640,5 +768,133 @@ mod tests {
         d.insert("amount".to_owned(), serde_json::json!("12.300"));
         normalize_row(&table, &mut d, DateOrder::MonthFirst).unwrap();
         assert_eq!(d["amount"], "12.30");
+    }
+
+    /// Padding a value to the column's scale must not overflow into a different number.
+    /// The cache reads back at most `MAX_DIGITS` digits, so a value that needs more once
+    /// padded is refused before it reaches the log.
+    #[test]
+    fn a_decimal_too_long_for_its_scale_is_refused_not_saturated() {
+        let table = Table {
+            name: "fill".to_owned(),
+            columns: vec![column("amount", "DECIMAL(18,4)")],
+        };
+        let write = |text: String| {
+            let mut d = Map::new();
+            d.insert("amount".to_owned(), Value::String(text));
+            normalize_row(&table, &mut d, DateOrder::MonthFirst).map(|()| d["amount"].clone())
+        };
+        let room = MAX_DIGITS - 4;
+        assert_eq!(
+            write("9".repeat(room)).unwrap(),
+            format!("{}.0000", "9".repeat(room)),
+            "the longest value that fits at four places"
+        );
+        for digits in [room + 1, 35] {
+            let refused = write("9".repeat(digits)).unwrap_err();
+            assert_eq!(refused.column, "amount");
+            assert!(refused.problem.contains("too long"), "{}", refused.problem);
+        }
+    }
+
+    /// A BIGINT is a signed 64-bit integer, which is what SQLite stores and what the cache
+    /// reads back. A whole number past that range is refused in either spelling, rather
+    /// than written to the log and shown as NULL.
+    #[test]
+    fn a_bigint_outside_the_signed_64_bit_range_is_refused() {
+        use serde_json::json;
+
+        let table = Table {
+            name: "thing".to_owned(),
+            columns: vec![column("big", "BIGINT")],
+        };
+        let write = |value: Value| {
+            let mut d = Map::new();
+            d.insert("big".to_owned(), value);
+            normalize_row(&table, &mut d, DateOrder::MonthFirst).map(|()| d["big"].clone())
+        };
+        for (value, expected) in [
+            (json!(i64::MAX), "9223372036854775807"),
+            (json!("9223372036854775807"), "9223372036854775807"),
+            (json!(i64::MIN), "-9223372036854775808"),
+            (json!(" -9223372036854775808 "), "-9223372036854775808"),
+        ] {
+            assert_eq!(write(value.clone()).unwrap(), expected, "{value}");
+        }
+        for value in [
+            json!(9_223_372_036_854_775_808_u64),
+            json!(18_000_000_000_000_000_000_u64),
+            json!("18000000000000000000"),
+            json!("-9223372036854775809"),
+            json!("123456789012345678901234567890"),
+        ] {
+            let refused = write(value.clone()).unwrap_err();
+            assert_eq!(refused.column, "big");
+            assert!(
+                refused
+                    .problem
+                    .contains("-9223372036854775808 to 9223372036854775807"),
+                "{value}: {}",
+                refused.problem
+            );
+        }
+    }
+
+    /// A refused value may be a name or a phone number typed into the wrong field, and the
+    /// message reaches standard error and the error page. It names the table, the column
+    /// and the type, and never repeats the value.
+    #[test]
+    fn a_refusal_names_the_column_and_type_but_never_the_value() {
+        use serde_json::json;
+
+        let table = Table {
+            name: "fill".to_owned(),
+            columns: vec![
+                column("amount", "DECIMAL(18,2)"),
+                column("big", "BIGINT"),
+                column("ok", "BOOLEAN"),
+                column("filled_on", "DATE"),
+                column("seen_at", "TIMESTAMPTZ"),
+                column("at_time", "TIME"),
+            ],
+        };
+        let typed = "Synthetic Name 555-0100";
+        let nested = json!({ "note": "Synthetic Name 555-0100" });
+        for (key, value, needle, expected) in [
+            ("amount", json!(typed), "Synthetic", "decimal"),
+            ("amount", nested.clone(), "Synthetic", "decimal"),
+            ("amount", json!("5550100.123"), "5550100", "decimal place"),
+            ("big", json!(typed), "Synthetic", "not an integer"),
+            ("big", json!(5_550_100.5), "5550100", "not an integer"),
+            ("big", nested.clone(), "Synthetic", "not an integer"),
+            ("ok", json!(typed), "Synthetic", "true or false"),
+            ("ok", json!(5_550_100), "5550100", "true or false"),
+            ("ok", nested.clone(), "Synthetic", "true or false"),
+            ("filled_on", json!(typed), "Synthetic", "not a date"),
+            ("filled_on", json!(5_550_100), "5550100", "not a date"),
+            ("seen_at", json!(typed), "Synthetic", "not a timestamp"),
+            ("seen_at", json!(5_550_100), "5550100", "not a timestamp"),
+            ("at_time", json!(typed), "Synthetic", "not a time"),
+            ("at_time", json!(5_550_100), "5550100", "not a time"),
+        ] {
+            let mut d = Map::new();
+            d.insert(key.to_owned(), value.clone());
+            let refused = normalize_row(&table, &mut d, DateOrder::MonthFirst).unwrap_err();
+            assert!(
+                refused.problem.contains(expected),
+                "{key} {value}: {}",
+                refused.problem
+            );
+            let shown = crate::Error::Value {
+                app: "probe".to_owned(),
+                tbl: table.name.clone(),
+                index: 0,
+                column: refused.column,
+                problem: refused.problem,
+            }
+            .to_string();
+            assert!(shown.contains(&format!("fill.{key}")), "{shown}");
+            assert!(!shown.contains(needle), "{key} {value}: {shown}");
+        }
     }
 }

@@ -2,7 +2,7 @@
 // crates/privatium-core/src/store/validate.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-03
-// Last Modified: 2026-09-03
+// Last Modified: 2026-12-28
 // Summary: NOT NULL and CHECK before an append (spec/data-api.md §2, spec/lua-api.md §3.3). The
 //          author's schema.sql runs in a throwaway in-memory database and every put of the
 //          batch is inserted there, so the engine judges each row by the constraints exactly
@@ -26,8 +26,8 @@
 
 use rusqlite::Connection;
 
-use crate::store::schema::Schema;
-use crate::store::{decimal, materialize, params, sandbox};
+use crate::store::schema::{self, Schema};
+use crate::store::{StoreError, decimal, materialize, params, sandbox};
 
 /// A row the schema's constraints refuse.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -95,14 +95,19 @@ pub fn validate<'a>(
     Ok(())
 }
 
-/// The check database: the author's DDL, in memory, under the same authorizer a
-/// `schema.sql` is parsed with.
-fn open(schema: &Schema) -> rusqlite::Result<Connection> {
-    let mut conn = Connection::open_in_memory()?;
-    decimal::register(&conn)?;
-    params::register(&conn)?;
-    conn.authorizer(Some(sandbox::authorize_ddl))?;
-    conn.execute_batch(&schema.ddl)?;
+/// The check database: the author's DDL, in memory, run as `Schema::parse` runs it
+/// ([`schema::run_ddl`]), then the same authorizer again for the rows of the batch.
+///
+/// Foreign keys stay off: this database holds only the batch, so a parent row an earlier
+/// batch wrote is never in it, and `spec/app-contract.md §4.5` does not enforce a
+/// `REFERENCES` clause.
+fn open(schema: &Schema) -> Result<Connection, StoreError> {
+    let mut conn = Connection::open_in_memory().map_err(StoreError::Sql)?;
+    decimal::register(&conn).map_err(StoreError::Sql)?;
+    params::register(&conn).map_err(StoreError::Sql)?;
+    schema::run_ddl(&mut conn, &schema.ddl)?;
+    conn.authorizer(Some(sandbox::authorize_ddl))
+        .map_err(StoreError::Sql)?;
     Ok(conn)
 }
 
@@ -148,6 +153,40 @@ mod tests {
         let refused = validate(&schema(), [("fill", "c", Some(&negative))]).unwrap_err();
         assert_eq!(refused.index, 0);
         assert!(refused.problem.contains("CHECK"), "{}", refused.problem);
+    }
+
+    /// A `REFERENCES` clause is accepted and not enforced (`spec/app-contract.md §4.5`).
+    /// The check database holds only the batch, so a parent row an earlier batch wrote is
+    /// never there to be found, and a foreign key would refuse every child row.
+    #[test]
+    fn a_references_clause_is_not_enforced() {
+        let schema = Schema::parse(
+            "CREATE TABLE drug (id VARCHAR PRIMARY KEY, name VARCHAR NOT NULL);
+             CREATE TABLE fill (
+                 id        VARCHAR PRIMARY KEY,
+                 drug_id   VARCHAR REFERENCES drug(id),
+                 filled_on DATE
+             );",
+        )
+        .unwrap();
+        let fill = json!({ "drug_id": "01J00000000000000000000001", "filled_on": "2026-12-01" });
+        assert_eq!(validate(&schema, [("fill", "f", Some(&fill))]), Ok(()));
+    }
+
+    /// The check database runs the schema under the same deadline as the loader, so a
+    /// schema that was built by hand rather than read cannot hold a write forever.
+    #[test]
+    fn the_check_database_stops_a_schema_that_never_finishes() {
+        let mut schema = schema();
+        schema.ddl = format!("{}\n{}", schema.ddl, crate::store::schema::tests::SPIN);
+        let ok = json!({ "drug": "Example" });
+        let refused = validate(&schema, [("fill", "a", Some(&ok))]).unwrap_err();
+        assert_eq!(refused.index, 0);
+        assert!(
+            refused.problem.contains("more than 2 seconds"),
+            "{}",
+            refused.problem
+        );
     }
 
     /// An amend of a row written earlier in the same batch, a tombstone, and a table the

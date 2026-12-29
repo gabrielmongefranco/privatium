@@ -2,14 +2,15 @@
 // crates/privatium/src/run.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-04
-// Last Modified: 2026-12-27
+// Last Modified: 2026-12-28
 // Summary: Bare `privatium` (spec/cli.md §2) and `privatium dev` (§3): write the example apps on a
 //          first run, open the node, apply the run's overrides, load every app, bind the LAN,
 //          start discovery on the bound port, and serve `core::handle` until Ctrl-C. `dev` is
 //          the same node with the app named — the reloading is the host's own, a stat on the
 //          next request (§3, spec/lua-api.md §7), so there is nothing for this file to watch.
 //          The weekly snapshots of spec/protocol.md §5 are written by a daily pass here, since
-//          a node with no request loop of its own had nobody to write them.
+//          a node with no request loop of its own had nobody to write them, and the same pass
+//          renews the node certificate when it is due (§2.3.1).
 // Notes: See README file for documentation and full license information.
 //
 // Copyright © 2026 Gabriel Mongefranco
@@ -26,13 +27,14 @@
 // You should have received a copy of the GNU General Public License along
 // with this program. If not, see <https://www.gnu.org/licenses/>.
 
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context as _, Result, bail};
 use privatium::adapter;
 use privatium_core::store::snapshot;
-use privatium_core::{Handler, Mode, Node};
+use privatium_core::{Handler, Mode, Node, Paths};
 
 use crate::cli::Global;
 use crate::{new, node};
@@ -102,8 +104,12 @@ pub fn run(global: &Global, options: Options) -> Result<u8> {
         .enable_all()
         .build()?
         .block_on(async {
-            let listener = adapter::bind(port).await.with_context(|| {
-                format!("binding IPv4 port {port} — is another node running on that port?")
+            // Room for the connections the adapter allows (src/connections.rs). A limit the
+            // system refuses to raise leaves the adapter allowing fewer.
+            privatium::connections::raise_descriptor_limit();
+            let listener = adapter::bind(port).await.map_err(|error| {
+                let said = bind_failure(port, error.kind());
+                anyhow::Error::new(error).context(said)
             })?;
             let addr = listener.local_addr()?;
             print!("{}", adapter::announce(addr));
@@ -120,13 +126,42 @@ pub fn run(global: &Global, options: Options) -> Result<u8> {
                     node.paths().root().display(),
                     node.paths().source().describe()
                 );
+                // The node creates its folders for the owner alone and never changes the
+                // mode of one that already exists, so a folder others can open is said
+                // here, with the command that closes it.
+                if let Some(warning) = open_folder_warning(node.paths()) {
+                    eprintln!("{warning}");
+                }
+                // A portable folder made after the platform directory was used starts a
+                // new space, and nothing else says where the earlier records are.
+                if let Some(other) = node.paths().unused_platform_root() {
+                    eprintln!(
+                        "privatium: there is also a data folder at {}, which this run does \
+                         not use. If the records you expect are missing, look in that \
+                         folder. Stop Privatium, then either remove the {portable} folder to \
+                         use that folder again, or empty the {portable} folder and move that \
+                         folder's contents into it.",
+                        other.display(),
+                        portable = privatium_core::PORTABLE_DIR
+                    );
+                }
                 // An expired or revoked node serves its owner alone (spec/protocol.md
                 // §2.3.1, §2.3.4); said here as well as on the settings page.
+                // A space with no other active space in its cluster renewed its own expired
+                // certificate at start, so only one with other members is told to wait.
+                if node.renewed_alone() {
+                    eprintln!(
+                        "privatium: this space's certificate had expired; it is the only active \
+                         space in its cluster, so it renewed the certificate itself and paired \
+                         devices can connect again (spec/protocol.md §2.3.1)"
+                    );
+                }
                 match node.standing(jiff::Timestamp::now()) {
                     Ok(privatium_core::Standing::Expired) => eprintln!(
                         "privatium: this space's certificate has expired; it serves this computer \
-                         alone until it is re-admitted with `privatium pair --join` \
-                         (spec/protocol.md §2.3.1)"
+                         alone until another space of its cluster re-admits it: run \
+                         `privatium pair --node` on one of the two and `privatium pair --join` \
+                         on the other (spec/protocol.md §2.3.1)"
                     ),
                     Ok(privatium_core::Standing::Revoked) => eprintln!(
                         "privatium: this space was revoked from its cluster; it serves this computer \
@@ -221,7 +256,9 @@ async fn drain_on_sync(handler: Arc<Handler>, mut wake: Option<tokio::sync::watc
             }
         }
         if let Err(error) = handler.drain_sync().await {
-            eprintln!("privatium: synchronized data could not be applied: {error}");
+            eprintln!(
+                "privatium: synchronized data could not be applied, and the node tries again when more arrives: {error}"
+            );
         }
         if let Some(receiver) = &mut wake
             && receiver.changed().await.is_err()
@@ -263,6 +300,66 @@ fn write_examples_on_first_run(global: &Global) -> Result<()> {
         written.len()
     );
     Ok(())
+}
+
+/// One warning when other accounts on this computer can open the data root or its
+/// `identity/` folder, naming them and the command that lets only the owner in, or `None`.
+fn open_folder_warning(paths: &Paths) -> Option<String> {
+    let open = paths.open_to_others();
+    let root_open = open.iter().any(|dir| dir == paths.root());
+    let identity_open = open.iter().any(|dir| *dir == paths.identity_dir());
+    let what = match (root_open, identity_open) {
+        (false, false) => return None,
+        (true, false) => format!("the data folder {}", paths.root().display()),
+        (false, true) => format!(
+            "the folder {}, which holds this space's keys",
+            paths.identity_dir().display()
+        ),
+        (true, true) => format!(
+            "the data folder {} and the keys in its identity folder",
+            paths.root().display()
+        ),
+    };
+    let command: Vec<String> = open.iter().map(|dir| shell_quoted(dir)).collect();
+    Some(format!(
+        "privatium: other accounts on this computer can open {what}. To let only your \
+         account open {it}, stop Privatium and run: chmod 700 {}",
+        command.join(" "),
+        it = if open.len() == 1 { "it" } else { "them" }
+    ))
+}
+
+/// A path as a shell reads it: as it is when it holds only characters a shell leaves
+/// alone, otherwise in single quotes, with each single quote inside written as `'\''`.
+fn shell_quoted(path: &Path) -> String {
+    let text = path.display().to_string();
+    let plain = !text.is_empty()
+        && text
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "/._-+,:@%=".contains(c));
+    if plain {
+        text
+    } else {
+        format!("'{}'", text.replace('\'', "'\\''"))
+    }
+}
+
+/// What to say when the node cannot listen on `port`, by the kind of refusal: a port
+/// another program holds and a port the system will not give this program need different
+/// actions, so each names its own.
+fn bind_failure(port: u16, kind: std::io::ErrorKind) -> String {
+    match kind {
+        std::io::ErrorKind::AddrInUse => format!(
+            "port {port} is already in use, perhaps by another Privatium that is running. \
+             Stop that program, or start this one on a different port with --port"
+        ),
+        std::io::ErrorKind::PermissionDenied => format!(
+            "this computer did not let Privatium listen on port {port}. Start it on a \
+             different port with --port, or allow Privatium in the firewall or security \
+             program that refused it"
+        ),
+        _ => format!("Privatium could not listen on port {port}"),
+    }
 }
 
 /// Settle the bound port into this run's configuration, then start discovery
@@ -378,8 +475,9 @@ fn flush(handler: &Arc<Handler>) {
     }
 }
 
-/// The scheduled maintenance of `spec/protocol.md §5`: a snapshot when one is due under
-/// the policy, then retention — for `_sys` and every loaded app, now and once a day. On
+/// The scheduled maintenance of `spec/protocol.md §5`: the certificate renewal check of
+/// `§2.3.1`, then a snapshot when one is due under the policy, then retention — for
+/// `_sys` and every loaded app, now and once a day. On
 /// a blocking thread, and under the node lock only to decide and to record: the job takes
 /// each log segment's length under the lock, then reads that bounded prefix and writes the
 /// files with it released, so a request never waits on a read or a checksum.
@@ -404,6 +502,19 @@ fn maintain_once(handler: &Arc<Handler>, slugs: &[String], verbose: bool) {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     };
     let now = jiff::Timestamp::now();
+    // Daily as well as at start and after a completed sync, so a space with no other space
+    // to sync with renews too (spec/protocol.md §2.3.1). An expired space with other active
+    // members waits for re-admission, which its start message explained.
+    match lock().renew_certificate_if_due(now) {
+        Ok(true) => eprintln!("privatium: node certificate renewed (spec/protocol.md §2.3.1)"),
+        Ok(false) => {}
+        Err(privatium_core::Error::Certificate(
+            privatium_core::identity::CertificateError::Expired,
+        )) => {}
+        Err(error) => eprintln!(
+            "privatium: node certificate not renewed: {error}; it is tried again tomorrow and at the next start"
+        ),
+    }
     for slug in std::iter::once(privatium_core::sys::SLUG).chain(slugs.iter().map(String::as_str)) {
         // Decide under the lock; read and write with it released; record under it again.
         let job = lock().snapshot_due(slug, now);
@@ -455,5 +566,91 @@ fn maintain_once(handler: &Arc<Handler>, slugs: &[String], verbose: bool) {
     }
     if let Err(error) = lock().flush() {
         eprintln!("privatium: could not write local/state.jsonl: {error}");
+    }
+}
+
+// AGENTS.md, Style: unwrap() is permitted in tests.
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+#[cfg(test)]
+mod tests {
+    use std::io::ErrorKind;
+
+    #[cfg(unix)]
+    use super::open_folder_warning;
+    use super::{bind_failure, shell_quoted};
+
+    /// A port the system would not give this program is not blamed on another program,
+    /// and a port another program holds is. Both say what the owner can do.
+    #[test]
+    fn a_refused_port_and_a_port_in_use_get_different_advice() {
+        let in_use = bind_failure(8420, ErrorKind::AddrInUse);
+        assert!(in_use.contains("port 8420 is already in use"), "{in_use}");
+        assert!(in_use.contains("--port"), "{in_use}");
+
+        let refused = bind_failure(8420, ErrorKind::PermissionDenied);
+        assert!(
+            refused.contains("did not let Privatium listen on port 8420"),
+            "{refused}"
+        );
+        assert!(!refused.contains("in use"), "{refused}");
+        assert!(refused.contains("--port"), "{refused}");
+
+        let other = bind_failure(8420, ErrorKind::Other);
+        assert!(other.contains("port 8420"), "{other}");
+        assert!(!other.contains("in use"), "{other}");
+    }
+
+    /// A path a shell would split or expand is quoted, and one it reads as typed is not.
+    #[test]
+    fn a_path_is_quoted_only_when_a_shell_needs_it() {
+        use std::path::Path;
+        assert_eq!(shell_quoted(Path::new("/srv/privatium")), "/srv/privatium");
+        assert_eq!(
+            shell_quoted(Path::new("/home/x/My Data")),
+            "'/home/x/My Data'"
+        );
+        assert_eq!(shell_quoted(Path::new("/tmp/it's")), "'/tmp/it'\\''s'");
+        assert_eq!(shell_quoted(Path::new("/tmp/$HOME")), "'/tmp/$HOME'");
+    }
+
+    /// One warning names whichever folders others can open, with one command for both,
+    /// and reads as a sentence for one folder and for two. No warning when neither is.
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_others_can_open_is_named_once_with_its_fix() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let parent = tempfile::tempdir().unwrap();
+        let paths = privatium_core::Paths::rooted(parent.path().join("root"));
+        paths.create_tree().unwrap();
+        assert_eq!(open_folder_warning(&paths), None);
+        let open = |dir: &std::path::Path, mode: u32| {
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+
+        open(paths.root(), 0o755);
+        let one = open_folder_warning(&paths).unwrap();
+        assert!(one.contains("can open the data folder"), "{one}");
+        assert!(one.contains("open it, stop Privatium"), "{one}");
+        assert!(
+            one.ends_with(&format!("chmod 700 {}", paths.root().display())),
+            "{one}"
+        );
+
+        open(&paths.identity_dir(), 0o755);
+        let two = open_folder_warning(&paths).unwrap();
+        assert!(two.contains("and the keys in its identity folder"), "{two}");
+        assert!(two.contains("open them, stop Privatium"), "{two}");
+        assert!(
+            two.ends_with(&format!(
+                "chmod 700 {} {}",
+                paths.root().display(),
+                paths.identity_dir().display()
+            )),
+            "{two}"
+        );
+
+        open(paths.root(), 0o700);
+        let keys = open_folder_warning(&paths).unwrap();
+        assert!(keys.contains("which holds this space's keys"), "{keys}");
     }
 }

@@ -2,7 +2,7 @@
 // crates/privatium-core/src/store/mod.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-01
-// Last Modified: 2026-12-27
+// Last Modified: 2026-12-28
 // Summary: One app's cache/<slug>.sqlite: the framework's connection that materializes it from the log
 //          or from a snapshot (spec/protocol.md §5.3), the read-only sandboxed connection app
 //          SQL gets (spec/app-contract.md §7), the incremental apply of this node's events
@@ -77,6 +77,15 @@ const MAX_FUTURE_HOURS: i64 = 24;
 /// table the framework writes into `cache/_sys.sqlite` rather than an event in the
 /// replicated `_sys` log. Disposable, like everything in `cache/`.
 const HEALTH_TABLE: &str = "pv_health";
+
+/// What the framework keeps in the `_sys` cache beside the declared objects, as
+/// `(type, name)`: the health view and the two tables behind it, which outlive a rebuild of
+/// the `_sys` tables (`spec/data-dictionary.md §4`).
+const SYS_FRAMEWORK_OBJECTS: [(&str, &str); 3] = [
+    ("table", HEALTH_TABLE),
+    ("table", "pv_peer"),
+    ("view", "v_health"),
+];
 
 /// How long the framework's connection waits for a reader before a write fails.
 const BUSY: Duration = Duration::from_secs(5);
@@ -258,7 +267,7 @@ impl Store {
     pub fn open_with(paths: &Paths, slug: &str, schema: Schema) -> Result<Self, StoreError> {
         let path = paths.app_cache_db(slug);
         if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).map_err(|source| StoreError::Schema {
+            crate::config::create_private_dir_all(parent).map_err(|source| StoreError::Schema {
                 problem: format!("{}: {source}", parent.display()),
             })?;
         }
@@ -267,6 +276,26 @@ impl Store {
         // there is no way to tell a cache the owner deleted from one that was always here.
         let fresh = !path.is_file();
         let conn = Connection::open(&path).map_err(StoreError::Sql)?;
+        Self::over(paths, slug, schema, conn, fresh)
+    }
+
+    /// A store whose tables are an in-memory database, over this app's log and snapshots
+    /// where they are. Opening it creates and writes nothing under the data root, which
+    /// is what [`predict_restore`] needs on a root no node has open.
+    fn detached(paths: &Paths, slug: &str, schema: Schema) -> Result<Self, StoreError> {
+        let conn = Connection::open_in_memory().map_err(StoreError::Sql)?;
+        Self::over(paths, slug, schema, conn, true)
+    }
+
+    /// The framework's connection, set up, and the store around it.
+    fn over(
+        paths: &Paths,
+        slug: &str,
+        schema: Schema,
+        conn: Connection,
+        fresh: bool,
+    ) -> Result<Self, StoreError> {
+        let path = paths.app_cache_db(slug);
         conn.busy_timeout(BUSY).map_err(StoreError::Sql)?;
         decimal::register(&conn).map_err(StoreError::Sql)?;
         // A view may read `$name` (`params`); on the framework's own connection every
@@ -309,7 +338,8 @@ impl Store {
     /// The replay over an already-staged log, in one transaction.
     pub(crate) fn replay_events(&mut self, events: &[Event]) -> Result<(), StoreError> {
         self.in_transaction(|| {
-            materialize::replay(&self.conn, &self.schema.tables, events)
+            self.drop_undeclared()
+                .and_then(|()| materialize::replay(&self.conn, &self.schema.tables, events))
                 .and_then(|()| materialize::rebuild_winners(&self.conn, events))
                 .and_then(|()| self.create_indexes())
                 .and_then(|()| self.create_views())
@@ -587,6 +617,12 @@ impl Store {
         })
     }
 
+    /// The earliest `ts` the tables left out for being past `spec/protocol.md §4.4`'s
+    /// horizon, as last recorded ([`Materialized::deferred`]).
+    pub(crate) fn deferred(&self) -> Option<String> {
+        self.watermark.deferred.clone()
+    }
+
     /// Apply events other devices wrote, which arrived since the tables were last
     /// current, without replaying the log: each changes its row only when it ranks after
     /// the row's recorded winner (`spec/protocol.md §4.5`, [`materialize::apply`]). One
@@ -595,7 +631,9 @@ impl Store {
     /// The caller passes only events the log did not hold when the tables were last
     /// current, read by [`events::read_log_deferring`] so a batch that reached the disk
     /// short and a line past `§4.4`'s horizon are left out exactly as the replay leaves
-    /// them out, and `deferred` is what that read of the whole log reported. Call it only
+    /// them out, and `deferred` is what that read of the whole log reported. Events read
+    /// from the added bytes alone by [`events::read_tail`] qualify too, with `deferred`
+    /// as [`deferred`](Self::deferred) has it, since that read leaves nothing out. Call it only
     /// while [`is_stale`](Self::is_stale) was false before the new lines arrived: an event
     /// that was left out earlier and has since come inside the horizon is not new, and
     /// only a rebuild brings it in. `devs` are the devices whose files the new lines
@@ -826,6 +864,65 @@ impl Store {
             deferred: None,
         };
         self.fresh = false;
+    }
+
+    /// Drop every table, view, index and trigger in the cache that `schema.sql` does not
+    /// declare as that kind of object, except the framework's own.
+    ///
+    /// Runs first in every rebuild, inside its transaction, so the tiers decide where the
+    /// rows come from and nothing an earlier `schema.sql` made survives. Such an object
+    /// would keep its last rows, readable through app SQL and changed by no later event,
+    /// and a name the new file declares as a view where the cache holds a table, or the
+    /// reverse, could not be dropped by the statement meant for the new kind. Each object
+    /// is dropped by the kind the catalog reports, and under `main.` because a tier-1
+    /// load has the snapshot's files attached.
+    pub(crate) fn drop_undeclared(&self) -> Result<(), StoreError> {
+        let found = self
+            .conn
+            .prepare(
+                "SELECT type, name FROM main.sqlite_master \
+                 WHERE type IN ('table', 'view', 'index', 'trigger') \
+                 AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\' AND sql IS NOT NULL",
+            )
+            .map_err(StoreError::Sql)?
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .map_err(StoreError::Sql)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(StoreError::Sql)?;
+        // Views and triggers before the tables they read, and an index before its table,
+        // whose drop would take the index with it.
+        for kind in ["view", "trigger", "index", "table"] {
+            for (_, name) in found
+                .iter()
+                .filter(|(found, name)| found == kind && !self.keeps(kind, name))
+            {
+                self.conn
+                    .execute_batch(&format!(
+                        "DROP {} IF EXISTS main.{};",
+                        kind.to_ascii_uppercase(),
+                        materialize::quote_ident(name)
+                    ))
+                    .map_err(StoreError::Sql)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether a rebuild keeps the cache object `name` of type `kind`: `schema.sql`
+    /// declares it as that kind, or the framework made it.
+    fn keeps(&self, kind: &str, name: &str) -> bool {
+        let declared = match kind {
+            "table" => self.schema.table(name).is_some(),
+            "view" => self.schema.views.iter().any(|view| view.name == name),
+            "index" => self.schema.indexes.iter().any(|index| index.name == name),
+            _ => false,
+        };
+        declared
+            || (kind == "table"
+                && (name == materialize::TOMBSTONE_TABLE || name == materialize::RANK_TABLE))
+            || (self.is_sys && SYS_FRAMEWORK_OBJECTS.contains(&(kind, name)))
     }
 
     /// Every index `schema.sql` declared, recreated from the author's own statement
@@ -1134,6 +1231,15 @@ impl Store {
 pub fn cutoff_from(now: jiff::Timestamp) -> String {
     let horizon = now + jiff::SignedDuration::from_hours(MAX_FUTURE_HOURS);
     crate::log::format_ts(horizon)
+}
+
+/// Which tier [`Store::restore`] would use for `slug` as its log and snapshots stand —
+/// the prediction `spec/cli.md §7` gives `--dry-run` — for a caller with no node open.
+///
+/// The tables are an in-memory database and the tiers are only checked, never loaded, so
+/// the data root is read and nothing in it is created or written, not even the root.
+pub fn predict_restore(paths: &Paths, slug: &str, schema: Schema) -> Result<Restored, StoreError> {
+    Store::detached(paths, slug, schema)?.restore_dry_run(&cutoff_now())
 }
 
 /// `§4.4`'s horizon relative to this node's clock, now.

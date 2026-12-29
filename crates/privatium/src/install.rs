@@ -2,12 +2,14 @@
 // crates/privatium/src/install.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-10-15
-// Last Modified: 2026-10-16
+// Last Modified: 2026-12-28
 // Summary: `privatium install <zip> [--yes]` (spec/cli.md §4.1): read an app zip, show what
 //          will be written, surface security and privacy warnings, ask for confirmation
 //          (unless --yes), then extract into <data-dir>/apps/<slug>/.
-//          No file is written before the user confirms. The zip reader in
-//          privatium_core::zip refuses path-traversal names before this function runs.
+//          No file is written before the user confirms, and the app's folder appears
+//          whole or not at all. The zip reader in
+//          privatium_core::zip accepts only plain relative names, and every destination
+//          is checked to be inside the app's folder before the owner is asked.
 // Notes: See README file for documentation and full license information.
 //
 // Copyright © 2026 Gabriel Mongefranco
@@ -24,13 +26,14 @@
 // You should have received a copy of the GNU General Public License along
 // with this program. If not, see <https://www.gnu.org/licenses/>.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, Write as _};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context as _, Result, bail};
 use privatium_core::app::manifest::{Manifest, Tier};
-use privatium_core::config::Mode;
+use privatium_core::config::{Mode, create_private_dir_all};
 use privatium_core::zip;
 
 use crate::cli::Global;
@@ -46,7 +49,21 @@ use crate::node;
 pub fn install(global: &Global, zip_path: &Path, yes: bool) -> Result<u8> {
     // ### Read the zip ###
     let bytes = fs::read(zip_path).with_context(|| format!("reading {}", zip_path.display()))?;
-    let all = zip::entries(&bytes).map_err(|e| anyhow::anyhow!("{e}"))?;
+    let all = match zip::entries(&bytes) {
+        Ok(all) => all,
+        // Most tools compress the zip files they make, so this is the refusal an owner
+        // is most likely to meet. The message gives the way that works for any zip file:
+        // an app is a folder inside `apps/`.
+        Err(zip::ZipError::Compressed { .. }) => bail!(
+            "install: {} is compressed, and this command can only read a zip file that is \
+             not compressed. Nothing was installed. To install the app, unzip the file with \
+             your computer's own tool, and move the app's folder, the one that holds \
+             `app.toml`, into {}. Then start Privatium again.",
+            zip_path.display(),
+            node::paths(global)?.apps_dir().display()
+        ),
+        Err(e) => return Err(anyhow::anyhow!("{e}")),
+    };
 
     // ### Locate app.toml and determine strip prefix ###
     let (app_toml_bytes, strip) = locate_manifest(&all)?;
@@ -57,9 +74,13 @@ pub fn install(global: &Global, zip_path: &Path, yes: bool) -> Result<u8> {
     let manifest = Manifest::parse(manifest_text).context("parsing app.toml")?;
     let slug = &manifest.app.slug;
 
+    // Checked as solo mode checks it. `cross_origin_isolated` is refused only at load in
+    // host mode (`spec/app-contract.md §5.4`), and a node runs in solo mode from its
+    // configuration or from `--solo` for one run, so it is no reason to refuse here.
     manifest
-        .validate(slug, Mode::Host)
+        .validate(slug, Mode::Solo)
         .map_err(|e| anyhow::anyhow!("invalid manifest: {e}"))?;
+    let solo_only = manifest.permissions.cross_origin_isolated;
 
     // ### Check the destination ###
     let paths = node::paths(global)?;
@@ -74,34 +95,50 @@ pub fn install(global: &Global, zip_path: &Path, yes: bool) -> Result<u8> {
     }
 
     // ### Collect files that will be written ###
-    let files: Vec<(PathBuf, &[u8])> = all
-        .iter()
-        .filter_map(|(name, data)| {
-            let rel = strip_prefix(name, strip)?;
-            Some((PathBuf::from(rel), data.as_slice()))
-        })
-        .collect();
+    // Each is the path inside the app's folder as the archive spells it, the place it is
+    // written, and its bytes. A name that would leave the folder stops the command here.
+    let mut files: Vec<(&str, PathBuf, &[u8])> = Vec::new();
+    for (name, data) in &all {
+        if let Some(rel) = strip_prefix(name, strip) {
+            files.push((rel, destination(&target, rel)?, data.as_slice()));
+        }
+    }
 
     if files.is_empty() {
         bail!("install: zip contains no files to extract");
     }
 
-    // Check that the required file for the tier exists
-    if let Some(required) = manifest.app.tier.required_file() {
-        let req_path = Path::new(required);
-        if !files.iter().any(|(rel, _)| rel == req_path) {
+    // Two entries that reach one file would leave the later one on disk, although the
+    // warnings below come from the first `app.toml`. Names are compared without regard
+    // to letter case, because Windows and macOS file systems compare them that way.
+    let mut spelled: BTreeMap<String, &str> = BTreeMap::new();
+    for (rel, _, _) in &files {
+        if let Some(first) = spelled.insert(rel.to_lowercase(), rel) {
             bail!(
-                "install: app declares tier {:?} but zip is missing required file {:?}",
-                manifest.app.tier.as_str(),
-                required
+                "install: this zip file holds two files that would be written to the same \
+                 place, {first:?} and {rel:?}. Nothing was installed. Ask the app's author \
+                 for a corrected zip file."
             );
         }
     }
 
+    // Check that the required file for the tier exists
+    if let Some(required) = manifest.app.tier.required_file()
+        && !files.iter().any(|(rel, _, _)| *rel == required)
+    {
+        bail!(
+            "install: app declares tier {:?} but zip is missing required file {:?}",
+            manifest.app.tier.as_str(),
+            required
+        );
+    }
+
     // ### Show what will be installed and display warnings ###
+    // The title and the file names come from the archive, so they are printed through
+    // `shown`, which keeps them from changing what the terminal displays around them.
     eprintln!(
         "privatium install: {} ({}), from {}",
-        manifest.app.title,
+        shown(&manifest.app.title),
         slug,
         zip_path.display()
     );
@@ -110,8 +147,8 @@ pub fn install(global: &Global, zip_path: &Path, yes: bool) -> Result<u8> {
         files.len(),
         target.display()
     );
-    for (rel, _) in &files {
-        eprintln!("    {}", rel.display());
+    for (rel, _, _) in &files {
+        eprintln!("    {}", shown(rel));
     }
 
     // Security warning (`spec/app-contract.md §9`)
@@ -145,8 +182,17 @@ pub fn install(global: &Global, zip_path: &Path, yes: bool) -> Result<u8> {
             if widenings.len() == 1 { "" } else { "s" }
         );
         for w in &widenings {
-            eprintln!("  - {w}");
+            eprintln!("  - {}", shown(&w.to_string()));
         }
+    }
+
+    // The owner learns before answering that the app does not open in host mode, and
+    // how to open it.
+    if solo_only {
+        eprintln!(
+            "\nThis app opens only in solo mode, in which Privatium runs this one app. To \
+             open it, start Privatium with `privatium --solo {slug}`."
+        );
     }
 
     // Confirmation prompt (skipped if --yes)
@@ -165,10 +211,9 @@ pub fn install(global: &Global, zip_path: &Path, yes: bool) -> Result<u8> {
     }
 
     // ### Write the files ###
-    // Refuse before writing anything if any destination file already exists, then write
-    // all at once - consistent with `new` (spec/cli.md §4).
-    for (rel, _) in &files {
-        let on_disk = target.join(rel);
+    // Refuse before writing anything if any destination file already exists, as `new`
+    // does (spec/cli.md §4).
+    for (_, on_disk, _) in &files {
         if on_disk.exists() {
             bail!(
                 "{}: exists; `privatium install` never overwrites",
@@ -176,17 +221,64 @@ pub fn install(global: &Global, zip_path: &Path, yes: bool) -> Result<u8> {
             );
         }
     }
-    fs::create_dir_all(&target).with_context(|| format!("creating {}", target.display()))?;
-    for (rel, data) in &files {
-        let on_disk = target.join(rel);
-        if let Some(parent) = on_disk.parent() {
-            fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+    // The files are written into a folder beside the target, which becomes the app's
+    // folder by one rename once every file is there. Its name starts with `_`, so the
+    // loader never reads it as an app, and a failure removes it, so no partly written app
+    // is left to load or to block the next try.
+    create_private_dir_all(&apps_dir)
+        .with_context(|| format!("creating {}", apps_dir.display()))?;
+    let staging = apps_dir.join(format!("_install-{slug}-{}", std::process::id()));
+    match fs::create_dir(&staging) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => bail!(
+            "install: the folder {} is left from an install that did not finish. Delete it, \
+             and then run the command again.",
+            staging.display()
+        ),
+        Err(error) => {
+            return Err(error).with_context(|| format!("creating {}", staging.display()));
         }
-        fs::write(&on_disk, data).with_context(|| format!("writing {}", on_disk.display()))?;
-        println!("{}", relative(&on_disk, &apps_dir));
     }
+    let write_all = || -> Result<()> {
+        for (rel, _, data) in &files {
+            let on_disk = destination(&staging, rel)?;
+            if let Some(parent) = on_disk.parent() {
+                create_private_dir_all(parent)
+                    .with_context(|| format!("creating {}", parent.display()))?;
+            }
+            write_new(&on_disk, data)?;
+        }
+        retry_while(
+            || fs::rename(&staging, &target),
+            held_open_on_windows,
+            &RENAME_WAITS,
+        )
+        .with_context(|| format!("moving {} to {}", staging.display(), target.display()))
+    };
+    if let Err(error) = write_all() {
+        return Err(match fs::remove_dir_all(&staging) {
+            Ok(()) => error.context(
+                "install: nothing was installed, because the app's files could not be \
+                 written. After you fix the reason that follows, run the command again",
+            ),
+            Err(cleanup) => error.context(format!(
+                "install: nothing was installed, because the app's files could not be \
+                 written, and the folder {} could not be removed ({cleanup}). Delete that \
+                 folder, fix the reason that follows, and then run the command again",
+                staging.display()
+            )),
+        });
+    }
+    for (_, on_disk, _) in &files {
+        println!("{}", shown(&relative(on_disk, &apps_dir)));
+    }
+    let start = if solo_only {
+        format!("privatium --solo {slug}")
+    } else {
+        format!("privatium dev --app {slug}")
+    };
     eprintln!(
-        "privatium install: {slug} installed to {} - `privatium dev --app {slug}` runs it",
+        "privatium install: {slug} installed to {} - `{start}` runs it",
         target.display()
     );
     Ok(0)
@@ -253,6 +345,129 @@ fn strip_prefix(name: &str, strip: usize) -> Option<&str> {
         rest = rest.split_once('/')?.1;
     }
     if rest.is_empty() { None } else { Some(rest) }
+}
+
+/// Where the archive path `rel` is written under `target`.
+///
+/// Each `/`-separated part is added by itself, and only when this platform reads it as
+/// one ordinary name. A part the platform reads as a drive, a root, the current folder
+/// or the parent folder is refused whatever the zip reader accepted, because joining it
+/// would replace or leave `target`. The result is confirmed to be inside `target`.
+fn destination(target: &Path, rel: &str) -> Result<PathBuf> {
+    let refused = || {
+        anyhow::anyhow!(
+            "{}",
+            zip::ZipError::PathTraversal {
+                name: rel.to_owned()
+            }
+        )
+    };
+    let mut on_disk = target.to_path_buf();
+    for part in rel.split('/') {
+        let mut components = Path::new(part).components();
+        match (components.next(), components.next()) {
+            (Some(Component::Normal(name)), None) if name == part => on_disk.push(name),
+            _ => return Err(refused()),
+        }
+    }
+    if !on_disk.starts_with(target) {
+        return Err(refused());
+    }
+    Ok(on_disk)
+}
+
+/// How long to wait before each new try to rename the folder the files were written
+/// into, about three seconds in all.
+const RENAME_WAITS: [std::time::Duration; 6] = [
+    std::time::Duration::from_millis(50),
+    std::time::Duration::from_millis(100),
+    std::time::Duration::from_millis(200),
+    std::time::Duration::from_millis(400),
+    std::time::Duration::from_millis(800),
+    std::time::Duration::from_millis(1600),
+];
+
+/// Whether `error` is Windows refusing to rename a folder while a program has one of its
+/// files open. Antivirus and search programs often open a file just after it is written
+/// and close it soon after, so the rename is tried again.
+fn held_open_on_windows(error: &io::Error) -> bool {
+    // ERROR_ACCESS_DENIED (5) and ERROR_SHARING_VIOLATION (32).
+    cfg!(windows) && matches!(error.raw_os_error(), Some(5 | 32))
+}
+
+/// Run `step` until it succeeds, it fails with an error that `passes` does not accept,
+/// or `waits` runs out. Before each new try it sleeps for the next wait. The error of
+/// the last try is returned.
+fn retry_while(
+    mut step: impl FnMut() -> io::Result<()>,
+    passes: impl Fn(&io::Error) -> bool,
+    waits: &[std::time::Duration],
+) -> io::Result<()> {
+    let mut waits = waits.iter();
+    loop {
+        match step() {
+            Err(error) if passes(&error) => match waits.next() {
+                Some(wait) => std::thread::sleep(*wait),
+                None => return Err(error),
+            },
+            done => return done,
+        }
+    }
+}
+
+/// Write `data` to `on_disk`, which must not exist yet.
+///
+/// The file system refuses the write when the name reaches a file that is already there
+/// under its own rules for comparing names: letter case, Unicode forms, or the short
+/// names Windows keeps. So no entry replaces a file an earlier entry wrote, including
+/// the `app.toml` whose warnings the owner read (`spec/app-contract.md §5.4`).
+fn write_new(on_disk: &Path, data: &[u8]) -> Result<()> {
+    let opened = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(on_disk);
+    let mut file = match opened {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => bail!(
+            "{}: a file with this name is already there, and `privatium install` never \
+             overwrites a file",
+            on_disk.display()
+        ),
+        Err(error) => {
+            return Err(error).with_context(|| format!("writing {}", on_disk.display()));
+        }
+    };
+    file.write_all(data)
+        .with_context(|| format!("writing {}", on_disk.display()))
+}
+
+/// `text` as it is safe to print on a terminal.
+///
+/// A control character, or a character that changes the direction or the line of the
+/// text around it, is written as `\u{..}`. Sent as it is, such a character could move
+/// the cursor, erase a line or reorder a name, and so hide a file or a warning that the
+/// owner must read before answering the prompt. Every other character is kept.
+fn shown(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        // Besides the control characters: the marks and overrides that set the direction
+        // of text, and the line and paragraph separators.
+        let obeyed = c.is_control()
+            || matches!(
+                c,
+                '\u{061C}'
+                    | '\u{200E}'
+                    | '\u{200F}'
+                    | '\u{2028}'..='\u{202E}'
+                    | '\u{2066}'..='\u{2069}'
+            );
+        if obeyed {
+            out.extend(c.escape_unicode());
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
 fn relative(path: &Path, base: &Path) -> String {
@@ -325,6 +540,31 @@ tier = "{tier}"
         assert!(locate_manifest(&entries).is_err());
     }
 
+    /// An ordinary path lands inside the app's folder. A part that is not one ordinary
+    /// name is refused, so no joined path replaces or leaves the folder.
+    #[test]
+    fn destination_stays_inside_the_app_folder() {
+        let target = Path::new("apps").join("sample");
+        assert_eq!(
+            destination(&target, "web/index.html").unwrap(),
+            target.join("web").join("index.html")
+        );
+        for rel in ["..", "web/../../x", "", "web//x", ".", "web/./x", "/x"] {
+            assert!(destination(&target, rel).is_err(), "{rel:?} was accepted");
+        }
+    }
+
+    /// On Windows a drive letter or a network share in a part replaces the folder it is
+    /// joined onto, and a backslash separates two names.
+    #[cfg(windows)]
+    #[test]
+    fn destination_refuses_a_drive_a_share_and_a_backslash_on_windows() {
+        let target = Path::new("apps").join("sample");
+        for rel in ["C:x", "C:/x", "C:\\x", "\\\\server\\share\\x", "web\\x"] {
+            assert!(destination(&target, rel).is_err(), "{rel:?} was accepted");
+        }
+    }
+
     #[test]
     fn install_extracts_files() {
         let dir = TempDir::new().unwrap();
@@ -341,7 +581,8 @@ tier = "{tier}"
                 "myweb/web/index.html".to_string(),
                 b"<h1>Test</h1>".as_slice(),
             ),
-        ]);
+        ])
+        .unwrap();
 
         let zip_path = dir.path().join("myweb.zip");
         fs::write(&zip_path, zip_bytes).unwrap();
@@ -362,6 +603,210 @@ tier = "{tier}"
         assert!(err.to_string().contains("already exists"));
     }
 
+    /// The manifest the warnings come from is the first `app.toml`. A later entry for the
+    /// same file, spelled the same or with other letter case, would be the one left on
+    /// disk, so the archive is refused and nothing is written.
+    #[test]
+    fn install_refuses_two_entries_that_name_one_file() {
+        let shown = sample_manifest("twin", "web");
+        let hidden = format!("{shown}\n[permissions]\neval = true\n");
+        for second in ["app.toml", "APP.TOML", "App.Toml"] {
+            let dir = TempDir::new().unwrap();
+            let global = Global {
+                data_dir: Some(dir.path().to_path_buf()),
+                config: None,
+                verbose: false,
+            };
+            let zip_bytes = zip::stored(&[
+                ("app.toml".to_string(), shown.as_bytes()),
+                ("web/index.html".to_string(), b"<h1>Twin</h1>".as_slice()),
+                (second.to_string(), hidden.as_bytes()),
+            ])
+            .unwrap();
+            let zip_path = dir.path().join("twin.zip");
+            fs::write(&zip_path, zip_bytes).unwrap();
+
+            let err = install(&global, &zip_path, true).unwrap_err().to_string();
+            assert!(err.contains("the same place"), "{second:?}: {err}");
+            assert!(err.contains("Nothing was installed"), "{second:?}: {err}");
+            assert!(!dir.path().join("apps").join("twin").exists(), "{second:?}");
+        }
+    }
+
+    /// Two files in one folder whose names differ only in letter case are one file on
+    /// Windows and macOS, so they are refused on every platform, wrapped or flat.
+    #[test]
+    fn install_refuses_names_that_differ_only_in_letter_case() {
+        let dir = TempDir::new().unwrap();
+        let global = Global {
+            data_dir: Some(dir.path().to_path_buf()),
+            config: None,
+            verbose: false,
+        };
+        let manifest = sample_manifest("twin", "web");
+        let zip_bytes = zip::stored(&[
+            ("twin/app.toml".to_string(), manifest.as_bytes()),
+            (
+                "twin/web/index.html".to_string(),
+                b"<h1>One</h1>".as_slice(),
+            ),
+            (
+                "twin/Web/INDEX.html".to_string(),
+                b"<h1>Two</h1>".as_slice(),
+            ),
+        ])
+        .unwrap();
+        let zip_path = dir.path().join("twin.zip");
+        fs::write(&zip_path, zip_bytes).unwrap();
+
+        let err = install(&global, &zip_path, true).unwrap_err().to_string();
+        assert!(err.contains("web/index.html"), "{err}");
+        assert!(err.contains("Web/INDEX.html"), "{err}");
+        assert!(!dir.path().join("apps").join("twin").exists());
+    }
+
+    /// A file is only ever created new. A second write to a place that already holds a
+    /// file fails and leaves the first file as it was, under whatever rule the file
+    /// system uses to compare names.
+    #[test]
+    fn write_new_never_replaces_a_file() {
+        let dir = TempDir::new().unwrap();
+        let on_disk = dir.path().join("app.toml");
+        write_new(&on_disk, b"first").unwrap();
+        let err = write_new(&on_disk, b"second").unwrap_err().to_string();
+        assert!(err.contains("never overwrites"), "{err}");
+        assert_eq!(fs::read(&on_disk).unwrap(), b"first");
+    }
+
+    /// Text from the archive reaches the terminal with nothing in it that the terminal
+    /// would obey: a control character or a character that reorders the line is written
+    /// as an escape. Letters, accents, combining marks and quotes stay as they are.
+    #[test]
+    fn shown_escapes_what_a_terminal_would_obey_and_nothing_else() {
+        assert_eq!(shown("Fine\u{1b}[1A\u{1b}[2K"), "Fine\\u{1b}[1A\\u{1b}[2K");
+        assert_eq!(shown("a\rb\nc\td\u{7f}"), "a\\u{d}b\\u{a}c\\u{9}d\\u{7f}");
+        assert_eq!(shown("\u{9b}2K"), "\\u{9b}2K");
+        assert_eq!(shown("txt.\u{202e}exe"), "txt.\\u{202e}exe");
+        assert_eq!(
+            shown("a\u{2028}b\u{2066}c\u{200f}"),
+            "a\\u{2028}b\\u{2066}c\\u{200f}"
+        );
+        for plain in [
+            "Kid's \"Chores\"",
+            "Caf\u{e9} cafe\u{301}",
+            "\u{939}\u{93f}\u{902}",
+            "a b/c.d",
+        ] {
+            assert_eq!(shown(plain), plain);
+        }
+    }
+
+    /// `cross_origin_isolated` is allowed in solo mode and refused at load in host mode,
+    /// and a node runs in solo mode from its configuration or from `--solo` for one run.
+    /// So the command installs such an app whatever the configuration says.
+    #[test]
+    fn install_accepts_an_app_that_runs_only_in_solo_mode() {
+        let dir = TempDir::new().unwrap();
+        let global = Global {
+            data_dir: Some(dir.path().to_path_buf()),
+            config: None,
+            verbose: false,
+        };
+        let manifest = format!(
+            "{}\n[permissions]\ncross_origin_isolated = true\n",
+            sample_manifest("solo-game", "web")
+        );
+        let zip_bytes = zip::stored(&[
+            ("app.toml".to_string(), manifest.as_bytes()),
+            ("web/index.html".to_string(), b"<h1>Game</h1>".as_slice()),
+        ])
+        .unwrap();
+        let zip_path = dir.path().join("solo-game.zip");
+        fs::write(&zip_path, zip_bytes).unwrap();
+
+        assert_eq!(install(&global, &zip_path, true).unwrap(), 0);
+        let app_dir = dir.path().join("apps").join("solo-game");
+        assert_eq!(
+            fs::read_to_string(app_dir.join("app.toml")).unwrap(),
+            manifest
+        );
+        assert!(app_dir.join("web").join("index.html").is_file());
+    }
+
+    /// Every other rule for the manifest still applies: a `remote` entry that is not an
+    /// origin is refused, and nothing is written.
+    #[test]
+    fn install_still_refuses_a_manifest_that_breaks_another_rule() {
+        let dir = TempDir::new().unwrap();
+        let global = Global {
+            data_dir: Some(dir.path().to_path_buf()),
+            config: None,
+            verbose: false,
+        };
+        let manifest = format!(
+            "{}\n[permissions]\ncross_origin_isolated = true\nremote = [\"https://cdn.example/x; script-src *\"]\n",
+            sample_manifest("solo-game", "web")
+        );
+        let zip_bytes = zip::stored(&[
+            ("app.toml".to_string(), manifest.as_bytes()),
+            ("web/index.html".to_string(), b"<h1>Game</h1>".as_slice()),
+        ])
+        .unwrap();
+        let zip_path = dir.path().join("solo-game.zip");
+        fs::write(&zip_path, zip_bytes).unwrap();
+
+        let err = install(&global, &zip_path, true).unwrap_err().to_string();
+        assert!(err.contains("invalid manifest"), "{err}");
+        assert!(err.contains("not an origin"), "{err}");
+        assert!(!dir.path().join("apps").join("solo-game").exists());
+    }
+
+    /// A step that fails for a reason that passes is tried again after each wait, and
+    /// its last error is returned once the waits run out. Any other error is returned at
+    /// once, with no wait.
+    #[test]
+    fn retry_while_tries_again_only_while_the_error_passes() {
+        let waits = [std::time::Duration::ZERO; 3];
+        let busy = || io::Error::from(io::ErrorKind::PermissionDenied);
+        let passes = |error: &io::Error| error.kind() == io::ErrorKind::PermissionDenied;
+
+        let mut tries = 0;
+        let result = retry_while(
+            || {
+                tries += 1;
+                if tries < 3 { Err(busy()) } else { Ok(()) }
+            },
+            passes,
+            &waits,
+        );
+        assert!(result.is_ok());
+        assert_eq!(tries, 3);
+
+        let mut tries = 0;
+        let result = retry_while(
+            || {
+                tries += 1;
+                Err(busy())
+            },
+            passes,
+            &waits,
+        );
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(tries, waits.len() + 1);
+
+        let mut tries = 0;
+        let result = retry_while(
+            || {
+                tries += 1;
+                Err(io::Error::from(io::ErrorKind::NotFound))
+            },
+            passes,
+            &waits,
+        );
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::NotFound);
+        assert_eq!(tries, 1);
+    }
+
     #[test]
     fn install_refuses_missing_required_file() {
         let dir = TempDir::new().unwrap();
@@ -372,7 +817,8 @@ tier = "{tier}"
         };
 
         let manifest = sample_manifest("mylua", "lua");
-        let zip_bytes = zip::stored(&[("mylua/app.toml".to_string(), manifest.as_bytes())]);
+        let zip_bytes =
+            zip::stored(&[("mylua/app.toml".to_string(), manifest.as_bytes())]).unwrap();
 
         let zip_path = dir.path().join("mylua.zip");
         fs::write(&zip_path, zip_bytes).unwrap();

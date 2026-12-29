@@ -2,7 +2,7 @@
 // crates/privatium-core/src/pair/join.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-07
-// Last Modified: 2026-12-27
+// Last Modified: 2026-12-28
 // Summary: A node joining a cluster as the client of /ws/pair (spec/protocol.md §2.3.1, §7.4.2,
 //          spec/app-contract.md §6): the facts gathered under the node's lock before the
 //          socket opens, the exchange driven on the socket with the lock released, and what is
@@ -32,7 +32,9 @@ use futures_util::{SinkExt as _, StreamExt as _};
 use tokio_tungstenite::tungstenite::Message;
 use zeroize::Zeroizing;
 
-use super::handshake::{Client, ClientAdmitted, Direction, KIND_NODE, NodeClient, Paired};
+use super::handshake::{
+    Client, ClientAdmitted, Direction, EXPIRED_ELSEWHERE, KIND_NODE, NodeClient, Paired,
+};
 use super::{Code, Joined, PairError};
 use crate::identity::Certificate;
 use crate::local::PeerHint;
@@ -46,6 +48,14 @@ const EXCHANGE_TIMEOUT: Duration = Duration::from_secs(45);
 
 /// Frames on `/ws/pair` are a few kilobytes; the other node caps them the same way.
 const MAX_FRAME: usize = 8192;
+
+/// Why a join failed when nothing answered at the address, or the connection was refused.
+pub(crate) const UNREACHABLE: &str =
+    "could not reach that address; check that it is right and that Privatium is running there";
+
+/// Why a join failed when the address answered, but not with a pairing socket.
+pub(crate) const NOT_PRIVATIUM: &str =
+    "that address answered, but not as Privatium; check the address and the port number";
 
 /// What a node's side of a join needs once the socket is open, gathered under the lock
 /// by [`Node::join_start`] so nothing on the socket holds it. `Debug` prints no key.
@@ -62,6 +72,12 @@ pub struct JoinClient {
     label: Option<String>,
     own_id: String,
     own_pub: VerifyingKey,
+    /// The public key of the cluster this node is in, which an expired node compares
+    /// with the cluster that offers to admit it (`§2.3.1`).
+    own_cluster: VerifyingKey,
+    /// The ID of that cluster, which the outcome checks is still this node's before it
+    /// writes anything (`§2.3.1`).
+    cluster_id: String,
     url: String,
 }
 
@@ -98,6 +114,9 @@ pub enum JoinOutcome {
         /// Whether this node was re-admitted with its own key — it was expired at the
         /// exchange — in which case the certificate alone is replaced.
         readmission: bool,
+        /// The cluster this node was in when the exchange began. A node that has left it
+        /// since, or is no longer disposable, adopts nothing (`§2.3`).
+        cluster_id: String,
     },
     /// This node admitted the other: write its row and `node.admitted`.
     Admitted {
@@ -109,6 +128,10 @@ pub enum JoinOutcome {
         paired_at: String,
         /// Whether this was a re-admission of a key already registered.
         readmission: bool,
+        /// The cluster whose key `admit` carried. A node that has left it since, or whose
+        /// registry no longer says what it said of the other node, writes nothing
+        /// (`§2.3.1`).
+        cluster_id: String,
     },
 }
 
@@ -149,6 +172,19 @@ pub trait JoinNode {
         outcome: JoinOutcome,
         now: jiff::Timestamp,
     ) -> impl Future<Output = Result<Joined>> + Send;
+}
+
+/// The address an owner typed into the join form, read as `http://` when it names no
+/// scheme, such as `192.0.2.5:8420`. Whatever results still goes through
+/// [`join_target`], which refuses anything but `http://host[:port]`.
+#[must_use]
+pub fn typed_url(text: &str) -> String {
+    let text = text.trim();
+    if text.is_empty() || text.contains("://") {
+        text.to_owned()
+    } else {
+        format!("http://{text}")
+    }
 }
 
 /// `http://host[:port]`, and nothing else, as the URL of a node to join; the socket
@@ -257,6 +293,8 @@ impl Node {
                 label,
                 own_id: self.id().as_str().to_owned(),
                 own_pub: self.identity().verifying_key(),
+                own_cluster: self.identity().cluster_public(),
+                cluster_id: self.identity().cluster_id().as_str().to_owned(),
                 url: url.to_owned(),
             },
             text,
@@ -264,20 +302,29 @@ impl Node {
     }
 
     /// Apply what the exchange produced (`§2.3.1`): adopt the peer's cluster, or write
-    /// the peer's `sys_device` row and `node.admitted` as the admitter does.
+    /// the peer's `sys_device` row and `node.admitted` as the admitter does. The facts
+    /// the exchange was decided on were read when it began, and the lock was released
+    /// while it ran, so they are checked again here: a node that changed clusters,
+    /// paired or admitted someone, or whose registry now says something else about the
+    /// peer, writes nothing and is refused with [`PairError::Changed`].
     pub fn join_apply_at(&mut self, outcome: JoinOutcome, now: jiff::Timestamp) -> Result<Joined> {
         match outcome {
             JoinOutcome::Adopt {
                 admitted,
                 peer,
                 readmission,
-            } => self.adopt_cluster(admitted, peer, readmission, now),
+                cluster_id,
+            } => self.adopt_cluster(admitted, peer, readmission, &cluster_id, now),
             JoinOutcome::Admitted {
                 url,
                 paired,
                 paired_at,
                 readmission,
+                cluster_id,
             } => {
+                if !self.admission_holds(&cluster_id, &paired.device, readmission, now)? {
+                    return Err(PairError::Changed.into());
+                }
                 let detail = serde_json::to_string(&serde_json::json!({
                     "source": paired.source.to_string(),
                     "dialed": true,
@@ -392,6 +439,8 @@ impl JoinClient {
                 lam: self.lam,
                 own_id: self.own_id,
                 own_pub: self.own_pub,
+                own_cluster: self.own_cluster,
+                cluster_id: self.cluster_id,
                 url,
             },
             bytes,
@@ -414,6 +463,8 @@ pub struct JoinExchange {
     lam: u64,
     own_id: String,
     own_pub: VerifyingKey,
+    own_cluster: VerifyingKey,
+    cluster_id: String,
     url: String,
 }
 
@@ -447,6 +498,7 @@ pub struct JoinAwaiting {
     peer: PeerHint,
     /// This node was expired at the exchange, so what follows is a re-admission.
     readmission: bool,
+    cluster_id: String,
     url: String,
 }
 
@@ -456,13 +508,15 @@ pub struct JoinAdmitting {
     paired: Paired,
     paired_at: String,
     readmission: bool,
+    cluster_id: String,
     url: String,
 }
 
 impl JoinExchange {
     /// Decide the direction (`§2.3.1`) and, when this side admits, apply the registry's
-    /// word and seal `admit`. Refused by name when nobody can admit or the other node's
-    /// key is refused; nothing is sealed then.
+    /// word and seal `admit`. Refused by name when nobody can admit, the other node's
+    /// key is refused, or an expired node and its admitter are in different clusters;
+    /// nothing is sealed then.
     pub fn next(self, now: jiff::Timestamp) -> Result<JoinStep> {
         let refuse = |problem: String| Error::Join {
             url: self.url.clone(),
@@ -479,25 +533,41 @@ impl JoinExchange {
         let label = self.node.node_label.clone();
         let readmission = self.node.own.expired;
         match direction {
-            Direction::NodeAdmits => Ok(JoinStep::AwaitAdmit(Box::new(JoinAwaiting {
-                joiner: self.node.into_joiner(),
-                own_id: self.own_id,
-                own_pub: self.own_pub,
-                cluster_pub,
-                peer: PeerHint {
-                    id: peer_id,
-                    x25519_pub: peer_x25519,
-                    url: Some(self.url.clone()),
-                },
-                readmission,
-                url: self.url,
-            }))),
+            Direction::NodeAdmits => {
+                // An expired node is re-admitted into its own cluster and no other
+                // (§2.3.1), so it stops here when message 5 named a different one.
+                if readmission && cluster_pub != self.own_cluster {
+                    return Err(refuse(
+                        "this node's certificate has expired, and the other node belongs to another cluster; join a node of this node's own cluster instead (spec/protocol.md §2.3.1)"
+                            .to_owned(),
+                    ));
+                }
+                Ok(JoinStep::AwaitAdmit(Box::new(JoinAwaiting {
+                    joiner: self.node.into_joiner(),
+                    own_id: self.own_id,
+                    own_pub: self.own_pub,
+                    cluster_pub,
+                    peer: PeerHint {
+                        id: peer_id,
+                        x25519_pub: peer_x25519,
+                        url: Some(self.url.clone()),
+                    },
+                    readmission,
+                    cluster_id: self.cluster_id,
+                    url: self.url,
+                })))
+            }
             Direction::ClientAdmits => {
                 let readmission = match self.registered {
+                    // The same check the window's side makes: a registry that does not
+                    // hold an expired node's key is another cluster's.
+                    Registered::Unknown if self.node.node_flags.expired => {
+                        return Err(refuse(PairError::NoAdmitter(EXPIRED_ELSEWHERE).to_string()));
+                    }
                     Registered::Unknown => false,
                     Registered::Readmit => true,
                     Registered::Refused(RefusedWhy::Known) => {
-                        return Err(refuse(PairError::DeviceKnown.to_string()));
+                        return Err(refuse(PairError::NodeKnown.to_string()));
                     }
                 };
                 let certificate =
@@ -524,6 +594,7 @@ impl JoinExchange {
                         },
                         paired_at,
                         readmission,
+                        cluster_id: self.cluster_id,
                         url: self.url,
                     }),
                 })
@@ -555,6 +626,7 @@ impl JoinAwaiting {
             admitted,
             peer: self.peer.clone(),
             readmission: self.readmission,
+            cluster_id: self.cluster_id.clone(),
         })
     }
 
@@ -582,6 +654,7 @@ impl JoinAdmitting {
             paired: self.paired,
             paired_at: self.paired_at,
             readmission: self.readmission,
+            cluster_id: self.cluster_id,
         })
     }
 }
@@ -605,10 +678,8 @@ pub(crate) async fn join_over_socket(
         tokio_tungstenite::connect_async_with_config(target, Some(config), false),
     )
     .await
-    .map_err(|_| {
-        refuse("no answer from the other node; is it running and reachable at that URL?".to_owned())
-    })?
-    .map_err(|error| refuse(format!("could not open the pairing socket: {error}")))?;
+    .map_err(|_| refuse(UNREACHABLE.to_owned()))?
+    .map_err(|error| refuse(connect_problem(&error).to_owned()))?;
     let (mut socket, _) = connected;
     // The time limit covers each wait on the socket and no step of `node`. A step that
     // has started always finishes, on a blocking thread when the node shares a runtime,
@@ -642,6 +713,16 @@ pub(crate) async fn join_over_socket(
     };
     let _ = tokio::time::timeout_at(deadline, socket.close(None)).await;
     Ok(joined)
+}
+
+/// Why the socket did not open, in words that say what to check. The library's own text
+/// names operating system errors and HTTP internals, which tell an owner nothing.
+fn connect_problem(error: &tokio_tungstenite::tungstenite::Error) -> &'static str {
+    use tokio_tungstenite::tungstenite::Error as Socket;
+    match error {
+        Socket::Io(_) | Socket::Url(_) => UNREACHABLE,
+        _ => NOT_PRIVATIUM,
+    }
 }
 
 /// `wait`, given up at `deadline` with the refusal a caller reads when the other node
@@ -748,6 +829,22 @@ impl crate::identity::Identity {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_typed_address_without_a_scheme_is_read_as_http() {
+        assert_eq!(typed_url(" 192.0.2.5:8420 "), "http://192.0.2.5:8420");
+        assert_eq!(typed_url("desk.local"), "http://desk.local");
+        assert_eq!(typed_url("http://192.0.2.5:8420"), "http://192.0.2.5:8420");
+        // Another scheme is kept, so join_target refuses it by name.
+        assert_eq!(typed_url("https://192.0.2.5"), "https://192.0.2.5");
+        assert!(join_target(&typed_url("https://192.0.2.5")).is_err());
+        assert_eq!(typed_url("   "), "");
+        assert!(join_target(&typed_url("")).is_err());
+        assert_eq!(
+            join_target(&typed_url("192.0.2.5:8420")).ok().as_deref(),
+            Some("ws://192.0.2.5:8420/ws/pair")
+        );
+    }
 
     #[test]
     fn a_join_url_is_a_host_and_a_port_and_nothing_else() {

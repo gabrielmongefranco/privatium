@@ -2,7 +2,7 @@
 // crates/privatium-core/src/store/materialize.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-01
-// Last Modified: 2026-12-27
+// Last Modified: 2026-12-28
 // Summary: spec/protocol.md §4.5 in Rust over the staged log — the full replay that is the definition,
 //          the incremental apply that has to agree with it byte for byte, with or without
 //          comparing each event against the row's stored rank, the log tail a restore
@@ -39,8 +39,9 @@ use crate::store::schema::{Column, ID_COLUMN, Kind, Table};
 /// Ids whose winning event is a tombstone (`spec/protocol.md §4.6`).
 ///
 /// Derived, disposable, and in `cache/` — the set the data API consults to refuse a
-/// client-supplied ULID that has been deleted. Prefixed `pv_` so it cannot collide with a
-/// table an app declared under `spec/data-dictionary.md §5`'s naming rules.
+/// client-supplied ULID that has been deleted. Prefixed `pv_`, which
+/// `spec/data-dictionary.md §5` reserves and `Schema::parse` refuses in an app's names, so
+/// it cannot collide with a table an app declared.
 pub(crate) const TOMBSTONE_TABLE: &str = "pv_tombstone";
 
 /// The rank of every row's winning event (`spec/protocol.md §4.5`), one row per

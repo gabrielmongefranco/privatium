@@ -2,13 +2,13 @@
 // crates/privatium-core/tests/admission.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-07
-// Last Modified: 2026-12-27
+// Last Modified: 2026-12-28
 // Summary: Node admission against spec/protocol.md §2.3–§2.3.4, §6.1 and §7.4.2: two nodes in one
 //          process, each in its own data root, the eight messages driven as data through
 //          Node::pairing_* on the window's side and Node::join_* on the dialer's, in both
-//          directions; disposability, the swap, the expired state, re-admission, renewal at
-//          runtime, revocation, the cluster filter, and the first-start question a join
-//          settles (spec/app-contract.md §9).
+//          directions; disposability, the swap, two clocks that disagree, the expired state,
+//          re-admission, renewal at runtime, revocation, the cluster filter, and the
+//          first-start question a join settles (spec/app-contract.md §9).
 // Notes: See README file for documentation and full license information.
 //
 // Copyright © 2026 Gabriel Mongefranco
@@ -109,6 +109,39 @@ fn expire_certificate(root: &tempfile::TempDir, at: jiff::Timestamp, days_ago: i
     fs::write(path, serde_json::to_vec(&cert).unwrap()).unwrap();
 }
 
+/// Record another node of `node`'s cluster, as sync brings its rows: a `sys_device` row
+/// of kind node and a `sys_node` row whose certificate is valid until `until`. While
+/// `until` is ahead it is an active member, and this node's own expired certificate
+/// then waits for re-admission (`spec/protocol.md §2.3.1`).
+fn add_member(node: &mut Node, id: &str, until: jiff::Timestamp) {
+    let cluster = cluster_of(node);
+    node.sys_log_mut()
+        .put(
+            sys::DEVICE,
+            id,
+            &json!({
+                "kind": "node",
+                "replica": true,
+                "ed25519_pub": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+                "x25519_pub": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+                "paired_at": "2026-09-06T10:00:00.000Z",
+                "paired_via": "lan",
+            }),
+        )
+        .unwrap();
+    node.sys_log_mut()
+        .put(
+            sys::NODE,
+            id,
+            &json!({
+                "cluster_id": cluster,
+                "cert_expires_at": privatium_core::log::format_ts(until),
+            }),
+        )
+        .unwrap();
+    node.refresh().unwrap();
+}
+
 /// The outcome of one exchange, as each side reports it.
 #[derive(Debug)]
 struct Exchanged {
@@ -128,22 +161,34 @@ fn exchange(
     url: &str,
     when: jiff::Timestamp,
 ) -> Result<Exchanged, Error> {
-    let hello = node.pairing_hello(when);
+    exchange_at(node, client, url, when, when)
+}
+
+/// [`exchange`] with a clock for each side: `node_when` is what the window's side reads
+/// from its clock, `client_when` what the dialer reads from its own.
+fn exchange_at(
+    node: &mut Node,
+    client: &mut Node,
+    url: &str,
+    node_when: jiff::Timestamp,
+    client_when: jiff::Timestamp,
+) -> Result<Exchanged, Error> {
+    let hello = node.pairing_hello(node_when);
     let code = code_of(node);
-    let (mut joining, start) = client.join_start_at(url, code, &hello, when)?;
-    let (attempt, reply) = node.pairing_begin(fresh_source(), when, &start)?;
+    let (mut joining, start) = client.join_start_at(url, code, &hello, client_when)?;
+    let (attempt, reply) = node.pairing_begin(fresh_source(), node_when, &start)?;
     let confirm = joining.reply(&reply)?;
-    let (sealed, node_sealed) = node.pairing_confirm(attempt, &confirm, when)?;
-    let (decided, client_sealed) = joining.finish(&node_sealed, when)?;
-    let outcome = node.pairing_finish(sealed, &client_sealed, when)?;
-    let step = decided.next(when)?;
+    let (sealed, node_sealed) = node.pairing_confirm(attempt, &confirm, node_when)?;
+    let (decided, client_sealed) = joining.finish(&node_sealed, client_when)?;
+    let outcome = node.pairing_finish(sealed, &client_sealed, node_when)?;
+    let step = decided.next(client_when)?;
     match (outcome, step) {
         (PairOutcome::Admit(admission), JoinStep::AwaitAdmit(mut awaiting)) => {
-            let (pending, admit) = node.pairing_admit(admission, when)?;
-            let applied = awaiting.verify(&admit, when)?;
-            let joined = client.join_apply_at(applied, when)?;
+            let (pending, admit) = node.pairing_admit(admission, node_when)?;
+            let applied = awaiting.verify(&admit, client_when)?;
+            let joined = client.join_apply_at(applied, client_when)?;
             let message = awaiting.joined()?;
-            let paired = node.pairing_admitted(pending, &message, when)?;
+            let paired = node.pairing_admitted(pending, &message, node_when)?;
             assert_eq!(paired.device, client.id().as_str());
             Ok(Exchanged {
                 client: joined,
@@ -152,9 +197,9 @@ fn exchange(
             })
         }
         (PairOutcome::Join(admission), JoinStep::SendAdmit { bytes, pending }) => {
-            let (node_side, message) = node.pairing_adopt(admission, &bytes, when)?;
+            let (node_side, message) = node.pairing_adopt(admission, &bytes, node_when)?;
             let applied = pending.admitted(&message)?;
-            let joined = client.join_apply_at(applied, when)?;
+            let joined = client.join_apply_at(applied, client_when)?;
             Ok(Exchanged {
                 client: joined,
                 node_joined: node_side.joined,
@@ -718,6 +763,180 @@ fn test_spec_2_3_1_a_lost_joined_leaves_no_row_and_the_join_is_retried() {
     assert_eq!(audit_rows(&mut a, "node.admitted").len(), 1);
 }
 
+/// The outcome of the window `node` holds and the reason it failed, as `GET
+/// /api/v1/pair` reports them (`spec/protocol.md §9.2`).
+fn window_outcome(
+    node: &mut Node,
+    when: jiff::Timestamp,
+) -> (Option<&'static str>, Option<&'static str>) {
+    let window = node.refresh_pairing(when).unwrap().unwrap();
+    (window.outcome, window.failure)
+}
+
+/// One side of an admission stopped after both sealed messages: `node` owns the window
+/// and has consumed it, and neither `admit` nor `joined` has crossed.
+struct Midway {
+    admission: privatium_core::pair::Admission,
+    node_admits: bool,
+    decided: privatium_core::pair::join::JoinExchange,
+}
+
+/// Open a window for a node on `node` and run the exchange from `client` up to and
+/// including both sealed messages.
+fn seal(node: &mut Node, client: &mut Node, when: jiff::Timestamp) -> Midway {
+    node.pair_node_at(Duration::from_secs(120), when).unwrap();
+    let hello = node.pairing_hello(when);
+    let (mut joining, start) = client
+        .join_start_at("http://192.0.2.1:8420", code_of(node), &hello, when)
+        .unwrap();
+    let (attempt, reply) = node.pairing_begin(fresh_source(), when, &start).unwrap();
+    let confirm = joining.reply(&reply).unwrap();
+    let (sealed, node_sealed) = node.pairing_confirm(attempt, &confirm, when).unwrap();
+    let (decided, client_sealed) = joining.finish(&node_sealed, when).unwrap();
+    let (admission, node_admits) = match node.pairing_finish(sealed, &client_sealed, when).unwrap()
+    {
+        PairOutcome::Admit(admission) => (admission, true),
+        PairOutcome::Join(admission) => (admission, false),
+        PairOutcome::Device(_) => panic!("a node window pairs no device"),
+    };
+    Midway {
+        admission,
+        node_admits,
+        decided,
+    }
+}
+
+/// `spec/protocol.md §9.2` — a window for a node is consumed at the client's sealed
+/// message and reports `pending` from then until the admission ends: `admitted` once
+/// this node wrote the other's row, `joined` once this node adopted the other's
+/// cluster. A window nobody has used reports no outcome.
+#[test]
+fn test_spec_9_2_a_node_window_reports_pending_until_the_admission_ends() {
+    // The window's node admits the dialer.
+    let (root_a, root_b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let mut a = open(&root_a);
+    let mut b = open(&root_b);
+    pair_a_browser(&mut a, "b3nn8t2q");
+    let when = now();
+    a.pair_node_at(Duration::from_secs(120), when).unwrap();
+    assert_eq!(window_outcome(&mut a, when), (None, None));
+    let sealed = seal(&mut a, &mut b, when);
+    assert!(sealed.node_admits);
+    assert_eq!(
+        a.pairing().unwrap().consumed_by(),
+        Some(b.id().as_str()),
+        "consumed at the sealed message"
+    );
+    assert_eq!(window_outcome(&mut a, when), (Some("pending"), None));
+    assert!(sys_row(&a, "sys_device", b.id().as_str()).is_none());
+    let JoinStep::AwaitAdmit(mut awaiting) = sealed.decided.next(when).unwrap() else {
+        panic!("the fresh node awaits admit");
+    };
+    let (pending, admit_message) = a.pairing_admit(sealed.admission, when).unwrap();
+    assert_eq!(window_outcome(&mut a, when), (Some("pending"), None));
+    let applied = awaiting.verify(&admit_message, when).unwrap();
+    b.join_apply_at(applied, when).unwrap();
+    let message = awaiting.joined().unwrap();
+    a.pairing_admitted(pending, &message, when).unwrap();
+    assert_eq!(window_outcome(&mut a, when), (Some("admitted"), None));
+    assert!(sys_row(&a, "sys_device", b.id().as_str()).is_some());
+    let answered = serde_json::to_value(a.refresh_pairing(when).unwrap().unwrap()).unwrap();
+    assert_eq!(answered["outcome"], "admitted");
+    assert!(answered.get("failure").is_none(), "{answered}");
+
+    // The window's node is the one that joins.
+    let (root_c, root_d) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let mut c = open(&root_c);
+    let mut d = open(&root_d);
+    pair_a_browser(&mut d, "b3nn8t2q");
+    let when = now();
+    let sealed = seal(&mut c, &mut d, when);
+    assert!(!sealed.node_admits);
+    assert_eq!(window_outcome(&mut c, when), (Some("pending"), None));
+    let JoinStep::SendAdmit { bytes, pending } = sealed.decided.next(when).unwrap() else {
+        panic!("the established node sends admit");
+    };
+    let (_, message) = c.pairing_adopt(sealed.admission, &bytes, when).unwrap();
+    assert_eq!(window_outcome(&mut c, when), (Some("joined"), None));
+    assert_eq!(cluster_of(&c), cluster_of(&d));
+    let applied = pending.admitted(&message).unwrap();
+    d.join_apply_at(applied, when).unwrap();
+}
+
+/// `spec/protocol.md §9.2` — an admission that does not finish is reported as `failed`
+/// with the reason, and never as a success: a `joined` that does not arrive, a peer
+/// that leaves after its sealed message, and an `admit` this node cannot verify. A
+/// device other than the one that consumed the window changes nothing by leaving, an
+/// admission that began in an earlier window does not touch the next one, and a new
+/// window starts with no outcome.
+#[test]
+fn test_spec_9_2_a_failed_admission_is_reported_as_failed_and_never_as_a_success() {
+    let (root_a, root_b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let mut a = open(&root_a);
+    let mut b = open(&root_b);
+    pair_a_browser(&mut a, "b3nn8t2q");
+    let when = now();
+
+    // `joined` never arrives.
+    let sealed = seal(&mut a, &mut b, when);
+    let (pending, _) = a.pairing_admit(sealed.admission, when).unwrap();
+    a.pairing_admitted(pending, &[0; 32], when).unwrap_err();
+    let (outcome, failure) = window_outcome(&mut a, when);
+    assert_eq!(outcome, Some("failed"));
+    assert!(
+        failure.is_some_and(|why| why.contains("did not confirm")),
+        "{failure:?}"
+    );
+    assert!(sys_row(&a, "sys_device", b.id().as_str()).is_none());
+    let answered = serde_json::to_value(a.refresh_pairing(when).unwrap().unwrap()).unwrap();
+    assert_eq!(answered["outcome"], "failed");
+    assert_eq!(answered["failure"], failure.unwrap());
+
+    // A new window starts with no outcome; the peer leaves after its sealed message.
+    let later = when + jiff::SignedDuration::from_secs(5);
+    let sealed = seal(&mut a, &mut b, later);
+    assert_eq!(window_outcome(&mut a, later), (Some("pending"), None));
+    // Another attempt's device leaving is not this admission failing.
+    let window = a.pairing().unwrap().id().to_owned();
+    a.pairing_abandon("zzzzzzzz", &window, source(9)).unwrap();
+    assert_eq!(window_outcome(&mut a, later), (Some("pending"), None));
+    a.pairing_abandon(b.id().as_str(), &window, source(9))
+        .unwrap();
+    let (outcome, failure) = window_outcome(&mut a, later);
+    assert_eq!(outcome, Some("failed"));
+    assert!(failure.is_some());
+    assert!(sys_row(&a, "sys_device", b.id().as_str()).is_none());
+    drop(sealed);
+
+    // An admission begun in a window the owner has since replaced fails without a word
+    // on the new window.
+    let later = later + jiff::SignedDuration::from_secs(5);
+    let sealed = seal(&mut a, &mut b, later);
+    let (pending, _) = a.pairing_admit(sealed.admission, later).unwrap();
+    a.close_pairing(later).unwrap();
+    a.pair_node_at(Duration::from_secs(120), later).unwrap();
+    a.pairing_admitted(pending, &[0; 32], later).unwrap_err();
+    assert_eq!(window_outcome(&mut a, later), (None, None));
+
+    // This node is the one joining, and the `admit` it is sent does not open.
+    let (root_c, root_d) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let mut c = open(&root_c);
+    let mut d = open(&root_d);
+    pair_a_browser(&mut d, "b3nn8t2q");
+    let founded_by_c = cluster_of(&c);
+    let when = now();
+    let sealed = seal(&mut c, &mut d, when);
+    c.pairing_adopt(sealed.admission, &[0; 48], when)
+        .unwrap_err();
+    let (outcome, failure) = window_outcome(&mut c, when);
+    assert_eq!(outcome, Some("failed"));
+    assert!(
+        failure.is_some_and(|why| why.contains("could not verify")),
+        "{failure:?}"
+    );
+    assert_eq!(cluster_of(&c), founded_by_c, "nothing was adopted");
+}
+
 /// `spec/data-dictionary.md §3.1b` — a joined node writes no `sys_cluster` row for the
 /// cluster it joined and audits no founding; the founder's row is the founder's.
 #[test]
@@ -827,15 +1046,113 @@ fn test_spec_2_3_a_join_interrupted_mid_swap_completes_at_the_next_start() {
 }
 
 // ---------------------------------------------------------------------------------------
+// §2.3.2 — two clocks that disagree
+// ---------------------------------------------------------------------------------------
+
+/// Replace the certificate of `root`'s node with one issued at `issued` under its own
+/// cluster key, as a node whose clock read `issued` when it renewed holds.
+fn certificate_issued_at(root: &tempfile::TempDir, issued: jiff::Timestamp) {
+    let node = open(root);
+    let cert = node
+        .identity()
+        .sign_certificate(&node.identity().verifying_key(), issued)
+        .unwrap();
+    let path = node.paths().identity_dir().join("node.cert");
+    drop(node);
+    fs::write(path, serde_json::to_vec(&cert).unwrap()).unwrap();
+}
+
+/// `§2.3.2` — a join succeeds when the admitter's clock is a few seconds ahead of the
+/// joiner's. The certificate the admitter issues is dated by its own clock and checked
+/// by the joiner's, whichever side dialed; and a window's node that renewed by a clock
+/// ahead of the dialer's still starts and is still trusted by the dialer.
+#[test]
+fn test_spec_2_3_2_a_join_succeeds_when_the_admitters_clock_is_a_few_seconds_ahead() {
+    let joiner_clock = now();
+    let admitter_clock = joiner_clock + jiff::SignedDuration::from_secs(3);
+    let (root_a, root_b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let mut a = open(&root_a);
+    pair_a_browser(&mut a, "b3nn8t2q");
+
+    // The established admitter dials the fresh node's window.
+    let mut b = open(&root_b);
+    b.pair_node_at(Duration::from_secs(120), joiner_clock)
+        .unwrap();
+    let outcome = exchange_at(
+        &mut b,
+        &mut a,
+        "http://192.0.2.1:8420",
+        joiner_clock,
+        admitter_clock,
+    )
+    .unwrap();
+    assert!(outcome.node_joined, "the fresh node joined");
+    assert_eq!(cluster_of(&b), cluster_of(&a));
+    assert_eq!(
+        b.identity().certificate().issued_at,
+        privatium_core::log::format_ts(admitter_clock)
+    );
+    assert_eq!(b.standing(joiner_clock).unwrap(), Standing::Member);
+
+    // The admitter renewed by its clock, opens the window, and a fresh node dials it.
+    drop(a);
+    certificate_issued_at(&root_a, admitter_clock);
+    let mut a = open(&root_a);
+    let root_c = tempfile::tempdir().unwrap();
+    let mut c = open(&root_c);
+    a.pair_node_at(Duration::from_secs(120), admitter_clock)
+        .unwrap();
+    let outcome = exchange_at(
+        &mut a,
+        &mut c,
+        "http://192.0.2.1:8420",
+        admitter_clock,
+        joiner_clock,
+    )
+    .unwrap();
+    assert!(outcome.client.joined, "the fresh node joined");
+    assert_eq!(cluster_of(&c), cluster_of(&a));
+    assert_eq!(c.standing(joiner_clock).unwrap(), Standing::Member);
+}
+
+/// `§2.3.2` — clocks more than a day apart refuse the join and say so: the dialer reads
+/// the window's certificate as dated two days ahead, refuses it as a clock problem rather
+/// than an invalid message, and adopts nothing.
+#[test]
+fn test_spec_2_3_2_a_join_between_clocks_two_days_apart_is_refused_as_a_clock_problem() {
+    let (root_a, root_b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let mut a = open(&root_a);
+    pair_a_browser(&mut a, "b3nn8t2q");
+    let mut b = open(&root_b);
+    let founded = cluster_of(&b);
+    a.pair_node_at(Duration::from_secs(120), now()).unwrap();
+    let refused = exchange_at(
+        &mut a,
+        &mut b,
+        "http://192.0.2.1:8420",
+        now(),
+        now() - days(2),
+    )
+    .unwrap_err();
+    let message = refused.to_string();
+    assert!(message.contains("date and time"), "{message}");
+    assert!(!message.contains("invalid"), "{message}");
+    assert_eq!(cluster_of(&b), founded);
+}
+
+// ---------------------------------------------------------------------------------------
 // §2.3.1 — the expired state, re-admission, renewal at runtime
 // ---------------------------------------------------------------------------------------
 
-/// `§2.3.1` — an expired node starts for its owner alone: it opens, its standing says
-/// expired, `cert.expired` is written once across restarts, it opens no window for
-/// devices and advertises `pair = 0`, and it refuses to admit anyone.
+/// `§2.3.1` — an expired node with another active member starts for its owner alone: it
+/// opens, its standing says expired, `cert.expired` is written once across restarts, it
+/// opens no window for devices and advertises `pair = 0`, and it refuses to admit anyone.
 #[test]
 fn test_spec_2_3_1_an_expired_node_starts_for_its_owner_and_refuses_every_channel() {
     let root = tempfile::tempdir().unwrap();
+    let mut node = open(&root);
+    add_member(&mut node, "c4mm9t3r", now() + days(100));
+    drop(node);
     expire_certificate(&root, now(), 1);
     let mut node = open(&root);
     assert_eq!(node.standing(now()).unwrap(), Standing::Expired);
@@ -889,6 +1206,11 @@ fn test_spec_2_3_1_an_expired_node_is_readmitted_with_its_own_key_and_no_new_row
     node_row_b["cert_expires_at"] = Value::String(expired_at.clone());
     a.sys_log_mut().put(sys::NODE, &id_b, &node_row_b).unwrap();
     a.refresh().unwrap();
+    // B holds A's row after sync too, so A is an active member and B waits for it.
+    let node_row_a = sys_row(&a, "sys_node", a.id().as_str()).unwrap();
+    b.sys_log_mut()
+        .put(sys::NODE, a.id().as_str(), &node_row_a)
+        .unwrap();
     drop(b);
     expire_certificate(&root_b, now(), 1);
     let mut b = open(&root_b);
@@ -957,9 +1279,147 @@ fn test_spec_2_3_1_an_expired_node_is_readmitted_with_its_own_key_and_no_new_row
     assert_eq!(b.standing(now()).unwrap(), Standing::Expired);
 }
 
-/// `§2.3.1` — the certificate renews at runtime under ninety days and never at expiry:
-/// a fake clock at 91 days sees no renewal, at 89 days a renewal with the `sys_node`
-/// amendment and `cert.renewed`, at 180 days a refusal.
+/// Two nodes, each established in a cluster of its own with one paired browser; the
+/// second one's certificate has expired, and its cluster holds another active member, so
+/// it waits for re-admission rather than renewing alone. Returns both, reopened.
+fn an_established_node_and_an_expired_one_of_another_cluster(
+    root_a: &tempfile::TempDir,
+    root_b: &tempfile::TempDir,
+) -> (Node, Node) {
+    let mut a = open(root_a);
+    pair_a_browser(&mut a, "b3nn8t2q");
+    let mut b = open(root_b);
+    pair_a_browser(&mut b, "c4mm9t3r");
+    add_member(&mut b, "d5pp7t4s", now() + days(100));
+    drop(b);
+    expire_certificate(root_b, now(), 1);
+    let b = open(root_b);
+    assert_eq!(b.standing(now()).unwrap(), Standing::Expired);
+    assert_ne!(cluster_of(&a), cluster_of(&b));
+    (a, b)
+}
+
+/// `§2.3.1` — an expired node is re-admitted into its own cluster and no other: an
+/// admitter whose registry does not hold its key refuses it with 4403 and one audited
+/// failure, whichever side dialed, and neither node changes.
+#[test]
+fn test_spec_2_3_1_an_expired_node_of_another_cluster_is_refused_whichever_dialed() {
+    let (root_a, root_b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (mut a, mut b) =
+        an_established_node_and_an_expired_one_of_another_cluster(&root_a, &root_b);
+    let (cluster_a, cluster_b) = (cluster_of(&a), cluster_of(&b));
+    let (key_b, id_b) = (cluster_key(&root_b), b.id().as_str().to_owned());
+    let unchanged = |a: &mut Node, b: &mut Node| {
+        assert_eq!(cluster_of(a), cluster_a);
+        assert_eq!(cluster_of(b), cluster_b);
+        assert_eq!(cluster_key(&root_b), key_b);
+        assert_eq!(b.standing(now()).unwrap(), Standing::Expired);
+        b.refresh().unwrap();
+        assert!(sys_row(b, "sys_device", "c4mm9t3r").is_some());
+        assert!(
+            sys_row(b, "sys_cluster", &cluster_b).is_some(),
+            "the cluster the expired node founded keeps its row"
+        );
+        assert!(sys_row(a, "sys_device", &id_b).is_none());
+        assert!(audit_rows(a, "node.admitted").is_empty());
+    };
+
+    // The expired node dials the other cluster's window: the node refuses to admit it.
+    let refused = admit(&mut a, &mut b, now()).unwrap_err();
+    let Error::Pair(error @ PairError::NoAdmitter(_)) = &refused else {
+        panic!("{refused}");
+    };
+    assert_eq!(error.close_code(), 4403);
+    assert!(refused.to_string().contains("its own cluster"), "{refused}");
+    let failed = audit_rows(&mut a, "pair.failed");
+    assert_eq!(failed.len(), 1);
+    assert!(
+        failed[0]["detail"]
+            .as_str()
+            .unwrap()
+            .contains("expired node of another cluster")
+    );
+    unchanged(&mut a, &mut b);
+
+    // The other way round: the established node dials the expired node's window, and
+    // refuses before it seals `admit`.
+    let refused = admit(&mut b, &mut a, now()).unwrap_err();
+    assert!(matches!(refused, Error::Join { .. }), "{refused}");
+    assert!(refused.to_string().contains("its own cluster"), "{refused}");
+    unchanged(&mut a, &mut b);
+}
+
+/// `§2.3.1` — the expired node makes the same check itself: when an admitter of another
+/// cluster would admit it, because that cluster's registry still holds a row for its
+/// key, it refuses the admission and keeps its key, its cluster and its rows.
+#[test]
+fn test_spec_2_3_1_an_expired_node_refuses_an_admission_into_another_cluster() {
+    let (root_a, root_b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (mut a, mut b) =
+        an_established_node_and_an_expired_one_of_another_cluster(&root_a, &root_b);
+    let (cluster_a, cluster_b) = (cluster_of(&a), cluster_of(&b));
+    let (key_b, id_b) = (cluster_key(&root_b), b.id().as_str().to_owned());
+    let cert_b = b.identity().certificate().clone();
+    // A's registry holds B as a member of A's cluster whose certificate expired, as it
+    // would had B belonged to that cluster before it founded its own.
+    let mut node_row_b = sys_row(&b, "sys_node", &id_b).unwrap();
+    node_row_b["cluster_id"] = Value::String(cluster_a.clone());
+    node_row_b["cert_expires_at"] = Value::String(privatium_core::log::format_ts(now() - days(1)));
+    a.sys_log_mut().put(sys::NODE, &id_b, &node_row_b).unwrap();
+    a.sys_log_mut()
+        .put(
+            sys::DEVICE,
+            &id_b,
+            &json!({
+                "kind": "node",
+                "replica": true,
+                "ed25519_pub": b.identity().public_key_base64(),
+                "x25519_pub": b.identity().x25519_public_base64(),
+                "paired_at": "2026-09-06T10:00:00.000Z",
+                "paired_via": "lan",
+            }),
+        )
+        .unwrap();
+    a.refresh().unwrap();
+    let unchanged = |b: &mut Node| {
+        assert_eq!(cluster_of(b), cluster_b);
+        assert_eq!(cluster_key(&root_b), key_b);
+        assert_eq!(b.identity().certificate(), &cert_b);
+        assert_eq!(b.standing(now()).unwrap(), Standing::Expired);
+        b.refresh().unwrap();
+        assert!(sys_row(b, "sys_device", "c4mm9t3r").is_some());
+        assert!(sys_row(b, "sys_cluster", &cluster_b).is_some());
+    };
+
+    // The expired node dials: message 5 names a cluster that is not its own, so it
+    // refuses before it waits for `admit`.
+    let refused = admit(&mut a, &mut b, now()).unwrap_err();
+    assert!(matches!(refused, Error::Join { .. }), "{refused}");
+    assert!(refused.to_string().contains("another cluster"), "{refused}");
+    unchanged(&mut b);
+
+    // The expired node is dialed: it refuses the `admit` it is sent, audits the
+    // failure, and adopts nothing.
+    let refused = admit(&mut b, &mut a, now()).unwrap_err();
+    assert!(
+        matches!(refused, Error::Pair(PairError::Admit)),
+        "{refused}"
+    );
+    let failed = audit_rows(&mut b, "pair.failed");
+    assert_eq!(failed.len(), 1);
+    assert!(
+        failed[0]["detail"]
+            .as_str()
+            .unwrap()
+            .contains("admission not verified")
+    );
+    unchanged(&mut b);
+    assert!(audit_rows(&mut a, "node.admitted").is_empty());
+}
+
+/// `§2.3.1` — the certificate renews at runtime under ninety days and never at expiry
+/// while another member is active: a fake clock at 89 days sees no renewal, at 91 days
+/// a renewal with the `sys_node` amendment and `cert.renewed`, and past expiry a refusal.
 #[test]
 fn test_spec_2_3_1_certificate_renews_at_runtime_under_ninety_days_and_never_at_expiry() {
     let root = tempfile::tempdir().unwrap();
@@ -991,6 +1451,7 @@ fn test_spec_2_3_1_certificate_renews_at_runtime_under_ninety_days_and_never_at_
         .unwrap(),
         after
     );
+    add_member(&mut node, "c4mm9t3r", issued + days(400));
     let refused = node
         .renew_certificate_if_due(issued + days(91 + 180))
         .unwrap_err();
@@ -1002,6 +1463,171 @@ fn test_spec_2_3_1_certificate_renews_at_runtime_under_ninety_days_and_never_at_
         "{refused}"
     );
     assert_eq!(node.identity().certificate(), &after);
+}
+
+/// `§2.3.1` — a node whose `sys_node` table holds no other active member renews its own
+/// expired certificate, at start and at the daily check, since no member exists that
+/// could re-admit it. It is a member again, says so in `cert.renewed`, and is never told
+/// it expired. A node that finds itself revoked never renews this way.
+#[test]
+fn test_spec_2_3_1_an_expired_node_with_no_other_active_member_renews_its_own_certificate() {
+    let root = tempfile::tempdir().unwrap();
+    let node = open(&root);
+    let renewed_before = common::audit_rows(&node, "cert.renewed").len();
+    drop(node);
+
+    // At start.
+    expire_certificate(&root, now(), 1);
+    let mut node = open(&root);
+    assert_eq!(node.standing(now()).unwrap(), Standing::Member);
+    assert!(!node.identity().is_expired(now()));
+    assert!(node.renewed_alone());
+    let cert = node.identity().certificate().clone();
+    assert_eq!(
+        sys_row(&node, "sys_node", node.id().as_str()).unwrap()["cert_expires_at"],
+        cert.expires_at
+    );
+    assert_eq!(
+        serde_json::from_slice::<privatium_core::identity::Certificate>(
+            &fs::read(node.paths().identity_dir().join("node.cert")).unwrap()
+        )
+        .unwrap(),
+        cert
+    );
+    // Replacing node.cert by hand is itself recorded as a renewal at start, so the count
+    // is only known to have grown.
+    assert!(audit_rows(&mut node, "cert.renewed").len() > renewed_before);
+    assert!(audit_rows(&mut node, "cert.expired").is_empty());
+
+    // At the daily check, with a clock past the renewed certificate's expiry. Members of
+    // another cluster, revoked members and expired members do not count.
+    let issued: jiff::Timestamp = cert.issued_at.parse().unwrap();
+    let later = issued + days(181);
+    add_member(&mut node, "d5nn0v4s", later - days(1));
+    add_member(&mut node, "e6pp1w5t", later + days(30));
+    let mut revoked = sys_row(&node, "sys_device", "e6pp1w5t").unwrap();
+    revoked["revoked_at"] = Value::String("2026-09-07T00:00:00.000Z".into());
+    node.sys_log_mut()
+        .put(sys::DEVICE, "e6pp1w5t", &revoked)
+        .unwrap();
+    add_member(&mut node, "f7qq2x6v", later + days(30));
+    node.sys_log_mut()
+        .put(
+            sys::REVOCATION,
+            "f7qq2x6v",
+            &json!({ "revoked_at": "2026-09-07T00:00:00.000Z", "revoked_by": "as3nn9tm" }),
+        )
+        .unwrap();
+    node.sys_log_mut()
+        .put(
+            sys::NODE,
+            "g8rr3y7w",
+            &json!({
+                "cluster_id": "zzzzzzzz",
+                "cert_expires_at": privatium_core::log::format_ts(later + days(30)),
+            }),
+        )
+        .unwrap();
+    node.refresh().unwrap();
+    assert!(node.renew_certificate_if_due(later).unwrap());
+    assert!(!node.identity().is_expired(later));
+    assert_eq!(
+        node.identity().certificate().issued_at,
+        privatium_core::log::format_ts(later)
+    );
+
+    // A node named in sys_node_revocation is re-initialized, never renewed.
+    drop(node);
+    let root = tempfile::tempdir().unwrap();
+    let mut node = open(&root);
+    let id = node.id().as_str().to_owned();
+    node.sys_log_mut()
+        .put(
+            sys::REVOCATION,
+            &id,
+            &json!({ "revoked_at": "2026-09-07T00:00:00.000Z", "revoked_by": "c4mm9t3r" }),
+        )
+        .unwrap();
+    drop(node);
+    expire_certificate(&root, now(), 1);
+    let mut node = open(&root);
+    assert_eq!(node.standing(now()).unwrap(), Standing::Revoked);
+    assert!(node.identity().is_expired(now()));
+    assert!(!node.renewed_alone());
+    let refused = node.renew_certificate_if_due(now()).unwrap_err();
+    assert!(
+        matches!(
+            refused,
+            Error::Certificate(privatium_core::identity::CertificateError::Expired)
+        ),
+        "{refused}"
+    );
+}
+
+/// `§2.3.1` — a node with another active member still needs re-admission: its expired
+/// certificate is not renewed at start or at the daily check, and its standing says
+/// expired until a member re-admits it.
+#[test]
+fn test_spec_2_3_1_an_expired_node_with_another_active_member_still_needs_readmission() {
+    let root = tempfile::tempdir().unwrap();
+    let mut node = open(&root);
+    add_member(&mut node, "c4mm9t3r", now() + days(100));
+    drop(node);
+    expire_certificate(&root, now(), 1);
+    let mut node = open(&root);
+    assert_eq!(node.standing(now()).unwrap(), Standing::Expired);
+    assert!(!node.renewed_alone());
+    let before = node.identity().certificate().clone();
+    let refused = node.renew_certificate_if_due(now()).unwrap_err();
+    assert!(
+        matches!(
+            refused,
+            Error::Certificate(privatium_core::identity::CertificateError::Expired)
+        ),
+        "{refused}"
+    );
+    assert_eq!(node.identity().certificate(), &before);
+    assert_eq!(node.standing(now()).unwrap(), Standing::Expired);
+    assert_eq!(audit_rows(&mut node, "cert.expired").len(), 1);
+}
+
+/// `§2.3.1` — deleting `node.cert` renews nothing: the node puts back the certificate its
+/// own `sys_node` row records, so an expired node with another active member is still
+/// expired after a restart, and an unexpired one keeps the certificate it had.
+#[test]
+fn test_spec_2_3_1_a_deleted_certificate_is_restored_from_the_record_and_never_renewed() {
+    let root = tempfile::tempdir().unwrap();
+    let node = open(&root);
+    let path = node.paths().identity_dir().join("node.cert");
+    let valid = node.identity().certificate().clone();
+    drop(node);
+    fs::remove_file(&path).unwrap();
+    let node = open(&root);
+    assert_eq!(node.identity().certificate(), &valid);
+    assert_eq!(
+        serde_json::from_slice::<privatium_core::identity::Certificate>(&fs::read(&path).unwrap())
+            .unwrap(),
+        valid
+    );
+    drop(node);
+
+    let mut node = open(&root);
+    add_member(&mut node, "c4mm9t3r", now() + days(100));
+    drop(node);
+    expire_certificate(&root, now(), 1);
+    let node = open(&root);
+    assert_eq!(node.standing(now()).unwrap(), Standing::Expired);
+    let expired = node.identity().certificate().clone();
+    drop(node);
+    fs::remove_file(&path).unwrap();
+    let node = open(&root);
+    assert_eq!(node.standing(now()).unwrap(), Standing::Expired);
+    assert_eq!(node.identity().certificate(), &expired);
+    assert_eq!(
+        serde_json::from_slice::<privatium_core::identity::Certificate>(&fs::read(&path).unwrap())
+            .unwrap(),
+        expired
+    );
 }
 
 // ---------------------------------------------------------------------------------------
@@ -1282,6 +1908,136 @@ fn test_spec_7_4_2_a_revoked_nodes_key_cannot_be_admitted_again() {
 }
 
 // ---------------------------------------------------------------------------------------
+// §2.3.5 — cluster rotation
+// ---------------------------------------------------------------------------------------
+
+/// Copy each node's own `_sys` log into the other's log folder, as a file syncer would,
+/// so that each holds the rows the other wrote (`spec/protocol.md §10.5`).
+fn sync_sys(a: &mut Node, b: &mut Node) {
+    let from_a = fs::read(a.paths().app_log(sys::SLUG, a.id())).unwrap();
+    let from_b = fs::read(b.paths().app_log(sys::SLUG, b.id())).unwrap();
+    common::deliver_file(
+        &b.paths().app_log_dir(sys::SLUG),
+        &format!("{}.jsonl", a.id()),
+        &from_a,
+    );
+    common::deliver_file(
+        &a.paths().app_log_dir(sys::SLUG),
+        &format!("{}.jsonl", b.id()),
+        &from_b,
+    );
+    a.refresh().unwrap();
+    b.refresh().unwrap();
+}
+
+/// Two nodes of one cluster, each holding the other's rows: A with a paired browser
+/// admits B, and their `_sys` logs cross. Returns the old IDs of A and B.
+fn two_synced_nodes(
+    root_a: &tempfile::TempDir,
+    root_b: &tempfile::TempDir,
+) -> (Node, Node, String, String) {
+    let mut a = open(root_a);
+    let mut b = open(root_b);
+    pair_a_browser(&mut a, "b3nn8t2q");
+    admit(&mut a, &mut b, now()).unwrap();
+    sync_sys(&mut a, &mut b);
+    let (id_a, id_b) = (a.id().as_str().to_owned(), b.id().as_str().to_owned());
+    assert!(sys_row(&a, "sys_node", &id_b).is_some());
+    assert!(sys_row(&b, "sys_node", &id_a).is_some());
+    assert!(sys_row(&b, "sys_device", "b3nn8t2q").is_some());
+    (a, b, id_a, id_b)
+}
+
+/// `§2.3.5` — the rotation procedure, end to end with two synced nodes: each node is
+/// stopped, its whole `identity/` folder deleted and started again, so it has a new key
+/// and founds a cluster of its own. One opens a window for a node and the other joins it
+/// as a new node, although both still hold the old cluster's rows. The old rows, the
+/// two nodes' old IDs among them, are then revoked from the devices page.
+#[test]
+fn test_spec_2_3_5_rotation_gives_each_node_a_new_key_and_two_synced_nodes_join_again() {
+    let (root_a, root_b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (a, b, old_a, old_b) = two_synced_nodes(&root_a, &root_b);
+    let old_cluster = cluster_of(&a);
+    drop((a, b));
+    for root in [&root_a, &root_b] {
+        fs::remove_dir_all(root.path().join("identity")).unwrap();
+    }
+    let mut a = open(&root_a);
+    let mut b = open(&root_b);
+    assert_ne!(a.id().as_str(), old_a);
+    assert_ne!(b.id().as_str(), old_b);
+    assert_ne!(cluster_of(&a), old_cluster);
+    assert_ne!(cluster_of(&a), cluster_of(&b));
+    assert!(a.is_disposable().unwrap() && b.is_disposable().unwrap());
+    // The old cluster's rows are still there, and do not stand in the way.
+    assert!(sys_row(&a, "sys_device", &old_b).is_some());
+    assert!(sys_row(&b, "sys_device", &old_a).is_some());
+
+    let outcome = admit(&mut a, &mut b, now()).unwrap();
+    assert!(outcome.client.joined && !outcome.client.readmitted);
+    assert_eq!(cluster_of(&b), cluster_of(&a));
+    assert_eq!(b.standing(now()).unwrap(), Standing::Member);
+    assert_eq!(
+        sys_row(&a, "sys_device", b.id().as_str()).unwrap()["kind"],
+        "node"
+    );
+
+    // Every row the old cluster paired is revoked, the two old node IDs included.
+    a.revoke_node(&old_a, Some("cluster rotated"), now())
+        .unwrap();
+    a.revoke_node(&old_b, Some("cluster rotated"), now())
+        .unwrap();
+    a.revoke_device("b3nn8t2q", Some("cluster rotated"), now())
+        .unwrap();
+    for id in [&old_a, &old_b] {
+        assert!(a.node_revoked(id).unwrap(), "{id}");
+    }
+    assert!(sys_row(&a, "sys_device", "b3nn8t2q").unwrap()["revoked_at"].is_string());
+    assert_eq!(a.standing(now()).unwrap(), Standing::Member);
+}
+
+/// `§2.3.5`, `§2.3.1` — a node re-founded with the key it had is refused as already
+/// registered, from either side, and the refusal tells the owner what to do with a
+/// node: delete its identity folder and join again. It never asks for a new device key.
+#[test]
+fn test_spec_2_3_5_a_node_refounded_with_its_old_key_is_told_to_join_with_a_new_one() {
+    let (root_a, root_b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (a, b, _, _) = two_synced_nodes(&root_a, &root_b);
+    drop((a, b));
+    for root in [&root_a, &root_b] {
+        for file in ["cluster.key", "cluster.pub", "node.cert"] {
+            fs::remove_file(root.path().join("identity").join(file)).unwrap();
+        }
+    }
+    let mut a = open(&root_a);
+    let mut b = open(&root_b);
+    assert!(a.is_disposable().unwrap() && b.is_disposable().unwrap());
+
+    // The window's side refuses the dialer's key at its registry check.
+    let refused = admit(&mut a, &mut b, now()).unwrap_err();
+    assert!(
+        matches!(refused, Error::Pair(PairError::NodeKnown)),
+        "{refused}"
+    );
+    let message = refused.to_string();
+    assert!(message.contains("identity folder"), "{message}");
+    assert!(!message.contains("device key"), "{message}");
+    assert!(
+        message.len() <= 120,
+        "a close reason carries it whole: {message}"
+    );
+    assert_ne!(cluster_of(&b), cluster_of(&a));
+
+    // The dialer refuses the window's key when it is the side that admits.
+    pair_a_browser(&mut a, "c4mm9t3r");
+    let refused = admit(&mut b, &mut a, now()).unwrap_err();
+    let message = refused.to_string();
+    assert!(message.contains("identity folder"), "{message}");
+    assert!(!message.contains("device key"), "{message}");
+    assert_ne!(cluster_of(&b), cluster_of(&a));
+}
+
+// ---------------------------------------------------------------------------------------
 // §6.1 — the cluster filter
 // ---------------------------------------------------------------------------------------
 
@@ -1364,4 +2120,214 @@ fn record(id: &str, cluster: &str) -> Discovered {
         seen_at: now(),
         instance: format!("{id}._privatium._tcp.local."),
     }
+}
+
+/// A revocation row for `id`, as the owner's **Revoke** on another node writes it.
+fn revoke_key(node: &mut Node, id: &str) {
+    node.sys_log_mut()
+        .put(
+            sys::REVOCATION,
+            id,
+            &json!({ "revoked_at": "2026-09-06T10:00:00.000Z", "revoked_by": "zzzzzzzz" }),
+        )
+        .unwrap();
+    node.refresh().unwrap();
+}
+
+/// `spec/protocol.md §2.3` — a node discards the cluster it founded only while it is
+/// disposable, judged when it adopts and not only when the exchange began. A joiner that
+/// paired something, or that joined another cluster, while the exchange ran adopts
+/// nothing, sends no `joined`, and keeps its identity, whichever side owns the window.
+#[test]
+fn test_spec_2_3_a_joiner_that_changed_during_the_exchange_adopts_nothing() {
+    // The dialer joins, and pairs a browser while the exchange runs.
+    let (root_a, root_b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let mut a = open(&root_a);
+    let mut b = open(&root_b);
+    pair_a_browser(&mut a, "b3nn8t2q");
+    let founded_by_b = cluster_of(&b);
+    let when = now();
+    let midway = seal(&mut a, &mut b, when);
+    assert!(midway.node_admits);
+    let JoinStep::AwaitAdmit(mut awaiting) = midway.decided.next(when).unwrap() else {
+        panic!("the window's node admits");
+    };
+    let (_pending, sealed_admit) = a.pairing_admit(midway.admission, when).unwrap();
+    let applied = awaiting.verify(&sealed_admit, when).unwrap();
+    pair_a_browser(&mut b, "c4pp9v3r");
+    let refused = b.join_apply_at(applied, when).unwrap_err();
+    assert!(
+        matches!(refused, Error::Pair(PairError::Changed)),
+        "{refused}"
+    );
+    assert_eq!(cluster_of(&b), founded_by_b, "nothing was adopted");
+    assert_ne!(cluster_key(&root_b), cluster_key(&root_a));
+
+    // The window's node joins, and pairs something while the exchange runs.
+    let (root_c, root_d) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let mut c = open(&root_c);
+    let mut d = open(&root_d);
+    pair_a_browser(&mut d, "b3nn8t2q");
+    let founded_by_c = cluster_of(&c);
+    let when = now();
+    let midway = seal(&mut c, &mut d, when);
+    assert!(!midway.node_admits);
+    let JoinStep::SendAdmit { bytes, .. } = midway.decided.next(when).unwrap() else {
+        panic!("the dialer admits");
+    };
+    pair_a_browser(&mut c, "c4pp9v3r");
+    let failed_before = audit_rows(&mut c, "pair.failed").len();
+    let refused = c.pairing_adopt(midway.admission, &bytes, when).unwrap_err();
+    assert!(
+        matches!(refused, Error::Pair(PairError::Changed)),
+        "{refused}"
+    );
+    assert_eq!(PairError::Changed.close_code(), 4403);
+    assert_eq!(cluster_of(&c), founded_by_c, "nothing was adopted");
+    assert_eq!(audit_rows(&mut c, "pair.failed").len(), failed_before + 1);
+    let (outcome, failure) = window_outcome(&mut c, when);
+    assert_eq!(outcome, Some("failed"));
+    assert!(
+        failure.is_some_and(|why| why.contains("changed")),
+        "{failure:?}"
+    );
+
+    // The window's node joins another cluster first, from its own join form.
+    let (root_e, root_f, root_g) = (
+        tempfile::tempdir().unwrap(),
+        tempfile::tempdir().unwrap(),
+        tempfile::tempdir().unwrap(),
+    );
+    let mut e = open(&root_e);
+    let mut f = open(&root_f);
+    let mut g = open(&root_g);
+    pair_a_browser(&mut f, "b3nn8t2q");
+    pair_a_browser(&mut g, "b3nn8t2q");
+    let when = now();
+    let midway = seal(&mut e, &mut f, when);
+    let JoinStep::SendAdmit { bytes, .. } = midway.decided.next(when).unwrap() else {
+        panic!("the dialer admits");
+    };
+    let later = when + jiff::SignedDuration::from_secs(1);
+    admit(&mut g, &mut e, later).unwrap();
+    let joined_g = cluster_of(&e);
+    assert_eq!(joined_g, cluster_of(&g));
+    let refused = e
+        .pairing_adopt(midway.admission, &bytes, later)
+        .unwrap_err();
+    assert!(
+        matches!(refused, Error::Pair(PairError::Changed)),
+        "{refused}"
+    );
+    assert_eq!(
+        cluster_of(&e),
+        joined_g,
+        "the second cluster was not adopted"
+    );
+}
+
+/// `spec/protocol.md §2.3.1` — the admitter's registry check holds when it writes, not
+/// only when the exchange began. When the joiner's key is revoked while the exchange
+/// runs, the admitter writes no row and no `node.admitted`, whichever side owns the
+/// window; the window's side also audits the refusal and reports the admission failed.
+#[test]
+fn test_spec_2_3_1_an_admitter_whose_registry_changed_during_the_exchange_writes_no_row() {
+    // The window's node admits the dialer.
+    let (root_a, root_b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let mut a = open(&root_a);
+    let mut b = open(&root_b);
+    pair_a_browser(&mut a, "b3nn8t2q");
+    let id_b = b.id().as_str().to_owned();
+    let when = now();
+    let midway = seal(&mut a, &mut b, when);
+    let JoinStep::AwaitAdmit(mut awaiting) = midway.decided.next(when).unwrap() else {
+        panic!("the window's node admits");
+    };
+    let (pending, sealed_admit) = a.pairing_admit(midway.admission, when).unwrap();
+    let applied = awaiting.verify(&sealed_admit, when).unwrap();
+    b.join_apply_at(applied, when).unwrap();
+    let joined = awaiting.joined().unwrap();
+    revoke_key(&mut a, &id_b);
+    let failed_before = audit_rows(&mut a, "pair.failed").len();
+    let refused = a.pairing_admitted(pending, &joined, when).unwrap_err();
+    assert!(
+        matches!(refused, Error::Pair(PairError::Changed)),
+        "{refused}"
+    );
+    assert!(sys_row(&a, "sys_device", &id_b).is_none());
+    assert!(audit_rows(&mut a, "node.admitted").is_empty());
+    assert_eq!(audit_rows(&mut a, "pair.failed").len(), failed_before + 1);
+    let (outcome, failure) = window_outcome(&mut a, when);
+    assert_eq!(outcome, Some("failed"));
+    assert!(
+        failure.is_some_and(|why| why.contains("changed")),
+        "{failure:?}"
+    );
+
+    // The dialer admits the window's node.
+    let (root_c, root_d) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let mut c = open(&root_c);
+    let mut d = open(&root_d);
+    pair_a_browser(&mut d, "b3nn8t2q");
+    let id_c = c.id().as_str().to_owned();
+    let when = now();
+    let midway = seal(&mut c, &mut d, when);
+    let JoinStep::SendAdmit { bytes, pending } = midway.decided.next(when).unwrap() else {
+        panic!("the dialer admits");
+    };
+    let (_, joined) = c.pairing_adopt(midway.admission, &bytes, when).unwrap();
+    let applied = pending.admitted(&joined).unwrap();
+    revoke_key(&mut d, &id_c);
+    let refused = d.join_apply_at(applied, when).unwrap_err();
+    assert!(
+        matches!(refused, Error::Pair(PairError::Changed)),
+        "{refused}"
+    );
+    assert!(sys_row(&d, "sys_device", &id_c).is_none());
+    assert!(audit_rows(&mut d, "node.admitted").is_empty());
+}
+
+/// A joiner records its adoption in its registry as one batch right after the identity
+/// swap: the tombstone of the cluster it founded, its amended `sys_node` row and its
+/// amended `sys_device` row reach the `_sys` log together or not at all
+/// (`spec/protocol.md §2.3`, `§4.1`).
+#[test]
+fn a_joiner_amends_its_registry_in_one_batch() {
+    let (root_a, root_b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let mut a = open(&root_a);
+    let mut b = open(&root_b);
+    pair_a_browser(&mut a, "b3nn8t2q");
+    let founded = cluster_of(&b);
+    admit(&mut a, &mut b, now()).unwrap();
+    let joined = cluster_of(&b);
+    let id_b = b.id().as_str().to_owned();
+    let lines: Vec<Value> = fs::read_to_string(b.paths().app_log("_sys", b.id()))
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let first = lines
+        .iter()
+        .position(|line| line["tbl"] == "sys_cluster" && line["op"] == "del")
+        .expect("the founded cluster is tombstoned");
+    assert_eq!(lines[first]["id"], founded.as_str());
+    assert_eq!(lines[first]["batch"], 3, "{}", lines[first]);
+    let batch = &lines[first..first + 3];
+    let seq = lines[first]["seq"].as_u64().unwrap();
+    for (offset, line) in batch.iter().enumerate() {
+        assert_eq!(line["ts"], lines[first]["ts"], "{line}");
+        assert_eq!(line["seq"].as_u64(), Some(seq + offset as u64), "{line}");
+    }
+    assert!(
+        batch.iter().any(|line| line["tbl"] == "sys_node"
+            && line["id"] == id_b.as_str()
+            && line["d"]["cluster_id"] == joined.as_str()),
+        "{batch:?}"
+    );
+    assert!(
+        batch.iter().any(|line| line["tbl"] == "sys_device"
+            && line["id"] == id_b.as_str()
+            && line["d"]["paired_via"] == "lan"),
+        "{batch:?}"
+    );
 }

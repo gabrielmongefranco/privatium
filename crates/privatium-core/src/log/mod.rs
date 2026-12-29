@@ -2,7 +2,7 @@
 // crates/privatium-core/src/log/mod.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-01
-// Last Modified: 2026-12-27
+// Last Modified: 2026-12-28
 // Summary: The append-only event log (spec/protocol.md §4). This module is the timestamp printer, the
 //          `op` and envelope types, and AppLog — one app's log, which owns the §4.3 Lamport
 //          counter and the single writer §3.1 allows this node.
@@ -23,7 +23,6 @@
 // with this program. If not, see <https://www.gnu.org/licenses/>.
 
 use std::collections::BTreeMap;
-use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
@@ -91,6 +90,9 @@ pub struct AppLog {
     writer: Writer,
     lamport: Lamport,
     heads: BTreeMap<String, u64>,
+    /// Whether the last scan found an envelope that names another device than its
+    /// file's: an event that no head counts.
+    misfiled: bool,
     /// Whether the owner has been told that the file was replaced.
     replaced_reported: bool,
 }
@@ -110,7 +112,7 @@ impl AppLog {
         state: &State,
     ) -> Result<(Self, Recovered)> {
         let log_dir = paths.app_log_dir(slug);
-        fs::create_dir_all(&log_dir).map_err(io_at(&log_dir))?;
+        crate::config::create_private_dir_all(&log_dir).map_err(io_at(&log_dir))?;
 
         let known = state.get(slug);
         let known_lam = known.map_or(0, |record| record.lam);
@@ -152,6 +154,7 @@ impl AppLog {
             writer,
             lamport: recovered.lam,
             heads: recovered.heads.clone(),
+            misfiled: recovered.misfiled > 0,
             replaced_reported: false,
         };
         Ok((log, recovered))
@@ -299,6 +302,7 @@ impl AppLog {
         )?;
         self.lamport = recovered.lam;
         self.heads = recovered.heads.clone();
+        self.misfiled = recovered.misfiled > 0;
         self.writer.reconcile(recovered.own_seq)?;
         Ok(recovered)
     }
@@ -339,10 +343,29 @@ impl AppLog {
         self.lamport.observe(seen);
     }
 
-    /// The highest `seq` seen per device.
+    /// The highest `seq` seen per device, each from that device's own file.
     #[must_use]
     pub fn heads(&self) -> &BTreeMap<String, u64> {
         &self.heads
+    }
+
+    /// Whether no file of this log held an event at the last scan and this node has
+    /// written none since. Answered from memory. A line that names another device than
+    /// its file's moves no head (`§4.1`) and is still an event the materializer reads,
+    /// so a log that holds one is not empty.
+    #[must_use]
+    pub fn holds_no_event(&self) -> bool {
+        self.seq() == 0 && self.heads.is_empty() && !self.misfiled
+    }
+
+    /// Fold in a range the sync receiver just added to `dev`'s file, read from the added
+    /// bytes alone instead of by a scan of the whole log (`spec/protocol.md §10.2`,
+    /// `§4.3`): `head` is the file's new head, and `lam` the highest counter among the
+    /// range's events.
+    pub(crate) fn note_received(&mut self, dev: &str, head: u64, lam: u64) {
+        self.lamport.observe(lam);
+        let known = self.heads.entry(dev.to_owned()).or_default();
+        *known = (*known).max(head);
     }
 
     /// `data/<slug>/log/`.
@@ -368,6 +391,8 @@ impl AppLog {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use super::*;
 
     #[test]

@@ -2,7 +2,7 @@
 // crates/privatium-core/src/lib.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-08-31
-// Last Modified: 2026-12-27
+// Last Modified: 2026-12-28
 // Summary: Crate root. The error type, the engine linkage probe, `Node::open` and the bootstrap order
 //          it follows, the sink that turns what a log scan found into sys_audit rows
 //          (spec/protocol.md §4.4), and the node-level API of spec/app-contract.md §6 —
@@ -166,6 +166,18 @@ pub enum Error {
         /// Byte offset of the incomplete line.
         offset: u64,
     },
+    /// A log file of another device could not be opened or read. The scan stops rather
+    /// than leave the file out: the tables built from `_sys` decide who may connect, and
+    /// a build without a device's lines would forget what that device recorded.
+    #[error(
+        "{path}: this log file from another device cannot be read ({source}). Privatium stops here rather than work without that device's records. If a file sync program keeps this folder, wait until it has downloaded the file. Otherwise check that your user account may read the file. Then try again"
+    )]
+    ForeignUnreadable {
+        /// The log file.
+        path: PathBuf,
+        /// What the OS said.
+        source: std::io::Error,
+    },
     /// A system identity row cannot be safely amended from its log representation.
     #[error("cannot initialize node identity: invalid system row; restore a valid data backup")]
     IdentityRow,
@@ -207,6 +219,47 @@ pub enum Error {
         source: std::io::Error,
     },
 
+    /// **Backup data** could not read a file or a folder under the app's folder in
+    /// `data/`. A zip without it would look whole, so none is made.
+    #[error(
+        "Privatium could not read {path}, so it did not make a backup file. The system's \
+         reason: {source}. Check that the file is on this computer and that no other program \
+         has it open, and then choose Backup data again."
+    )]
+    BackupUnreadable {
+        /// The file or folder that could not be read.
+        path: PathBuf,
+        /// What the OS said.
+        source: std::io::Error,
+    },
+
+    /// **Backup data** found something under the app's folder in `data/` that is neither
+    /// a file nor a folder, such as a symbolic link. It is not followed, because it may
+    /// lead outside the folder, and it is not left out, so no zip is made.
+    #[error(
+        "Privatium found {path}, which is neither a file nor a folder, so it did not make a \
+         backup file. It may be a link to another place. Move it out of the app's data \
+         folder, and then choose Backup data again."
+    )]
+    BackupNotAFile {
+        /// The entry that was found.
+        path: PathBuf,
+    },
+
+    /// **Backup data** found more files or more bytes under the app's folder in `data/`
+    /// than one zip file made by Privatium can hold. A zip with wrong sizes in it would
+    /// download and then fail to open, so none is made.
+    #[error(
+        "Privatium did not make a backup file, because {source}. To save this app's data, \
+         copy the folder {path} to a safe place instead."
+    )]
+    BackupTooLarge {
+        /// The app's folder in `data/`.
+        path: PathBuf,
+        /// The limit that was reached.
+        source: zip::TooLarge,
+    },
+
     /// `config.toml` did not parse.
     #[error("{path}: {source}")]
     Config {
@@ -229,8 +282,13 @@ pub enum Error {
         problem: String,
     },
 
-    /// `identity/node.key` is not an Ed25519 private key.
-    #[error("{path}: expected a 32-byte Ed25519 private key, found {found} bytes")]
+    /// `identity/node.key` or `identity/cluster.key` is not an Ed25519 private key. The
+    /// file is left as it is: a key the node cannot read may still be the only copy.
+    #[error(
+        "{path}: expected a 32-byte Ed25519 private key, found {found} bytes. Privatium has not \
+         changed the file. Copy it back from your backup of the `identity` folder, then start \
+         Privatium again"
+    )]
     KeyLength {
         /// The key file.
         path: PathBuf,
@@ -283,6 +341,20 @@ pub enum Error {
         path: PathBuf,
         /// What failed.
         reason: String,
+    },
+
+    /// This node's own log already holds the highest `seq` there is, so no further event
+    /// can take a number that was not issued before (`spec/protocol.md §4.1`). Only a line
+    /// with a wrong `seq` gets a log here: counting one event a millisecond would take
+    /// longer than any disk lasts.
+    #[error(
+        "{path}: the log for the app \"{app}\" has used the highest event number there is, so nothing more can be written to it. A line with a wrong `seq` in that file is the usual cause. The node never changes a log file, so it cannot repair this. What the app already holds stays readable"
+    )]
+    SeqExhausted {
+        /// The log file.
+        path: PathBuf,
+        /// The app the log belongs to.
+        app: String,
     },
 
     /// This node's own log file is no longer the one it has been appending to: another
@@ -491,7 +563,8 @@ pub enum Error {
 pub enum Standing {
     /// A node with a valid certificate that no revocation names.
     Member,
-    /// The certificate has expired; re-admission is the only way back.
+    /// The certificate has expired. The node is re-admitted, or renews its own certificate
+    /// when no other active member of its cluster exists (`spec/protocol.md §2.3.1`).
     Expired,
     /// `sys_node_revocation` names this node; it is re-initialized, never re-admitted.
     Revoked,
@@ -559,6 +632,12 @@ pub struct Node {
     sync_wake: Option<tokio::sync::watch::Sender<u64>>,
     sync_seen: std::collections::BTreeSet<String>,
     sync_expired: std::collections::BTreeSet<String>,
+    /// Where pages served to pulling peers ended, by app, device and the `seq` the next
+    /// page follows. Node-local and in memory (`spec/protocol.md §10.2`).
+    pull_resume: BTreeMap<(String, String, u64), sync::source::Resume>,
+    /// Whether this start renewed an expired certificate because no other active member
+    /// of the cluster could re-admit this node (`spec/protocol.md §2.3.1`).
+    renewed_alone: bool,
     /// The root's lock (`spec/protocol.md §3.1`). Last, so it is released after every
     /// log and store above it has closed.
     lock: DataLock,
@@ -599,7 +678,7 @@ impl Node {
     fn open_locked(paths: Paths, lock: DataLock) -> Result<Self> {
         // 1. The tree, the keypair, and the Node ID derived from it.
         paths.create_tree()?;
-        let identity = Identity::load_or_create(&paths.identity_dir())?;
+        let mut identity = Identity::load_or_create(&paths.identity_dir())?;
         let config = Config::load(paths.config_file())?;
 
         // 2. Node-local state. A cache, and nothing below may depend on it for correctness:
@@ -615,6 +694,7 @@ impl Node {
         // Reconcile public identity facts from the log, including roots created before
         // cluster identity existed (spec/protocol.md §2.3). Caches carry no authority.
         let first_run = sys.seq() == 0;
+        restore_missing_certificate(&sys, &mut identity, &paths.identity_dir())?;
         bootstrap_sys(&mut sys, &identity)?;
 
         // 5. Anything step 3 found that the owner is entitled to hear about. After the
@@ -680,15 +760,36 @@ impl Node {
             sync_wake: None,
             sync_seen: std::collections::BTreeSet::new(),
             sync_expired: std::collections::BTreeSet::new(),
+            pull_resume: BTreeMap::new(),
+            renewed_alone: false,
             lock,
         };
+        // A node with no other active member renews its own expired certificate at start,
+        // since no member exists that could re-admit it (spec/protocol.md §2.3.1). It reads
+        // the tables, so it runs once they exist. A certificate due for renewal is one put
+        // back from the node's record; any other unexpired one was renewed with the keys.
+        let now = jiff::Timestamp::now();
+        let expired = node.identity.is_expired(now);
+        match node.renew_certificate_if_due(now) {
+            Ok(renewed) => node.renewed_alone = expired && renewed,
+            Err(Error::Certificate(identity::CertificateError::Expired)) => {}
+            Err(error) => return Err(error),
+        }
         // An expired or revoked node says so once, in the audit table the owner reads
         // (spec/protocol.md §2.3.1, §2.3.4) — after the tables exist, since the check
         // reads them, and refreshed once more so the row is visible.
-        if node.audit_standing(jiff::Timestamp::now())? {
+        if node.audit_standing(now)? {
             node.refresh()?;
         }
         Ok(node)
+    }
+
+    /// Whether this start renewed this node's expired certificate itself, because its
+    /// `sys_node` table holds no other active member that could re-admit it
+    /// (`spec/protocol.md §2.3.1`). A caller tells the owner; nothing else depends on it.
+    #[must_use]
+    pub fn renewed_alone(&self) -> bool {
+        self.renewed_alone
     }
 
     /// This node's standing in its cluster (`spec/protocol.md §2.3.1`, `§2.3.4`):
@@ -1100,8 +1201,10 @@ impl Node {
     /// among them. The connection is read-only at the file, `query_only`, behind the
     /// authorizer that refuses every write, `PRAGMA`, `ATTACH` and extension load, has
     /// `sys` attached read-only (`spec/data-dictionary.md §4`), and runs the statement
-    /// under `lua.max_seconds`. Opened per call; a program that queries per request does
-    /// what the framework's own routes do.
+    /// under `lua.max_seconds`. A result of more than `api.max_rows` rows, or one whose
+    /// rows come to more than `api.max_body` bytes as JSON, is refused whole with
+    /// [`Error::Sql`] naming the setting (`spec/data-api.md §7`); add a `LIMIT`. Opened per
+    /// call; a program that queries per request does what the framework's own routes do.
     ///
     /// The app is brought up to date first, as a request is ([`refresh_app`](Self::refresh_app)):
     /// ranges sync received are applied, and a log another program copied into `data/`
@@ -1129,8 +1232,20 @@ impl Node {
             .map_err(refused)?;
         let mut conn = loaded.store().app_conn().map_err(boxed)?;
         let deadline = Duration::from_secs(self.config.lua.max_seconds.max(1));
-        let rows = store::query::run(&mut conn, loaded.store().schema(), deadline, sql, bound)
-            .map_err(refused)?;
+        let settings = crate::wire::ApiSettings::read(self);
+        let limits = store::query::Limits {
+            rows: settings.max_rows,
+            bytes: settings.max_body,
+        };
+        let rows = store::query::run(
+            &mut conn,
+            loaded.store().schema(),
+            deadline,
+            limits,
+            sql,
+            bound,
+        )
+        .map_err(refused)?;
         Ok(rows.rows)
     }
 
@@ -1514,6 +1629,37 @@ fn note_health(sys_store: &Store, app_store: &Store, app: &str) -> Result<()> {
             .map_err(boxed)?;
     }
     Ok(())
+}
+
+/// Write a `node.cert` that load found missing beside an existing cluster key
+/// (`spec/protocol.md §2.3.1`), putting back the certificate this node's own `sys_node`
+/// row records for its current cluster, expired or not, so deleting the file renews
+/// nothing. Before `bootstrap_sys`, which would otherwise record the certificate issued
+/// at load in that row. Nothing happens when the file was there.
+fn restore_missing_certificate(
+    sys_log: &AppLog,
+    identity: &mut Identity,
+    dir: &Path,
+) -> Result<()> {
+    use store::events::{Op, read_log, winners};
+
+    if !identity.certificate_missing() {
+        return Ok(());
+    }
+    let events = read_log(sys_log.log_dir(), sys::SLUG, &store::cutoff_now()).map_err(boxed)?;
+    let winners = winners(&events);
+    let recorded = winners
+        .get(&(sys::NODE, identity.id().as_str()))
+        .filter(|event| event.op == Op::Put)
+        .and_then(|event| event.d.as_deref())
+        .and_then(|d| serde_json::from_str::<serde_json::Value>(d).ok())
+        .filter(|row| {
+            row.get("cluster_id").and_then(serde_json::Value::as_str)
+                == Some(identity.cluster_id().as_str())
+        })
+        .and_then(|row| row.get("cert")?.as_str().map(str::to_owned))
+        .and_then(|cert| crate::identity::Certificate::from_base64(&cert).ok());
+    identity.settle_certificate(dir, recorded, jiff::Timestamp::now())
 }
 
 /// Append changed public identity facts as one batch, preserving owner-set and unknown

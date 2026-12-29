@@ -1,0 +1,12 @@
+# Project:  Privatium™  |  File: apps/_lint/fail/PV112/pv112bad/app.toml
+# Authors:  Gabriel Mongefranco (@gabrielmongefranco)
+# Created:  2026-12-28  |  Modified: 2026-12-28
+# Summary:  PV112 fail: a column declares a DEFAULT that no write applies.
+#           See main README.md for full license information.
+
+[app]
+slug    = "pv112bad"
+title   = "Lint PV112"
+version = "1.0.0"
+api     = 1
+tier    = "lua"

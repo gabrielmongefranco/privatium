@@ -2,7 +2,7 @@
 // crates/privatium-core/tests/store.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-01
-// Last Modified: 2026-12-27
+// Last Modified: 2026-12-28
 // Summary: Materialization against spec/protocol.md §4.5 and §4.6 — last-write-wins at row granularity,
 //          tombstones, the §4.4 horizon, the §2.1 encodings, a cache that can be deleted, a
 //          log anyone may append to by hand, and the §2.5 property that the incremental apply,
@@ -1280,6 +1280,105 @@ fn test_spec_app_contract_4_5_unique_is_refused_at_load() {
     assert_eq!(plain.indexes[0].table, "t");
 }
 
+/// `spec/app-contract.md §4.5` — a table or column name is a plain identifier, and a
+/// schema that declares any other name is refused when it is read.
+///
+/// A table name becomes a file name in a snapshot (`spec/protocol.md §5.1`), so a name
+/// that is an absolute path, or that holds `..` or a separator, would point the snapshot
+/// writer at a file outside the app's own data. The refusal names the offending name.
+#[test]
+fn test_spec_app_contract_4_5_a_name_that_is_not_a_plain_identifier_is_refused_at_load() {
+    let too_long = "a".repeat(65);
+    for name in [
+        "/tmp/example/victim",
+        "../../../escape",
+        "..",
+        "nested/table",
+        "back\\slash",
+        "two words",
+        "1starts_with_a_digit",
+        "",
+        too_long.as_str(),
+    ] {
+        let as_table = format!("CREATE TABLE \"{name}\" (id VARCHAR PRIMARY KEY, v VARCHAR);");
+        let error = Schema::parse(&as_table).unwrap_err().to_string();
+        assert!(error.contains("table name"), "{as_table}: {error}");
+        let start: String = name.chars().take(4).collect();
+        assert!(error.contains(&start), "{as_table}: {error}");
+        assert!(error.contains("Rename it"), "{as_table}: {error}");
+
+        let as_column = format!("CREATE TABLE t (id VARCHAR PRIMARY KEY, \"{name}\" VARCHAR);");
+        let error = Schema::parse(&as_column).unwrap_err().to_string();
+        assert!(error.contains("column name"), "{as_column}: {error}");
+        assert!(error.contains("table `t`"), "{as_column}: {error}");
+        assert!(error.contains(&start), "{as_column}: {error}");
+    }
+
+    // The longest name allowed, a leading underscore, digits after the first character,
+    // and a reserved word in quotes are all plain identifiers.
+    let longest = "b".repeat(64);
+    let plain = Schema::parse(&format!(
+        "CREATE TABLE {longest} (id VARCHAR PRIMARY KEY, _note2 VARCHAR, \"order\" BIGINT);"
+    ))
+    .unwrap();
+    assert_eq!(plain.tables[0].name, longest);
+    assert_eq!(plain.tables[0].columns[0].name, "_note2");
+    assert_eq!(plain.tables[0].columns[1].name, "order");
+}
+
+/// `spec/data-dictionary.md §5` — a name that starts with `pv_`, in any letter case, is
+/// the framework's: a table, view or index an app declares with one is refused when the
+/// schema is read, and the refusal names it.
+///
+/// The framework keeps its own tables, such as `pv_tombstone` and `pv_rank`, in each
+/// app's cache. An app table of one of those names would be replaced by the framework's
+/// on every rebuild, and its rows would quietly disappear from the cache.
+#[test]
+fn test_spec_data_dictionary_5_a_name_starting_pv_is_refused_at_load() {
+    for (schema, kind, name) in [
+        (
+            "CREATE TABLE pv_rank (id VARCHAR PRIMARY KEY, label VARCHAR);",
+            "table",
+            "pv_rank",
+        ),
+        (
+            "CREATE TABLE PV_Tombstone (id VARCHAR PRIMARY KEY);",
+            "table",
+            "PV_Tombstone",
+        ),
+        (
+            "CREATE TABLE note (id VARCHAR PRIMARY KEY, body VARCHAR);
+             CREATE VIEW Pv_notes AS SELECT id, body FROM note;",
+            "view",
+            "Pv_notes",
+        ),
+        (
+            "CREATE TABLE note (id VARCHAR PRIMARY KEY, body VARCHAR);
+             CREATE INDEX pV_note_body ON note (body);",
+            "index",
+            "pV_note_body",
+        ),
+    ] {
+        let error = Schema::parse(schema).unwrap_err().to_string();
+        assert!(
+            error.contains(&format!("{kind} name `{name}`")),
+            "{schema}: {error}"
+        );
+        assert!(error.contains("pv_"), "{schema}: {error}");
+        assert!(error.contains("Rename it"), "{schema}: {error}");
+    }
+
+    // `pv` alone, `pvx_` and a `pv_` that is not at the start are ordinary names.
+    let plain = Schema::parse(
+        "CREATE TABLE pv (id VARCHAR PRIMARY KEY, pv_note VARCHAR);
+         CREATE TABLE pvx_item (id VARCHAR PRIMARY KEY);
+         CREATE VIEW v_pv_items AS SELECT id FROM pvx_item;",
+    )
+    .unwrap();
+    assert_eq!(plain.tables.len(), 2);
+    assert_eq!(plain.views[0].name, "v_pv_items");
+}
+
 /// `spec/protocol.md §4.6` with `spec/data-api.md §2` — a `del` in an app with no
 /// `schema.sql` is still a tombstone, and `is_tombstoned` reports it.
 ///
@@ -1417,6 +1516,50 @@ fn test_spec_app_contract_7_app_connection_can_only_read() {
         )
         .unwrap();
     assert_eq!(name, "Gabriel");
+}
+
+/// `spec/app-contract.md §7` — app SQL cannot open a transaction. A read inside one would
+/// keep its hold on the cache file after the statement ended, and every write the
+/// framework makes — applying an event, a rebuild — would wait on it and then fail,
+/// though the event is already in the log.
+#[test]
+fn test_spec_app_contract_7_app_sql_cannot_open_a_transaction() {
+    let mut fixture = Fixture::open(HELLO_DDL);
+    let app = fixture.store.app_conn().unwrap();
+
+    for sql in [
+        "BEGIN",
+        "BEGIN DEFERRED",
+        "BEGIN IMMEDIATE",
+        "BEGIN EXCLUSIVE",
+        "SAVEPOINT held",
+    ] {
+        let refused = app.execute_batch(sql);
+        assert!(refused.is_err(), "app SQL was allowed to run: {sql}");
+        assert!(app.is_autocommit(), "{sql} left a transaction open");
+    }
+
+    // A read after the refused BEGIN lets go of the file when it ends, so the framework's
+    // connection writes at once.
+    let rows: i64 = app
+        .query_row("SELECT count(*) FROM profile", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(rows, 0);
+    let dev = fixture.dev.clone();
+    fixture.append(&event(
+        1,
+        1,
+        &ts_offset_secs(-60),
+        &dev,
+        "profile",
+        "a",
+        Some(r#"{"display_name":"Ada"}"#),
+    ));
+    fixture.store.materialize(&store::cutoff_now()).unwrap();
+    let rows: i64 = app
+        .query_row("SELECT count(*) FROM profile", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(rows, 1);
 }
 
 // ---------------------------------------------------------------------------------------
@@ -1580,6 +1723,119 @@ fn test_a_view_resolves_and_survives_rematerializing() {
         .query_row("SELECT count(*) FROM v_animals", [], |row| row.get(0))
         .unwrap();
     assert_eq!(animals, 1);
+}
+
+/// Every table, view, index and trigger in the cache's `main` database, as `(type, name)`.
+fn cache_objects(fixture: &Fixture) -> BTreeSet<(String, String)> {
+    fixture
+        .store
+        .conn()
+        .prepare(
+            "SELECT type, name FROM main.sqlite_master WHERE name NOT LIKE 'sqlite_%' \
+             ORDER BY name",
+        )
+        .unwrap()
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+}
+
+fn objects(list: &[(&str, &str)]) -> BTreeSet<(String, String)> {
+    list.iter()
+        .map(|(kind, name)| ((*kind).to_owned(), (*name).to_owned()))
+        .collect()
+}
+
+/// A table or view that `schema.sql` no longer declares leaves the cache at the next
+/// rebuild, so app SQL cannot read rows that later events would have changed, and a
+/// table that becomes a view of the same name, or the reverse, still loads
+/// (`spec/app-contract.md §4.5`: changing `schema.sql` is safe at any time).
+#[test]
+fn test_a_table_or_view_the_schema_no_longer_declares_leaves_the_cache() {
+    let first = "CREATE TABLE note (id VARCHAR PRIMARY KEY, body VARCHAR);
+         CREATE INDEX note_body ON note (body);
+         CREATE VIEW v_note AS SELECT id, body FROM note;";
+    let mut fixture = Fixture::open(first);
+    let ts = ts_offset_secs(-60);
+    let dev = fixture.dev.clone();
+    fixture.append(&event(
+        1,
+        1,
+        &ts,
+        &dev,
+        "note",
+        "n1",
+        Some(r#"{"body":"synthetic"}"#),
+    ));
+    fixture.rematerialize();
+    assert_eq!(fixture.cell("v_note", "n1", "body"), "synthetic");
+
+    // The table becomes a view of the same name, and the old view and index are gone.
+    let second = "CREATE TABLE memo (id VARCHAR PRIMARY KEY, body VARCHAR);
+         CREATE VIEW note AS SELECT id, body FROM memo;";
+    let fixture = fixture.reopen(second);
+    assert_eq!(
+        cache_objects(&fixture),
+        objects(&[
+            ("table", "memo"),
+            ("view", "note"),
+            ("table", "pv_rank"),
+            ("table", "pv_tombstone"),
+        ])
+    );
+    assert_eq!(
+        fixture.count("note"),
+        0,
+        "the old table's row is still readable"
+    );
+
+    // And back: the view becomes a table again, and the row comes back from the log.
+    let fixture = fixture.reopen("CREATE TABLE note (id VARCHAR PRIMARY KEY, body VARCHAR);");
+    assert_eq!(
+        cache_objects(&fixture),
+        objects(&[
+            ("table", "note"),
+            ("table", "pv_rank"),
+            ("table", "pv_tombstone"),
+        ])
+    );
+    assert_eq!(fixture.cell("note", "n1", "body"), "synthetic");
+}
+
+/// The same holds when a snapshot loads the tables: a cache built under another
+/// `schema.sql` keeps none of its own objects once the snapshot's tier has loaded.
+#[test]
+fn test_a_snapshot_tier_removes_what_the_schema_no_longer_declares() {
+    let first = "CREATE TABLE note (id VARCHAR PRIMARY KEY, body VARCHAR);";
+    let mut fixture = Fixture::open(first);
+    let dev = fixture.dev.clone();
+    fixture.append(&event(
+        1,
+        1,
+        "2026-08-28T14:03:11.412Z",
+        &dev,
+        "note",
+        "n1",
+        Some(r#"{"body":"synthetic"}"#),
+    ));
+    fixture.rematerialize();
+    fixture.snapshot(common::at("2026-08-30T03:00:00Z"));
+
+    let second = "CREATE TABLE memo (id VARCHAR PRIMARY KEY, body VARCHAR);
+         CREATE VIEW note AS SELECT id, body FROM memo;";
+    let fixture = fixture.reopen(second);
+    let (fixture, restored) = fixture.reopen_restoring(first);
+    assert_eq!(restored.tier, Tier::Sqlite, "{restored:?}");
+    assert_eq!(
+        cache_objects(&fixture),
+        objects(&[
+            ("table", "note"),
+            ("table", "pv_rank"),
+            ("table", "pv_tombstone"),
+        ])
+    );
+    assert_eq!(fixture.cell("note", "n1", "body"), "synthetic");
 }
 
 /// The system tables of `spec/data-dictionary.md §1` and `§3`, materialized by `Node::open`.

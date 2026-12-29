@@ -1,6 +1,6 @@
 // Project:  Privatium™  |  File: crates/privatium-core/assets/shell/client.js
 // Authors:  Gabriel Mongefranco (@gabrielmongefranco)
-// Created:  2026-09-05  |  Modified: 2026-12-26
+// Created:  2026-09-05  |  Modified: 2026-12-28
 // Summary:  Bootstrap rendering, the pairing screen (§7.2), the refusal screen (§8.1),
 //           encrypted HTMX and its server-sent events, in-document page swaps beneath the
 //           mount, and fresh-document navigation everywhere else (§8.3, §8.3.1).
@@ -9,7 +9,7 @@
 import { channel, channelFetch, closeChannel, eventSource, localUrl } from './channel.js';
 import { isSwap } from './chrome.js';
 import { keyHolder } from './keys.js';
-import { pair, parseCode } from './pair.js';
+import { PAIR_TIMEOUT_MS, pair, parseCode } from './pair.js';
 import { base64, decode64 } from './session.js';
 import { sha256 } from './vendor/noble/hashes/sha2.js';
 
@@ -26,15 +26,32 @@ export function saveHandoff(handoff, path, node) {
   sessionStorage.setItem(HANDOFF, JSON.stringify({ handoff, path: url.pathname + url.search, node }));
 }
 
-/** Remove the reference before attaching; an interrupted attachment is never retried. */
-export function takeHandoff(path, node) {
+/**
+ * Remove the reference before attaching; an interrupted attachment is never retried.
+ * A reference kept for another page is not this page's response: it is passed to
+ * `release`, so the node can drop the response, and this page then loads normally.
+ */
+export function takeHandoff(path, node, release = () => {}) {
   const raw = sessionStorage.getItem(HANDOFF);
   if (raw === null) return null;
   sessionStorage.removeItem(HANDOFF);
   let value;
   try { value = JSON.parse(raw); } catch { throw uncertainty(); }
-  if (value?.path !== path || value.node !== node || !/^[0-7][0-9A-HJKMNP-TV-Z]{25}$/.test(value.handoff)) throw uncertainty();
+  if (value?.node !== node || !/^[0-7][0-9A-HJKMNP-TV-Z]{25}$/.test(value.handoff)) throw uncertainty();
+  if (value.path !== path) { release(value.handoff); return null; }
   return value.handoff;
+}
+
+/**
+ * The address to open after a form was sent, so that a new document always loads. A
+ * browser loads no document for an address that differs from the current page's only
+ * by its fragment, and the form's response would then never be shown, so the fragment
+ * is left off in that case. `here` is the current page's address.
+ */
+export function freshDocument(destination, here = location.href) {
+  const target = new URL(destination), current = new URL(here);
+  target.hash = ''; current.hash = '';
+  return target.href === current.href ? target.href : new URL(destination).href;
 }
 
 /**
@@ -175,8 +192,12 @@ async function pinMarkup(html, full, base) {
  * Replace the document with a failure screen. A pinned-identity refusal (§8.1) is the
  * full-page form: the space's name and ID, both key fingerprints, no way past it, and
  * one action — forget this pairing and pair again, which removes the stored record and
- * the device's key handles (§7.6). `doc`, `storage` and `keys` are the document,
- * localStorage and the key holder of keys.js, replaceable by a test.
+ * the device's key handles (§7.6). A device the space turned away gets the same action,
+ * because its stored pairing would otherwise keep it from the pairing screen. A space
+ * that answers no device gets no such action: pairing again would not help, and
+ * forgetting would lose a pairing that works once the space is a member again.
+ * `doc`, `storage` and `keys` are the document, localStorage and the key holder of
+ * keys.js, replaceable by a test.
  */
 export function showFailure(error, doc = document, storage = globalThis.localStorage, keys = keyHolder()) {
   const main = doc.createElement('main'); main.id = 'main'; main.tabIndex = -1;
@@ -184,18 +205,23 @@ export function showFailure(error, doc = document, storage = globalThis.localSto
   const message = doc.createElement('p'); message.setAttribute('role', 'alert');
   message.textContent = error.message || 'Connection failed. Reconnect and check before submitting again.';
   main.append(title, message);
-  if (error.message?.includes('pinned identity')) {
+  const forget = doc.createElement('button'); forget.type = 'button'; forget.className = 'pv-btn pv-btn-danger'; forget.textContent = 'Forget this pairing and pair again';
+  forget.addEventListener('click', () => {
+    try {
+      storage.removeItem('pv:device'); sessionStorage.removeItem(HANDOFF);
+      // With the record gone no page can use a handle, so the reload does not wait on a key store that refuses.
+      const reload = () => location.reload();
+      if (keys) keys.clear().then(reload, reload); else reload();
+    } catch { message.textContent = 'Cannot clear pairing. Clear this site’s stored data in your browser settings.'; }
+  });
+  if (error.refused === 'device') {
+    title.textContent = 'This space did not accept this device';
+    main.append(forget);
+  } else if (error.refused === 'space') {
+    title.textContent = 'This space is not answering devices';
+  } else if (error.message?.includes('pinned identity')) {
     title.textContent = 'Space identity could not be verified';
     const text = doc.createElement('p'); text.textContent = 'Connection stopped. There is no override and no way past this screen. Check the space with its owner before forgetting this pairing.';
-    const forget = doc.createElement('button'); forget.type = 'button'; forget.className = 'pv-btn pv-btn-danger'; forget.textContent = 'Forget this pairing and pair again';
-    forget.addEventListener('click', () => {
-      try {
-        storage.removeItem('pv:device'); sessionStorage.removeItem(HANDOFF);
-        // With the record gone no page can use a handle, so the reload does not wait on a key store that refuses.
-        const reload = () => location.reload();
-        if (keys) keys.clear().then(reload, reload); else reload();
-      } catch { message.textContent = 'Cannot clear pairing. Clear this site’s stored data in your browser settings.'; }
-    });
     main.append(text, forget);
     if (error.identity) {
       const list = doc.createElement('dl'); list.className = 'pv-card';
@@ -232,7 +258,9 @@ function suggestedLabel() {
  * the field are the same sixteen bits; the Pair button sends whichever is complete.
  * The three outcomes — paired, wrong code, closed — are said in the status region.
  * `options.pair(code, label)` performs the exchange (the real one opens /ws/pair);
- * `options.doc` is the document. Returns the controller, for a test.
+ * `options.doc` is the document; `options.timeout` is how many milliseconds the real
+ * exchange may take, from opening the socket to the node's close, and defaults to
+ * `PAIR_TIMEOUT_MS`. Returns the controller, for a test.
  */
 export function pairingScreen(options = {}) {
   const doc = options.doc || document;
@@ -248,9 +276,17 @@ export function pairingScreen(options = {}) {
     chosen.textContent = labels.length ? `${labels.join(', ')} (${labels.length} of 4)` : 'none yet';
   };
   const perform = options.pair || (async (code, name) => {
+    // One time limit covers the whole exchange, so a connection that never opens or goes
+    // quiet ends with a message and the Pair button back.
+    const limit = options.timeout ?? PAIR_TIMEOUT_MS, deadline = Date.now() + limit;
     const socket = new WebSocket(`${location.protocol === 'https:' ? 'wss:' : 'ws:'}//${location.host}/ws/pair`);
-    await new Promise((resolve, reject) => { socket.addEventListener('open', resolve, { once: true }); socket.addEventListener('error', () => reject(new Error('cannot pair: the space did not answer; check that it is running and that you are on its network')), { once: true }); });
-    return pair(socket, code, { label: name, userAgent: globalThis.navigator?.userAgent });
+    await new Promise((resolve, reject) => {
+      const silent = () => reject(new Error('cannot pair: the space did not answer; check that it is running and that you are on its network'));
+      const timer = setTimeout(() => { try { socket.close(); } catch { /* Given up on all the same. */ } silent(); }, limit);
+      socket.addEventListener('open', () => { clearTimeout(timer); resolve(); }, { once: true });
+      socket.addEventListener('error', () => { clearTimeout(timer); silent(); }, { once: true });
+    });
+    return pair(socket, code, { label: name, userAgent: globalThis.navigator?.userAgent, timeout: Math.max(0, deadline - Date.now()) });
   });
   const controller = {
     press(index) { if (presses.length < 4) { presses.push(index); show(); } },
@@ -363,6 +399,18 @@ export function formRequest(form, button, base = document.baseURI) {
   return { destination, method, encoding };
 }
 
+/**
+ * The error for a form whose answer the node did not keep for a fresh document and that
+ * is no redirect. A 413 means the form was larger than the space accepts, and a 429 that
+ * too many page responses are waiting; in both cases the node did not run the form. Any
+ * other answer may follow a form that ran, so the person is told to check.
+ */
+export function formNotKept(status) {
+  if (status === 413) return new Error('Nothing was saved, because what you entered is too large to send. Make it smaller, for example by choosing a smaller file, then try again.');
+  if (status === 429) return new Error('Form was not sent. Finish another navigation before submitting.');
+  return uncertainty();
+}
+
 async function submit(form, button, node) {
   if (!form) throw new Error('Cannot submit this action. Use a form with an accessible submit button.');
   const { destination, method, encoding } = formRequest(form, button);
@@ -378,16 +426,15 @@ async function submit(form, button, node) {
   const connection = await channel();
   const response = await connection.fetch(destination.href, { method, body, navigation: true });
   if ([301, 302, 303].includes(response.status) && response.headers.has('location')) {
-    await response.body?.cancel(); location.assign(localUrl(new URL(response.headers.get('location'), destination)).href); return;
+    await response.body?.cancel(); location.assign(freshDocument(localUrl(new URL(response.headers.get('location'), destination)))); return;
   }
   if (!response.handoff) {
     await response.body?.cancel();
-    if (response.status === 429) throw new Error('Form was not sent. Finish another navigation before submitting.');
-    throw uncertainty();
+    throw formNotKept(response.status);
   }
   try { saveHandoff(response.handoff, destination.href, node); }
   catch { await connection.release(response.handoff); throw uncertainty(); }
-  location.assign(destination.href);
+  location.assign(freshDocument(destination));
 }
 
 async function start() {
@@ -402,7 +449,8 @@ async function start() {
   // A record whose key handles this browser no longer holds is no pairing either (§7.6).
   try { connection = await channel(); }
   catch (error) { if (error?.unpaired !== true) throw error; pairingScreen(); return; }
-  const handoff = takeHandoff(path, node);
+  // Releasing a response kept for another page must not delay or fail this page.
+  const handoff = takeHandoff(path, node, stale => { connection.release(stale).then(reply => reply.body?.cancel()).catch(() => {}); });
   const response = handoff ? await connection.resume(handoff) : await connection.fetch(path, { headers: { accept: 'text/html' } });
   if ([301, 302, 303, 307, 308].includes(response.status) && response.headers.has('location')) {
     await response.body?.cancel(); location.replace(localUrl(new URL(response.headers.get('location'), location.href)).href); return;

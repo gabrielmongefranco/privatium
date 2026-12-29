@@ -2,7 +2,7 @@
 // crates/privatium-core/src/wire/data.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-03
-// Last Modified: 2026-12-27
+// Last Modified: 2026-12-28
 // Summary: The data API of spec/data-api.md beneath an app's mount — the one namespace the framework
 //          reserves there (spec/protocol.md §9.1). Reads run on the sandboxed connection off
 //          the node lock; writes go through Node::append like every other writer; /api/events
@@ -70,9 +70,11 @@ pub struct ApiSettings {
     pub sql_rate: u64,
     /// `api.max_batch` — events per append.
     pub max_batch: usize,
-    /// `api.max_body` — bytes per request.
+    /// `api.max_body` — bytes per request, and the most the rows of an `/api/sql` or
+    /// `Node::query` result may come to as JSON.
     pub max_body: usize,
-    /// `api.max_rows` — the most a query returns.
+    /// `api.max_rows` — the most a query returns: a page is clamped to it, and a larger
+    /// `/api/sql` or `Node::query` result is refused.
     pub max_rows: usize,
     /// `api.max_streams` — SSE connections per device.
     pub max_streams: usize,
@@ -251,7 +253,7 @@ fn method_not_allowed(allow: &'static str) -> Response {
 /// `Sec-Fetch-Site: cross-site` — a browser saying another site made this request. The
 /// API is same-origin by design (`spec/data-api.md §2`); a request from anywhere else is
 /// refused before anything is read, whatever its method.
-fn is_cross_site(request: &Request) -> bool {
+pub(super) fn is_cross_site(request: &Request) -> bool {
     request
         .headers()
         .get("sec-fetch-site")
@@ -450,24 +452,36 @@ struct Head {
 /// of a batch that reached the disk short (`§4.1`), in `§4.5` order — `(lam, ts, dev,
 /// seq)` — which is the order a client resuming from `after=` needs. Reading only;
 /// nothing is re-serialized (`spec/protocol.md §4.2`).
-fn read_lines(log_dir: &std::path::Path, app: &str) -> Vec<RawLine> {
+///
+/// A folder, a segment or a line the node cannot read is an error, so a caller never
+/// answers from part of the history. What the tables leave out is left out here too
+/// (`store::events`): a line that is not JSON, and a segment's unfinished last line.
+fn read_lines(log_dir: &std::path::Path, app: &str) -> Result<Vec<RawLine>, Error> {
     let horizon: Option<jiff::Timestamp> = crate::store::cutoff_now().parse().ok();
-    let Ok(reader) = Reader::open(log_dir) else {
-        return Vec::new();
-    };
+    let reader = Reader::open(log_dir)?;
     let mut lines = Vec::new();
     for segment in reader.segments() {
-        let Ok(segment_lines) = segment.lines() else {
-            continue;
+        let segment_lines = match segment.lines() {
+            Ok(segment_lines) => segment_lines,
+            // Listed a moment ago and gone now, which only a restore does; the tables
+            // read such a segment as empty too.
+            Err(Error::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => {
+                continue;
+            }
+            Err(error) => return Err(error),
         };
-        let parsed: Vec<(Head, Vec<u8>)> = segment_lines
-            .filter_map(Result::ok)
-            .filter_map(|line| {
-                serde_json::from_slice::<Head>(line.raw())
-                    .ok()
-                    .map(|head| (head, line.raw().to_vec()))
-            })
-            .collect();
+        let mut parsed: Vec<(Head, Vec<u8>)> = Vec::new();
+        for line in segment_lines {
+            let line = match line {
+                // An append or a copy still being written, from this node or another:
+                // the reads here hold no lock, so this node's own may be mid-write.
+                Err(Error::PartialLine { .. }) => break,
+                other => other?,
+            };
+            if let Ok(head) = serde_json::from_slice::<Head>(line.raw()) {
+                parsed.push((head, line.raw().to_vec()));
+            }
+        }
         let heads: Vec<batch::Head<'_>> = parsed
             .iter()
             .map(|(head, _)| batch::Head {
@@ -505,7 +519,19 @@ fn read_lines(log_dir: &std::path::Path, app: &str) -> Vec<RawLine> {
         }
     }
     lines.sort_by(|a, b| a.rank().cmp(&b.rank()));
-    lines
+    Ok(lines)
+}
+
+/// The answer when the log cannot be read. The cause, which names a file, goes to
+/// standard error for the owner; the client reads what happened and what to try.
+fn unreadable_log(slug: &str, error: &Error) -> Response {
+    eprintln!("privatium: {slug}: could not read the log: {error}");
+    refuse(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "500 Internal Server Error: the node could not read this app's saved records from \
+         disk. Try again. If it keeps failing, the owner can find the file it could not read \
+         in the node's output.",
+    )
 }
 
 /// `§2`'s `base`: the rank (`spec/protocol.md §4.5`) of a row's winning event as the
@@ -788,12 +814,25 @@ impl Handler {
         };
         let sql = format!("SELECT * FROM {} LIMIT ? OFFSET ?", quote_ident(view));
         let name = view.to_owned();
+        // A page of a view is bounded by its LIMIT, which `paging` holds to api.max_rows;
+        // `spec/data-api.md §1` sets no byte limit on a page.
+        let limits = query::Limits {
+            rows: settings.max_rows,
+            bytes: usize::MAX,
+        };
         let outcome = tokio::task::spawn_blocking(move || {
             let params = vec![
                 rusqlite::types::Value::Integer(i64::try_from(limit).unwrap_or(i64::MAX)),
                 rusqlite::types::Value::Integer(i64::try_from(offset).unwrap_or(i64::MAX)),
             ];
-            let result = query::run(&mut plan.conn, &plan.schema, plan.deadline, &sql, params)?;
+            let result = query::run(
+                &mut plan.conn,
+                &plan.schema,
+                plan.deadline,
+                limits,
+                &sql,
+                params,
+            )?;
             Ok::<_, String>((result, plan.lam))
         })
         .await;
@@ -920,8 +959,20 @@ impl Handler {
                  (spec/data-api.md §1)",
             );
         }
+        // `spec/data-api.md §7`: a result past either limit is refused whole.
+        let limits = query::Limits {
+            rows: settings.max_rows,
+            bytes: settings.max_body,
+        };
         let outcome = tokio::task::spawn_blocking(move || {
-            let result = query::run(&mut plan.conn, &plan.schema, plan.deadline, &sql, params)?;
+            let result = query::run(
+                &mut plan.conn,
+                &plan.schema,
+                plan.deadline,
+                limits,
+                &sql,
+                params,
+            )?;
             Ok::<_, String>((result, plan.lam))
         })
         .await;
@@ -958,19 +1009,22 @@ impl Handler {
             };
             app.log().log_dir().to_path_buf()
         };
-        let (slug, tbl, id) = (slug.to_owned(), tbl.to_owned(), id.to_owned());
+        let (mounted, tbl, id) = (slug.to_owned(), tbl.to_owned(), id.to_owned());
         let winner = tokio::task::spawn_blocking(move || {
-            read_lines(&log_dir, &slug)
-                .into_iter()
-                .filter(|line| line.tbl == tbl && line.id == id)
-                .next_back()
+            read_lines(&log_dir, &mounted).map(|lines| {
+                lines
+                    .into_iter()
+                    .filter(|line| line.tbl == tbl && line.id == id)
+                    .next_back()
+            })
         })
         .await;
         match winner {
-            Ok(Some(line)) if line.put => {
+            Ok(Ok(Some(line))) if line.put => {
                 headers::with_body(StatusCode::OK, headers::JSON, line.line)
             }
-            Ok(_) => not_found("no such row, or its winning event is a tombstone"),
+            Ok(Ok(_)) => not_found("no such row, or its winning event is a tombstone"),
+            Ok(Err(error)) => unreadable_log(slug, &error),
             Err(join) => refuse(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 format!("500 Internal Server Error: {join}"),
@@ -1009,10 +1063,10 @@ impl Handler {
         };
         let tbl = query.get("tbl").cloned();
         let id = query.get("id").cloned();
-        let slug = slug.to_owned();
+        let mounted = slug.to_owned();
         let body = tokio::task::spawn_blocking(move || {
             let mut out = Vec::new();
-            for line in read_lines(&log_dir, &slug)
+            for line in read_lines(&log_dir, &mounted)?
                 .into_iter()
                 .filter(|line| line.lam > after)
                 .filter(|line| tbl.as_deref().is_none_or(|tbl| line.tbl == tbl))
@@ -1023,11 +1077,12 @@ impl Handler {
                 out.extend_from_slice(&line.line);
                 out.push(b'\n');
             }
-            out
+            Ok::<_, Error>(out)
         })
         .await;
         match body {
-            Ok(body) => headers::with_body(StatusCode::OK, headers::NDJSON, body),
+            Ok(Ok(body)) => headers::with_body(StatusCode::OK, headers::NDJSON, body),
+            Ok(Err(error)) => unreadable_log(slug, &error),
             Err(join) => refuse(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 format!("500 Internal Server Error: {join}"),
@@ -1192,7 +1247,15 @@ impl Handler {
                     {
                         continue;
                     }
-                    let lines = lines.get_or_insert_with(|| read_lines(app.log().log_dir(), slug));
+                    // A log that cannot be read refuses the replay; judged against
+                    // part of the history, a change could pass for a fresh write.
+                    let lines = match &mut lines {
+                        Some(lines) => lines,
+                        None => match read_lines(app.log().log_dir(), slug) {
+                            Ok(read) => lines.insert(read),
+                            Err(error) => return unreadable_log(slug, &error),
+                        },
+                    };
                     let unseen: Vec<&RawLine> = lines
                         .iter()
                         .filter(|line| line.tbl == *tbl && line.id == *id)
@@ -1232,13 +1295,15 @@ impl Handler {
                 }
             }
             // `§4.6`: a minted id that belonged to a deleted row must not key another —
-            // in the cache's tombstone set, or deleted earlier in this very batch.
-            let mut deleted_here: Vec<&str> = Vec::new();
+            // in the cache's tombstone set, or deleted earlier in this very batch. A row
+            // is its table and its id (`§4.5`), so a deletion in one table does not block
+            // the same id in another.
+            let mut deleted_here: Vec<(&str, &str)> = Vec::new();
             for (index, item) in parsed.iter().enumerate() {
                 let Event { tbl, id, d } = &item.change;
                 let reuse = d.is_some()
                     && item.client_id
-                    && (deleted_here.contains(&id.as_str())
+                    && (deleted_here.contains(&(tbl.as_str(), id.as_str()))
                         || app.store().is_tombstoned(tbl, id).unwrap_or(false));
                 if reuse {
                     let mut detail = Map::new();
@@ -1254,7 +1319,7 @@ impl Handler {
                     );
                 }
                 if d.is_none() {
-                    deleted_here.push(id.as_str());
+                    deleted_here.push((tbl.as_str(), id.as_str()));
                 }
             }
             let changes: Vec<Event> = parsed.into_iter().map(|item| item.change).collect();
@@ -1384,11 +1449,14 @@ impl Handler {
         };
         let receiver = app.stream().subscribe();
         let backlog: Vec<Bytes> = match after {
-            Some(after) => read_lines(app.log().log_dir(), slug)
-                .into_iter()
-                .filter(|line| line.lam > after)
-                .map(|line| Bytes::from(line.line))
-                .collect(),
+            Some(after) => match read_lines(app.log().log_dir(), slug) {
+                Ok(lines) => lines
+                    .into_iter()
+                    .filter(|line| line.lam > after)
+                    .map(|line| Bytes::from(line.line))
+                    .collect(),
+                Err(error) => return unreadable_log(slug, &error),
+            },
             None => Vec::new(),
         };
         let resume_from = after.unwrap_or_else(|| app.log().lam());
@@ -1441,7 +1509,9 @@ impl Handler {
 
     /// `GET /api/node` (`spec/data-api.md §4`): no application data. `app` is the slug
     /// this API is scoped to — what a page at a solo mount cannot read from its path,
-    /// and what `pv.js` keys its outbox by (`§6`).
+    /// and what `pv.js` keys its outbox by (`§6`). `max_body` is `api.max_body`, so a
+    /// browser can refuse a larger request before it sends one and closes its channel
+    /// (`spec/protocol.md §8.3`).
     ///
     /// `device` is the device the request came from; a request that names none is
     /// answered with the node's own ID.
@@ -1451,10 +1521,10 @@ impl Handler {
             .peek(move |node| {
                 node.app(&mounted)
                     .is_some()
-                    .then(|| node_facts(node, &mounted))
+                    .then(|| (node_facts(node, &mounted), ApiSettings::read(node).max_body))
             })
             .await;
-        let Some(facts) = facts else {
+        let Some((facts, max_body)) = facts else {
             return not_found(&format!("no app is mounted as {slug}"));
         };
         let device = device.unwrap_or_else(|| facts.id.clone());
@@ -1468,6 +1538,7 @@ impl Handler {
                 "solo": facts.solo,
                 "peers": facts.peers,
                 "restore_tier": facts.restore_tier,
+                "max_body": max_body,
             }),
         )
     }
@@ -1631,5 +1702,41 @@ mod tests {
         ] {
             assert!(parse_event(3, &bad).is_err(), "{bad}");
         }
+    }
+
+    fn line(seq: u64, lam: u64, dev: &str, id: &str) -> String {
+        format!(
+            "{{\"seq\":{seq},\"lam\":{lam},\"ts\":\"2026-01-01T00:00:00.000Z\",\"dev\":\"{dev}\",\
+             \"app\":\"sketch\",\"op\":\"put\",\"tbl\":\"stroke\",\"id\":\"{id}\",\"d\":{{}}}}\n"
+        )
+    }
+
+    /// A torn tail in any device's segment is a line not yet finished, left out as the
+    /// tables leave it out, and a line that is not JSON is skipped as they skip it.
+    #[test]
+    fn reading_lines_stops_at_an_unfinished_line_and_skips_one_that_is_not_json() {
+        let dir = tempfile::tempdir().unwrap();
+        let own = format!("{}not json\n{{\"seq\":2,\"lam", line(1, 1, "aaaaaaaa", "a"));
+        std::fs::write(dir.path().join("aaaaaaaa.jsonl"), own).unwrap();
+        let other = format!("{}{{\"seq\":2", line(1, 2, "bbbbbbbb", "b"));
+        std::fs::write(dir.path().join("bbbbbbbb.jsonl"), other).unwrap();
+
+        let lines = read_lines(dir.path(), "sketch").unwrap();
+        let ids: Vec<&str> = lines.iter().map(|line| line.id.as_str()).collect();
+        assert_eq!(ids, ["a", "b"]);
+        assert!(
+            read_lines(&dir.path().join("absent"), "sketch")
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    /// A log folder the node cannot list is an error, never an empty history.
+    #[test]
+    fn reading_lines_from_a_folder_that_cannot_be_listed_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let not_a_folder = dir.path().join("log");
+        std::fs::write(&not_a_folder, line(1, 1, "aaaaaaaa", "a")).unwrap();
+        assert!(read_lines(&not_a_folder, "sketch").is_err());
     }
 }

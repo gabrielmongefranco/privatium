@@ -2,7 +2,7 @@
 // crates/privatium-core/tests/snapshot.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-02
-// Last Modified: 2026-12-27
+// Last Modified: 2026-12-28
 // Summary: spec/protocol.md §5 — the snapshot id and manifest, the three-tier read with real bytes
 //          flipped on disk, when a snapshot does not apply, retention that never prunes the
 //          oldest, verification, the weekly policy, and where the tier used is recorded.
@@ -37,7 +37,9 @@ use common::{
 };
 use privatium_core::local::State;
 use privatium_core::log::{AppLog, Durability};
-use privatium_core::store::{self, LogRetention, Retention, SkipReason, Store, Tier, snapshot};
+use privatium_core::store::{
+    self, LogRetention, Retention, Schema, SkipReason, Store, Tier, snapshot,
+};
 use privatium_core::{Error, Node};
 
 /// Three events, spelled at a fixed instant so a snapshot named for a fixed week sees them.
@@ -307,6 +309,218 @@ fn test_an_empty_or_schemaless_app_snapshots_cleanly() {
     );
 }
 
+/// A store over a schema whose one table is named `name`, built by hand the way an
+/// embedder may build one (`Store::open_with`), because `Schema::parse` refuses any name
+/// that is not a plain identifier.
+fn fixture_with_table_named(root: tempfile::TempDir, name: &str) -> Fixture {
+    fixture_with_schema(root, |schema| schema.tables[0].name = name.to_owned())
+}
+
+/// A store over [`ONE_TABLE_DDL`]'s schema after `edit` has changed it by hand.
+fn fixture_with_schema(root: tempfile::TempDir, edit: impl FnOnce(&mut Schema)) -> Fixture {
+    let node = Node::open(root.path()).unwrap();
+    let dev = node.id().as_str().to_owned();
+    let state = State::load(&node.paths().local_state()).unwrap();
+    let (_log, _) = AppLog::open(node.paths(), APP, node.id(), Durability::Os, &state).unwrap();
+    let mut schema = Schema::parse(ONE_TABLE_DDL).unwrap();
+    edit(&mut schema);
+    let store = Store::open_with(node.paths(), APP, schema).unwrap();
+    Fixture {
+        root,
+        node,
+        store,
+        dev,
+    }
+}
+
+const ONE_TABLE_DDL: &str = "CREATE TABLE t (id VARCHAR PRIMARY KEY, v VARCHAR);";
+
+/// `spec/protocol.md §5.1` — a table name that is not one path component is never joined
+/// to the snapshot folder. An absolute name would replace the folder and a `..` would
+/// leave it, and the CSV writer truncates whatever file it is pointed at.
+#[test]
+fn test_spec_5_1_a_table_name_that_is_not_one_path_component_is_never_written() {
+    for case in ["absolute", "parent", "nested"] {
+        let root = tempfile::tempdir().unwrap();
+        let victim_dir = root.path().join("victim");
+        fs::create_dir_all(&victim_dir).unwrap();
+        let victim = victim_dir.join("budget.csv");
+        fs::write(&victim, "precious,data\n").unwrap();
+        let name = match case {
+            "absolute" => victim_dir.join("budget").display().to_string(),
+            // `snap/<id>.part/` is four folders below the data root.
+            "parent" => "../../../../victim/budget".to_owned(),
+            _ => "nested/budget".to_owned(),
+        };
+
+        let fixture = fixture_with_table_named(root, &name);
+        let error = fixture
+            .store
+            .snapshot(fixture.node.id(), at("2026-08-30T03:00:00Z"))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("budget"), "{case}: {error}");
+        assert!(error.contains("Rename the table"), "{case}: {error}");
+        assert_eq!(
+            fs::read_to_string(&victim).unwrap(),
+            "precious,data\n",
+            "{case}: a file outside the snapshot folder was overwritten"
+        );
+        assert!(!victim_dir.join("budget.sqlite").exists(), "{case}");
+        let snap = fixture.snap_dir();
+        assert!(
+            !snap.exists() || files_in(&snap).is_empty(),
+            "{case}: a snapshot was started"
+        );
+    }
+}
+
+/// A snapshot that stops part-way removes the folder it was writing. Nothing else would:
+/// the listing and the pruner both pass over a `.part` name, and the next attempt
+/// usually writes under a different id, so each failure would keep its bytes for good.
+#[test]
+fn test_a_snapshot_that_fails_leaves_no_part_folder() {
+    // Two columns of one name: the table's own SQLite file cannot be created.
+    let fixture = fixture_with_schema(tempfile::tempdir().unwrap(), |schema| {
+        let twin = schema.tables[0].columns[0].clone();
+        schema.tables[0].columns.push(twin);
+    });
+    let dev = fixture.dev.clone();
+    fixture.append(&event(1, 1, TS, &dev, "t", "a", Some(r#"{"v":"x"}"#)));
+
+    fixture
+        .store
+        .snapshot(fixture.node.id(), at("2026-08-30T03:00:00Z"))
+        .unwrap_err();
+    assert_eq!(
+        files_in(&fixture.snap_dir()),
+        BTreeSet::new(),
+        "the failed snapshot left its files behind"
+    );
+}
+
+/// A `.part` folder left by a process that was stopped mid-write is removed by the next
+/// snapshot, whatever id it carries. A folder the writer could not have made is left.
+#[test]
+fn test_the_next_snapshot_removes_a_part_folder_left_behind() {
+    let fixture = Fixture::open(HELLO_DDL);
+    seed_hello(&fixture);
+    let snap = fixture.snap_dir();
+    let leftover = snap.join(format!("2026-W01-{}-9000.part", fixture.dev));
+    fs::create_dir_all(&leftover).unwrap();
+    fs::write(leftover.join("profile.csv"), "id,display_name\n").unwrap();
+    let not_ours = snap.join("notes.part");
+    fs::create_dir_all(&not_ours).unwrap();
+
+    let snapshot = fixture.snapshot(at("2026-08-30T03:00:00Z"));
+    assert!(!leftover.exists(), "the leftover folder is still there");
+    assert_eq!(
+        files_in(&snap),
+        BTreeSet::from([snapshot.id.to_string(), "notes.part".to_owned()])
+    );
+}
+
+/// A snapshot that a write was replacing when the process stopped is put back by the next
+/// write. The writer moves the old folder to `<id>.old` before it renames the new one into
+/// place, so a crash between the two renames still leaves the old snapshot on disk.
+#[test]
+fn test_a_snapshot_set_aside_for_replacement_is_put_back_by_the_next_write() {
+    let fixture = Fixture::open(HELLO_DDL);
+    seed_hello(&fixture);
+    let first = fixture.snapshot(at("2026-08-30T03:00:00Z"));
+    let snap = fixture.snap_dir();
+    let set_aside = snap.join(format!("{}.old", first.id));
+    fs::rename(&first.dir, &set_aside).unwrap();
+
+    let dev = fixture.dev.clone();
+    fixture.append(&event(
+        4,
+        4,
+        TS,
+        &dev,
+        "profile",
+        "c",
+        Some(r#"{"display_name":"Grace"}"#),
+    ));
+    let second = fixture.snapshot(at("2026-08-30T03:00:00Z"));
+    assert_ne!(second.id, first.id);
+    assert_eq!(
+        files_in(&snap),
+        BTreeSet::from([first.id.to_string(), second.id.to_string()]),
+        "the snapshot that was being replaced was not put back"
+    );
+    assert!(snapshot::verify(&first.dir).unwrap().ok());
+}
+
+/// A second snapshot of the same log state, here after a `schema.sql` change, replaces
+/// the first under the same id and leaves no other folder behind.
+#[test]
+fn test_a_snapshot_with_the_same_id_replaces_the_old_one_whole() {
+    let fixture = Fixture::open(HELLO_DDL);
+    seed_hello(&fixture);
+    let first = fixture.snapshot(at("2026-08-30T03:00:00Z"));
+
+    let widened = "CREATE TABLE profile (
+        id           VARCHAR PRIMARY KEY,
+        display_name VARCHAR NOT NULL,
+        nickname     VARCHAR
+    );";
+    let fixture = fixture.reopen(widened);
+    let second = fixture.snapshot(at("2026-08-30T03:00:00Z"));
+    assert_eq!(second.id, first.id);
+    assert_eq!(
+        files_in(&fixture.snap_dir()),
+        BTreeSet::from([first.id.to_string()])
+    );
+    let ddl = fs::read_to_string(second.dir.join(snapshot::SCHEMA_FILE)).unwrap();
+    assert!(ddl.contains("nickname"), "{ddl}");
+    assert!(snapshot::verify(&second.dir).unwrap().ok());
+}
+
+/// `spec/protocol.md §5.1` — a manifest is a file anyone can edit, so a table name in it
+/// that points outside the snapshot folder is not followed: verification reports it and a
+/// restore reads no file for it, and uses the replay.
+#[test]
+fn test_spec_5_1_a_manifest_name_outside_the_snapshot_folder_is_not_read() {
+    let fixture = Fixture::open(ONE_TABLE_DDL);
+    let dev = fixture.dev.clone();
+    fixture.append(&event(1, 1, TS, &dev, "t", "a", Some(r#"{"v":"inside"}"#)));
+    let snapshot = fixture.snapshot(jiff::Timestamp::now());
+
+    // Move the table's two files one folder up and point the manifest at them there.
+    let snap = fixture.snap_dir();
+    fs::rename(snapshot.dir.join("t.sqlite"), snap.join("x.sqlite")).unwrap();
+    fs::rename(snapshot.dir.join("t.csv"), snap.join("x.csv")).unwrap();
+    let manifest_path = snapshot.dir.join("MANIFEST.json");
+    let text = fs::read_to_string(&manifest_path).unwrap();
+    let edited = text.replace("\"name\": \"t\"", "\"name\": \"../x\"");
+    assert_ne!(edited, text, "{text}");
+    fs::write(&manifest_path, edited).unwrap();
+
+    let error = snapshot::verify(&snapshot.dir).unwrap_err().to_string();
+    assert!(error.contains("../x"), "{error}");
+
+    // A store whose schema declares that same name reads neither file.
+    let mut fixture = fixture_with_table_named(fixture.release(), "../x");
+    fs::write(
+        snapshot.dir.join("schema.sql"),
+        snapshot::render_ddl(fixture.store.schema()),
+    )
+    .unwrap();
+    let predicted = fixture.store.restore_dry_run(&store::cutoff_now()).unwrap();
+    assert_eq!(predicted.tier, Tier::Replay, "{predicted:?}");
+    let restored = fixture.restore();
+    assert_eq!(restored.tier, Tier::Replay, "{restored:?}");
+    assert_eq!(restored.skipped.len(), 2, "{restored:?}");
+    assert!(
+        restored.skipped.iter().all(|skipped| matches!(
+            &skipped.reason,
+            SkipReason::Unreadable { table, .. } if table == "../x"
+        )),
+        "{restored:?}"
+    );
+}
+
 // ---------------------------------------------------------------------------------------
 // §5.3 — the three tiers
 // ---------------------------------------------------------------------------------------
@@ -359,6 +573,38 @@ fn test_spec_5_3_tier1_sqlite() {
     );
 }
 
+/// `§5.3` tier 1 — the snapshot's SQLite file is opened where it is, whatever the folder
+/// above it is called. In a `file:` address a `#` ends the file name and a `%` starts an
+/// escape, so a data folder named with either would lose tier 1, and a `#` would also
+/// create an empty file beside the data folder, named by the text before the `#`.
+#[test]
+fn test_tier1_reads_a_data_folder_named_with_a_hash_or_a_percent_sign() {
+    for prefix in ["family #2 ", "half 50%41 ", "both %23 #x "] {
+        let outer = tempfile::tempdir().unwrap();
+        let root = tempfile::Builder::new()
+            .prefix(prefix)
+            .tempdir_in(outer.path())
+            .unwrap();
+        let fixture = Fixture::open_in(root, HELLO_DDL);
+        seed_hello(&fixture);
+        fixture.snapshot(jiff::Timestamp::now());
+        tail_hello(&fixture);
+
+        let (mut fixture, restored) = fixture.reopen_restoring(HELLO_DDL);
+        assert_eq!(restored.tier, Tier::Sqlite, "{prefix:?}: {restored:?}");
+        assert!(restored.skipped.is_empty(), "{prefix:?}: {restored:?}");
+        assert_eq!(
+            files_in(outer.path()).len(),
+            1,
+            "{prefix:?}: a file was created beside the data folder: {:?}",
+            files_in(outer.path())
+        );
+        let digests = fixture.digests("profile");
+        fixture.rematerialize();
+        assert_eq!(fixture.digests("profile"), digests, "{prefix:?}");
+    }
+}
+
 /// `§5.3` tier 1 — after the snapshot's tables are loaded, the tombstones, the ranks, the
 /// indexes and the views are written in one more transaction, as the replay writes them.
 /// Each statement committed on its own writes and flushes a journal file, one per row,
@@ -382,6 +628,41 @@ fn test_spec_5_3_tier1_loads_and_finishes_in_two_commits() {
     );
     assert!(fixture.store.is_tombstoned("ghost", "g1").unwrap());
     assert_eq!(fixture.cell("profile", "a", "display_name"), "Amended");
+}
+
+/// `spec/cli.md §7` — the prediction `restore --dry-run` prints with no node open agrees
+/// with the store's own, and on a data folder that does not exist it predicts the full
+/// replay and creates nothing.
+#[test]
+fn test_spec_cli_7_prediction_without_a_node_agrees_and_creates_nothing() {
+    let fixture = Fixture::open(HELLO_DDL);
+    seed_hello(&fixture);
+    let snapshot = fixture.snapshot(jiff::Timestamp::now());
+    tail_hello(&fixture);
+    flip_byte(&snapshot.dir.join("profile.sqlite"));
+
+    let own = fixture.store.restore_dry_run(&store::cutoff_now()).unwrap();
+    let schema = Schema::parse(HELLO_DDL).unwrap();
+    let predicted = store::predict_restore(fixture.node.paths(), APP, schema.clone()).unwrap();
+    assert_eq!(predicted, own);
+    assert_eq!(predicted.tier, Tier::Csv, "{predicted:?}");
+
+    let missing = fixture.root.path().join("not-yet");
+    let paths = privatium_core::Paths::rooted(&missing);
+    let predicted = store::predict_restore(&paths, APP, schema).unwrap();
+    assert_eq!(predicted.tier, Tier::Replay, "{predicted:?}");
+    assert!(
+        predicted
+            .skipped
+            .iter()
+            .all(|skipped| skipped.reason == SkipReason::NoSnapshot),
+        "{predicted:?}"
+    );
+    assert!(
+        !missing.exists(),
+        "a prediction created {}",
+        missing.display()
+    );
 }
 
 /// `§5.3` tier 2 — the SQLite file with a real byte flipped fails its SHA-256 and CSV
@@ -512,6 +793,83 @@ fn test_spec_5_3_non_causal_tail_falls_to_replay() {
     let digests = fixture.digests("profile");
     fixture.rematerialize();
     assert_eq!(fixture.digests("profile"), digests);
+}
+
+/// `§5.2` — an event `§4.4` holds back for its date is not in the snapshot, so the marks
+/// stop below it. Marks that covered it would keep it out of the tail for good: once the
+/// clock reaches the event, tier 1 would build a table without a row the replay holds.
+#[test]
+fn test_spec_5_2_a_snapshot_stops_below_an_event_held_back_for_its_date() {
+    let mut fixture = Fixture::open(HELLO_DDL);
+    let dev = fixture.dev.clone();
+    let now = jiff::Timestamp::now();
+    let recent = ts_offset_secs(-60);
+    fixture.append(&event(
+        1,
+        1,
+        &recent,
+        &dev,
+        "profile",
+        "a",
+        Some(r#"{"display_name":"before"}"#),
+    ));
+    fixture.append(&event(
+        2,
+        2,
+        &ts_offset_secs(48 * 60 * 60),
+        &dev,
+        "profile",
+        "held",
+        Some(r#"{"display_name":"dated two days ahead"}"#),
+    ));
+    fixture.append(&event(
+        3,
+        3,
+        &recent,
+        &dev,
+        "profile",
+        "b",
+        Some(r#"{"display_name":"after"}"#),
+    ));
+
+    let snapshot = fixture.snapshot(now);
+    assert_eq!(snapshot.manifest.hi_lam, 1, "{:?}", snapshot.manifest);
+    assert_eq!(
+        snapshot.manifest.hi_seq.get(dev.as_str()),
+        Some(&1),
+        "{:?}",
+        snapshot.manifest
+    );
+    assert_eq!(
+        snapshot.manifest.tables[0].rows, 1,
+        "only what the marks cover"
+    );
+
+    // Today the event is still held back, and the snapshot plus the tail is the replay.
+    let restored = fixture.restore();
+    assert_eq!(restored.tier, Tier::Sqlite, "{restored:?}");
+    assert_eq!(fixture.cell("profile", "held", "display_name"), "<MISSING>");
+    assert_eq!(fixture.cell("profile", "b", "display_name"), "after");
+    let today = fixture.digests("profile");
+    fixture.rematerialize();
+    assert_eq!(fixture.digests("profile"), today);
+
+    // Three days on the event is due, and the same snapshot must still give the replay.
+    let later = store::cutoff_from(now + jiff::SignedDuration::from_hours(72));
+    let restored = fixture.store.restore(&later).unwrap();
+    assert_eq!(restored.tier, Tier::Sqlite, "{restored:?}");
+    assert_eq!(
+        fixture.cell("profile", "held", "display_name"),
+        "dated two days ahead",
+        "the event came due and the snapshot kept it out"
+    );
+    let from_snapshot = fixture.digests("profile");
+    fixture.store.materialize(&later).unwrap();
+    assert_eq!(
+        fixture.digests("profile"),
+        from_snapshot,
+        "tier 1 and the replay disagree"
+    );
 }
 
 /// `§5.3`'s second condition and `§5`'s "snapshots carry no authority" — a log replaced by

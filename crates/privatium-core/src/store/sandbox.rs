@@ -2,7 +2,7 @@
 // crates/privatium-core/src/store/sandbox.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-03
-// Last Modified: 2026-09-03
+// Last Modified: 2026-12-28
 // Summary: spec/app-contract.md §7 — the connection app SQL runs on. Read-only at the file,
 //          `query_only` at the connection, and an authorizer that refuses every write, every
 //          PRAGMA, ATTACH, and extension loading, so nothing an app's SQL can say reaches the
@@ -77,13 +77,16 @@ pub(crate) fn open_readonly(
 /// tables carry nothing a log line does not (`AGENTS.md` 5). `load_extension` is refused by
 /// name on top of being disabled at the API; the rest of the function set is SQLite's own
 /// and has no side effects.
+///
+/// `BEGIN` and `SAVEPOINT` are refused with the writes. A read inside a transaction
+/// keeps its lock on the file until the connection commits or closes, and the
+/// framework's connection cannot commit an event or a rebuild while that lock is held.
 fn authorize_query(ctx: AuthContext<'_>) -> Authorization {
     match ctx.action {
         AuthAction::Select | AuthAction::Read { .. } | AuthAction::Recursive => {
             Authorization::Allow
         }
         AuthAction::Function { function_name } => function(function_name),
-        AuthAction::Transaction { .. } | AuthAction::Savepoint { .. } => Authorization::Allow,
         _ => Authorization::Deny,
     }
 }

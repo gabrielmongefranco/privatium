@@ -3,7 +3,7 @@ This file is part of Privatium
 docs/backup-and-restore.md
 Author(s): Gabriel Mongefranco
 Created: 2026-08-28
-Last Modified: 2026-12-26
+Last Modified: 2026-12-28
 Summary: The backup and restore procedure, written to be usable by a non-technical owner.
 Notes: See README file for documentation and full license information.
 
@@ -50,18 +50,26 @@ platform's data directory — `%LOCALAPPDATA%\privatium` on Windows,
 The Windows one is hidden by default; paste the path into the Explorer address bar.
 
 The first start creates both keys, including when you upgrade a folder made by an earlier
-build. Each start renews the node certificate if it is still valid and fewer than ninety
-days remain. A node that joins another node's cluster (`docs/deployment.md §3`) replaces
-its `cluster.key`, `cluster.pub` and `node.cert` with that cluster's, in one swap a
-crash cannot leave half done; its `node.key` never changes. Ordinary data backups never
+build. The node renews its certificate by itself when fewer than ninety days remain: at
+each start, once a day while it runs, and after each completed sync. A node that joins
+another node's cluster (`docs/deployment.md §3`) replaces its `cluster.key`,
+`cluster.pub` and `node.cert` with that cluster's, in one swap a crash cannot leave half
+done; its `node.key` never changes. Ordinary data backups never
 include either private key.
 
-**An expired certificate.** A node off for more than 180 days starts anyway, for you
-alone: it serves this computer, answers no phone and no other node, and says so on its
-Space settings page and when it starts. The way back is to re-admit it to its own
-cluster — run `privatium pair --node` on another node of the cluster and
-`privatium pair --join` on this one, or the other way round — which keeps its identity,
-its data and its devices and issues a fresh certificate.
+**A damaged key file.** If `node.key` or `cluster.key` is cut short or empty, Privatium
+does not start, and its message names the file. Privatium never replaces a key file by
+itself, because that would give this computer a new identity. Copy the file back from
+your backup of `identity/`, then start Privatium again.
+
+**An expired certificate.** A node off for more than 180 days starts anyway. If it is
+the only node in its cluster, it renews its own certificate as it starts and says so, and
+your phones work again. If the cluster has another node, the expired one serves you alone:
+it serves this computer, answers no phone and no other node, and says so on its Space
+settings page and when it starts. The way back is to re-admit it to its own cluster. Run
+`privatium pair --node` on another node of the cluster and `privatium pair --join` on
+this one, or the other way round. That keeps its identity, its data and its devices and
+issues a fresh certificate.
 
 Restoring `data/` preserves records of the original nodes and clusters. Your keys in
 `identity/` determine which node and cluster this installation uses. Other records can
@@ -80,6 +88,12 @@ remain in the backup without making this installation a member of those clusters
 the direct consequence of the single-writer log rule: each computer writes only its own
 log files, so two computers never edit the same file. When a copy arrives, Privatium reads
 it on the next page load. It ignores the temporary files a syncer leaves beside the logs.
+
+With Dropbox, OneDrive or Drive, set the folder to be kept on this computer, not
+online-only. Privatium has to read every log file. If a log file from another computer
+cannot be read, for example because it is online-only and the computer is offline,
+Privatium does not start, or does not load that app. The message names the file and says
+what to do. Nothing is lost, and Privatium works again once the file can be read.
 
 Syncthing can also keep two computers in step, each running Privatium, as long as the two
 were never joined into one cluster. That works the same way, and each computer shows the
@@ -118,6 +132,14 @@ The **Apps** tab of **Space settings** has a **Backup data** button for each app
 downloads a file named `<app>-backup.zip`. The file holds that app's folder from `data/`:
 its history files and its snapshots.
 
+The file is complete, or it is not made. If Privatium cannot read one of the app's files,
+or finds a link where it expects a file, nothing downloads. The **Apps** tab then shows a
+warning that names the file and says what to do.
+
+One backup file holds at most 65,534 files and about 4 GB in all. If the app's folder
+is larger, nothing downloads, and the warning tells you to copy the app's folder from
+`data/` instead.
+
 Keep this file as carefully as the records in it:
 
 - The file has no password and no encryption. Anyone who opens it can read every record,
@@ -127,38 +149,154 @@ Keep this file as carefully as the records in it:
 - Do not attach it to an email or a message unless the other person may see every record.
 - Delete copies you no longer need, and then empty the trash.
 
-The button is a quick way to save one app before you use **Clear data**. Restoring from
-this file is not a tested step yet. To restore, use a copy of the whole `data/` folder, as
-section 3 describes.
+The button is a quick way to save one app before you use **Clear data**. The file is a
+copy you can read, and it cannot undo Clear data on this computer. Clear data adds delete
+events to the end of this computer's history file for the app. `privatium restore` adds
+only lines that a history file here lacks. The file holds no such lines, so the records
+stay deleted.
+
+To read the records again, open the file in a folder of its own:
+
+1. Make a new, empty folder outside your real Privatium folder. Section 4 calls such a
+   folder `privatium-test`.
+2. Unzip the file into `privatium-test/data/<app>/`, so that
+   `privatium-test/data/<app>/log` exists. `<app>` is the file's name without
+   `-backup.zip`, such as `hello` for `hello-backup.zip`. If the app is not one of the
+   examples, copy your `apps` folder into `privatium-test` as well.
+3. Start Privatium on the test folder and open the app. Steps 3 and 4 of section 4 give
+   the command and the address to open.
+
+If the page asks whether this is your first Privatium computer, the test is not reading
+the file. Do not choose an answer. Stop the test and check step 2.
+
+Never join the test folder to your real computer, and never sync the two. The delete
+events would reach the test folder, and the records would disappear there as well. When
+you no longer need the test folder, stop Privatium there with Ctrl-C and delete the
+folder.
+
+To restore a whole computer, use a copy of the whole `data/` folder, as section 3
+describes.
 
 ## 3. Restore
 
 ### On a new machine
 
-1. Install Privatium.
-2. Start it once, then stop it. This creates the folder structure.
-3. Copy your backed-up `data/` folder over the empty one.
-4. Copy `identity/` back if you have it. If you do not, that is survivable — you get a new
-   node identity and re-pair your devices. **Your information is not in `identity/`.**
+Put your folders in place before Privatium starts on the new computer for the first
+time. A first start in an empty folder makes new keys and writes its first lines under
+them. If you copy your backup in after that, the **Devices** page lists an extra space
+that is not a real computer.
+
+1. Install Privatium. Do not start it yet.
+2. Create the data folder. Section 1 lists the three places it can be. If you use the
+   portable zip, the `privatium-data` folder is already there.
+3. Copy your backed-up `data/` folder into the data folder. Copy `apps/` in too if you
+   backed it up.
+4. Copy `identity/` in beside `data/` only if your copy of `data/` is the newest one.
+   *`identity/` and an older backup* below says how to tell. Otherwise leave `identity/`
+   out. You then get a new node identity and pair your devices again. **Your
+   information is not in `identity/`.**
 5. Start Privatium.
 
-With a valid copy of `identity/`, you keep your original node and cluster identity.
-Without it, you get a new node and cluster; the original cluster may still be running
-elsewhere. Restore leaves its records intact and does not make this installation a
-member. To join a surviving node's cluster, admit the rebuilt node as you would a new
-one (`docs/deployment.md §3`): the rows another node wrote do not stop a fresh identity
-from joining, and once it has joined, the restored data and the cluster's are one.
+If Privatium has already started on the new computer and you have entered nothing
+there, stop it. Move the data folder it made somewhere else, then begin at step 2.
+
+With `identity/` and the newest copy of `data/`, you keep your original node and
+cluster identity. Without `identity/`, you get a new node and cluster; the original
+cluster may still be running elsewhere. Restore leaves its records intact and does not
+make this installation a member. To join a surviving node's cluster, admit the rebuilt
+node as you would a new one (`docs/deployment.md §3`): the rows another node wrote do
+not stop a fresh identity from joining, and once it has joined, the restored data and
+the cluster's are one.
 
 It rebuilds everything — database, snapshots, views — from the text files. Depending on
 history size this takes seconds.
 
-`privatium restore --from <the backup>` does steps 3 and 5 in one go and tells you which
-of the three tiers below it read from. Add `--dry-run` to see what it would copy first.
-It never overwrites a log file at all: a file you lack is copied in whole, a file you
+`privatium restore --from <the backup>` copies the backup's `data/` in for you and
+rebuilds the database from the copied files. It tells you which of the three tiers below
+it read from. It does not start Privatium, so do step 5 yourself when it finishes.
+
+`restore` never copies `identity/`, even when the backup holds one. On a new computer,
+do steps 2 and 4 by hand before you run it. Without your keys in place, it makes new
+ones, as a first start does.
+
+On a computer that already holds your records, add `--dry-run` to see what it would
+copy first. A new computer holds nothing to compare the backup with, so run `restore`
+there without `--dry-run`.
+
+`restore` never overwrites a log file at all: a file you lack is copied in whole, a file you
 hold the start of grows by the rest, and one it cannot reconcile with what is already
 there stops the restore before anything is written (`spec/cli.md §7`). Stop the node
 first — a data folder is one process's at a time, and `restore` refuses to run while a
 node has it open.
+
+If the backup changes while `restore` runs, for example because a file sync program is
+still copying it, `restore` can stop after it has copied some files. Its message says how
+many. Nothing is damaged. Wait until the backup stops changing, then run it again.
+
+A backup copied while Privatium was writing can end in the middle of a line. `restore`
+copies only the whole lines and says when it left an unfinished line out. If an app does
+not load after the copy, `restore` names the app, gives the reason, and ends with an
+error. The app's data is in place, and Privatium builds the app's cache once the problem
+is fixed and Privatium starts.
+
+If Privatium stops with a message that one of this computer's own log files has an
+incomplete line, the file ends in a line that was never finished. Privatium never shortens
+its own log files. If a backup holds that file with the line finished, run
+`privatium restore --from <the backup> --app <app>`. For `<app>`, use the folder name that
+comes after `data/` in the message, such as `hello`, or `_sys` for Privatium's own records.
+`restore` adds the rest of the line. Then start Privatium.
+
+### `identity/` and an older backup
+
+Your copy of `data/` is the newest one only if Privatium did not run on the old computer
+after you made the copy. A copy you make from the old computer's disk after Privatium
+stopped there is the newest. If the old computer still works, stop Privatium on it
+first, and then make the copy. A copy made last month is most likely not the newest,
+even if you added nothing since, because Privatium writes lines of its own while it
+runs, such as a record of each weekly snapshot.
+
+Privatium does not check this for you. It numbers the lines this computer writes, in each
+app and in its own records, and on a new computer it continues from the last line in
+your copy. If you put `identity/` back with an older copy, it gives new lines numbers
+that the old computer already gave to other lines. That causes two problems:
+
+- Another computer in your cluster that holds the old computer's later lines does not
+  finish syncing with this one. Sync can finish again later, once this computer has
+  written more lines than the old one did, in each app and in its own records. That
+  computer then holds different lines under the same numbers, and nothing warns you.
+- A newer backup that you find later cannot be restored after this computer has written
+  anything new. `privatium restore` stops and writes nothing, because the two copies of
+  this computer's history differ.
+
+If you are not sure that your copy is the newest, leave `identity/` out:
+
+1. Do steps 1 to 3 and step 5 of *On a new machine*, without `identity/`. Privatium
+   makes new keys on its first start. Your records are all there, because they are in
+   `data/`.
+2. If another computer of yours still runs Privatium, join this one to its cluster as a
+   new computer (`docs/deployment.md §3`). Sync then brings in what that computer
+   holds, including the old computer's lines that your copy lacks, if that computer
+   received them.
+3. Pair again each phone and browser that you use with this computer.
+4. If you find a newer copy of `data/` later, stop Privatium and run
+   `privatium restore --from <the newer copy>`. It adds the lines that your first copy
+   lacked.
+
+### After a restore, check the Devices page
+
+Your list of paired devices is kept in `data/`. So is the fact that you revoked one.
+When you restore onto a new computer, or into an empty data folder, the list comes back
+as it was when the backup was made. A device or space that you revoked after that day is
+in the list again, and this computer treats it as paired again.
+
+After such a restore:
+
+1. Start Privatium and open the **Devices** page. It lists only the devices and spaces
+   that are not revoked.
+2. Find each one that you had revoked since the backup was made, and choose **Revoke**
+   for it again.
+3. Revoke any device you do not know. A phone or browser that you revoke by mistake can
+   be paired again.
 
 ### From a partial backup
 
@@ -172,17 +310,41 @@ The system reads in three tiers, and tells you which one it used:
 | Only some log files | Those devices' history is restored; the others are missing. Partial, honest, no crash. |
 | One log file, opened in a text editor | You can still read your data with your eyes. |
 
-If the node starts in tier 3 it says so on the home screen and writes a `restore.tier3`
-alert. That message means "I rebuilt from scratch," not "something is broken."
+When Privatium has to rebuild an app from its text files alone, which is tier 3, it
+writes a `restore.tier3` alert. You find the alert on the **Space settings** page, under
+**Alerts**. It means "I rebuilt from scratch," not "something is broken."
 
 ## 4. Verify your backup — do this once
 
 A backup you have never restored is a rumour.
 
-1. Copy `data/` to a second computer or a second folder.
-2. Start Privatium pointed at the copy (`--data-dir`).
-3. Confirm your information is there.
-4. Delete the test copy.
+`--data-dir` names the folder that holds `data/`, not the `data` folder itself. So the
+test needs a folder of its own, with your copy inside it.
+
+1. Make a new, empty folder for the test, on a second computer or on this one. These
+   steps call it `privatium-test`. Keep it outside your real Privatium folder.
+2. Copy your backed-up `data` folder into it, so that `privatium-test/data` exists. If
+   you use apps other than the examples, copy your `apps` folder in beside it. Do not
+   copy `identity/` into the test folder. The test would then run under your real
+   computer's name, which section 2 warns against.
+3. Start Privatium on the test folder:
+
+   ```sh
+   privatium --data-dir privatium-test --port 8421 --no-discovery
+   ```
+
+   With `--port 8421`, the test can run while your real Privatium runs on this computer.
+   With `--no-discovery`, the test does not announce itself on your network.
+4. Open the address it prints after `local browser at`, and confirm your information is
+   there.
+5. Stop the test with Ctrl-C, then delete `privatium-test`.
+
+The test folder has none of your keys, so the test makes new ones. Its **Devices** page
+lists your real computer as a second space. That is expected.
+
+If the page asks whether this is your first Privatium computer and your records are
+missing, the test is not reading your copy. Do not choose an answer. Stop the test and
+check that `privatium-test` holds a folder named `data`.
 
 Ten minutes, once. Put a reminder in whatever you use for reminders.
 
@@ -230,11 +392,14 @@ The CSV files open in Excel by double-clicking.
   records the next time it connects. A record made on another device that has not
   reached this space yet is not deleted, and it comes back when that device connects.
   Clear data works by adding delete events, so no file is removed and the old records
-  stay in the files under `data/<app>/log/`. The app cannot show them again, and no
-  button brings them back. Choose **Backup data** first if you may want the records
-  later.
+  stay in the files under `data/<app>/log/`. The app cannot show them again. No button
+  brings them back, and neither does `privatium restore`, because a backup made before
+  the clearing holds nothing this computer lacks. Choose **Backup data** first if you
+  may want to read the records later. Section 2 says how to open that file in a folder
+  of its own.
 - **Losing `identity/` and needing the same node ID.** Nothing recovers that. Store it
-  with your passwords, not with your data.
+  with your passwords, not with your data. A copy of `identity/` keeps the same node ID
+  safely only together with the newest copy of `data/` (section 3).
 
 ---
 

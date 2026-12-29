@@ -2,12 +2,13 @@
 // crates/privatium/src/main.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-08-31
-// Last Modified: 2026-10-15
+// Last Modified: 2026-12-28
 // Summary: Entry point: spec/cli.md. Bare `privatium` runs a node; `dev`, `new`, `lint`, `skill`,
 //          `snapshot`, `restore` and `pair` are the subcommands this build has; `firewall` is
 //          not built yet, and it parses and says so rather than being absent, so the help text
 //          matches the spec. Exit codes are §1's. Errors are anyhow at this boundary
-//          (AGENTS.md, Style) and print as one line.
+//          (AGENTS.md, Style) and print as one line; on Windows, a program that has a
+//          console window of its own then waits for Enter so the window stays readable.
 // Notes: See README file for documentation and full license information.
 //
 // Copyright © 2026 Gabriel Mongefranco
@@ -27,6 +28,7 @@
 use std::process::ExitCode;
 
 mod cli;
+mod console;
 mod data;
 mod install;
 mod lint;
@@ -165,7 +167,12 @@ fn main() -> ExitCode {
     match outcome {
         Ok(code) => ExitCode::from(code),
         Err(error) => {
-            eprintln!("privatium: {error:#}");
+            console::report_failure(
+                &error,
+                console::has_own_window(),
+                &mut std::io::stdin().lock(),
+                &mut std::io::stderr().lock(),
+            );
             ExitCode::from(1)
         }
     }

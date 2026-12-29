@@ -1,6 +1,6 @@
 // Project:  Privatium™  |  File: crates/privatium-core/assets/shell/session.js
 // Authors:  Gabriel Mongefranco (@gabrielmongefranco)
-// Created:  2026-09-05  |  Modified: 2026-12-07
+// Created:  2026-09-05  |  Modified: 2026-12-28
 // Summary:  Browser session keys, authenticated frames, and single-use client handshake for
 //           spec/protocol.md §8, unsigned for a device that holds key bytes and signed for
 //           one whose keys are handles (§8.3). No storage or network side effects.
@@ -18,6 +18,9 @@ const MAX_HELLO_BYTES = 8192;
 const LIMIT = 2 ** 32;
 const error = code => new Error(`cannot use session: ${code}; close connection and reconnect`);
 const pinned = () => new Error('cannot establish session: pinned identity verification failed; explicitly re-pair to proceed');
+/** How far ahead of this device's clock a certificate may be dated (spec/protocol.md §2.3.2). */
+const CLOCK_ALLOWANCE = 86400000;
+const clock = () => new Error('Cannot connect: this device and the space disagree about the date and time by more than a day. Correct the clock that is wrong and try again.');
 const validId = id => typeof id === 'string' && id.length === 8 && /^[0-9abcdefghjkmnpqrstvwxyz]{8}$/.test(id);
 const isObject = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 
@@ -146,9 +149,12 @@ export function nodeId(publicKey) {
 /**
  * Verify a base64 node certificate (spec/protocol.md §2.3.1) against `pins.cluster`, the
  * pinned cluster public key, for the node `id` that `pins.id` names, at `now` in UTC
- * milliseconds. Throws the pinned-identity error on any failure and returns nothing.
+ * milliseconds. Throws the pinned-identity error on any failure and returns nothing, except
+ * for an authentic certificate dated more than a day ahead of `now` (§2.3.2), which throws
+ * an error saying that this device and the space disagree about the date and time.
  */
 export function verifyCertificate(encoded, pins, id, now) {
+  let ahead = false;
   try {
     if (!Number.isFinite(now) || !validId(id) || pins.id !== id) throw pinned();
     const raw = decode64(encoded);
@@ -166,8 +172,10 @@ export function verifyCertificate(encoded, pins, id, now) {
     const issued = Date.parse(cert.issued_at), expires = Date.parse(cert.expires_at);
     if (!Number.isFinite(issued) || !Number.isFinite(expires) ||
         new Date(issued).toISOString() !== cert.issued_at || new Date(expires).toISOString() !== cert.expires_at ||
-        expires - issued !== 180 * 86400000 || now < issued || now >= expires) throw pinned();
+        expires - issued !== 180 * 86400000 || now >= expires) throw pinned();
+    ahead = issued - now > CLOCK_ALLOWANCE;
   } catch { throw pinned(); }
+  if (ahead) throw clock();
 }
 
 /**

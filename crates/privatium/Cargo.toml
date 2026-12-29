@@ -1,6 +1,6 @@
 # Project:  Privatium™  |  File: crates/privatium/Cargo.toml
 # Authors:  Gabriel Mongefranco (@gabrielmongefranco)
-# Created:  2026-08-31  |  Modified: 2026-09-08
+# Created:  2026-08-31  |  Modified: 2026-12-28
 # Summary:  The binary — spec/cli.md, parsed by hand (src/cli.rs) — and beside it the axum
 #           adapter as a library target so its tests can reach it (ADR 0003: socket and peer
 #           address in, `core::handle` out — no routes of its own).
@@ -37,14 +37,24 @@ jiff           = { workspace = true }
 # table for that one reader.
 serde_json     = { workspace = true }
 
-# The axum adapter. `http1` and `tokio` are what `axum::serve` needs; the adapter has no
-# router, so none of axum's routing or extractor features are on. `tokio`'s `net` is the
-# listener and `rt-multi-thread` the runtime `main` starts; `signal` lets Ctrl-C flush
+# The adapter. hyper's HTTP/1 server with upgrades serves each connection, and
+# hyper-util's `tokio` feature gives it tokio's sockets and timer, which the time limit on
+# a request's headers needs. The adapter has no router. `tokio`'s `net` is the listener and
+# `rt-multi-thread` the runtime `main` starts; `signal` lets Ctrl-C flush
 # local/state.jsonl before the process ends, and `time` drives the daily pass that writes
 # the weekly snapshots of spec/protocol.md §5.
-axum  = { workspace = true, features = ["http1", "tokio"] }
+hyper      = { workspace = true, features = ["server", "http1"] }
+hyper-util = { workspace = true, features = ["tokio"] }
 tokio = { workspace = true, features = ["rt-multi-thread", "net", "macros", "io-util", "signal", "time"] }
-tower = { workspace = true, features = ["util"] }
+
+# The open-file limit raised at start (src/connections.rs).
+[target.'cfg(unix)'.dependencies]
+rustix = { workspace = true, features = ["std", "process"] }
+
+# On Windows only: whether the program has a console window of its own, so a startup error
+# stays on screen until the owner presses Enter (src/console.rs).
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true }
 
 # The Windows VS_VERSION_INFO resource (build.rs), so the Details tab of the file
 # properties dialog carries the product name, the author, the copyright and the licence.
@@ -57,6 +67,9 @@ tower = { workspace = true, features = ["util"] }
 embed-resource = { workspace = true }
 
 [dev-dependencies]
+# The tests build requests with axum's types and serve stand-in nodes with `axum::serve`.
+axum  = { workspace = true, features = ["http1", "tokio"] }
+tower = { workspace = true, features = ["util"] }
 tokio-tungstenite = { workspace = true }
 futures-util = { workspace = true }
 base64 = { workspace = true }

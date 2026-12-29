@@ -3,7 +3,7 @@ This file is part of Privatium
 README.md
 Author(s): Gabriel Mongefranco
 Created: 2026-08-31
-Last Modified: 2026-12-19
+Last Modified: 2026-12-28
 Summary: Overview, quick start and examples for Privatium. The documentation index lives in
          docs/README.md.
 Notes: See README file for documentation and full license information.
@@ -61,8 +61,12 @@ You can run Privatium on Windows, macOS, or Linux. Lua and SQLite are included.
    On Windows, use `./privatium.exe` in place of `./privatium`. The first run writes the
    four [example apps](#example-applications) into its data folder and prints where
    that folder is. To keep everything in one place instead, create a folder named
-   `privatium-data` beside the program: the program uses that folder whenever it
-   exists, and the example apps are written into it on the first run.
+   `privatium-data` beside the program before the first run: the program uses that
+   folder whenever it exists, and the example apps are written into it on the first run.
+   If you have already used Privatium on this computer, your records are in the earlier
+   data folder, and a new `privatium-data` folder starts empty. Close the program and
+   move the contents of the earlier folder into `privatium-data` first. If you forget,
+   the program tells you where the earlier folder is when it starts.
    
    *(Note: On Windows, you may see a "Windows protected your PC" SmartScreen warning on your first run. Simply click **More info** and then **Run anyway**. This does not require administrator rights.)*
 3. **Open it in your browser.** Visit [Privatium on your computer](http://127.0.0.1:8420/).
@@ -79,13 +83,17 @@ You can run Privatium on Windows, macOS, or Linux. Lua and SQLite are included.
    ./privatium new myapp
    ```
 
-   Refresh the launcher and **myapp** is there. Edit the files in the folder it printed,
-   then refresh again; there is nothing to restart. To keep an app in a git repository
+   Privatium finds a new app when it starts. In the first terminal, stop it with Ctrl-C
+   and run `./privatium` again, then refresh the launcher: **myapp** is there. Edit the
+   files in the folder `new` printed, then refresh again; a change to an app that is
+   already listed needs no restart. To keep an app in a git repository
    of its own, with the assistant guides and a pinned framework version, see
    [your app in its own repository](docs/app-repository.md).
 
 The example apps are ordinary folders in the same place, so you can edit them, copy them
-or delete them; `./privatium new --examples` brings them back. See
+or delete them. To get one back after you delete it, name it twice, as in
+`./privatium new pantry --from pantry`. `./privatium new --examples` writes all four at
+once, and only when none of their folders is left. See
 [backup and restore](docs/backup-and-restore.md) for saving your data and
 [command-line options](spec/cli.md) for the rest of the commands.
 

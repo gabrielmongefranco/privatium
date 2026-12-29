@@ -2,7 +2,7 @@
 // crates/privatium-core/tests/reference.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-04
-// Last Modified: 2026-12-26
+// Last Modified: 2026-12-28
 // Summary: The three reference apps end to end through core::handle with no listener, exactly as their
 //          READMEs describe them: hello (write, amend, break the cache, and the README's own
 //          `echo >>` line run for real), animals (the seed, a round over htmx and over plain
@@ -191,6 +191,24 @@ async fn next_frame(body: &mut Body, secs: u64) -> Option<(String, String)> {
         }
     }
     Some((event, data))
+}
+
+/// The next SSE frame that is not a `ping`, within `secs` in all, as `(event, data)`.
+///
+/// A `ping` is sent on a timer (`spec/data-api.md §3`), so on a slow machine one can
+/// arrive before the frame a write produces. It says nothing about that write, and a
+/// test that waits for the write's own frame reads past it.
+async fn next_change_frame(body: &mut Body, secs: u64) -> Option<(String, String)> {
+    tokio::time::timeout(Duration::from_secs(secs), async {
+        loop {
+            let frame = next_frame(body, secs).await?;
+            if frame.0 != "ping" {
+                return Some(frame);
+            }
+        }
+    })
+    .await
+    .ok()?
 }
 
 /// A ULID the way `pv.js` mints one: ten characters of time, sixteen of randomness.
@@ -1408,7 +1426,7 @@ async fn test_sketch_end_to_end() {
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["ids"][0], id);
     assert_eq!(body["lam"], 1);
-    let (event, data) = next_frame(&mut stream, 5).await.unwrap();
+    let (event, data) = next_change_frame(&mut stream, 5).await.unwrap();
     assert_eq!(event, "append");
     let raw = fs::read_to_string(&log).unwrap();
     assert_eq!(
@@ -1439,7 +1457,7 @@ async fn test_sketch_end_to_end() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    let (event, data) = next_frame(&mut stream, 5).await.unwrap();
+    let (event, data) = next_change_frame(&mut stream, 5).await.unwrap();
     assert_eq!(event, "append");
     let del: Value = serde_json::from_str(&data).unwrap();
     assert_eq!(del["op"], "del");
@@ -3030,7 +3048,7 @@ async fn test_animals_history_updates_from_a_synced_event() {
 
     let mut seen = Vec::new();
     while seen.len() < 3 {
-        let (event, data) = next_frame(&mut stream, 5)
+        let (event, data) = next_change_frame(&mut stream, 5)
             .await
             .expect("the stream carries each synced line");
         assert_eq!(event, "append", "{data}");

@@ -2,7 +2,7 @@
 // crates/privatium-core/src/pair/node.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-05
-// Last Modified: 2026-12-19
+// Last Modified: 2026-12-28
 // Summary: Pairing on the node (spec/app-contract.md §6, spec/protocol.md §7): opening and closing the
 //          window for devices or for a node, driving the handshake against it under the node's
 //          lock, writing the device row, the admission of a node in either direction (§2.3.1),
@@ -32,9 +32,13 @@ use ed25519_dalek::VerifyingKey;
 use serde_json::value::to_raw_value;
 
 use super::handshake::{
-    self, Admitter, ClientAdmitted, Direction, Exchange, Finished, Flags, NodePeer, Paired, Sealed,
+    self, Admitter, ClientAdmitted, Direction, EXPIRED_ELSEWHERE, Exchange, Finished, Flags,
+    NodePeer, Paired, Sealed,
 };
-use super::{Joined, PairError, Pairing, PairingSnapshot};
+use super::{
+    FAILED_CHANGED, FAILED_NOT_CONFIRMED, FAILED_NOT_SAVED, FAILED_NOT_VERIFIED, FAILED_STOPPED,
+    Joined, Outcome, PairError, Pairing, PairingSnapshot,
+};
 use crate::local::PeerHint;
 use crate::store::events::{Op, read_log};
 use crate::{Error, Node, Result, Standing, StoreError, log, new_ulid, store, sys};
@@ -70,6 +74,8 @@ pub struct AdmitPending {
     readmission: bool,
     paired_at: String,
     window: String,
+    /// The cluster whose key `admit` carried, which the row is written into.
+    cluster_id: String,
 }
 
 /// What the registry says about a node key that asked to be admitted (`§2.3.1`).
@@ -311,10 +317,10 @@ impl Node {
 
     /// Verify the device's `cA` at `now` and, when it verifies, produce the node's sealed
     /// message (`§7.4.2`) — for a node client with this node's signature and flags. Every
-    /// refusal is audited as `pair.failed` before it is returned: a wrong code, naming
-    /// whether it was the fifth and a new code was issued; a code the window replaced
-    /// since `pA`; a window that was consumed or expired since; and a confirmation that
-    /// cannot be read. None of them seals anything.
+    /// refusal is audited as `pair.failed` before it is returned: a wrong code, or a
+    /// confirmation that cannot be read, naming whether it was the fifth and a new code
+    /// was issued; a code the window replaced since `pA`; and a window that was
+    /// consumed, expired, closed or replaced since. None of them seals anything.
     pub fn pairing_confirm(
         &mut self,
         exchange: Exchange,
@@ -360,7 +366,8 @@ impl Node {
     }
 
     /// Open the client's sealed message and act on it (`§7.4` steps 5 and 6). The window
-    /// is checked before the message is opened: one that closed since `cA` is refused.
+    /// is checked before the message is opened: one that closed since `cA`, or that is
+    /// not the window the attempt was counted against, is refused.
     ///
     /// For a device, its key must not already be in the registry — active or revoked,
     /// a key is never re-registered — and its `sys_device` row and `pair.success` are
@@ -370,7 +377,8 @@ impl Node {
     /// from both sides' flags, and — when this node admits — the registry consulted: an
     /// unknown key is admitted, a member whose certificate expired is re-admitted, and
     /// any other registered key is refused. The window is consumed here as for every
-    /// kind; the row waits on `joined`. Every refusal is audited as `pair.failed`.
+    /// kind and its outcome is pending (`§9.2`); the row waits on `joined`. Every
+    /// refusal is audited as `pair.failed`.
     pub fn pairing_finish(
         &mut self,
         sealed: Sealed,
@@ -380,8 +388,15 @@ impl Node {
         let device = sealed.device().to_owned();
         let source = sealed.source();
         let node_client = sealed.is_node();
+        let window_id = sealed.window().to_owned();
         self.refresh()?;
-        if !self.pairing_open(now) {
+        // A window the owner closed or replaced since the attempt began is closed for
+        // it, whatever window is open now (§7.4.2).
+        if !self
+            .pairing
+            .as_ref()
+            .is_some_and(|held| held.id() == window_id && held.is_open(now))
+        {
             self.audit_pair_failed(&device, source, "window closed before registration", false)?;
             return Err(PairError::Closed.into());
         }
@@ -400,11 +415,6 @@ impl Node {
                 return Err(error.into());
             }
         };
-        let window_id = self
-            .pairing
-            .as_ref()
-            .map(|w| w.id().to_owned())
-            .ok_or(PairError::Closed)?;
         match finished {
             Finished::Device(paired) => {
                 self.write_device_row(&paired, &window_id, now)?;
@@ -424,6 +434,18 @@ impl Node {
                 };
                 let readmission = match direction {
                     Direction::NodeAdmits => match self.registered(&device, now)? {
+                        // An expired node keeps its cluster (§2.3.1). A registry that
+                        // does not hold its key is another cluster's, and admitting it
+                        // would merge the two and bring that cluster's device rows in.
+                        Registered::Unknown if peer.flags.expired => {
+                            self.audit_pair_failed(
+                                &device,
+                                source,
+                                "expired node of another cluster",
+                                false,
+                            )?;
+                            return Err(PairError::NoAdmitter(EXPIRED_ELSEWHERE).into());
+                        }
                         Registered::Unknown => false,
                         Registered::Readmit => true,
                         Registered::Refused(error) => {
@@ -477,6 +499,7 @@ impl Node {
         let certificate = self.identity.sign_certificate(&joiner_key, now)?;
         let paired_at = log::format_ts(now);
         let lam = self.sys.lam();
+        let cluster_id = self.identity.cluster_id().as_str().to_owned();
         let mut admitter = peer.into_admitter();
         let bytes = admitter.admit(&self.identity.cluster_seed(), &certificate, &paired_at, lam)?;
         Ok((
@@ -486,6 +509,7 @@ impl Node {
                 readmission,
                 paired_at,
                 window,
+                cluster_id,
             },
             bytes,
         ))
@@ -496,7 +520,10 @@ impl Node {
     /// `replica = true`, both keys, the `paired_at` that was sent, `paired_via = 'lan'`,
     /// its label, no user agent — and `node.admitted` as one batch. A re-admission writes
     /// the audit row alone. A `joined` that does not arrive or does not open writes no
-    /// row and is audited as `pair.failed`.
+    /// row and is audited as `pair.failed`, and so does an admission whose facts changed
+    /// since `admit` was sealed: this node left the cluster `admit` was for, or its
+    /// registry no longer says what it said of the joiner, revoked included. Either way
+    /// the window is told how the admission ended (`§9.2`).
     pub fn pairing_admitted(
         &mut self,
         pending: AdmitPending,
@@ -509,10 +536,22 @@ impl Node {
             readmission,
             paired_at,
             window,
+            cluster_id,
         } = pending;
         if let Err(error) = admitter.admitted(ciphertext) {
+            self.settle_window(&window, Outcome::Failed(FAILED_NOT_CONFIRMED));
             self.audit_pair_failed(&paired.device, paired.source, "joined not received", false)?;
             return Err(error.into());
+        }
+        if !self.admission_holds(&cluster_id, &paired.device, readmission, now)? {
+            self.settle_window(&window, Outcome::Failed(FAILED_CHANGED));
+            self.audit_pair_failed(
+                &paired.device,
+                paired.source,
+                "this node changed during the admission",
+                false,
+            )?;
+            return Err(PairError::Changed.into());
         }
         let detail = serde_json::to_string(&serde_json::json!({
             "source": paired.source.to_string(),
@@ -521,7 +560,7 @@ impl Node {
         }))?;
         let audit_at = log::now();
         let row = node_device_row(&paired, &paired_at);
-        self.sys.batch(|batch| {
+        let written = self.sys.batch(|batch| {
             if !readmission {
                 batch.put(sys::DEVICE, &paired.device, &row)?;
             }
@@ -535,36 +574,72 @@ impl Node {
                     &detail,
                 ),
             )
-        })?;
-        let _ = now;
+        });
+        self.settle_window(
+            &window,
+            if written.is_ok() {
+                Outcome::Admitted
+            } else {
+                Outcome::Failed(FAILED_NOT_SAVED)
+            },
+        );
+        written?;
         self.refresh()?;
         self.publish_facts()?;
         Ok(paired)
     }
 
+    /// Whether an admission this node began is still the one it decided (`§2.3.1`): this
+    /// node is in the cluster `cluster_id` it handed over, and its registry still says of
+    /// the joiner what it said then, which is unknown, or a member to re-admit when
+    /// `readmission`. A revocation or a row written since makes it false.
+    pub(crate) fn admission_holds(
+        &self,
+        cluster_id: &str,
+        joiner: &str,
+        readmission: bool,
+        now: jiff::Timestamp,
+    ) -> Result<bool> {
+        if self.identity.cluster_id().as_str() != cluster_id {
+            return Ok(false);
+        }
+        Ok(match self.registered(joiner, now)? {
+            Registered::Unknown => !readmission,
+            Registered::Readmit => readmission,
+            Registered::Refused(_) => false,
+        })
+    }
+
     /// The client admits this node (`§2.3.1`): open and verify its `admit`, adopt the
     /// cluster, and seal `joined`. Adoption precedes `joined`, so the admitter never
-    /// writes a row for a node that did not join. A refusal is audited as `pair.failed`
-    /// and nothing on this node changes.
+    /// writes a row for a node that did not join. A node whose certificate expired
+    /// accepts its own cluster's key and no other. A refusal is audited as
+    /// `pair.failed` and nothing on this node changes. The window is told how the
+    /// admission ended (`§9.2`): joined from the moment the cluster is adopted.
     pub fn pairing_adopt(
         &mut self,
         admission: Admission,
         ciphertext: &[u8],
         now: jiff::Timestamp,
     ) -> Result<(Joined, Vec<u8>)> {
-        let Admission { peer, .. } = admission;
+        let Admission { peer, window, .. } = admission;
         let paired = peer.paired.clone();
         let readmission = peer.own.expired;
+        let cluster_id = peer.cluster_id().to_owned();
+        // An expired node is re-admitted into its own cluster and no other (§2.3.1),
+        // so the key in `admit` has to be the cluster key this node already holds.
+        let own_cluster = self.identity.cluster_public();
         let mut joiner = peer.into_joiner();
         let admitted = match joiner.verify(
             ciphertext,
             self.identity.id().as_str(),
             &self.identity.verifying_key(),
-            None,
+            readmission.then_some(&own_cluster),
             now,
         ) {
             Ok(admitted) => admitted,
             Err(error) => {
+                self.settle_window(&window, Outcome::Failed(FAILED_NOT_VERIFIED));
                 self.audit_pair_failed(
                     &paired.device,
                     paired.source,
@@ -582,8 +657,27 @@ impl Node {
                 url: None,
             },
             readmission,
+            &cluster_id,
             now,
-        )?;
+        );
+        let changed = matches!(joined, Err(Error::Pair(PairError::Changed)));
+        self.settle_window(
+            &window,
+            match (&joined, changed) {
+                (Ok(_), _) => Outcome::Joined,
+                (Err(_), true) => Outcome::Failed(FAILED_CHANGED),
+                (Err(_), false) => Outcome::Failed(FAILED_NOT_SAVED),
+            },
+        );
+        if changed {
+            self.audit_pair_failed(
+                &paired.device,
+                paired.source,
+                "this node changed during the admission",
+                false,
+            )?;
+        }
+        let joined = joined?;
         let bytes = joiner.joined()?;
         Ok((joined, bytes))
     }
@@ -593,18 +687,29 @@ impl Node {
     /// files (`§2.3`), tombstone the empty cluster this node founded, amend `sys_node`,
     /// re-assert this node's own `sys_device` row with the facts the admitter writes
     /// (`spec/data-dictionary.md §3.2`), remember the admitter as a peer hint (`§3.7`),
-    /// and advertise the new cluster. A re-admission — this node was expired at the
-    /// exchange, so the admitter wrote no row — replaces the certificate and the hint
-    /// alone; `readmission` is that fact, and it is the caller's because the `admit`
-    /// message does not carry it.
+    /// and advertise the new cluster. The tombstone and the two amendments are one
+    /// `_sys` batch, written right after the swap. A re-admission — this node was
+    /// expired at the exchange, so the admitter wrote no row — replaces the certificate
+    /// and the hint alone; `readmission` is that fact, and it is the caller's because
+    /// the `admit` message does not carry it.
+    ///
+    /// `decided_in` is the cluster this node was in when it told the other node its
+    /// flags. A node that has changed clusters since, or that is no longer disposable
+    /// and is not being re-admitted, adopts nothing and is refused with
+    /// [`PairError::Changed`] (`§2.3`): the other node decided on facts that no longer
+    /// hold.
     pub(crate) fn adopt_cluster(
         &mut self,
         admitted: ClientAdmitted,
         hint: PeerHint,
         readmission: bool,
+        decided_in: &str,
         now: jiff::Timestamp,
     ) -> Result<Joined> {
         let previous = self.identity.cluster_id().as_str().to_owned();
+        if previous != decided_in || (!readmission && !self.is_disposable()?) {
+            return Err(PairError::Changed.into());
+        }
         let readmitted = readmission && admitted.certificate.cluster_id == previous;
         let ClientAdmitted {
             cluster_key,
@@ -613,31 +718,33 @@ impl Node {
             lam,
         } = admitted;
         self.sys.observe_lam(lam);
+        let id = self.identity.id().as_str().to_owned();
+        // Read before the swap: once it commits, this node is in the new cluster whatever
+        // happens next, and the registry follows in one batch below, so it is amended
+        // whole or not at all (§4.1).
+        let retire = !readmitted
+            && self.sys_row(sys::CLUSTER, &previous)?.is_some_and(|row| {
+                row.get("created_by").is_some_and(|by| {
+                    serde_json::from_str::<String>(by.get()).ok().as_deref() == Some(&id)
+                })
+            });
+        let (display_name, _) = self.node_row_public_facts()?;
         self.identity
             .adopt(&self.paths.identity_dir(), &cluster_key, certificate, now)?;
-        let id = self.identity.id().as_str().to_owned();
-        if !readmitted
-            && let Some(row) = self.sys_row(sys::CLUSTER, &previous)?
-            && row.get("created_by").is_some_and(|by| {
-                serde_json::from_str::<String>(by.get()).ok().as_deref() == Some(&id)
-            })
-        {
-            self.sys_log_mut().del(sys::CLUSTER, &previous)?;
-        }
         let cert = self.identity.certificate().to_base64()?;
         let expires = self.identity.certificate().expires_at.clone();
         let cluster_id = self.identity.cluster_id().as_str().to_owned();
-        self.amend_sys_row(sys::NODE, &id, |row| {
+        let node_row = self.amended_sys_row(sys::NODE, &id, |row| {
             row.insert("cluster_id".into(), to_raw_value(&cluster_id)?);
             row.insert("cert".into(), to_raw_value(&cert)?);
             row.insert("cert_expires_at".into(), to_raw_value(&expires)?);
             Ok(())
         })?;
+        let mut device_row = None;
         if !readmitted {
-            let (display_name, _) = self.node_row_public_facts()?;
             let ed25519 = self.identity.public_key_base64();
             let x25519 = self.identity.x25519_public_base64();
-            self.amend_sys_row(sys::DEVICE, &id, |row| {
+            device_row = self.amended_sys_row(sys::DEVICE, &id, |row| {
                 row.insert("kind".into(), to_raw_value("node")?);
                 row.insert("replica".into(), to_raw_value(&true)?);
                 row.insert("ed25519_pub".into(), to_raw_value(&ed25519)?);
@@ -656,6 +763,20 @@ impl Node {
                     }
                 }
                 row.remove("user_agent");
+                Ok(())
+            })?;
+        }
+        if retire || node_row.is_some() || device_row.is_some() {
+            self.sys.batch(|batch| {
+                if retire {
+                    batch.del(sys::CLUSTER, &previous)?;
+                }
+                if let Some(row) = &node_row {
+                    batch.put(sys::NODE, &id, row)?;
+                }
+                if let Some(row) = &device_row {
+                    batch.put(sys::DEVICE, &id, row)?;
+                }
                 Ok(())
             })?;
         }
@@ -724,7 +845,7 @@ impl Node {
         Ok(match self.registered_node(device, now)? {
             super::join::RegisteredNode::Unknown => Registered::Unknown,
             super::join::RegisteredNode::Readmit => Registered::Readmit,
-            super::join::RegisteredNode::Refused => Registered::Refused(PairError::DeviceKnown),
+            super::join::RegisteredNode::Refused => Registered::Refused(PairError::NodeKnown),
         })
     }
 
@@ -770,11 +891,22 @@ impl Node {
         Ok(RegisteredNode::Refused)
     }
 
-    /// Renew this node's certificate at runtime when fewer than ninety days remain
-    /// (`spec/protocol.md §2.3.1`), amending `sys_node` and writing `cert.renewed`.
-    /// Returns whether it did; refused at or after expiry.
+    /// Renew this node's certificate when fewer than ninety days remain
+    /// (`spec/protocol.md §2.3.1`), amending `sys_node` and writing `cert.renewed`; the
+    /// caller runs it at start, once a day and after a completed sync. Returns whether it
+    /// renewed. At or after expiry it renews only a node that
+    /// [`renews_alone`](Self::renews_alone), and advertises it as a member again;
+    /// otherwise it is refused with `CertificateError::Expired` and the node waits for
+    /// re-admission.
     pub fn renew_certificate_if_due(&mut self, now: jiff::Timestamp) -> Result<bool> {
-        if !self.identity.renew(&self.paths.identity_dir(), now)? {
+        let dir = self.paths.identity_dir();
+        let expired = self.identity.is_expired(now);
+        if expired {
+            if !self.renews_alone(now)? {
+                return Err(crate::identity::CertificateError::Expired.into());
+            }
+            self.identity.renew_alone(&dir, now)?;
+        } else if !self.identity.renew(&dir, now)? {
             return Ok(false);
         }
         let id = self.identity.id().as_str().to_owned();
@@ -787,6 +919,50 @@ impl Node {
         })?;
         self.audit_pair(sys::KIND_CERT_RENEWED, false, &id, "{}")?;
         self.refresh()?;
+        if expired {
+            self.publish_facts()?;
+        }
+        Ok(true)
+    }
+
+    /// Whether this node may renew its own expired certificate (`spec/protocol.md
+    /// §2.3.1`): no revocation names it, and its `sys_node` table holds no other active
+    /// member of its cluster, so no member exists that could re-admit it. Another node's
+    /// row is an active member while its `cluster_id` is this cluster's, its
+    /// `cert_expires_at` is after `now`, its `sys_device` row is not revoked and
+    /// `sys_node_revocation` does not name it. An expiry that cannot be read counts as
+    /// active, so doubt keeps the node waiting for re-admission.
+    pub fn renews_alone(&self, now: jiff::Timestamp) -> Result<bool> {
+        let own = self.identity.id().as_str();
+        if self.node_revoked(own)? {
+            return Ok(false);
+        }
+        let sql = format!(
+            "SELECT n.cert_expires_at FROM {} n LEFT JOIN {} d ON d.id = n.id \
+             WHERE n.id <> ?1 AND n.cluster_id = ?2 AND d.revoked_at IS NULL \
+             AND n.id NOT IN (SELECT id FROM {})",
+            sys::NODE,
+            sys::DEVICE,
+            sys::REVOCATION
+        );
+        let sql_error = |error| Error::Store(Box::new(StoreError::Sql(error)));
+        let conn = self.store.conn();
+        let mut statement = conn.prepare(&sql).map_err(sql_error)?;
+        let expiries = statement
+            .query_map(
+                rusqlite::params![own, self.identity.cluster_id().as_str()],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .map_err(sql_error)?;
+        for expiry in expiries {
+            let active = expiry
+                .map_err(sql_error)?
+                .and_then(|text| text.parse::<jiff::Timestamp>().ok())
+                .is_none_or(|expires| now < expires);
+            if active {
+                return Ok(false);
+            }
+        }
         Ok(true)
     }
 
@@ -848,14 +1024,26 @@ impl Node {
 
     /// A counted attempt whose peer went away before `cA` (`§7.5`): it fails like a wrong
     /// code and writes `pair.failed`, so five silent disconnects replace the code, or
-    /// close a window on its last code, exactly as five wrong guesses do. After the window was consumed — a node that went away
-    /// between its sealed message and `joined` — the window is left as it is and the
-    /// abandonment is audited alone.
-    pub fn pairing_abandon(&mut self, device: &str, source: IpAddr) -> Result<()> {
-        let Some(window) = self.pairing.as_mut() else {
-            return Ok(());
+    /// close a window on its last code, exactly as five wrong guesses do. After the
+    /// window was consumed — a node that went away between its sealed message and
+    /// `joined` — the window stays consumed, the abandonment is audited alone, and the
+    /// window's outcome becomes a failure when `device` is the node that consumed it
+    /// (`§9.2`). `window` is the ID of the window the attempt was counted against: once
+    /// the owner has closed or replaced it, the abandonment is audited alone and the
+    /// window held now, if any, is left as it is (`§7.4.2`).
+    pub fn pairing_abandon(&mut self, device: &str, window: &str, source: IpAddr) -> Result<()> {
+        let Some(window) = self.pairing.as_mut().filter(|held| held.id() == window) else {
+            return self.audit_pair_failed(
+                device,
+                source,
+                "abandoned after the window closed",
+                false,
+            );
         };
         if window.consumed_by().is_some() {
+            if window.consumed_by() == Some(device) {
+                window.settle(Outcome::Failed(FAILED_STOPPED));
+            }
             return self.audit_pair_failed(device, source, "abandoned before admission", false);
         }
         let new_code = window.record_failure()?;
@@ -896,7 +1084,7 @@ impl Node {
         // handshake is in flight finds it closed however the write below fares.
         open.consume(&paired.device, now);
         let audit_at = log::now();
-        self.sys.batch(|batch| {
+        let written = self.sys.batch(|batch| {
             batch.put(sys::DEVICE, &paired.device, &row)?;
             batch.put(
                 sys::AUDIT,
@@ -908,10 +1096,28 @@ impl Node {
                     &detail,
                 ),
             )
-        })?;
+        });
+        self.settle_window(
+            window,
+            if written.is_ok() {
+                Outcome::Paired
+            } else {
+                Outcome::Failed(FAILED_NOT_SAVED)
+            },
+        );
+        written?;
         self.refresh()?;
         self.publish_facts()?;
         Ok(())
+    }
+
+    /// Record how the pairing or admission that consumed the window `window` ended
+    /// (`§9.2`). An outcome for a window the owner has since closed or replaced is
+    /// dropped: the window now held is not the one it is about.
+    fn settle_window(&mut self, window: &str, outcome: Outcome) {
+        if let Some(current) = self.pairing.as_mut().filter(|held| held.id() == window) {
+            current.settle(outcome);
+        }
     }
 
     /// The `pair.failed` row of `§7.5`: the source, why, and whether the failure replaced

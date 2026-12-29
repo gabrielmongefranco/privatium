@@ -1,9 +1,10 @@
 // Project:  Privatium™  |  File: crates/privatium-core/assets/shell/channel.js
 // Authors:  Gabriel Mongefranco (@gabrielmongefranco)
-// Created:  2026-09-05  |  Modified: 2026-12-26
+// Created:  2026-09-05  |  Modified: 2026-12-28
 // Summary:  Origin-confined encrypted requests and streaming responses (§8.3), over a
 //           session opened with the device's key bytes or, where pairing kept handles in
-//           their place, with a signed confirm (§7.6).
+//           their place, with a signed confirm (§7.6). A request body larger than the
+//           node's max_body is answered 413 here and never sent.
 //           See main README.md for full license information.
 
 import { clientHandshake, signedClientHandshake, decode64 } from './session.js';
@@ -13,8 +14,18 @@ import { bytesToHex } from './vendor/noble/hashes/utils.js';
 
 const utf8 = new TextEncoder(), text = new TextDecoder('utf-8', { fatal: true });
 const fail = () => new Error('Encrypted channel failed. Reconnect and check before submitting again.');
+const busy = () => new Error('This request was not sent, because the connection is still sending earlier data. Wait a moment and try again.');
 const fields = new Set(['id', 'kind', 'method', 'path', 'status', 'headers', 'navigation', 'handoff']);
 const reference = value => typeof value === 'string' && /^[0-7][0-9A-HJKMNP-TV-Z]{25}$/.test(value);
+// A frame whose head and body together are at most this many bytes always reaches the node,
+// whatever its api.max_body, and the node answers 413 itself to a body that is too large.
+// A larger frame past the node's limit would close the session instead (§8.3).
+const ALWAYS_READ = 65536;
+// The node's own words for a body past api.max_body, answered here without sending it.
+const tooLarge = () => new Response('413 Payload Too Large — request exceeds api.max_body; send a smaller request\n',
+  { status: 413, statusText: 'Payload Too Large', headers: { 'content-type': 'text/plain; charset=utf-8' } });
+// The /api/node that names the body limit for a path: the app mount's, or the solo mount's.
+const nodeInfo = url => (url.pathname.match(/^\/a\/[a-z][a-z0-9-]{1,30}\//)?.[0] ?? '/') + 'api/node';
 
 /** Encode a protocol header and raw body into one plaintext frame. */
 export function encode(head, payload = new Uint8Array()) {
@@ -47,9 +58,13 @@ export function localUrl(path) {
   return url;
 }
 
-/** Own one session, its counters, and bounded response streams. Never retries a request. */
+/**
+ * Own one session, its counters, and bounded response streams. Never retries a request,
+ * refuses a new one while more than 1 MiB of earlier frames waits to be sent, and answers
+ * a request whose body is larger than the node's `max_body` with 413 without sending it.
+ */
 export class Transport {
-  #socket; #crypto; #next = 0; #pending = new Map(); #cancelled = new Set(); #closed = false; #limit;
+  #socket; #crypto; #next = 0; #pending = new Map(); #cancelled = new Set(); #closed = false; #limit; #bodyLimits = new Map();
   /** A lower ID budget permits boundary tests; the protocol resource ceiling cannot rise. */
   constructor(socket, crypto, limit = 65536) {
     if (!Number.isSafeInteger(limit) || limit < 1 || limit > 65536) throw fail();
@@ -70,7 +85,7 @@ export class Transport {
   }
   get closed() { return this.#closed; }
   #send(head, payload) {
-    if (this.#closed || this.#socket.readyState !== 1 || this.#socket.bufferedAmount > 1048576) throw fail();
+    if (this.#closed || this.#socket.readyState !== 1) throw fail();
     this.#socket.send(this.#crypto.send.seal(encode(head, payload)));
     if (this.#crypto.send.closed) this.close();
   }
@@ -84,6 +99,9 @@ export class Transport {
   #request(head, payload, signal) {
     if (this.#next >= this.#limit) this.close();
     if (this.#closed || this.#pending.size >= 64) return Promise.reject(fail());
+    // More than 1 MiB waiting to leave the browser is a slow link, not a failed session:
+    // the new request is turned away, and the requests already under way keep going.
+    if (this.#socket.bufferedAmount > 1048576) return Promise.reject(busy());
     const id = ++this.#next;
     return new Promise((resolve, reject) => {
       const abort = () => this.#cancel(id);
@@ -104,7 +122,31 @@ export class Transport {
       if (['GET', 'HEAD'].includes(method)) throw fail();
       head.navigation = true;
     }
+    if (payload.length) {
+      const large = utf8.encode(JSON.stringify({ id: this.#next + 1, ...head })).length + payload.length > ALWAYS_READ;
+      const path = nodeInfo(url);
+      const limit = large ? await this.#bodyLimit(path) : this.#bodyLimits.get(path);
+      if (Number.isSafeInteger(limit) && payload.length > limit) return tooLarge();
+    }
     return this.#request(head, payload, init.signal);
+  }
+  /**
+   * The `max_body` that `path`, an `/api/node`, names, asked once per session, or null
+   * when it names none: a framework page in host mode has no `/api/node`, and the node
+   * then decides alone. Only a successful answer is remembered, so after a failed request
+   * or an error answer, such as an app that is not loaded yet, a later request asks again.
+   */
+  async #bodyLimit(path) {
+    if (this.#bodyLimits.has(path)) return this.#bodyLimits.get(path);
+    let limit;
+    try {
+      const response = await this.#request({ kind: 'req', method: 'GET', path, headers: { accept: 'application/json' } }, new Uint8Array());
+      if (!response.ok) { await response.body?.cancel(); return null; }
+      limit = (await response.json())?.max_body;
+    } catch { return null; }
+    limit = Number.isSafeInteger(limit) && limit >= 0 ? limit : null;
+    this.#bodyLimits.set(path, limit);
+    return limit;
   }
   /** Consume an already-produced response; carries no original request body. */
   resume(handoff) { if (!reference(handoff)) return Promise.reject(fail()); return this.#request({ kind: 'resume', handoff }); }
@@ -170,6 +212,24 @@ function notPaired() {
   return Object.assign(new Error('This browser is not paired. Pair this device before opening an app.'), { unpaired: true });
 }
 
+/** The reason a node gives when it closes `/ws` because it is expired or revoked (§8.3). */
+const OWNER_ALONE = 'this node serves its owner alone until it is re-admitted';
+
+/**
+ * The error for a handshake the node closed with 4403 (§8.3). `refused` is 'space' when
+ * the node answers no device at all, and 'device' when it turned this device away. The
+ * peer's reason is compared with the one known text and is never shown.
+ */
+function refusal(reason) {
+  if (reason === OWNER_ALONE) {
+    return Object.assign(new Error('This space is not answering devices right now. Its certificate has expired, or it was revoked from its cluster. Pairing this device again will not help. Ask the owner to open Settings on the computer that runs the space. That page says what to do.'), { refused: 'space' });
+  }
+  return Object.assign(new Error('This space did not accept this device. Its owner may have removed it. Reload this page. If you see this message again, forget this pairing, then pair this device again with a new code from the owner.'), { refused: 'device' });
+}
+
+/** The error for a handshake the node closed with 4429 (§8.3): it has no place for one more socket yet. */
+const crowded = () => new Error('This space has too many connections starting at the same time. Wait a moment, then reload this page.');
+
 /**
  * Begin the handshake the stored record calls for (§7.6). A record that carries the
  * X25519 private key as bytes gives the unsigned handshake. A record without it means
@@ -209,7 +269,13 @@ export async function channel() {
       let settled = false;
       const timer = setTimeout(refuse, 10000);
       function cleanup() { clearTimeout(timer); socket.removeEventListener('message', hello); socket.removeEventListener('error', refuse); socket.removeEventListener('close', refuse); }
-      function refuse() { if (settled) return; settled = true; cleanup(); handshake.close(); socket.close(); reject(fail()); }
+      function refuse(event) {
+        if (settled) return;
+        settled = true; cleanup(); handshake.close(); socket.close();
+        if (event?.type === 'close' && event.code === 4403) reject(refusal(event.reason));
+        else if (event?.type === 'close' && event.code === 4429) reject(crowded());
+        else reject(fail());
+      }
       async function hello(event) {
         socket.removeEventListener('message', hello);
         try {

@@ -3,7 +3,7 @@ This file is part of Privatium
 spec/app-contract.md
 Author(s): Gabriel Mongefranco
 Created: 2026-08-28
-Last Modified: 2026-12-23
+Last Modified: 2026-12-28
 Summary: NORMATIVE. What an app is, the three tiers of app, and the three deployment modes. The
          declarative tier is one option, not the model.
 Notes: See README file for documentation and full license information.
@@ -281,14 +281,27 @@ store. Every table needs `id VARCHAR PRIMARY KEY` — a ULID, unless the app key
 singleton itself with a constant the way `apps/animals` keys its `cursor` row
 (`spec/protocol.md §4.1`). Use `DECIMAL(18,2)` for money and `DATE` for dates.
 
+A table or column name MUST be a plain identifier: it starts with an ASCII letter or an
+underscore, holds only ASCII letters, digits and underscores after that, and is at most
+64 characters long, such as `fill` or `copay_amount`. A `schema.sql` that declares any
+other name is refused at load, with a message that names it. A table name becomes a file
+name in a snapshot (`spec/protocol.md §5.1`), so a name that holds a path separator or
+`..` would otherwise point outside the app's own data. A table, view or index name that
+starts with `pv_` is the framework's and is refused too (`spec/data-dictionary.md §5`).
+
 Changing `schema.sql` rematerializes from the logs. Safe at any time, loses nothing; new
-columns are NULL for old events.
+columns are NULL for old events. A table, view or index that the file no longer declares
+is removed from the cache by that rebuild, and its events stay in the log, so declaring it
+again brings its rows back.
 
 `schema.sql` is declarations: `CREATE TABLE`, `CREATE VIEW`, `CREATE INDEX` and comments.
 Nothing in it writes a row, drops or alters an object, opens a transaction or sets a
 pragma — rows arrive by append, and the linter refuses the rest (`spec/cli.md §5.1`,
 `PV107`), judging each statement by the actions the engine reports for it rather than by
-its first word.
+its first word. The node reads the file by running it in a throwaway database, and stops
+it there when its statements run for more than 2 seconds, build a value longer than
+1,000,000 bytes or store more than 10 MB. The app is then refused at load, with a message
+that says which limit the file reached.
 
 A declared `CREATE INDEX` is honoured: the cache recreates every index the file declares
 whenever it rebuilds a table, so a query planned against `schema.sql` runs against the
@@ -297,6 +310,15 @@ unique index — is refused at load and by the linter (`PV108`): two devices' lo
 claim a value, `spec/protocol.md §4.5` keeps both rows, and a cache cannot enforce what
 the log does not guarantee. The primary key on `id` is the one uniqueness the log keeps; a
 value that must be unique is part of the `id`, the way `apps/animals` keys its `cursor`.
+
+A `REFERENCES` clause is accepted and not enforced. Rows from different devices arrive in
+any order, and deleting a row does not delete the rows that refer to it, so a child row is
+stored whether or not its parent is there. Use the clause to document a join.
+
+`DEFAULT` is not supported. A row is stored with every declared column bound, NULL for a
+key its event leaves out, so a default value is never applied and a `NOT NULL` column
+whose key is missing refuses the write. Set the value in the code that writes the row; the
+linter warns about a `DEFAULT` (`PV112`).
 
 `migrations/` is **reserved and not implemented in `pv/1`** (`spec/data-dictionary.md §3.11`).
 It would be needed only when the *meaning* of stored data changes — a unit conversion, a
@@ -375,7 +397,9 @@ apps/<slug>/
 ```
 
 `web/index.html` is served at the app's mount point. Everything under `web/` is served
-as it is, except that an HTML document receives the standard chrome, described next.
+as it is, except that an HTML document receives the standard chrome, described next, and
+that a file behind a symbolic link whose real target is outside the app folder is not
+served at all (`docs/security.md §7`).
 There is no build step imposed — if you want a build step, run it yourself and commit the
 output.
 
@@ -554,6 +578,10 @@ would believe it was syncing.
 `api.max_body` — a batch crosses to another node whole or not at all
 (`spec/protocol.md §4.1`). Split the batch, or store less in one row.
 
+`query` refuses, returning no rows, a result of more than `api.max_rows` rows or one whose
+rows come to more than `api.max_body` bytes as JSON (`spec/data-api.md §7`). It never cuts
+a result short. Add a `LIMIT` to the statement.
+
 `start_sync` and `sync_now` are implemented; both refuse expired or revoked membership.
 `sync_now` uses the running engine, or a temporary thread and runtime if it is stopped.
 It drains all incoming ranges before returning. `refresh`, `refresh_app` and the append
@@ -577,7 +605,8 @@ be, at minimum:
 1. **Opened read-only** at the file (`SQLITE_OPEN_READONLY`).
 2. **`PRAGMA query_only = 1`**, so no statement that writes can run.
 3. **Behind an authorizer** that refuses every write, every `PRAGMA`, `ATTACH` and
-   `DETACH`, `VACUUM`, and `load_extension()`, and allows `SELECT`, reads, and the
+   `DETACH`, `VACUUM`, `load_extension()`, and every transaction statement (`BEGIN`,
+   `COMMIT`, `ROLLBACK`, `SAVEPOINT`, `RELEASE`), and allows `SELECT`, reads, and the
    framework's own functions. Extension loading is also disabled at the API, so the
    refusal by name is a second fence, not the only one.
 
@@ -592,10 +621,13 @@ function a view's `$name` placeholder becomes (`spec/data-api.md §1`).
 
 **The boundary is the connection.** The framework's own connection — the one that reads the
 log, materializes, restores and writes snapshots — is a separate handle on the same file and
-is never handed to app code. SQLite's locking lets the two coexist: the framework writes
-while an app reads, and a rebuild is an ordinary transaction that a reader sees whole or not
-at all. There is no privileged window to open and close, and an implementation MUST NOT
-give app code the framework's handle under any setting.
+is never handed to app code. SQLite's locking lets the two coexist. An app's statement holds
+the file only while it runs, and a write by the framework waits for that statement to end. A
+rebuild is an ordinary transaction that a reader sees whole or not at all. App SQL cannot
+open a transaction, because a read inside one would hold the file after its statement ended
+and every write by the framework would wait on it. There is no privileged window to open
+and close, and an implementation MUST NOT give app code the framework's handle under any
+setting.
 
 Applying a newly appended event is `DELETE` plus `INSERT` over values the framework already
 holds, on the framework's connection.

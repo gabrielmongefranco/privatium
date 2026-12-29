@@ -2,7 +2,7 @@
 // crates/privatium-core/src/http/skills.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-03
-// Last Modified: 2026-10-04
+// Last Modified: 2026-12-28
 // Summary: /skills/<name>.md and /skills/bundle.zip (spec/cli.md §6, docs/skills.md §6): the app-skills/
 //          tree of this build, embedded so an owner gets the contract matching the version
 //          they are running. The bundle is a stored (uncompressed) zip written by hand — a
@@ -29,6 +29,8 @@ use std::sync::LazyLock;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use include_dir::{Dir, include_dir};
 use sha2::{Digest as _, Sha256};
+
+use crate::zip::TooLarge;
 
 /// `app-skills/` at the repository root, as of this build: the skills shipped to app
 /// authors, kept apart from `skills/`, which holds the skills for working on this
@@ -76,10 +78,11 @@ pub fn etag(name: &str) -> Option<&'static str> {
 }
 
 /// The strong `ETag` of `/skills/bundle.zip`, computed once per process over the bundle.
+/// `None` when there is no bundle (see [`bundle`]).
 #[must_use]
-pub fn bundle_etag() -> &'static str {
-    static ETAG: LazyLock<String> = LazyLock::new(|| quoted_hash(bundle()));
-    ETAG.as_str()
+pub fn bundle_etag() -> Option<&'static str> {
+    static ETAG: LazyLock<Option<String>> = LazyLock::new(|| bundle().ok().map(quoted_hash));
+    ETAG.as_deref()
 }
 
 fn quoted_hash(bytes: &[u8]) -> String {
@@ -103,15 +106,15 @@ pub fn files() -> Vec<(String, &'static [u8])> {
 /// (`spec/cli.md §6`).
 ///
 /// Built once per process; the same bytes every time, since the entries carry a fixed
-/// timestamp rather than the moment of the request.
-#[must_use]
-pub fn bundle() -> &'static [u8] {
-    static BUNDLE: LazyLock<Vec<u8>> = LazyLock::new(|| {
+/// timestamp rather than the moment of the request. An error only if the tree outgrew
+/// what one zip file holds, which the test below rules out for this build.
+pub fn bundle() -> Result<&'static [u8], &'static TooLarge> {
+    static BUNDLE: LazyLock<Result<Vec<u8>, TooLarge>> = LazyLock::new(|| {
         let f = files();
         let refs: Vec<(String, &[u8])> = f.into_iter().map(|(k, v)| (k, v as &[u8])).collect();
         crate::zip::stored(&refs)
     });
-    BUNDLE.as_slice()
+    BUNDLE.as_ref().map(Vec::as_slice)
 }
 
 fn collect<'a>(dir: &'a Dir<'a>, into: &mut Vec<(String, &'a [u8])>) {
@@ -166,7 +169,7 @@ mod tests {
     /// every name is the path it was registered under, and the record count matches.
     #[test]
     fn the_bundle_is_a_well_formed_stored_zip_of_the_skills_tree() {
-        let bytes = bundle();
+        let bytes = bundle().unwrap();
         let eocd = bytes.len() - 22;
         assert_eq!(&bytes[eocd..eocd + 4], &0x0605_4b50u32.to_le_bytes());
         let count = u16::from_le_bytes([bytes[eocd + 10], bytes[eocd + 11]]) as usize;
@@ -204,6 +207,6 @@ mod tests {
         );
         assert_eq!(names.len(), count);
         // Deterministic.
-        assert_eq!(bundle(), bytes);
+        assert_eq!(bundle().unwrap(), bytes);
     }
 }

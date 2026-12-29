@@ -2,11 +2,12 @@
 // crates/privatium/tests/adapter.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-03
-// Last Modified: 2026-09-05
+// Last Modified: 2026-12-28
 // Summary: The axum adapter against ADR 0003 and spec/cli.md §2: it binds every interface, it adds
 //          nothing the core does not answer, it forwards the core's streamed body frames
-//          verbatim, and it never buffers a request body the core did not ask for. Raw TCP on
-//          the client side, so nothing here depends on an HTTP client.
+//          verbatim, it never buffers a request body the core did not ask for, and it bounds the
+//          connections it holds open and how long one may wait before it sends a request. Raw
+//          TCP on the client side, so nothing here depends on an HTTP client.
 // Notes: See README file for documentation and full license information.
 //
 // Copyright © 2026 Gabriel Mongefranco
@@ -72,6 +73,162 @@ async fn serve(handler: Arc<Handler>) -> (SocketAddr, tokio::task::JoinHandle<()
         let _ = adapter::serve(listener, handler).await;
     });
     (addr, task)
+}
+
+/// [`serve`] with the given limits.
+async fn serve_with(
+    handler: Arc<Handler>,
+    limits: adapter::Limits,
+) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+    let listener = adapter::bind(0).await.unwrap();
+    let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, listener.local_addr().unwrap().port()));
+    let task = tokio::spawn(async move {
+        let _ = adapter::serve_with(listener, handler, limits).await;
+    });
+    (addr, task)
+}
+
+/// Whether the server closes `stream` within `within` of the last byte it sent: a read
+/// that ends or fails, rather than one that waits. Bytes that arrive first, such as an
+/// answer, are read and skipped.
+async fn closed_by_server(stream: &mut TcpStream, within: Duration) -> bool {
+    let mut buffer = [0u8; 4096];
+    loop {
+        match tokio::time::timeout(within, stream.read(&mut buffer)).await {
+            Err(_) => return false,
+            Ok(Ok(0) | Err(_)) => return true,
+            Ok(Ok(_)) => {}
+        }
+    }
+}
+
+/// A health request on a connection kept open, and the status of its answer.
+async fn health_on(stream: &mut TcpStream, addr: SocketAddr) -> Option<u16> {
+    let request = format!(
+        "GET /api/v1/health HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n",
+        addr.port()
+    );
+    stream.write_all(request.as_bytes()).await.ok()?;
+    let mut raw = Vec::new();
+    let mut buffer = [0u8; 4096];
+    loop {
+        let read = tokio::time::timeout(Duration::from_secs(10), stream.read(&mut buffer))
+            .await
+            .ok()?
+            .ok()?;
+        if read == 0 {
+            return None;
+        }
+        raw.extend_from_slice(&buffer[..read]);
+        if let Some(split) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+            let head = String::from_utf8_lossy(&raw[..split]).into_owned();
+            let length: usize = head
+                .lines()
+                .filter_map(|line| line.split_once(':'))
+                .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+                .and_then(|(_, value)| value.trim().parse().ok())?;
+            if raw.len() >= split + 4 + length {
+                return head.split(' ').nth(1)?.parse().ok();
+            }
+        }
+    }
+}
+
+/// Connect until a health request is answered, for up to ten seconds: the place a closed
+/// connection held is given back once the server has seen it close.
+async fn answered_within_ten_seconds(addr: SocketAddr) -> bool {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while tokio::time::Instant::now() < deadline {
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        if health_on(&mut stream, addr).await == Some(200) {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    false
+}
+
+/// A connection that sends no request, or stops partway through one, or keeps quiet after
+/// its answer, is closed once the wait for a request runs out, so it cannot hold one of
+/// the process's open files for as long as its sender likes.
+#[tokio::test]
+async fn test_a_connection_that_sends_no_request_is_closed() {
+    let root = tempfile::tempdir().unwrap();
+    let limits = adapter::Limits {
+        request_wait: Duration::from_millis(500),
+        ..adapter::Limits::STANDARD
+    };
+    let (addr, task) = serve_with(handler(&root), limits).await;
+
+    let mut silent = TcpStream::connect(addr).await.unwrap();
+    assert!(closed_by_server(&mut silent, Duration::from_secs(5)).await);
+
+    let mut partial = TcpStream::connect(addr).await.unwrap();
+    partial.write_all(b"GET / HTTP/1.1\r\n").await.unwrap();
+    assert!(closed_by_server(&mut partial, Duration::from_secs(5)).await);
+
+    let mut kept = TcpStream::connect(addr).await.unwrap();
+    assert_eq!(health_on(&mut kept, addr).await, Some(200));
+    assert!(closed_by_server(&mut kept, Duration::from_secs(5)).await);
+    task.abort();
+}
+
+/// Past the number of connections this machine may hold open, a new one is closed at
+/// once, and the place a closed connection held is given back.
+#[tokio::test]
+async fn test_connections_past_the_limit_are_closed_and_places_come_back() {
+    let root = tempfile::tempdir().unwrap();
+    let limits = adapter::Limits {
+        this_machine: 2,
+        ..adapter::Limits::STANDARD
+    };
+    let (addr, task) = serve_with(handler(&root), limits).await;
+
+    let mut first = TcpStream::connect(addr).await.unwrap();
+    let second = TcpStream::connect(addr).await.unwrap();
+    // Both hold a place: the first is answered while the second waits.
+    assert_eq!(health_on(&mut first, addr).await, Some(200));
+    let mut third = TcpStream::connect(addr).await.unwrap();
+    assert!(closed_by_server(&mut third, Duration::from_secs(5)).await);
+
+    drop(second);
+    assert!(answered_within_ten_seconds(addr).await);
+    task.abort();
+}
+
+/// A connection upgraded to a WebSocket still holds its place, because it still holds an
+/// open file, and gives it back when it closes.
+#[tokio::test]
+async fn test_an_open_websocket_keeps_its_place() {
+    let root = tempfile::tempdir().unwrap();
+    let limits = adapter::Limits {
+        this_machine: 1,
+        ..adapter::Limits::STANDARD
+    };
+    let (addr, task) = serve_with(handler(&root), limits).await;
+
+    let mut socket = TcpStream::connect(addr).await.unwrap();
+    let upgrade = format!(
+        "GET /ws HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nUpgrade: websocket\r\n\
+         Connection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+         Sec-WebSocket-Version: 13\r\n\r\n",
+        addr.port()
+    );
+    socket.write_all(upgrade.as_bytes()).await.unwrap();
+    let mut buffer = [0u8; 1024];
+    let read = tokio::time::timeout(Duration::from_secs(10), socket.read(&mut buffer))
+        .await
+        .unwrap()
+        .unwrap();
+    let answer = String::from_utf8_lossy(&buffer[..read]).into_owned();
+    assert!(answer.starts_with("HTTP/1.1 101 "), "{answer}");
+
+    let mut other = TcpStream::connect(addr).await.unwrap();
+    assert!(closed_by_server(&mut other, Duration::from_secs(5)).await);
+
+    drop(socket);
+    assert!(answered_within_ten_seconds(addr).await);
+    task.abort();
 }
 
 /// One request over a fresh connection, closed by the server: status line, headers, body.

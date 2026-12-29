@@ -3,7 +3,7 @@ This file is part of Privatium
 docs/security.md
 Author(s): Gabriel Mongefranco
 Created: 2026-08-28
-Last Modified: 2026-12-20
+Last Modified: 2026-12-28
 Summary: Threat model, protections, and honest statements of what is not protected.
 Notes: See README file for documentation and full license information.
 
@@ -32,6 +32,32 @@ one is dropped, a name is cut to length — and the UDP responder answers a boun
 of probes a second from a bounded number of addresses, so a flood of invented addresses
 cannot use it to amplify traffic.
 
+A device proves who it is in the first messages of the encrypted channel
+(`spec/protocol.md §8.3`). Until it has, the node keeps a place for its connection for
+at most ten seconds, and it keeps few such places: 32 in total, and 8 for one address
+that is not the node's own machine. A connection past either number is closed with code
+4429 before the node reads anything from it, and the browser asks the person to wait a
+moment and reload. A first message longer than 8192 bytes is refused. A session that is
+open holds no place. These limits bound the memory a stranger can make the node use;
+they do not remove it. Each connection that holds a place can still make the node hold
+one message as large as a request, which is `api.max_body` plus 64 KiB, until its ten
+seconds end. With the default settings that is about 130 MiB in total.
+
+The node also limits how many network connections it keeps open, because each one uses
+one of the files the operating system lets a program open, and a program that runs out
+cannot accept anyone, its owner included. It allows 128 connections from its own computer,
+512 from all other devices together, and 128 from any one address on the network. A new
+connection past one of those numbers is closed at once. A connection that does not send a
+complete request within 30 seconds is closed too, and so is one that stays quiet for 30
+seconds after its answer. On Linux and macOS the node raises its own open-file limit to
+8192 when the system allows it; if the limit stays lower, the node allows fewer
+connections in the same proportions. When the node closes connections for one of these
+reasons, it says so on standard error, at most once a minute for each reason. These
+limits keep the owner's own browser and the devices already connected working while
+someone floods the node. They do not stop the flood. While it lasts, a device that is not
+yet connected may be refused, and a device that uses many addresses, as an IPv6 device
+can, counts as many devices.
+
 Pairing opens only from the node itself — the devices page, `privatium pair`, or
 `--open` on a node no device has paired with yet — and the code is shown there as four
 emoji and two words. A phone that loads the node's address gets the pairing screen; a
@@ -40,13 +66,16 @@ a revoked device's open channel closes at once. A paired device cannot open pair
 revoke another device or rename the node: those need the owner at the node.
 
 The session helpers reject invalid keys, expired or mismatched certificates, altered
-handshake transcripts, and unauthentic frames. A failed frame permanently closes its
-direction; the transport must close the whole connection. Fresh ephemeral keys are
-required on reconnect, and counters stop at 2³² frames per direction. Browser helpers
-use vendored Noble cryptography and `crypto.getRandomValues`. On a plain-HTTP page they
-use nothing from `crypto.subtle`, because a browser does not offer it there. On an HTTPS
-page they use `crypto.subtle` for one purpose: to create and use the device's two private
-keys as keys that scripts cannot read (section 2.3).
+handshake transcripts, and unauthentic frames. A certificate is dated by the clock of
+the node that issued it, so one dated up to a day ahead of the device's clock is
+accepted; one dated further ahead is refused with a message saying that the two
+computers disagree about the date and time (`spec/protocol.md §2.3.2`). A failed frame
+permanently closes its direction; the transport must close the whole connection. Fresh
+ephemeral keys are required on reconnect, and counters stop at 2³² frames per direction.
+Browser helpers use vendored Noble cryptography and `crypto.getRandomValues`. On a
+plain-HTTP page they use nothing from `crypto.subtle`, because a browser does not offer
+it there. On an HTTPS page they use `crypto.subtle` for one purpose: to create and use
+the device's two private keys as keys that scripts cannot read (section 2.3).
 
 ## 1. Who this protects against, and who it does not
 
@@ -54,12 +83,42 @@ keys as keys that scripts cannot read (section 2.3).
 |---|---|
 | A passive sniffer on your LAN | **Defeated for channel content.** Application requests and responses are encrypted; bootstrap documents, public assets and network metadata remain visible. |
 | Someone who finds your node on the network — a guest on your Wi-Fi | **Defeated.** No pairing, no data. Unauthenticated endpoints return an ID and nothing else. See §2.1. |
+| Someone on your network who floods the node with connections to stop it answering | **Limited, not prevented.** Your own computer and the devices already connected keep working, but a device that is not yet connected may be refused while the flood lasts. See the connection limits above. |
 | An active on-path attacker on any plain-HTTP load, including after pairing | **Wins by replacing the client.** Stored device keys are exposed. See §4. |
 | A substituted node reached by a genuine client | **Refused.** Pinned key mismatch, no override. |
 | Someone with your unlocked laptop | **Wins.** Privatium is not disk encryption. Use LUKS/FileVault/BitLocker. |
+| Another account or program on the node's own computer | **Wins while Privatium runs.** The node treats every request from its own computer as the owner's. See §1.1. |
 | Someone who steals your backup folder | **Wins.** Backups are plain text by design. Encrypt the destination. |
 | A malicious app folder you installed | **Contained, not eliminated.** See §6. |
+| Another account on the same computer, opening the data folder's files directly | **Refused on Linux and macOS** when Privatium created the data folder, because only your account and an administrator can open it. A folder that already existed, such as a `privatium-data` folder you made or one an earlier version created, keeps its permissions, and Privatium warns at start when other accounts can open it. On Windows, the folder's access list decides. File permissions do not stop an account from using Privatium while it runs. |
 | A nation-state | Out of scope. This is a refill tracker. |
+
+### 1.1 Other accounts and programs on the node's computer
+
+The node treats a request that comes from its own computer as the owner's. Such a
+request needs no pairing and no password, and it reaches every page
+(`spec/protocol.md §8.4`). The node looks only at the address the request came from. It
+cannot tell which account on the computer sent it.
+
+While Privatium runs, this means:
+
+- Anyone signed in to the computer, under any account, can open the node's local
+  address, such as `http://127.0.0.1:8420/`, and use Privatium as you do. They can read
+  and change the records of every app, pair a device of their own, and revoke yours.
+- Any program on the computer can do the same, whichever account runs it.
+- File permissions on your data folder do not prevent this. An account that cannot open
+  the folder can still ask the running node for what is in it.
+
+What you can do:
+
+- Run Privatium only on a computer where you trust every account and every program.
+- On a computer you share, stop Privatium before someone else uses the computer.
+  Switching to another account without stopping it leaves it running.
+- Look at the **Devices** page from time to time. A device that someone paired this way
+  stays paired after Privatium restarts. Revoke any device you do not know (section 8).
+
+Section 2.3 covers a proxy, tunnel or port forward on the node's computer, which gives
+the same standing to people who are not at the computer at all.
 
 ## 2. Three properties, often confused
 
@@ -176,8 +235,8 @@ What this does and does not give you:
   pairs with key bytes as on plain HTTP. Its entry on the devices page does not say
   "Signs every connection".
 - The **Forget this pairing and pair again** button, which the browser shows when it
-  cannot verify the space, deletes the stored key objects as well as the `localStorage`
-  entry.
+  cannot verify the space or when the space did not accept the device, deletes the
+  stored key objects as well as the `localStorage` entry.
 
 ## 3. What is encrypted where
 
@@ -213,6 +272,9 @@ cache. This is response delivery, not event deduplication (`protocol.md §8.3.1`
 
 If delivery is lost, the operation may already have completed. The browser asks you to
 check before submitting again. It does not automatically repeat the form.
+
+If the tab opens a different page before the response is shown, the browser asks the
+node to drop the response and opens the page you asked for.
 
 ## 3b. Relays, discovery, and what leaks
 
@@ -360,6 +422,17 @@ Therefore:
   every write, every `PRAGMA`, `ATTACH` and extension loading. These are hard requirements,
   not defaults to be overridden, and the framework's own connection is never handed out.
 - Apps may read `sys.v_*` views but MUST NOT write to `sys` tables.
+- The node reads and serves only files that are really inside the app folder. A
+  symbolic link in the folder whose real target is outside it is refused, so a cloned
+  folder with a link such as `static/k.bin` pointing at `../../../identity/node.key`
+  cannot hand that file to a browser or to the app. A request for a file behind such a
+  link gets a 404. A template or `sample/seed.jsonl` behind one is treated as missing,
+  `require` refuses a `lib/` module behind one, and an `app.toml`, `app.lua` or
+  `schema.sql` behind one stops the app from loading. Each time the app loads, the node
+  names every such link once, as a load warning, so the owner can replace it with a copy
+  of the file. A link whose target stays inside the folder works as before, and so does
+  an app folder that is itself a link, such as a development checkout linked into
+  `apps/`.
 - The install flow warns the owner in the same terms you would warn them about running a
   script from a stranger.
 - There is no app registry in `pv/1`, deliberately. A registry implies curation, curation
@@ -396,6 +469,12 @@ revocation is immediate on any node that has received the event.
 Revocation is not a delete. The record of what was paired and when survives permanently —
 that history is a security feature.
 
+A revoked browser still holds its old pairing. The next time it opens the space, the page
+says that the space did not accept this device and shows a **Forget this pairing and pair
+again** button. The button removes the old pairing from the browser, and the pairing
+screen then appears. To use that browser again, open a new pairing code on the node and
+enter it there.
+
 **Revoking a node** (`spec/protocol.md §2.3.4`) is the same button on the devices page,
 on a row whose kind is a space. It marks the node's device row revoked and writes a
 `sys_node_revocation` row beside it, both of which replicate; every node that holds them
@@ -403,17 +482,21 @@ refuses that node's channels and never admits its key again. The revoked node it
 once the row reaches it, stops syncing, refuses every channel, and tells its owner; to
 use that machine again, stop it, delete its `identity/` folder, start it, and admit it as
 a new space. A phone or a browser that never syncs keeps trusting the revoked node's
-certificate until that certificate expires, at most 180 days; an owner who needs a hard
-cut rotates the cluster.
+certificate until that certificate expires, at most 180 days. There is one exception: a
+revoked node that has not heard of its revocation, and finds no other active space of its
+cluster in its own records, renews its own certificate (`spec/protocol.md §2.3.1`), so
+that limit does not hold for it. An owner who needs a hard cut rotates the cluster.
 
 **Rotating the cluster** (`spec/protocol.md §2.3.5`) is a procedure, not a command. On
-each node you keep: stop it, delete `identity/cluster.key`, `identity/cluster.pub` and
-`identity/node.cert`, and start it again. Each now stands alone in a fresh cluster.
-Admit them to one another as `docs/deployment.md §3` describes — a window on one, `pair
---join` from each other. Then, on the devices page, revoke every device row the old
-cluster had — phones, browsers and nodes alike — because a row's keys are accepted by
-every node that holds the row, whatever cluster it was paired into, and a node cannot
-tell an old cluster's row from a new one on its own. Pair the devices again.
+each node you keep, stop it, delete its whole `identity/` folder, and start it again.
+Each node then has a new key, so a new ID, and stands alone in a fresh cluster. The new
+key is needed because every node still holds the old rows, and a node that comes back
+with a key the others already know is refused. Admit the nodes to one another as
+`docs/deployment.md §3` describes: a window on one, and `pair --join` from each other.
+Each joins as a new node. Then, on the devices page, revoke every device row the old
+cluster had, which means phones, browsers and the nodes' old IDs alike. A row's keys are
+accepted by every node that holds the row, whatever cluster it was paired into, and a
+node cannot tell an old cluster's row from a new one on its own. Pair the devices again.
 
 There is no key rotation in `pv/1` (`spec/protocol.md §2.3`). A compromised *node* key
 means re-initializing the node and re-pairing every device. This is a known gap.

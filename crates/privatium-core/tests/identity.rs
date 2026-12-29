@@ -2,7 +2,7 @@
 // crates/privatium-core/tests/identity.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-01
-// Last Modified: 2026-09-05
+// Last Modified: 2026-12-28
 // Summary: Node and cluster identities, certificate validation and renewal, secret exclusion, and
 //          identity selection after restore (spec/protocol.md §2).
 // Notes: See README file for documentation and full license information.
@@ -328,10 +328,70 @@ fn test_spec_2_3_1_signed_invalid_certificate_fields_are_refused() {
     }
     assert!(
         original
-            .verify(&key.verifying_key(), instant() - days(1))
+            .verify(
+                &key.verifying_key(),
+                instant() - days(1) - jiff::SignedDuration::from_millis(1)
+            )
             .is_err()
     );
     assert!(Certificate::from_base64(&"A".repeat(8193)).is_err());
+}
+
+/// `spec/protocol.md §2.3.2` — a certificate dated up to a day ahead of the verifying
+/// clock verifies, because two computers' clocks differ; one dated further ahead is
+/// refused as a clock problem, and the message says the clocks disagree.
+#[test]
+fn test_spec_2_3_2_a_certificate_up_to_a_day_ahead_verifies_and_further_is_a_clock_problem() {
+    let cert: Certificate =
+        serde_json::from_str(include_str!("fixtures/identity/node.cert")).unwrap();
+    let cluster = ed25519_dalek::SigningKey::from_bytes(&[42; 32]).verifying_key();
+    cert.verify(&cluster, instant() - jiff::SignedDuration::from_secs(3))
+        .unwrap();
+    cert.verify(&cluster, instant() - days(1)).unwrap();
+    let refused = cert
+        .verify(
+            &cluster,
+            instant() - days(1) - jiff::SignedDuration::from_millis(1),
+        )
+        .unwrap_err();
+    assert_eq!(refused, CertificateError::Clock);
+    let message = refused.to_string();
+    assert!(message.contains("date and time"), "{message}");
+    assert!(!message.contains("restore"), "{message}");
+    // A forged certificate dated ahead is refused for its signature, never for the clock.
+    let mut forged = cert.clone();
+    forged.sig = STANDARD.encode([0; 64]);
+    assert_eq!(
+        forged.verify(&cluster, instant() - days(2)),
+        Err(CertificateError::Signature)
+    );
+}
+
+/// `§2.3.2` — a node whose own certificate is dated more than a day ahead of its clock
+/// does not start, and says the clocks disagree rather than that its identity files are
+/// damaged. One dated an hour ahead starts.
+#[test]
+fn test_spec_2_3_2_startup_reports_a_certificate_dated_too_far_ahead_as_a_clock_problem() {
+    let root = tempfile::tempdir().unwrap();
+    let node = Node::open(root.path()).unwrap();
+    let path = node.paths().identity_dir().join("node.cert");
+    let sign = |issued| {
+        let cert = node
+            .identity()
+            .sign_certificate(&node.identity().verifying_key(), issued)
+            .unwrap();
+        serde_json::to_vec(&cert).unwrap()
+    };
+    let hour_ahead = sign(jiff::Timestamp::now() + jiff::SignedDuration::from_hours(1));
+    let two_days_ahead = sign(jiff::Timestamp::now() + days(2));
+    drop(node);
+    fs::write(&path, &hour_ahead).unwrap();
+    drop(Node::open(root.path()).unwrap());
+    fs::write(&path, &two_days_ahead).unwrap();
+    let message = Node::open(root.path()).unwrap_err().to_string();
+    assert!(message.contains("date and time"), "{message}");
+    assert!(!message.contains("restore"), "{message}");
+    assert_eq!(fs::read(&path).unwrap(), two_days_ahead);
 }
 
 #[test]
@@ -693,6 +753,46 @@ fn test_spec_2_1_node_id_derivation() {
     assert_eq!(node.id().as_str(), "as3nn9tm");
 }
 
+/// The Node ID read from `identity/node.pub` alone is the one the node derives from its
+/// key, so a program that talks to a running node can check which data folder it belongs
+/// to. Bytes that are not a 32-byte public key give no ID.
+#[test]
+fn node_id_from_the_public_key_file_matches_the_node() {
+    let root = tempfile::tempdir().unwrap();
+    let node = Node::open(root.path()).unwrap();
+    let public = std::fs::read(node.paths().node_pub()).unwrap();
+    assert_eq!(
+        NodeId::of_public_key_bytes(&public).as_ref(),
+        Some(node.id())
+    );
+    assert_eq!(NodeId::of_public_key_bytes(&public[..31]), None);
+    assert_eq!(NodeId::of_public_key_bytes(b""), None);
+}
+
+/// `identity/node.pub` is derived from `node.key`, and a program that checks which node
+/// answers reads it. A copy that no longer matches the key, such as one left behind when
+/// only `node.key` was replaced, is written again from the key when the node opens.
+#[test]
+fn a_public_key_file_that_does_not_match_the_key_is_written_again() {
+    let root = tempfile::tempdir().unwrap();
+    let node = Node::open(root.path()).unwrap();
+    let id = node.id().clone();
+    let path = node.paths().node_pub();
+    let own = fs::read(&path).unwrap();
+    drop(node);
+
+    let other = tempfile::tempdir().unwrap();
+    let stranger = Node::open(other.path()).unwrap();
+    let stale = fs::read(stranger.paths().node_pub()).unwrap();
+    assert_ne!(stale, own);
+    fs::write(&path, &stale).unwrap();
+
+    let node = Node::open(root.path()).unwrap();
+    assert_eq!(node.id(), &id, "the key decides the Node ID");
+    assert_eq!(fs::read(&path).unwrap(), own);
+    assert_eq!(NodeId::of_public_key_bytes(&own).as_ref(), Some(&id));
+}
+
 /// The alphabet is Crockford's, which excludes `i`, `l`, `o`, and `u`, and the ID is
 /// exactly 8 characters — 40 bits at 5 bits each, with no padding.
 #[test]
@@ -797,6 +897,28 @@ fn test_public_key_file_is_rebuilt_from_the_private_key() {
     );
 }
 
+/// A deleted `node.key` gives the node a new key, and `node.pub` is rewritten for it
+/// rather than left naming the old one, as the rotation of `spec/protocol.md §2.3.5`
+/// needs.
+#[test]
+fn test_a_new_node_key_replaces_the_old_public_key_file() {
+    let root = tempfile::tempdir().unwrap();
+    let first = Node::open(root.path()).unwrap();
+    let old_id = first.id().clone();
+    let public = first.paths().node_pub();
+    let key = first.paths().identity_dir().join("node.key");
+    drop(first);
+    for file in ["node.key", "cluster.key", "cluster.pub", "node.cert"] {
+        fs::remove_file(key.with_file_name(file)).unwrap();
+    }
+    let second = Node::open(root.path()).unwrap();
+    assert_ne!(second.id(), &old_id);
+    assert_eq!(
+        fs::read(&public).unwrap(),
+        second.identity().verifying_key().as_bytes()
+    );
+}
+
 /// A truncated or overwritten `node.key` fails loudly and names the file.
 ///
 /// The alternative — deriving an ID from whatever bytes are there — would silently give
@@ -813,6 +935,103 @@ fn test_a_malformed_key_is_an_error_not_a_new_identity() {
 
     assert!(message.contains("node.key"), "{message}");
     assert!(message.contains("found 9 bytes"), "{message}");
+}
+
+/// A key file that holds no bytes, such as a copy that was cut short, is refused with a
+/// message that says what the owner can do. The node never replaces the file on its own:
+/// a key it cannot read may still be the owner's only copy.
+#[test]
+fn test_an_empty_key_file_says_what_the_owner_can_do() {
+    let root = tempfile::tempdir().unwrap();
+    let identity = root.path().join("identity");
+    fs::create_dir_all(&identity).unwrap();
+    fs::write(identity.join("node.key"), b"").unwrap();
+
+    for _ in 0..2 {
+        let message = Node::open(root.path()).unwrap_err().to_string();
+        assert!(message.contains("node.key"), "{message}");
+        assert!(message.contains("found 0 bytes"), "{message}");
+        assert!(message.contains("backup"), "{message}");
+        assert!(message.contains("`identity` folder"), "{message}");
+        assert!(message.contains("start Privatium again"), "{message}");
+    }
+    assert_eq!(fs::read(identity.join("node.key")).unwrap(), b"");
+
+    // The cluster key is read by the same rule.
+    let root = tempfile::tempdir().unwrap();
+    let identity = Node::open(root.path()).unwrap().paths().identity_dir();
+    fs::write(identity.join("cluster.key"), b"").unwrap();
+    let message = Node::open(root.path()).unwrap_err().to_string();
+    assert!(message.contains("cluster.key"), "{message}");
+    assert!(message.contains("found 0 bytes"), "{message}");
+    assert!(message.contains("`identity` folder"), "{message}");
+}
+
+/// A private key is written under a temporary name and takes its own name only when it
+/// is whole. What an interrupted write left under the temporary name is removed by the
+/// next start, which makes its keys as a first start does.
+#[test]
+fn test_a_key_write_that_was_interrupted_does_not_stop_the_next_start() {
+    let root = tempfile::tempdir().unwrap();
+    let identity = root.path().join("identity");
+    fs::create_dir_all(&identity).unwrap();
+    fs::write(identity.join("node.key.tmp"), b"").unwrap();
+    fs::write(identity.join("cluster.key.tmp"), b"half").unwrap();
+
+    let node = Node::open(root.path()).unwrap();
+
+    assert_eq!(fs::read(node.paths().node_key()).unwrap().len(), 32);
+    assert_eq!(fs::read(identity.join("cluster.key")).unwrap().len(), 32);
+    assert!(!identity.join("node.key.tmp").exists());
+    assert!(!identity.join("cluster.key.tmp").exists());
+
+    let id = node.id().clone();
+    drop(node);
+    assert_eq!(Node::open(root.path()).unwrap().id(), &id);
+}
+
+/// A key file is read no further than one byte past a key's length, so a wrong file
+/// copied into `identity/` is refused without being loaded whole. A pipe that stays open
+/// stands in for a file too large to read: a reader that waits for its end never returns.
+#[cfg(unix)]
+#[test]
+fn test_a_key_file_is_read_no_further_than_one_byte_past_a_key() {
+    use std::io::Write as _;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let root = tempfile::tempdir().unwrap();
+    let identity = root.path().join("identity");
+    fs::create_dir_all(&identity).unwrap();
+    let key = identity.join("node.key");
+    let made = std::process::Command::new("mkfifo")
+        .arg(&key)
+        .status()
+        .unwrap();
+    assert!(made.success(), "mkfifo failed");
+    let (stop, stopped) = mpsc::channel::<()>();
+    let writer = {
+        let key = key.clone();
+        std::thread::spawn(move || {
+            let mut pipe = fs::OpenOptions::new().write(true).open(&key).unwrap();
+            pipe.write_all(&[7; 64]).unwrap();
+            // Held open until the test ends, so the pipe has no end to read up to.
+            let _ = stopped.recv();
+        })
+    };
+    let (done, outcome) = mpsc::channel();
+    std::thread::spawn(move || {
+        let loaded = Identity::load_or_create_at(&identity, instant()).map(|_| ());
+        let _ = done.send(loaded.map_err(|error| error.to_string()));
+    });
+    let outcome = outcome.recv_timeout(Duration::from_secs(10));
+    drop(stop);
+    writer.join().unwrap();
+    let message = outcome
+        .expect("the key read did not stop one byte past a key")
+        .unwrap_err();
+    assert!(message.contains("node.key"), "{message}");
+    assert!(message.contains("expected a 32-byte"), "{message}");
 }
 
 /// Two different keys give two different IDs. Trivially true unless the derivation

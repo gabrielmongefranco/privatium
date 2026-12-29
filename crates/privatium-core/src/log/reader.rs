@@ -2,7 +2,7 @@
 // crates/privatium-core/src/log/reader.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-01
-// Last Modified: 2026-12-23
+// Last Modified: 2026-12-28
 // Summary: Reading an app's log: the segment list of spec/protocol.md §3.2, a line iterator per
 //          segment, and the one startup scan that recovers `seq` and the Lamport counter and
 //          applies §4.4's clock hygiene.
@@ -292,7 +292,8 @@ pub struct Rejected {
     pub ahead_secs: i64,
 }
 
-/// A line that is not a `pv/1` envelope at all.
+/// A line that is not a `pv/1` envelope at all, or an envelope whose `dev` is not the
+/// device its file is named for (`§4.1`).
 ///
 /// Not audited. `§4.4` requires a *clock* rejection to reach `sys_audit`; a line that does
 /// not parse is `§10.2`'s "envelope parses" validation, which belongs to the sync receiver
@@ -304,7 +305,7 @@ pub struct Malformed {
     pub segment: PathBuf,
     /// Its byte offset within that segment.
     pub offset: u64,
-    /// What the parser said.
+    /// What the parser said, or that the line names another device than its file.
     pub problem: String,
 }
 
@@ -352,12 +353,17 @@ pub struct Recovered {
     pub own_missing_after: Option<u64>,
     /// The Lamport counter, folded over every event **accepted** (`§4.3`).
     pub lam: Lamport,
-    /// The highest `seq` seen per device, accepted or not. See [`recover`].
+    /// The highest `seq` seen per device, accepted or not, counted only from lines in
+    /// that device's own segments. See [`recover`].
     pub heads: BTreeMap<String, u64>,
     /// Events rejected by `§4.4`.
     pub rejected: Vec<Rejected>,
-    /// Lines that are not envelopes.
+    /// Lines that are not envelopes, and envelopes that name another device than their
+    /// file's.
     pub malformed: Vec<Malformed>,
+    /// How many of [`malformed`](Self::malformed) are envelopes that name another device
+    /// than their file's. They move no head, and the materializer still reads them.
+    pub misfiled: u64,
     /// Batches with fewer lines than they announced (`§4.1`), not reported before.
     pub incomplete: Vec<Incomplete>,
     /// Set when this node's own clock looks to have gone backwards.
@@ -394,6 +400,13 @@ struct Parsed {
 /// rejected line's *position* would make the writer emit a `seq` the file already contains —
 /// a duplicate, which is worse than the bad line — and would re-report the same rejection on
 /// every start. Its `lam` is what stays excluded, and that is the half `§4.4` is about.
+///
+/// **On a line that names another device than its file.** `§4.1` requires `dev` to equal
+/// the log filename, and one device writes one file (`§3.1`). A line that breaks this is
+/// reported in [`Recovered::malformed`] and moves no head: the bytes of another device's
+/// file must not decide the `seq` this node continues from, and a line in this node's
+/// file must not decide how much of a peer's log this node believes it holds. Its `lam`
+/// is still folded, because the materializer reads the line.
 pub(crate) fn recover(
     reader: &Reader,
     own: &NodeId,
@@ -413,13 +426,20 @@ pub(crate) fn recover(
     let mut segments: Vec<(&Segment, Vec<Parsed>)> = Vec::new();
     for segment in reader.segments() {
         let mut parsed: Vec<Parsed> = Vec::new();
-        for line in segment.lines()? {
+        let foreign = segment.dev() != own.as_str();
+        // A file of another device that cannot be read is most often one a file syncer
+        // has not downloaded, so the error says whose file it is and what to do.
+        let named = |error: Error| match error {
+            Error::Io { path, source } if foreign => Error::ForeignUnreadable { path, source },
+            other => other,
+        };
+        for line in segment.lines().map_err(named)? {
             // Another device's torn tail is a line its origin has not finished; the
             // receiver completes it when the rest arrives (`§10.2`), so the scan stops
             // there. This node's own torn tail is its own failed append (`§4.1`).
             let line = match line {
-                Err(Error::PartialLine { .. }) if segment.dev() != own.as_str() => break,
-                other => other?,
+                Err(Error::PartialLine { .. }) if foreign => break,
+                other => other.map_err(named)?,
             };
             let meta: Meta<'_> = match serde_json::from_slice(line.raw()) {
                 Ok(meta) => meta,
@@ -432,6 +452,14 @@ pub(crate) fn recover(
                     continue;
                 }
             };
+            if meta.dev != segment.dev() {
+                out.misfiled += 1;
+                out.malformed.push(Malformed {
+                    segment: segment.path().to_path_buf(),
+                    offset: line.offset(),
+                    problem: "the line's `dev` is not the device this file is named for".to_owned(),
+                });
+            }
             parsed.push(Parsed {
                 seq: meta.seq,
                 lam: meta.lam,
@@ -444,8 +472,8 @@ pub(crate) fn recover(
         segments.push((segment, parsed));
     }
     let mut on_disk: BTreeMap<&str, u64> = BTreeMap::new();
-    for (_, parsed) in &segments {
-        for meta in parsed {
+    for (segment, parsed) in &segments {
+        for meta in parsed.iter().filter(|meta| meta.dev == segment.dev()) {
             let head = on_disk.entry(meta.dev.as_str()).or_default();
             *head = (*head).max(meta.seq);
         }
@@ -462,6 +490,11 @@ pub(crate) fn recover(
             .collect();
         for range in batch::incomplete(&heads) {
             let header = &parsed[range.start];
+            // A header that names another device than its file is reported as malformed,
+            // and no head records it, so it would be reported here on every scan.
+            if header.dev != segment.dev() {
+                continue;
+            }
             // Reported before if an earlier scan recorded a head at or past this header
             // — and that head is still inside the file. A recorded head *past* the
             // file's own is the crash itself: the state was flushed after the batch, and
@@ -490,9 +523,13 @@ pub(crate) fn recover(
         // which every reader decides with `batch::incomplete` (store::events, wire::data).
         for meta in parsed {
             let dev = meta.dev;
-            let head = out.heads.entry(dev.clone()).or_default();
-            *head = (*head).max(meta.seq);
-            let is_ours = dev == own.as_str();
+            // Only a device's own file says how far that device has written (`§4.1`).
+            let in_its_own_file = dev == segment.dev();
+            let is_ours = in_its_own_file && dev == own.as_str();
+            if in_its_own_file {
+                let head = out.heads.entry(dev.clone()).or_default();
+                *head = (*head).max(meta.seq);
+            }
             if is_ours {
                 out.own_seq = out.own_seq.max(meta.seq);
             }
@@ -507,7 +544,7 @@ pub(crate) fn recover(
 
             if ahead > MAX_FUTURE_SECS {
                 let already_reported = known_heads.get(&dev).is_some_and(|seen| meta.seq <= *seen);
-                if !already_reported {
+                if in_its_own_file && !already_reported {
                     out.rejected.push(Rejected {
                         segment: segment.path().to_path_buf(),
                         offset: meta.offset,

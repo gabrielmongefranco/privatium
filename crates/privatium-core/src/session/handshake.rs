@@ -2,7 +2,7 @@
 // crates/privatium-core/src/session/handshake.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-05
-// Last Modified: 2026-12-07
+// Last Modified: 2026-12-28
 // Summary: Transport-independent hello and confirmation state machines. Pins and certificate
 //          verification gate session establishment (spec/protocol.md §8.3).
 // Notes: See README file for documentation and full license information.
@@ -33,7 +33,7 @@ use super::{Keys, Result, Role, Session, SessionError, validate_id};
 use crate::identity::{Certificate, Identity};
 
 // Certificates are bounded to 4096 bytes; a base64 certificate plus hello fits here.
-const MAX_HELLO_BYTES: usize = 8192;
+pub(crate) const MAX_HELLO_BYTES: usize = 8192;
 
 /// First text frame, sent by the device (`spec/protocol.md §8.3`).
 #[derive(Debug, Serialize, Deserialize)]
@@ -228,13 +228,17 @@ impl ClientHandshake {
     /// Consume a node hello, checking its certificate against pinned cluster identity at
     /// UTC now before sealing a confirm. Returns session and c2s frame zero; first valid
     /// inbound frame proves node possession of the pinned static key. Refuses malformed,
-    /// incompatible, expired, or mismatched identity with no override and no I/O.
+    /// incompatible, expired, or mismatched identity with no override and no I/O, and a
+    /// certificate dated more than a day ahead as [`SessionError::Clock`].
     pub fn finish(self, hello: &str, now: jiff::Timestamp) -> Result<(Session, Vec<u8>)> {
         let node: NodeHello = parse(hello)?;
         version(node.v)?;
         let cert = Certificate::from_base64(&node.cert).map_err(|_| SessionError::PinnedKey)?;
         cert.verify(&self.pins.cluster, now)
-            .map_err(|_| SessionError::PinnedKey)?;
+            .map_err(|error| match error {
+                crate::identity::CertificateError::Clock => SessionError::Clock,
+                _ => SessionError::PinnedKey,
+            })?;
         if node.id != self.pins.id || cert.node_id != node.id {
             return Err(SessionError::PinnedKey);
         }

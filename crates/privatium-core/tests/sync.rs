@@ -2,7 +2,7 @@
 // crates/privatium-core/tests/sync.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-07
-// Last Modified: 2026-12-22
+// Last Modified: 2026-12-28
 // Summary: Foreign log integrity, causal ordering, synchronization, and the rank-aware apply with
 //          more than one writer, in spec/protocol.md §10.2, §4.3, §4.5 and §4.6.
 // Notes: See README file for documentation and full license information.
@@ -75,6 +75,56 @@ async fn test_spec_lua_3_4_on_append_fires_for_synced_events_with_the_origin_dev
         .query_row("SELECT device FROM origin", [], |row| row.get(0))
         .unwrap();
     assert_eq!(origin, DEV);
+}
+
+/// `spec/lua-api.md §3.4`: an app whose edit did not load is kept as last loaded until
+/// the next edit. It must not stop the drain that follows a sync from bringing the other
+/// apps up to date and running their callbacks for what arrived.
+#[tokio::test]
+async fn test_spec_lua_3_4_an_app_that_did_not_reload_does_not_hold_back_other_apps_callbacks() {
+    let root = tempfile::tempdir().unwrap();
+    let mut node = Node::open(root.path()).unwrap();
+    // The slug sorts before the app that has the callback, so a drain meets it first.
+    let broken = common::write_lua_app(&node.paths().apps_dir(), "broken", &[]);
+    common::write_lua_app(
+        &node.paths().apps_dir(),
+        APP,
+        &[
+            (
+                "schema.sql",
+                "CREATE TABLE profile (id TEXT PRIMARY KEY, display_name TEXT); CREATE TABLE origin (id TEXT PRIMARY KEY, device TEXT);",
+            ),
+            (
+                "app.lua",
+                "local pv = require 'privatium'\npv.on('append', function(ev) if ev.tbl == 'profile' then pv.append('origin', ev.id, {device=pv.device()}) end end)\n",
+            ),
+        ],
+    );
+    let report = node
+        .load_apps(&[privatium_core::AppRoot::local(node.paths().apps_dir())])
+        .unwrap();
+    fs::write(broken.join("app.lua"), "this is not lua (\n").unwrap();
+    node.receive(APP, DEV, &event(1)).unwrap();
+    let handler = privatium_core::Handler::new(node, report);
+    tokio::time::timeout(std::time::Duration::from_secs(5), handler.drain_sync())
+        .await
+        .unwrap()
+        .unwrap();
+    let shared = handler.node();
+    let mut node = shared.lock().unwrap();
+    let origin: String = node
+        .app(APP)
+        .unwrap()
+        .store()
+        .conn()
+        .query_row("SELECT device FROM origin", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(origin, DEV);
+    // The app whose edit did not load still says so to whoever opens it.
+    assert!(matches!(
+        node.refresh_app("broken"),
+        Err(Error::AppReloadFailed { .. })
+    ));
 }
 
 /// `spec/data-api.md §3`: a subscriber sees an event that arrived from another device
@@ -476,6 +526,43 @@ fn test_spec_10_2_push_validates_dev_seq_app_and_envelope() {
     assert!(!root.path().join("escape").exists());
 }
 
+/// `spec/protocol.md §10.2`: the line bound is checked on the lines that arrive. A copy
+/// whose last whole line is longer than a bound set later still says how far it goes and
+/// still takes the lines after it, while an arriving line over the bound is refused. An
+/// unfinished last line that long could never be completed, so that copy is refused.
+#[test]
+fn test_spec_10_2_the_line_bound_applies_to_arriving_lines_and_to_an_unfinished_tail() {
+    let root = tempfile::tempdir().unwrap();
+    let node = Node::open(root.path()).unwrap();
+    fs::create_dir_all(node.paths().app_log_dir(APP)).unwrap();
+    let long = |seq| {
+        String::from_utf8(event(seq))
+            .unwrap()
+            .replace("example", &"x".repeat(LIMIT))
+            .into_bytes()
+    };
+    let held = [event(1), long(2)].concat();
+    fs::write(path(&node), &held).unwrap();
+    let mut receiver = receiver(&node);
+    assert_eq!(receiver.head(), 2);
+    assert!(matches!(
+        receiver.append(&long(3)),
+        Err(Error::ForeignLineTooLong { limit: LIMIT })
+    ));
+    assert_eq!(fs::read(path(&node)).unwrap(), held);
+    assert_eq!(receiver.append(&event(3)).unwrap(), 3);
+    assert_eq!(
+        fs::read(path(&node)).unwrap(),
+        [held.clone(), event(3)].concat()
+    );
+
+    fs::write(path(&node), [held, vec![b'x'; LIMIT]].concat()).unwrap();
+    assert!(matches!(
+        Receiver::open(node.paths(), APP, DEV, node.id(), Durability::Sync, LIMIT),
+        Err(Error::ForeignLineTooLong { limit: LIMIT })
+    ));
+}
+
 /// `spec/protocol.md §10.2`: a hole in a log is never left to be filled in later. The
 /// range is refused until the missing part arrives, and only then does the file grow.
 #[test]
@@ -584,6 +671,107 @@ fn test_spec_10_2_a_torn_foreign_segment_is_completed_by_its_suffix_never_trunca
     torn.complete_torn(&first).unwrap();
     assert_eq!(fs::read(path(&node)).unwrap(), first);
     assert_eq!(torn.head(), 1);
+}
+
+/// A received page is read from the bytes it added. The lines the copy already held are
+/// not read again, so a page costs the same however long the log has grown, and a line
+/// damaged earlier in the file does not stop the pages after it from being applied.
+#[test]
+fn test_a_received_page_is_read_from_the_bytes_it_added() {
+    let root = tempfile::tempdir().unwrap();
+    let mut node = Node::open(root.path()).unwrap();
+    node.open_app(APP, DDL).unwrap();
+    node.receive(APP, DEV, &[event(1), event(2)].concat())
+        .unwrap();
+    assert_eq!(count(&node, "profile"), 2);
+
+    // The first line is damaged in place, keeping its length: it now names another device.
+    let first = event(1);
+    let damaged = String::from_utf8(first.clone())
+        .unwrap()
+        .replace(DEV, "zzzzzzzz");
+    let mut bytes = fs::read(path(&node)).unwrap();
+    bytes[..first.len()].copy_from_slice(damaged.as_bytes());
+    fs::write(path(&node), &bytes).unwrap();
+
+    let report = node.receive(APP, DEV, &event(3)).unwrap();
+    assert_eq!(report.head, 3);
+    assert_eq!(count(&node, "profile"), 3);
+}
+
+/// A copy of the origin's log that holds `stored`, in a data root of its own.
+fn copy_holding(stored: &[u8]) -> (tempfile::TempDir, Node) {
+    let root = tempfile::tempdir().unwrap();
+    let node = Node::open(root.path()).unwrap();
+    fs::create_dir_all(node.paths().app_log_dir(APP)).unwrap();
+    fs::write(path(&node), stored).unwrap();
+    (root, node)
+}
+
+/// `spec/protocol.md §10.2`: a range for a copy at head 1 starts with every line without
+/// a `seq` that the origin holds before event 2. A write that stopped part-way leaves
+/// some of those lines whole in the copy, and the same range arrives again on the next
+/// pass. The copy must end as the origin's bytes: nothing written twice, and a line cut
+/// short completed by its missing part.
+#[test]
+fn test_spec_10_2_a_range_cut_short_after_a_line_without_seq_is_completed_not_repeated() {
+    let filler = b"not an envelope\n".to_vec();
+    let range = [filler.clone(), event(2)].concat();
+    let whole = [event(1), filler.clone(), event(2)].concat();
+    let cut = event(2).len() / 2;
+
+    // The write stopped inside event 2.
+    let stored = [event(1), filler.clone(), event(2)[..cut].to_vec()].concat();
+    let (_root, node) = copy_holding(&stored);
+    let mut torn = receiver(&node);
+    assert_eq!(torn.head(), 1);
+    assert_eq!(torn.torn_tail(), &event(2)[..cut]);
+    assert_eq!(torn.complete_torn(&range).unwrap(), 2);
+    assert_eq!(fs::read(path(&node)).unwrap(), whole);
+    assert_eq!(receiver(&node).head(), 2);
+
+    // The write stopped right after the line without a `seq`.
+    let (_root, node) = copy_holding(&[event(1), filler.clone()].concat());
+    let mut level = receiver(&node);
+    assert_eq!(level.append(&range).unwrap(), 2);
+    assert_eq!(fs::read(path(&node)).unwrap(), whole);
+
+    // A line the same receiver wrote at the end of one range is not written again when
+    // the next range starts with it.
+    let early = [event(3), filler.clone()].concat();
+    assert_eq!(level.append(&early).unwrap(), 3);
+    assert_eq!(
+        level.append(&[filler.clone(), event(4)].concat()).unwrap(),
+        4
+    );
+    assert_eq!(
+        fs::read(path(&node)).unwrap(),
+        [whole.clone(), event(3), filler.clone(), event(4)].concat()
+    );
+
+    // An origin that holds the same line twice is still copied as it is.
+    let (_root, node) = copy_holding(&[event(1), filler.clone()].concat());
+    let twice = [filler.clone(), filler.clone(), event(2)].concat();
+    assert_eq!(receiver(&node).append(&twice).unwrap(), 2);
+    assert_eq!(
+        fs::read(path(&node)).unwrap(),
+        [event(1), twice.clone()].concat()
+    );
+
+    // A stored line the origin does not send still stops the completion, and nothing
+    // is written.
+    let stored = [
+        event(1),
+        b"another line\n".to_vec(),
+        event(2)[..cut].to_vec(),
+    ]
+    .concat();
+    let (_root, node) = copy_holding(&stored);
+    assert!(matches!(
+        receiver(&node).complete_torn(&range),
+        Err(Error::ForeignDiverged { .. })
+    ));
+    assert_eq!(fs::read(path(&node)).unwrap(), stored);
 }
 
 // ---------------------------------------------------------------------------------------
@@ -1058,4 +1246,74 @@ fn test_spec_4_4_a_received_event_inside_the_horizon_later_is_applied_by_the_nex
     assert_eq!(name_of(&node, "other").as_deref(), Some("now"));
     assert!(!stale(&node));
     assert_eq!(digests(&node), replayed(&node, DDL));
+}
+
+/// `spec/protocol.md §4.3`, `§4.1` — a line appended by hand before a range arrives still moves the counters: the next local event ranks above it and, in this node's own file, follows its `seq`.
+#[test]
+fn test_spec_4_3_a_range_received_after_a_hand_appended_line_keeps_the_counters_past_it() {
+    let ts = "2026-09-01T00:00:00.000Z";
+    let hand_append = |node: &Node, dev: &str, text: &str| {
+        use std::io::Write as _;
+        let file = node.paths().app_log_dir(APP).join(format!("{dev}.jsonl"));
+        let mut file = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(file)
+            .unwrap();
+        file.write_all(text.as_bytes()).unwrap();
+    };
+    let local = |node: &mut Node| {
+        node.append(
+            APP,
+            privatium_core::Event::put(
+                "profile",
+                "own",
+                serde_json::json!({"display_name": "local"}),
+            ),
+        )
+        .unwrap()
+    };
+
+    // Another device's file, appended to by another program.
+    let root = tempfile::tempdir().unwrap();
+    let mut node = Node::open(root.path()).unwrap();
+    node.open_app(APP, DDL).unwrap();
+    node.receive(APP, ZULU, named(1, 1, ts, ZULU, "zulu", "first").as_bytes())
+        .unwrap();
+    hand_append(&node, ZULU, &named(2, 500, ts, ZULU, "zulu", "by hand"));
+    node.receive(
+        APP,
+        BRAVO,
+        named(1, 2, ts, BRAVO, "bravo", "sent").as_bytes(),
+    )
+    .unwrap();
+    let own = local(&mut node);
+    assert!(
+        own.lam > 500,
+        "lam {} is not above the line by hand",
+        own.lam
+    );
+    assert_eq!(name_of(&node, "zulu").as_deref(), Some("by hand"));
+    drop(node);
+
+    // This node's own file, appended to by another program.
+    let root = tempfile::tempdir().unwrap();
+    let mut node = Node::open(root.path()).unwrap();
+    node.open_app(APP, DDL).unwrap();
+    let dev = node.id().to_string();
+    assert_eq!(local(&mut node).seq, 1);
+    hand_append(&node, &dev, &named(2, 600, ts, &dev, "mine", "by hand"));
+    node.receive(
+        APP,
+        BRAVO,
+        named(1, 2, ts, BRAVO, "bravo", "sent").as_bytes(),
+    )
+    .unwrap();
+    let own = local(&mut node);
+    assert_eq!(own.seq, 3, "the next seq after the line by hand");
+    assert!(
+        own.lam > 600,
+        "lam {} is not above the line by hand",
+        own.lam
+    );
 }

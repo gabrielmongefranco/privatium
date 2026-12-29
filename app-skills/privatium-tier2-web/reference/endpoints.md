@@ -85,6 +85,13 @@ the answer is 403 naming the permission.
 - Rows and `columns` are typed as `/api/q` types them; `lam` likewise. Note the `sum()`
   above is a float, which is what `privatium lint` exists to catch (`PV302`):
   `decimal_sum()` is the string.
+- A result is never cut short. A result of more than `api.max_rows` rows (10000) is
+  refused (400) with an error that says the result has too many rows and to add a
+  `LIMIT`. A result whose rows come to more than `api.max_body` bytes (4 MB) as JSON is
+  refused (400) with an error that says the result is too large. Nothing of the result is
+  returned with either refusal.
+- The statement runs under the node's statement deadline (§7), which is also checked
+  between rows; a statement that runs past it is refused (400).
 - Rate limited. Default 20 requests per second per session (`api.sql_rate`); past it the
   answer is 429 with `Retry-After: 1`, and nothing is read.
 
@@ -156,8 +163,9 @@ Constraints, each refusing the whole batch and naming the event's `index` from 0
 - `id` MUST be a valid ULID. Mint one client-side with `pv.ulid()` or server-side by
   omitting it from a put (the server mints and returns it); a del names its id.
 - A minted id that keyed a row whose winning event is a tombstone is never the key of
-  another row (`spec/protocol.md §4.6`): a put under it is 409, whether the tombstone is
-  in the cache or earlier in the same batch. A repeated del is a replay and lands. This
+  another row (`spec/protocol.md §4.6`): a put of that row, the same `tbl` and `id`, is
+  409, whether the tombstone is in the cache or earlier in the same batch. A repeated del
+  is a replay and lands. This
   endpoint is where `§4.6` is enforced; a server-side caller may re-assert a key it chose.
 - If the app has a `schema.sql`, every value that names a declared column is normalized
   as `spec/lua-api.md §3.3` describes — `12.5` lands as `"12.50"` in a `DECIMAL(18,2)`,
@@ -201,9 +209,16 @@ client has no page at all:
 - A POST is read only as `application/json`; anything else is 415. A page on another
   origin cannot send that content type without a CORS preflight, which the node never
   answers.
-- A request a browser marks `Sec-Fetch-Site: cross-site` is refused (403) on every
-  route, before anything is read. A same-origin page, a navigation, and a client that is
-  not a browser carry no such marking.
+- A request a browser marks `Sec-Fetch-Site: cross-site` is refused (403), before
+  anything is read. Every such request to the data API is refused, a page load
+  included, and gets no bootstrap page. On any other route one kind is let through: a
+  `GET` or `HEAD` the browser also marks `Sec-Fetch-Mode: navigate` and
+  `Sec-Fetch-Dest: document`, which is a link someone followed from another site into
+  the browser window. That site cannot read the response, so the request goes on to the
+  owner check and the bootstrap page of `spec/protocol.md §8.4`, as a page load from the
+  node's own origin does. A page inside a frame, a fetch, and a form POST from another
+  site are refused. A same-origin page and a client that is not a browser carry no
+  `cross-site` marking.
 - A GET answers JSON or a stream that no cross-origin page can read: there is no CORS
   header, `nosniff` is on every response (`spec/protocol.md §9.3`), and `EventSource` is
   bound by the same rule as `fetch`.
@@ -299,11 +314,11 @@ An app with no `schema.sql` has empty `tables` and `views`.
 ### `GET /a/<slug>/api/node`
 
 Node ID, device ID, display name, the app's slug, `solo` flag, the number of paired nodes
-(`peers`, counted as `spec/lua-api.md §3.4` counts them), restore tier in use. No
-application data.
+(`peers`, counted as `spec/lua-api.md §3.4` counts them), restore tier in use, and the
+largest request body the node accepts. No application data.
 
 ```json
-{ "id": "k7m2q9xf", "dev": "k7m2q9xf", "name": "Study", "app": "medtracker", "solo": false, "peers": 0, "restore_tier": 3 }
+{ "id": "k7m2q9xf", "dev": "k7m2q9xf", "name": "Study", "app": "medtracker", "solo": false, "peers": 0, "restore_tier": 3, "max_body": 4194304 }
 ```
 
 `name` falls back to the Node ID while the owner has set none (`spec/protocol.md §9.2`);
@@ -311,7 +326,11 @@ application data.
 paired device's through the channel (`spec/protocol.md §8.3`); `app`
 is the slug this API is scoped to, which a page at a solo mount cannot read from its path
 and which `pv.js` keys its outbox entries by (§6); `restore_tier` is `null` for an app
-this node has not materialized.
+this node has not materialized. `max_body` is `api.max_body` in bytes (§7), read when the
+request is answered. A browser refuses a request whose body is larger before it sends
+anything, and answers it with a 413 of its own, because the node closes the encrypted
+channel on a frame that large (`spec/protocol.md §8.3`); `pv.js` does so for every call
+once it has read this answer.
 
 ## 7. Rate limits and quotas
 
@@ -321,11 +340,18 @@ this node has not materialized.
 | Append batch size | 1000 events | `api.max_batch` |
 | Request body | 4 MB | `api.max_body` |
 | Query result rows | 10000 | `api.max_rows` |
+| Ad-hoc query result size | 4 MB of rows as JSON | `api.max_body` |
 | SSE connections | 8 per device | `api.max_streams` |
 | Statement wall clock | `[lua] max_seconds` (5 s) | `config.toml` — the same deadline a Tier 1 request's SQL runs under (`spec/lua-api.md §5`) |
 
 The `api.*` settings are `sys_setting` keys (`spec/data-dictionary.md §3.6`), read on
 every request, so a change is immediate and replicates.
+
+A page of `/api/q` or `/api/events` is clamped to `api.max_rows`. `/api/sql` and
+`Node::query` (`spec/app-contract.md §6`) never cut a result short: a result of more than
+`api.max_rows` rows, or one whose rows come to more than `api.max_body` bytes as JSON, is
+refused whole, and the error names the setting. The statement wall clock is checked
+between rows as well as while SQLite runs the statement.
 
 These protect the node from a buggy app, not from a hostile one. A hostile app you
 installed has already won at the SQL level.

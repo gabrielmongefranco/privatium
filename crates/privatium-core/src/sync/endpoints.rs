@@ -2,7 +2,7 @@
 // crates/privatium-core/src/sync/endpoints.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-07
-// Last Modified: 2026-09-07
+// Last Modified: 2026-12-28
 // Summary: Bounded endpoint candidates and preference ordering for spec/protocol.md §10.4.
 // Notes: See README file for documentation and full license information.
 //
@@ -29,6 +29,8 @@ pub const CONNECT_TIMEOUT: Duration = Duration::from_millis(2500);
 pub const SEARCH_TIMEOUT: Duration = Duration::from_secs(10);
 /// Maximum retained endpoints per peer; discovery cannot grow this list without bound.
 pub const MAX_CANDIDATES: usize = 64;
+/// How long an endpoint that has never answered is kept after it was last offered.
+pub const UNANSWERED_EXPIRY: Duration = Duration::from_secs(6 * 60 * 60);
 
 /// Endpoint provenance, ordered by preference after the latest successful connection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -106,6 +108,8 @@ pub struct Candidate {
     pub last_fail: Option<Instant>,
     /// Connection and handshake elapsed milliseconds at the last success.
     pub rtt_ms: Option<u64>,
+    /// When discovery, a join or a hint last offered this address.
+    pub seen: Instant,
 }
 
 /// A bounded list; merging the same URL preserves its observations.
@@ -113,18 +117,44 @@ pub struct Candidate {
 pub struct Candidates(Vec<Candidate>);
 
 impl Candidates {
-    /// Validate and merge an origin. Returns false for unsafe origins or a full list.
+    /// Validate and merge an origin. Returns false for an unsafe origin, or when the
+    /// list is full of endpoints that have all answered.
+    ///
+    /// Discovery answers are not authenticated, so anything on the network can offer
+    /// addresses under a peer's ID. A full list therefore drops the address offered
+    /// longest ago among those that never answered, and an address nobody has offered
+    /// for [`UNANSWERED_EXPIRY`] without ever answering is dropped, so a peer's real new
+    /// address is never shut out.
     pub fn merge(&mut self, url: &str, kind: Kind) -> bool {
+        self.merge_at(url, kind, Instant::now())
+    }
+
+    fn merge_at(&mut self, url: &str, kind: Kind, now: Instant) -> bool {
         if target(url).is_err() {
             return false;
         }
+        self.0.retain(|candidate| {
+            candidate.last_ok.is_some()
+                || now.saturating_duration_since(candidate.seen) < UNANSWERED_EXPIRY
+        });
         let url = url.trim_end_matches('/');
         if let Some(found) = self.0.iter_mut().find(|c| c.url == url) {
             found.kind = found.kind.min(kind);
+            found.seen = now;
             return true;
         }
-        if self.0.len() == MAX_CANDIDATES {
-            return false;
+        if self.0.len() >= MAX_CANDIDATES {
+            let Some(stale) = self
+                .0
+                .iter()
+                .enumerate()
+                .filter(|(_, candidate)| candidate.last_ok.is_none())
+                .min_by_key(|(_, candidate)| candidate.seen)
+                .map(|(index, _)| index)
+            else {
+                return false;
+            };
+            self.0.swap_remove(stale);
         }
         self.0.push(Candidate {
             url: url.into(),
@@ -132,6 +162,7 @@ impl Candidates {
             last_ok: None,
             last_fail: None,
             rtt_ms: None,
+            seen: now,
         });
         true
     }
@@ -211,5 +242,57 @@ mod tests {
         }
         assert!("future".parse::<Kind>().is_err());
         assert_eq!(CONNECT_TIMEOUT, Duration::from_millis(2500));
+    }
+
+    /// A list that discovery has filled still takes a peer's new address. Room is made
+    /// by dropping an address that never answered, and one that answered is kept.
+    #[test]
+    fn test_a_full_candidate_list_still_learns_a_new_address() {
+        let mut candidates = Candidates::default();
+        assert!(candidates.merge("http://192.0.2.1:8420", Kind::Static));
+        candidates.note("http://192.0.2.1:8420", true, Duration::from_millis(3));
+        for index in 0..MAX_CANDIDATES {
+            assert!(candidates.merge(&format!("http://host-{index}:8420"), Kind::LanUdp));
+        }
+        assert_eq!(candidates.ordered().len(), MAX_CANDIDATES);
+        assert!(candidates.merge("http://192.0.2.9:8420", Kind::LanUdp));
+        let urls: Vec<String> = candidates.ordered().into_iter().map(|c| c.url).collect();
+        assert_eq!(urls.len(), MAX_CANDIDATES);
+        assert!(urls.iter().any(|url| url == "http://192.0.2.9:8420"));
+        assert!(urls.iter().any(|url| url == "http://192.0.2.1:8420"));
+
+        // The address offered longest ago goes first; offering one again keeps it.
+        let base = Instant::now();
+        for candidate in &mut candidates.0 {
+            candidate.seen = match candidate.url.as_str() {
+                "http://host-5:8420" => base,
+                "http://host-7:8420" => base + Duration::from_secs(5),
+                _ => base + Duration::from_secs(10),
+            };
+        }
+        let soon = base + Duration::from_secs(20);
+        assert!(candidates.merge_at("http://host-5:8420", Kind::LanUdp, soon));
+        assert!(candidates.merge_at("http://192.0.2.10:8420", Kind::LanUdp, soon));
+        let urls: Vec<String> = candidates.ordered().into_iter().map(|c| c.url).collect();
+        assert!(!urls.iter().any(|url| url == "http://host-7:8420"));
+        assert!(urls.iter().any(|url| url == "http://host-5:8420"));
+        assert_eq!(urls.len(), MAX_CANDIDATES);
+
+        // An address that never answered and that nobody has offered for hours is
+        // dropped; one that answered stays however old its offer is.
+        let later = soon + UNANSWERED_EXPIRY;
+        assert!(candidates.merge_at("http://192.0.2.11:8420", Kind::LanUdp, later));
+        let urls: Vec<String> = candidates.ordered().into_iter().map(|c| c.url).collect();
+        assert_eq!(urls, ["http://192.0.2.1:8420", "http://192.0.2.11:8420"]);
+
+        // A list in which every address has answered keeps them all.
+        let mut answered = Candidates::default();
+        for index in 0..MAX_CANDIDATES {
+            let url = format!("http://host-{index}:8420");
+            assert!(answered.merge(&url, Kind::LanUdp));
+            answered.note(&url, true, Duration::from_millis(1));
+        }
+        assert!(!answered.merge("http://192.0.2.12:8420", Kind::LanUdp));
+        assert_eq!(answered.ordered().len(), MAX_CANDIDATES);
     }
 }

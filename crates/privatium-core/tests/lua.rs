@@ -2,7 +2,7 @@
 // crates/privatium-core/tests/lua.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-03
-// Last Modified: 2026-12-26
+// Last Modified: 2026-12-28
 // Summary: The Lua host against spec/lua-api.md, every test through core::handle with no listener: the
 //          sandbox of §5 and its four limits, adversarially; the stable route index of §2.4;
 //          the pv module of §3 — routing, typed reads, appends and batches, pv.dec; the
@@ -359,6 +359,173 @@ end)
     }
 }
 
+/// The `Warning::LinkOutsideApp` files the load named for `slug`, in order.
+#[cfg(unix)]
+fn links_outside(report: &LoadReport, slug: &str) -> Vec<String> {
+    report
+        .warnings
+        .iter()
+        .filter_map(|warning| match warning {
+            Warning::LinkOutsideApp { slug: of, file } if of == slug => Some(file.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// `docs/security.md §7` — a link in the app folder whose real target lies outside it is
+/// neither served nor read: a static file behind one is a 404 (here the node's private
+/// key), a template behind one is missing, a seed behind one is not offered, and the load
+/// names each link once. A link whose target stays inside the folder works as before.
+#[cfg(unix)]
+#[tokio::test]
+async fn test_a_link_out_of_the_app_folder_is_neither_served_nor_read() {
+    use std::os::unix::fs::symlink;
+    let root = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    fs::write(
+        outside.path().join("secret.txt"),
+        "SYNTHETIC-OUTSIDE-LINE\n",
+    )
+    .unwrap();
+    fs::write(
+        outside.path().join("seed.jsonl"),
+        "{\"op\":\"put\",\"tbl\":\"note\",\"id\":\"a\",\"d\":{\"text\":\"SYNTHETIC\"}}\n",
+    )
+    .unwrap();
+    configure(&root, LUA_CONFIG);
+    app(
+        &root,
+        "linked",
+        r#"
+local pv = require 'privatium'
+pv.get('/leak', function() return pv.render('leak') end)
+pv.get('/alias', function() return pv.render('alias') end)
+"#,
+        &[
+            ("static/ok.css", "p { color: black; }"),
+            ("views/page.lsp", "<h1>Inside page</h1>"),
+        ],
+    );
+    let dir = privatium_core::Paths::rooted(root.path())
+        .apps_dir()
+        .join("linked");
+    symlink("../../../identity/node.key", dir.join("static/k.bin")).unwrap();
+    symlink(outside.path(), dir.join("static/shared")).unwrap();
+    symlink("../app.toml", dir.join("static/manifest.txt")).unwrap();
+    symlink(
+        outside.path().join("secret.txt"),
+        dir.join("views/leak.lsp"),
+    )
+    .unwrap();
+    symlink("page.lsp", dir.join("views/alias.lsp")).unwrap();
+    fs::create_dir_all(dir.join("lib")).unwrap();
+    symlink(outside.path(), dir.join("lib/shared")).unwrap();
+    fs::create_dir_all(dir.join("sample")).unwrap();
+    symlink(
+        outside.path().join("seed.jsonl"),
+        dir.join("sample/seed.jsonl"),
+    )
+    .unwrap();
+
+    let (node, report) = open(&root, false);
+    let key = fs::read(node.paths().node_key()).unwrap();
+    assert_eq!(
+        fs::read(dir.join("static/k.bin")).unwrap(),
+        key,
+        "the link reaches the node's key"
+    );
+    assert_eq!(
+        links_outside(&report, "linked"),
+        [
+            "lib/shared",
+            "sample/seed.jsonl",
+            "static/k.bin",
+            "static/shared",
+            "views/leak.lsp"
+        ]
+    );
+    assert!(report.failed.is_empty(), "{:?}", report.failed);
+    assert!(node.seed_available("linked").is_none());
+    let handler = Handler::new(node, report);
+
+    assert_eq!(
+        handler
+            .handle(get("/a/linked/static/ok.css"))
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    let inside = handler.handle(get("/a/linked/static/manifest.txt")).await;
+    assert_eq!(inside.status(), StatusCode::OK, "a link inside the folder");
+    for path in [
+        "/a/linked/static/k.bin",
+        "/a/linked/static/%6B.bin",
+        "/a/linked/static/./k.bin",
+        "/a/linked/static/shared/secret.txt",
+        "/a/linked/static/shared/",
+    ] {
+        let refused = handler.handle(get(path)).await;
+        assert_eq!(refused.status(), StatusCode::NOT_FOUND, "{path}");
+        let bytes = to_bytes(refused.into_body(), usize::MAX).await.unwrap();
+        assert!(
+            !bytes.windows(key.len()).any(|w| w == key.as_slice()),
+            "{path}"
+        );
+        assert!(
+            !String::from_utf8_lossy(&bytes).contains("SYNTHETIC-OUTSIDE"),
+            "{path}"
+        );
+    }
+
+    let leak = handler.handle(get("/a/linked/leak")).await;
+    assert_eq!(leak.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(!body_of(leak).await.contains("SYNTHETIC-OUTSIDE"));
+    let alias = body_of(handler.handle(get("/a/linked/alias")).await).await;
+    assert!(alias.contains("Inside page"), "{alias}");
+}
+
+/// `docs/security.md §7` — `app.toml`, `app.lua` and `schema.sql` behind a link out of
+/// the app folder are not read, so the app does not load, and the reason names the file.
+#[cfg(unix)]
+#[test]
+fn test_a_required_file_linked_out_of_the_app_folder_stops_the_load() {
+    use std::os::unix::fs::symlink;
+    let outside = tempfile::tempdir().unwrap();
+    fs::write(
+        outside.path().join("app.lua"),
+        "local pv = require 'privatium'\n",
+    )
+    .unwrap();
+    fs::write(
+        outside.path().join("schema.sql"),
+        "CREATE TABLE note (id VARCHAR PRIMARY KEY);\n",
+    )
+    .unwrap();
+    fs::write(outside.path().join("app.toml"), lua_manifest("tomlout")).unwrap();
+    for (slug, file) in [
+        ("luaout", "app.lua"),
+        ("sqlout", "schema.sql"),
+        ("tomlout", "app.toml"),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        configure(&root, LUA_CONFIG);
+        app(&root, slug, "local pv = require 'privatium'\n", &[]);
+        let path = privatium_core::Paths::rooted(root.path())
+            .apps_dir()
+            .join(slug)
+            .join(file);
+        let _ = fs::remove_file(&path);
+        symlink(outside.path().join(file), &path).unwrap();
+        let (_node, report) = open(&root, false);
+        assert!(report.loaded.is_empty(), "{slug}: {report:?}");
+        let reason = report.failed[0].to_string();
+        assert!(
+            reason.contains(&format!("{file}: a link to a file outside the app folder")),
+            "{slug}: {reason}"
+        );
+    }
+}
+
 #[cfg(unix)]
 fn symlink(target: &Path, link: &Path) -> bool {
     std::os::unix::fs::symlink(target, link).is_ok()
@@ -605,6 +772,94 @@ async fn test_spec_lua_5_limit_does_not_kill_node() {
     assert_eq!(limit_audits(&handler).len(), 3);
 }
 
+/// `spec/lua-api.md §5` — "It MUST NOT take down the node": a small table that refers to
+/// one subtable many times, or to itself, is refused by `pv.json`, `pv.append` and a
+/// `pv.batch` at their size bound, before the node builds the unfolded value. A table
+/// that is shared a few times is still written out in full.
+#[tokio::test]
+async fn test_spec_lua_5_a_value_that_unfolds_past_its_size_bound_is_refused() {
+    let root = tempfile::tempdir().unwrap();
+    configure(
+        &root,
+        "[lua]\npool_size = 1\nmax_instructions = 50000000\nmax_memory_mb = 1\nmax_seconds = 20\n",
+    );
+    app(
+        &root,
+        "dag",
+        &format!(
+            r#"
+local pv = require 'privatium'
+{OK_ROUTE}
+-- Sixty-one tables in memory that unfold to 2^60 values.
+local function doubled()
+  local t = {{ 'x' }}
+  for _ = 1, 60 do t = {{ t, t }} end
+  return t
+end
+local function looped()
+  local t = {{ name = 'loop' }}
+  t.again = {{ t }}
+  return t
+end
+pv.get('/json', function() return pv.json(doubled()) end)
+pv.get('/caught', function()
+  local b = {{ pcall(pv.append, 'thing', {{ tags = doubled() }}) }}
+  local c = {{ pcall(pv.json, looped()) }}
+  local d = {{ pcall(pv.append, 'thing', looped()) }}
+  local e = {{ pcall(pv.batch, function(tx)
+    local long = string.rep('x', 16 * 1024)
+    for _ = 1, 100 do tx.append('thing', {{ name = long }}) end
+  end) }}
+  return pv.json({{
+    b = tostring(b[2]), c = tostring(c[2]), d = tostring(d[2]), e = tostring(e[2]),
+    rows = pv.query1('SELECT count(*) AS n FROM thing').n,
+  }})
+end)
+pv.get('/shared', function()
+  local leaf = {{ 1, 2 }}
+  return pv.json({{ a = leaf, b = leaf, c = {{ leaf, leaf }} }})
+end)
+"#
+        ),
+        &[("schema.sql", TYPED_DDL)],
+    );
+    // A small `api.max_body`, so the test reaches the bound of an append quickly.
+    let (mut node, report) = open(&root, false);
+    node.sys_log_mut()
+        .put(
+            privatium_core::sys::SETTING,
+            "api.max_body",
+            &serde_json::json!({ "value": "65536", "updated_at": privatium_core::log::now() }),
+        )
+        .unwrap();
+    node.refresh().unwrap();
+    let handler = Handler::new(node, report);
+    let started = std::time::Instant::now();
+    let json = handler.handle(get("/a/dag/json")).await;
+    assert_eq!(json.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let text = body_of(json).await;
+    assert!(text.contains("lua.max_memory_mb"), "{text}");
+    let caught = json_of(handler.handle(get("/a/dag/caught")).await).await;
+    assert!(started.elapsed().as_secs() < 15, "{:?}", started.elapsed());
+    let said = |key: &str| caught[key].as_str().unwrap().to_owned();
+    assert!(said("b").contains("api.max_body"), "{caught}");
+    assert!(said("b").contains("store less in one row"), "{caught}");
+    assert!(said("c").contains("contains itself"), "{caught}");
+    assert!(said("d").contains("contains itself"), "{caught}");
+    assert!(said("e").contains("split the batch"), "{caught}");
+    assert!(said("e").contains("tx.append"), "{caught}");
+    assert_eq!(caught["rows"], 0, "{caught}");
+
+    let shared = body_of(handler.handle(get("/a/dag/shared")).await).await;
+    assert_eq!(shared, r#"{"a":[1,2],"b":[1,2],"c":[[1,2],[1,2]]}"#);
+    assert_eq!(
+        handler.handle(get("/a/dag/ok")).await.status(),
+        StatusCode::OK
+    );
+    // A value past its size bound is an error the handler can catch, not a `[lua]` limit.
+    assert!(limit_audits(&handler).is_empty());
+}
+
 /// `spec/lua-api.md §5` — a global set while `app.lua` loads is the VM's baseline; a global
 /// assigned in a handler (or in a `lib/` module a handler calls) lasts one request and is
 /// never seen by another, on this VM or the other; a table the baseline holds and a handler
@@ -681,6 +936,51 @@ end)
         "a baseline table mutated in place persists per VM and is not shared"
     );
     assert_eq!(hit("/meta").await, "string/false/0");
+}
+
+/// `spec/lua-api.md §5`, global state — `rawset` on the environment is an assignment
+/// like any other: at load it sets the baseline, in a handler or template it lasts one
+/// request. With one VM, a value set raw in one request is gone by the next.
+#[tokio::test]
+async fn test_spec_lua_5_rawset_on_the_environment_lasts_one_request() {
+    let root = tempfile::tempdir().unwrap();
+    configure(&root, &LUA_CONFIG.replace("pool_size = 2", "pool_size = 1"));
+    app(
+        &root,
+        "raw",
+        r#"
+local pv = require 'privatium'
+rawset(_G, 'base', 'b')
+pv.get('/set', function(req)
+  rawset(_G, 'leak', req.query.v)
+  rawset(_ENV, 'leak_env', req.query.v)
+  local t = {}
+  local same = rawset(t, 'k', 1) == t
+  return pv.text(tostring(leak) .. '/' .. tostring(leak_env) .. '/' .. tostring(same) .. '/' .. t.k)
+end)
+pv.get('/get', function()
+  return pv.text(tostring(leak) .. '/' .. tostring(leak_env) .. '/' .. tostring(rawget(_G, 'leak')) .. '/' .. base)
+end)
+pv.get('/view', function(req) return pv.render('v', { v = req.query.v }) end)
+"#,
+        &[(
+            "views/v.lsp",
+            "<? rawset(_G, 'from_view', v) ?><p>[<?= tostring(from_view) ?>]</p>",
+        )],
+    );
+    let handler = handler_for(&root);
+    let hit = |path: &str| {
+        let path = format!("/a/raw{path}");
+        let handler = &handler;
+        async move { body_of(handler.handle(get(&path)).await).await }
+    };
+    assert_eq!(hit("/set?v=one").await, "one/one/true/1");
+    assert_eq!(hit("/get").await, "nil/nil/nil/b");
+    assert_eq!(hit("/get").await, "nil/nil/nil/b");
+    let view = hit("/view?v=two").await;
+    assert!(view.contains("[two]"), "{view}");
+    let view = hit("/view").await;
+    assert!(view.contains("[nil]"), "{view}");
 }
 
 // ---------------------------------------------------------------------------------------
@@ -972,6 +1272,100 @@ end)
     assert_eq!(read["first_big_t"], "integer");
     assert_eq!(read["rows"][0]["name"], "a");
     assert_eq!(read["rows"][1]["big"], 2);
+}
+
+/// `spec/lua-api.md §3.2` — a `nil` parameter binds `NULL`, wherever it is in the list.
+/// A `nil` at the end is counted when the table says how many values it holds, as
+/// `table.pack` does, so the optional-filter idiom works. A list with too many or too few
+/// values, or a key that is not a position, is an error that says so.
+#[tokio::test]
+async fn test_pv_query_binds_a_nil_parameter_as_null() {
+    let root = tempfile::tempdir().unwrap();
+    configure(&root, LUA_CONFIG);
+    app(
+        &root,
+        "nilp",
+        r#"
+local pv = require 'privatium'
+local none
+local cases = {
+  hole = function() return pv.query1('SELECT ? IS NULL AS a, ? AS b', { nil, 42 }) end,
+  packed = function() return pv.query1('SELECT ? IS NULL AS a, ? IS NULL AS b', table.pack(none, none)) end,
+  counted = function() return pv.query1('SELECT ? AS a, ? IS NULL AS b', { 'x', nil, n = 2 }) end,
+  filter_off = function()
+    return pv.query1("SELECT count(*) AS c FROM (SELECT 'x' AS d UNION ALL SELECT 'y') WHERE (? IS NULL OR d = ?)", table.pack(none, none))
+  end,
+  filter_on = function()
+    return pv.query1("SELECT count(*) AS c FROM (SELECT 'x' AS d UNION ALL SELECT 'y') WHERE (? IS NULL OR d = ?)", { 'x', 'x' })
+  end,
+  many = function() return pv.query('SELECT ?', { 1, 2 }) end,
+  few = function() return pv.query('SELECT ?, ?', { 1, nil }) end,
+  named = function() return pv.query('SELECT ?', { drug = 'x' }) end,
+  far = function() return pv.query('SELECT ?', { [1000000000] = 1 }) end,
+  low_n = function() return pv.query('SELECT ?, ?', { 1, 2, n = 1 }) end,
+  bad_n = function() return pv.query('SELECT ?', { 1, n = 'one' }) end,
+  float_n = function() return pv.query1('SELECT ? AS a, ? IS NULL AS b', { 'x', n = 2.0 }) end,
+}
+pv.get('/p', function(req)
+  local ok, value = pcall(cases[req.query.case])
+  return pv.json({ ok = ok, row = ok and value or nil, error = (not ok) and tostring(value) or nil })
+end)
+"#,
+        &[],
+    );
+    let handler = handler_for(&root);
+    let probe = |case: &str| {
+        let path = format!("/a/nilp/p?case={case}");
+        let handler = &handler;
+        async move { json_of(handler.handle(get(&path)).await).await }
+    };
+    let hole = probe("hole").await;
+    assert_eq!(
+        hole["row"],
+        serde_json::json!({ "a": 1, "b": 42 }),
+        "{hole}"
+    );
+    let packed = probe("packed").await;
+    assert_eq!(
+        packed["row"],
+        serde_json::json!({ "a": 1, "b": 1 }),
+        "{packed}"
+    );
+    let counted = probe("counted").await;
+    assert_eq!(
+        counted["row"],
+        serde_json::json!({ "a": "x", "b": 1 }),
+        "{counted}"
+    );
+    let float_n = probe("float_n").await;
+    assert_eq!(
+        float_n["row"],
+        serde_json::json!({ "a": "x", "b": 1 }),
+        "{float_n}"
+    );
+    assert_eq!(probe("filter_off").await["row"]["c"], 2);
+    assert_eq!(probe("filter_on").await["row"]["c"], 1);
+
+    for (case, expected) in [
+        ("many", "2 values for a statement with 1 parameter"),
+        ("few", "1 value for a statement with 2 parameters"),
+        ("named", "not a position"),
+        ("far", "1000000000 values for a statement with 1 parameter"),
+        ("low_n", "n = 1"),
+        ("bad_n", "whole number"),
+    ] {
+        let refused = probe(case).await;
+        assert_eq!(refused["ok"], false, "{case}: {refused}");
+        assert!(
+            refused["error"].as_str().unwrap().contains(expected),
+            "{case}: {refused}"
+        );
+    }
+    let few = probe("few").await;
+    assert!(
+        few["error"].as_str().unwrap().contains("table.pack"),
+        "the error says how to pass a nil at the end: {few}"
+    );
 }
 
 /// `spec/app-contract.md §7` — a `pv.query` that writes is a Lua error the handler can
@@ -1594,6 +1988,71 @@ pv.get('/add', function() return pv.text(pv.append('thing', { name = 'added' }))
     assert_eq!(lines[6]["id"], added);
     assert_eq!(lines[6]["d"]["seq"], "6");
     assert_eq!(lines[6]["d"]["name"], "added");
+}
+
+/// `spec/lua-api.md §3.4` and §5 — a `pv.on('append')` handler that appends whatever it
+/// is given fires itself again. Past the nesting bound the write is refused with an
+/// ordinary Lua error, so the request fails or recovers and the node keeps serving. This
+/// runs in the test profile on purpose, where Rust frames are largest.
+#[tokio::test]
+async fn test_spec_lua_5_an_append_handler_loop_fails_the_request_not_the_node() {
+    let root = tempfile::tempdir().unwrap();
+    configure(&root, LUA_CONFIG);
+    app(
+        &root,
+        "loop",
+        &format!(
+            "local pv = require 'privatium'\n{OK_ROUTE}{}",
+            r#"
+pv.on('append', function(ev)
+  depth = (depth or 0) + 1
+  if ev.tbl == 'loop' then pv.append('loop', { n = depth }) end
+  if ev.tbl == 'chain' and ev.d.n < 3 then pv.append('chain', { n = ev.d.n + 1 }) end
+  if ev.tbl == 'gone' then pv.delete('gone', ev.id) end
+  if ev.tbl == 'pair' then pv.batch(function(tx) tx.append('pair', { n = 1 }) end) end
+end)
+pv.get('/loop', function()
+  local ok, err = pcall(pv.append, 'loop', { n = 0 })
+  return pv.text(tostring(depth) .. '|' .. tostring(ok) .. '|' .. tostring(err))
+end)
+pv.get('/refused', function(req)
+  local ok, err = pcall(pv.append, req.query.tbl, { n = 0 })
+  return pv.text(tostring(ok) .. '|' .. tostring(err))
+end)
+pv.get('/chain', function() pv.append('chain', { n = 0 }); return pv.text(tostring(depth)) end)
+"#
+        ),
+        &[],
+    );
+    let handler = handler_for(&root);
+    let response = handler.handle(get("/a/loop/loop")).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_of(response).await;
+    let parts: Vec<&str> = body.splitn(3, '|').collect();
+    assert_eq!(parts[0], "16", "{body}");
+    assert_eq!(parts[1], "false", "{body}");
+    assert!(parts[2].contains("16 append handlers"), "{body}");
+    let loops = log_lines(&log_path(&handler, "loop"));
+    assert_eq!(loops.len(), 16, "the refused write never reached the log");
+
+    // The refusal names the function the handler called.
+    for (tbl, function) in [("gone", "pv.delete:"), ("pair", "pv.batch:")] {
+        let body = body_of(
+            handler
+                .handle(get(&format!("/a/loop/refused?tbl={tbl}")))
+                .await,
+        )
+        .await;
+        assert!(body.starts_with("false|"), "{tbl}: {body}");
+        assert!(body.contains(function), "{tbl}: {body}");
+        assert!(body.contains("16 append handlers"), "{tbl}: {body}");
+    }
+
+    assert_eq!(
+        body_of(handler.handle(get("/a/loop/chain")).await).await,
+        "4"
+    );
+    assert_eq!(body_of(handler.handle(get("/a/loop/ok")).await).await, "ok");
 }
 
 // ---------------------------------------------------------------------------------------

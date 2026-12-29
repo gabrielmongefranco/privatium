@@ -2,7 +2,7 @@
 // crates/privatium-core/src/sync/mod.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-07
-// Last Modified: 2026-12-27
+// Last Modified: 2026-12-28
 // Summary: Node synchronization and durable foreign-log reception, as defined in spec/protocol.md
 //          §10.2. Derived caches follow the source logs.
 // Notes: See README file for documentation and full license information.
@@ -714,6 +714,14 @@ pub(crate) enum Item {
         control: Control,
         done: oneshot::Sender<std::result::Result<(), &'static str>>,
     },
+    /// A request for one log's length-frozen source. The node answers it between its
+    /// own writes, so the source never ends inside a batch still being written.
+    Source {
+        app: String,
+        dev: String,
+        limit: usize,
+        done: oneshot::Sender<std::result::Result<source::Source, &'static str>>,
+    },
 }
 
 pub(crate) enum Control {
@@ -1061,6 +1069,32 @@ impl Node {
         Ok(())
     }
 
+    /// Where the page served for `after` of `app`'s log of `dev` should start, when an
+    /// earlier page ended there. Taken, so a second peer asking for the same lines scans
+    /// from the start, which gives the same page.
+    pub(crate) fn take_pull_resume(
+        &mut self,
+        app: &str,
+        dev: &str,
+        after: u64,
+    ) -> Option<source::Resume> {
+        self.pull_resume
+            .remove(&(app.to_owned(), dev.to_owned(), after))
+    }
+
+    /// Remember where a served page ended, for the peer's next request. A finished or
+    /// abandoned catch-up leaves its entry behind, so once there are too many the entry
+    /// that sorts first by app, device and sequence is dropped. A page whose entry was
+    /// dropped is read from the start of the log, which gives the same page.
+    pub(crate) fn keep_pull_resume(&mut self, app: &str, dev: &str, resume: source::Resume) {
+        const KEPT: usize = 64;
+        while self.pull_resume.len() >= KEPT {
+            self.pull_resume.pop_first();
+        }
+        self.pull_resume
+            .insert((app.to_owned(), dev.to_owned(), resume.after), resume);
+    }
+
     /// Drain one bounded inbox window, system logs first. Draining all touched apps
     /// prevents an unopened app's pages from accumulating outside the bounded inbox.
     pub(crate) fn drain(&mut self) -> Result<bool> {
@@ -1086,6 +1120,7 @@ impl Node {
         );
         let mut grouped: BTreeMap<String, BTreeMap<String, Vec<Pending>>> = BTreeMap::new();
         let mut controls = Vec::new();
+        let mut sources = Vec::new();
         for item in items {
             match item {
                 Item::Page {
@@ -1099,7 +1134,18 @@ impl Node {
                     entry.push((peer, bytes, done));
                 }
                 Item::Control { control, done } => controls.push((control, done)),
+                Item::Source {
+                    app,
+                    dev,
+                    limit,
+                    done,
+                } => sources.push((app, dev, limit, done)),
             }
+        }
+        for (app, dev, limit, done) in sources {
+            let opened = source::Source::open(&self.paths, &app, &dev, limit)
+                .map_err(|_| "local log source could not be opened");
+            let _ = done.send(opened);
         }
         let mut groups = Vec::new();
         if let Some(system) = grouped.remove(sys::SLUG) {

@@ -2,11 +2,12 @@
 // crates/privatium-core/src/lint/sql.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-05
-// Last Modified: 2026-09-06
+// Last Modified: 2026-12-28
 // Summary: The SQL half of the linter. schema.sql goes through the engine: PV106 asks the catalog for
 //          `id VARCHAR PRIMARY KEY`, and PV107 prepares each statement under an authorizer
 //          that records the actions SQLite reports, so a statement is classified by what the
-//          engine would do, never by its first word. App SQL — the literals Lua, templates and
+//          engine would do, never by its first word. PV112 asks the catalog for a column
+//          that declares a DEFAULT, which the framework never applies. App SQL — the literals Lua, templates and
 //          JavaScript hand to pv.query and pv.sql, and CREATE VIEW bodies — goes through a
 //          small tokenizer for PV303 (no writes) and PV308 (no SUM over a DECIMAL, no + or -
 //          on a DATE).
@@ -32,12 +33,13 @@ use rusqlite::Connection;
 use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 
 use crate::lint::{Columns, Ctx, RuleId, line_of};
-use crate::store::{Schema, decimal, params};
+use crate::store::{Schema, StoreError, decimal, params, schema};
 
 const SCHEMA_FILE: &str = "schema.sql";
 
 /// `schema.sql`, if present: parse it as the loader would — which is where `PV108`'s
-/// `UNIQUE` is refused — then `PV106`, `PV107`, `PV308` over its views and `PV208`.
+/// `UNIQUE` is refused — then `PV106`, `PV107`, `PV112`, `PV308` over its views and
+/// `PV208`.
 pub(crate) fn check_schema(ctx: &mut Ctx<'_>) {
     let Some(text) = ctx.read(SCHEMA_FILE) else {
         return;
@@ -51,6 +53,7 @@ pub(crate) fn check_schema(ctx: &mut Ctx<'_>) {
         Ok(schema) => {
             check_id_columns(ctx, &schema);
             classify_statements(ctx, &text);
+            check_defaults(ctx, &schema);
             check_bookkeeping_names(ctx, &schema);
             let columns = Columns::of(Some(&schema));
             for view in &schema.views {
@@ -143,6 +146,47 @@ fn check_id_columns(ctx: &mut Ctx<'_>, schema: &Schema) {
     }
 }
 
+/// `PV112`: a column with a `DEFAULT`, read from `pragma_table_info` like `PV106`.
+///
+/// The framework binds every declared column when it stores a row, NULL for a key the
+/// event leaves out, so a default never applies (`spec/app-contract.md §4.5`).
+fn check_defaults(ctx: &mut Ctx<'_>, schema: &Schema) {
+    let Ok(conn) = scratch(schema) else {
+        return;
+    };
+    let mut found: Vec<(String, String, String)> = Vec::new();
+    for table in &schema.tables {
+        let Ok(mut statement) = conn.prepare(
+            "SELECT name, dflt_value FROM pragma_table_info(?) \
+             WHERE dflt_value IS NOT NULL ORDER BY cid",
+        ) else {
+            continue;
+        };
+        let Ok(rows) = statement.query_map(rusqlite::params![table.name], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        }) else {
+            continue;
+        };
+        for (column, default) in rows.flatten() {
+            found.push((table.name.clone(), column, default));
+        }
+    }
+    for (table, column, default) in found {
+        let line = line_of_column(ctx, &table, &column);
+        ctx.push(
+            RuleId::PV112,
+            SCHEMA_FILE,
+            line,
+            format!(
+                "column `{table}.{column}` declares DEFAULT {default}, which is never applied: \
+                 a row is stored with NULL for any key its event leaves out, and a NOT NULL \
+                 column then refuses the write"
+            ),
+        )
+        .fix = Some("remove the DEFAULT and set the value in the code that writes the row".into());
+    }
+}
+
 /// `PV305` over the schema: a table or column named like outbox bookkeeping.
 fn check_bookkeeping_names(ctx: &mut Ctx<'_>, schema: &Schema) {
     const NAMES: &[&str] = &[
@@ -184,6 +228,33 @@ fn check_bookkeeping_names(ctx: &mut Ctx<'_>, schema: &Schema) {
     }
 }
 
+/// The line where `column` is declared in `table`'s `CREATE TABLE`, or the table's own
+/// line when the column cannot be found as a word after it.
+fn line_of_column(ctx: &mut Ctx<'_>, table: &str, column: &str) -> u32 {
+    let Some(text) = ctx.read(SCHEMA_FILE) else {
+        return 0;
+    };
+    let upper = text.to_ascii_uppercase();
+    let Some(start) = upper.find(&format!("TABLE {}", table.to_ascii_uppercase())) else {
+        return 0;
+    };
+    let name = column.to_ascii_uppercase();
+    let is_word = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'_';
+    let bytes = upper.as_bytes();
+    let mut from = start + "TABLE ".len() + table.len();
+    while let Some(found) = upper.get(from..).and_then(|rest| rest.find(&name)) {
+        let at = from + found;
+        let end = at + name.len();
+        let before = at.checked_sub(1).and_then(|i| bytes.get(i)).copied();
+        let after = bytes.get(end).copied();
+        if !before.is_some_and(is_word) && !after.is_some_and(is_word) {
+            return line_of(&text, at);
+        }
+        from = end;
+    }
+    line_of(&text, start)
+}
+
 fn line_of_table(ctx: &mut Ctx<'_>, table: &str) -> u32 {
     let Some(text) = ctx.read(SCHEMA_FILE) else {
         return 0;
@@ -193,12 +264,14 @@ fn line_of_table(ctx: &mut Ctx<'_>, table: &str) -> u32 {
     upper.find(&needle).map_or(0, |at| line_of(&text, at))
 }
 
-/// A throwaway in-memory database holding the schema's DDL, for catalog questions.
-fn scratch(schema: &Schema) -> rusqlite::Result<Connection> {
-    let conn = Connection::open_in_memory()?;
-    decimal::register(&conn)?;
-    params::register(&conn)?;
-    conn.execute_batch(&schema.ddl)?;
+/// A throwaway in-memory database holding the schema's DDL, for catalog questions. The
+/// DDL runs as the loader runs it ([`schema::run_ddl`]): under the same authorizer,
+/// deadline and size limits, so the file cannot run here longer than it may at load.
+fn scratch(schema: &Schema) -> Result<Connection, StoreError> {
+    let mut conn = Connection::open_in_memory().map_err(StoreError::Sql)?;
+    decimal::register(&conn).map_err(StoreError::Sql)?;
+    params::register(&conn).map_err(StoreError::Sql)?;
+    schema::run_ddl(&mut conn, &schema.ddl)?;
     Ok(conn)
 }
 
@@ -694,5 +767,16 @@ mod tests {
             )
             .is_empty()
         );
+    }
+
+    /// The catalog database the schema rules read runs the file under the same deadline
+    /// as the loader, so a schema that was built by hand rather than read cannot hold the
+    /// linter forever.
+    #[test]
+    fn the_catalog_database_stops_a_schema_that_never_finishes() {
+        let mut schema = Schema::parse("CREATE TABLE t (id VARCHAR PRIMARY KEY);").unwrap();
+        schema.ddl = format!("{}\n{}", schema.ddl, crate::store::schema::tests::SPIN);
+        let error = scratch(&schema).err().unwrap().to_string();
+        assert!(error.contains("more than 2 seconds"), "{error}");
     }
 }

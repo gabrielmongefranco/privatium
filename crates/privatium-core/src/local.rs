@@ -2,7 +2,7 @@
 // crates/privatium-core/src/local.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-01
-// Last Modified: 2026-12-19
+// Last Modified: 2026-12-28
 // Summary: local/state.jsonl — the node-local state of spec/protocol.md §3. Never synced, never backed
 //          up, and never required for restore. It holds one record per app — the Lamport
 //          counter and the highest `seq` seen per device — the peer hints of
@@ -145,9 +145,10 @@ pub struct State {
 impl State {
     /// Read `local/state.jsonl`, or start empty if it is absent.
     ///
-    /// A line that does not parse is skipped rather than fatal. This is a cache: refusing to
-    /// start because a disposable file got scrambled would turn a shrug into an outage, and
-    /// the logs hold everything this file remembers anyway.
+    /// A line that does not parse, including one that is not valid UTF-8, is skipped
+    /// rather than fatal. This is a cache: refusing to start because a disposable file got
+    /// scrambled would turn a shrug into an outage, and the logs hold everything this file
+    /// remembers anyway.
     pub fn load(path: &Path) -> Result<Self> {
         let mut state = Self {
             path: path.to_path_buf(),
@@ -157,8 +158,9 @@ impl State {
             dirty: false,
         };
 
-        let text = match fs::read_to_string(path) {
-            Ok(text) => text,
+        // Read as bytes and decoded line by line, so one damaged byte costs one line.
+        let bytes = match fs::read(path) {
+            Ok(bytes) => bytes,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(state),
             Err(error) => return Err(io_at(path)(error)),
         };
@@ -166,8 +168,14 @@ impl State {
         let mut lines = 0usize;
         let mut peer_lines = 0usize;
         let mut welcome_lines = 0usize;
-        for line in text.lines().filter(|line| !line.trim().is_empty()) {
+        for raw in bytes
+            .split(|byte| *byte == b'\n')
+            .filter(|raw| !raw.trim_ascii().is_empty())
+        {
             lines += 1;
+            let Ok(line) = std::str::from_utf8(raw.strip_suffix(b"\r").unwrap_or(raw)) else {
+                continue;
+            };
             if let Ok(record) = serde_json::from_str::<Record>(line) {
                 state.records.insert(record.app.clone(), record);
             } else if let Ok(peers) = serde_json::from_str::<PeersLine>(line) {
@@ -387,6 +395,31 @@ mod tests {
 
         let state = State::load(&path).unwrap();
         assert_eq!(state.get("hello").unwrap().lam, 3);
+    }
+
+    /// A line that is not valid UTF-8 is skipped like any other line that does not parse,
+    /// the records on the other lines are kept, and the next flush leaves the line out.
+    #[test]
+    fn a_line_that_is_not_utf8_is_skipped_and_the_rest_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.jsonl");
+        let mut bytes = b"{\"app\":\"_sys\",\"lam\":4,\"at\":\"x\"}\r\n".to_vec();
+        bytes.extend_from_slice(b"{\"app\":\"\xff\xfe\",\"lam\":8,\"at\":\"y\"}\n");
+        bytes.extend_from_slice(b"{\"app\":\"hello\",\"lam\":3,\"at\":\"z\"}");
+        fs::write(&path, &bytes).unwrap();
+
+        let mut state = State::load(&path).unwrap();
+        assert_eq!(state.get("_sys").unwrap().lam, 4);
+        assert_eq!(state.get("hello").unwrap().lam, 3);
+        assert_eq!(state.records.len(), 2);
+        assert!(
+            state.dirty,
+            "a skipped line must mark the file for rewriting"
+        );
+
+        state.flush().unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert_eq!(text.lines().count(), 2, "{text}");
     }
 
     /// The peers line rides beside the app records, survives a reload, and is replaced

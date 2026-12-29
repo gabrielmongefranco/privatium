@@ -2,7 +2,7 @@
 // crates/privatium-core/src/pair/mod.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-05
-// Last Modified: 2026-12-06
+// Last Modified: 2026-12-28
 // Summary: The pairing window (spec/protocol.md §7.1, §7.5): one code at a time, held in memory beside
 //          its PAKE secret and never written, with its TTL, its attempt cap per code, its cap
 //          on codes per window, its per-source rate limit and the refusals each produces.
@@ -127,6 +127,12 @@ pub enum PairError {
     /// under the key it came with, or that names another node (`§7.4.2`).
     #[error("cannot join: the admission could not be verified")]
     Admit,
+    /// A certificate the other node sent is dated more than a day ahead of this
+    /// computer's clock (`§2.3.2`). Short enough to arrive whole as a close reason.
+    #[error(
+        "cannot pair: the two computers disagree about the date and time; correct the clock that is wrong and try again"
+    )]
+    Clock,
     /// The other node's key is in `sys_node_revocation` (`§2.3.4`).
     #[error("cannot admit: this node's key is revoked from the cluster (spec/protocol.md §2.3.4)")]
     Revoked,
@@ -136,9 +142,24 @@ pub enum PairError {
         "this device key is already registered on the node; generate a new device key and pair again"
     )]
     DeviceKnown,
+    /// A joining node's key is already in the registry and is not re-admissible
+    /// (`§2.3.1`, `§7.4.2`), as for a node re-founded with the key it had. A node joins
+    /// again only as a new node, with a new key (`§2.3.5`). Short enough to arrive whole
+    /// as a close reason.
+    #[error(
+        "cannot admit: the joining node's key is already registered; stop it, delete its identity folder, start it and join again"
+    )]
+    NodeKnown,
     /// `Node::pair` was asked for a window outside one second to two minutes.
     #[error("a pairing window lasts between 1 and 120 seconds (spec/protocol.md §7.5)")]
     Ttl,
+    /// What a node told the other at the start of an admission no longer holds when it
+    /// comes to write: it paired or admitted someone, changed clusters, or its registry
+    /// now says something else about the other node (`§2.3`, `§2.3.1`).
+    #[error(
+        "cannot finish: a space paired, joined, admitted or revoked something meanwhile; open a new window and try again"
+    )]
+    Changed,
 }
 
 impl PairError {
@@ -155,10 +176,62 @@ impl PairError {
             | Self::TwoClusters
             | Self::NoAdmitter(_)
             | Self::Revoked
-            | Self::DeviceKnown => 4403,
+            | Self::Clock
+            | Self::DeviceKnown
+            | Self::Changed
+            | Self::NodeKnown => 4403,
         }
     }
 }
+
+/// What became of a consumed window (`spec/protocol.md §9.2`). A window is consumed at
+/// the client's sealed message (`§7.4.2`), which for a node comes before `admit` and
+/// `joined`, so being consumed is not yet a success: the surfaces that follow a window
+/// report this instead.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Outcome {
+    /// Consumed, and what it was consumed for has not finished.
+    Pending,
+    /// A device paired and its row is written.
+    Paired,
+    /// This node admitted the other node and wrote its row.
+    Admitted,
+    /// This node joined the other node's cluster.
+    Joined,
+    /// It did not finish. The text is one sentence for the owner saying why.
+    Failed(&'static str),
+}
+
+impl Outcome {
+    /// The word `GET /api/v1/pair` answers for this outcome.
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Paired => "paired",
+            Self::Admitted => "admitted",
+            Self::Joined => "joined",
+            Self::Failed(_) => "failed",
+        }
+    }
+}
+
+/// Why an admission failed, as the owner reads it: `joined` did not arrive or did not
+/// open, so this node wrote no row for the other.
+pub(crate) const FAILED_NOT_CONFIRMED: &str =
+    "the other space did not confirm that it joined, so it was not admitted";
+/// The other side went away, or an earlier step stopped, between its sealed message and
+/// the end of the admission.
+pub(crate) const FAILED_STOPPED: &str = "the other space stopped answering";
+/// The `admit` this node was sent did not open or did not verify, so it adopted nothing.
+pub(crate) const FAILED_NOT_VERIFIED: &str =
+    "this space could not verify what the other space sent, so it joined nothing";
+/// This node could not write what the outcome needs: the row, or its own identity.
+pub(crate) const FAILED_NOT_SAVED: &str = "this space could not save the result";
+/// This node paired, joined, admitted or revoked something while the admission ran, so
+/// what it said at the start no longer held and it wrote nothing.
+pub(crate) const FAILED_CHANGED: &str =
+    "this space changed while the admission ran, so nothing was written";
 
 /// The one open pairing window (`spec/data-dictionary.md §3.3`), in memory only.
 ///
@@ -175,6 +248,8 @@ pub struct Pairing {
     attempts: u8,
     consumed_by: Option<String>,
     consumed_at: Option<jiff::Timestamp>,
+    /// What became of the window once it was consumed; `None` until then.
+    outcome: Option<Outcome>,
     /// How many codes this window has issued after its first; the settings page and the
     /// CLI compare it to notice a new code without comparing codes.
     generation: u32,
@@ -256,12 +331,20 @@ pub struct PairingSnapshot {
     /// (`§7.5`); absent otherwise. The code fields of such a window name no usable code.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub closed: Option<&'static str>,
-    /// The device that paired, once one has.
+    /// The device whose sealed message consumed the window, once one has. For a node
+    /// that is before its admission ends; `outcome` says how it ended.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub consumed_by: Option<String>,
     /// When it did.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub consumed_at: Option<String>,
+    /// What became of a consumed window: `"pending"`, `"paired"`, `"admitted"`,
+    /// `"joined"` or `"failed"` ([`Outcome`]). Absent until the window is consumed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<&'static str>,
+    /// Why, when `outcome` is `"failed"`: one sentence for the owner.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub failure: Option<&'static str>,
 }
 
 impl Pairing {
@@ -285,6 +368,7 @@ impl Pairing {
             attempts: 0,
             consumed_by: None,
             consumed_at: None,
+            outcome: None,
             generation: 0,
             sources: BTreeMap::new(),
             node: false,
@@ -378,6 +462,12 @@ impl Pairing {
         self.consumed_by.as_deref()
     }
 
+    /// What became of the window once it was consumed, or `None` before that.
+    #[must_use]
+    pub fn outcome(&self) -> Option<Outcome> {
+        self.outcome
+    }
+
     /// Attempts against the current code.
     #[must_use]
     pub fn attempts(&self) -> u8 {
@@ -418,6 +508,11 @@ impl Pairing {
             closed: self.spent.then_some(CLOSED_ATTEMPTS),
             consumed_by: self.consumed_by.clone(),
             consumed_at: self.consumed_at.map(crate::log::format_ts),
+            outcome: self.outcome.map(Outcome::name),
+            failure: match self.outcome {
+                Some(Outcome::Failed(why)) => Some(why),
+                _ => None,
+            },
         }
     }
 
@@ -469,11 +564,21 @@ impl Pairing {
         Ok(false)
     }
 
-    /// Record the first success: the window is consumed and no further attempt is
-    /// accepted (`§7.4` step 6).
+    /// Record the first success of the key exchange: the window is consumed and no
+    /// further attempt is accepted (`§7.4` step 6). What it was consumed for is pending
+    /// until [`settle`](Self::settle) says how it ended.
     pub(crate) fn consume(&mut self, device: &str, now: jiff::Timestamp) {
         self.consumed_by = Some(device.to_owned());
         self.consumed_at = Some(now);
+        self.outcome = Some(Outcome::Pending);
+    }
+
+    /// Record how a consumed window ended. The first answer stands: a window that is
+    /// not pending keeps what it has.
+    pub(crate) fn settle(&mut self, outcome: Outcome) {
+        if self.outcome == Some(Outcome::Pending) {
+            self.outcome = Some(outcome);
+        }
     }
 
     /// Destroy the current code. A window that has issued every code it may closes; any
@@ -511,6 +616,34 @@ mod tests {
 
     fn at(secs: i64) -> jiff::Timestamp {
         jiff::Timestamp::from_second(1_800_000_000 + secs).unwrap_or(jiff::Timestamp::MIN)
+    }
+
+    /// The node sends a refusal's text as the reason of the WebSocket close frame, which
+    /// holds 123 bytes and which the node cuts at 120, so each text has to fit whole for
+    /// the other side to read the next step at its end.
+    #[test]
+    fn every_refusal_fits_a_close_reason_whole() {
+        let refusals = [
+            PairError::Closed,
+            PairError::RateLimited,
+            PairError::Exhausted,
+            PairError::WrongCode,
+            PairError::Format,
+            PairError::WindowKind { node: true },
+            PairError::WindowKind { node: false },
+            PairError::Signature,
+            PairError::TwoClusters,
+            PairError::NoAdmitter(handshake::EXPIRED_ELSEWHERE),
+            PairError::Admit,
+            PairError::Revoked,
+            PairError::DeviceKnown,
+            PairError::Ttl,
+            PairError::Changed,
+        ];
+        for refusal in refusals {
+            let text = refusal.to_string();
+            assert!(text.len() <= 120, "{} bytes: {text}", text.len());
+        }
     }
 
     #[test]

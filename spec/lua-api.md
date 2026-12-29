@@ -3,7 +3,7 @@ This file is part of Privatium
 spec/lua-api.md
 Author(s): Gabriel Mongefranco
 Created: 2026-08-28
-Last Modified: 2026-12-21
+Last Modified: 2026-12-28
 Summary: NORMATIVE. Tier 1 — the Lua application API and LSP template engine.
 Notes: See README file for documentation and full license information.
 
@@ -128,7 +128,11 @@ local row  = pv.get_row('fill', id)
 Runs on the sandboxed SQLite connection (`spec/app-contract.md §7`), with
 `cache/_sys.sqlite` attached read-only as `sys`, so `pv.query('SELECT * FROM
 sys.v_app_nav')` answers (`spec/data-dictionary.md §4`). Parameters are bound, never
-interpolated; string concatenation into SQL MUST be rejected by the linter. Sums over
+interpolated; string concatenation into SQL MUST be rejected by the linter. A `nil`
+parameter binds `NULL`. Lua keeps no `nil` in a table, so the list's length is its last
+position, or its `n` when it has one: when the last value may be `nil`, pass
+`{a, b, n = 2}` or `table.pack(a, b)`, as in `WHERE (? IS NULL OR drug = ?)`. A list whose
+length differs from the statement's number of placeholders is an error. Sums over
 `DECIMAL` columns use `decimal_sum()`; date arithmetic uses `date(x, '+30 days')`
 (`spec/data-dictionary.md §2`). A view that reads a `$name` placeholder
 (`spec/data-api.md §1`) reads NULL here — the query string that binds one belongs to the
@@ -199,7 +203,9 @@ that large could never leave this node (`spec/protocol.md §4.1`, `§10.2`).
 `d`: a string as a string, an integer as an integer, a boolean as a boolean, a `pv.dec` as
 its digits in a string, and a nested table as an array when its keys are exactly `1..n`
 (an empty table is an empty array) or an object when they are all strings. A key whose
-value is `nil` is absent (`spec/data-dictionary.md §2.1`).
+value is `nil` is absent (`spec/data-dictionary.md §2.1`). A table that contains itself is
+an error. A table that `data` reaches twice is written twice, and the row is refused as
+soon as its JSON is larger than `api.max_body`, before the whole value is built (§5).
 
 **Typed writes.** When `schema.sql` declares the table, every value that names a declared
 column is checked and normalized before the append, and a value that is not its type
@@ -283,10 +289,12 @@ with `d` decoded — for **every event this node appends**: a handler's `pv.appe
 `pv.delete` or `pv.batch`, and the owner loading `sample/seed.jsonl`
 (`spec/app-contract.md §9`). It fires synchronously after the write, in the VM that wrote
 (any VM, for the seed), once per event in order; a handler that appends fires it again,
-bounded only by the request's limits, so guard against loops. It also fires for accepted
-events arriving from other devices, in a VM checked out by the drain that landed them,
-with `pv.device()` the origin device. It never runs in a request's own VM or under the
-node lock. Short batches and rejected future events do not fire it.
+so guard against loops. While 16 dispatches are in progress one inside the other, a
+`pv.append`, `pv.delete` or `pv.batch` from a handler is refused with an ordinary Lua
+error and writes nothing, so a loop fails its request and never the node (§5). It also
+fires for accepted events arriving from other devices, in a VM checked out by the drain
+that landed them, with `pv.device()` the origin device. It never runs in a request's own
+VM or under the node lock. Short batches and rejected future events do not fire it.
 
 Routes and `pv.on` register only while `app.lua` loads; `pv.query`, `pv.append`,
 `pv.node`, `pv.setting` and their kin run only inside a request or append callback. Calling either at the
@@ -500,6 +508,11 @@ Retained: `os.time`, `os.date`, `os.clock`, `string`, `table`, `math`, `coroutin
 | Wall clock per request | 5 s | `lua.max_seconds` |
 | VM pool size | CPU count | `lua.pool_size` |
 
+Each setting is a whole number in a range: `max_seconds` from 1 to 3600, `max_memory_mb`
+from 1 to 65536, `max_instructions` 1 or more, and `pool_size` from 1 to 1024 (the default
+is the CPU count, at most 1024). A node whose `config.toml` holds a value outside its range
+MUST refuse to start with a message that names the setting and its range.
+
 Instruction limits are enforced with a debug hook installed by the host before app code
 runs; memory via a custom allocator. Exceeding a limit aborts the request, returns 500, and
 writes a `lua.limit_exceeded` audit event. It MUST NOT take down the node.
@@ -517,6 +530,15 @@ that runs entirely inside the interpreter's C code — a pathological `string.fi
 that catches that and lets go of what it held has not exceeded the limit; one that does
 not is refused again. `app.lua` loads under the same limits.
 
+**Values the host converts.** `pv.json`, `pv.append` and `tx.append` write a Lua table as
+JSON outside the VM, where a table reached twice is written twice, so a small table can
+describe a very large value. The host bounds that work. The JSON of a `pv.json` body is at
+most `lua.max_memory_mb`, the size the VM could hold. A row, and the rows a `pv.batch` has
+staged so far, are at most `api.max_body` (§3.3). A table that contains itself is an
+error. Past a size bound the call raises an ordinary Lua error that says which bound it
+was. The wall clock is checked while a value is converted, and past the deadline the
+request fails as it does for any other limit.
+
 Lua states are not thread-safe. The host maintains a pool; one request holds one VM. A
 writing handler takes its turn (§3.3) before it takes a VM.
 **Global state.** A global assigned while `app.lua` loads — a helper function, a constant,
@@ -524,7 +546,8 @@ a table — is the VM's baseline and is visible to every request on that VM. A g
 assigned inside a handler, or in a `lib/` module a handler calls, **lives until that
 request ends and is never seen by another request**, on that VM or any other: the host runs
 app code in an environment whose assignments are request-scoped, so one request's data
-cannot leak into the next and nothing can be cached across requests by assignment. What a
+cannot leak into the next and nothing can be cached across requests by assignment.
+`rawset(_G, k, v)` is the same assignment as `_G[k] = v` and follows the same rule. What a
 handler can still do is mutate a table the baseline holds (`cache[k] = v` where `cache =
 {}` was defined at load); that persists per VM and is not shared, which is the footgun the
 linter checks. Apps needing shared state MUST use the event log.

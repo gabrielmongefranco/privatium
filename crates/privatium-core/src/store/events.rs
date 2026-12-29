@@ -2,7 +2,7 @@
 // crates/privatium-core/src/store/events.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-03
-// Last Modified: 2026-12-27
+// Last Modified: 2026-12-28
 // Summary: The staged log: every sane event of one app, read from data/<slug>/log/*.jsonl once, and
 //          spec/protocol.md §4.5's ranking over it. The materializer, the three restore tiers
 //          and the snapshot writer all work from this one reading, which is what keeps the
@@ -119,8 +119,8 @@ pub(crate) fn read_log_deferring(
     cutoff: &str,
 ) -> Result<(Vec<Event>, Option<String>), StoreError> {
     let mut segments: Vec<(PathBuf, u64)> = match fs::read_dir(log_dir) {
-        Ok(entries) => entries
-            .filter_map(Result::ok)
+        Ok(entries) => listed(entries, log_dir)?
+            .into_iter()
             .filter(is_segment)
             .map(|entry| {
                 let len = segment_len(&entry).unwrap_or(u64::MAX);
@@ -137,9 +137,25 @@ pub(crate) fn read_log_deferring(
         }
     };
     segments.sort();
-    let mut deferred = None;
+    let mut deferred = Deferred::default();
     let events = read_upto(&segments, app, cutoff, &mut deferred)?;
-    Ok((events, deferred.map(crate::log::format_ts)))
+    Ok((events, deferred.earliest.map(crate::log::format_ts)))
+}
+
+/// Every entry of the listing of `dir`, or an error naming `dir` at the first entry that
+/// could not be read, as the cache's stat of the same folder reports it. Skipping that
+/// entry would leave its file's events out of a replay the watermark counts as complete.
+fn listed<T>(
+    entries: impl Iterator<Item = std::io::Result<T>>,
+    dir: &Path,
+) -> Result<Vec<T>, StoreError> {
+    entries
+        .map(|entry| {
+            entry.map_err(|error| StoreError::Schema {
+                problem: format!("{}: {error}", dir.display()),
+            })
+        })
+        .collect()
 }
 
 /// A segment's length, read from the file rather than from the folder listing, without
@@ -173,28 +189,61 @@ pub(crate) fn is_segment(entry: &fs::DirEntry) -> bool {
 /// on appending, sees exactly that state. A length that cuts a line — a hand `echo` in
 /// progress at the moment of the stat — leaves a fragment the parser skips, as it skips
 /// any line that is not an envelope.
+///
+/// Returned with the events is the lowest `lam` among the events left out for being
+/// past `cutoff` (`§4.4`), or `None` when none was. A snapshot must not claim to cover
+/// such an event (`§5.2`), and this is the `lam` it has to stop below.
 pub(crate) fn read_log_upto(
     segments: &[(PathBuf, u64)],
     app: &str,
     cutoff: &str,
-) -> Result<Vec<Event>, StoreError> {
-    read_upto(segments, app, cutoff, &mut None)
+) -> Result<(Vec<Event>, Option<u64>), StoreError> {
+    let mut deferred = Deferred::default();
+    let events = read_upto(segments, app, cutoff, &mut deferred)?;
+    Ok((events, deferred.lowest_lam))
 }
 
-/// [`read_log_upto`], lowering `deferred` to the `ts` of every event it leaves out for
-/// being past `cutoff`.
+/// What a reading left out for being past its cutoff (`§4.4`). Both fields are `None`
+/// when it left nothing out.
+#[derive(Debug, Default, Clone, Copy)]
+struct Deferred {
+    /// The earliest `ts` among those events: the instant the first of them comes due.
+    earliest: Option<jiff::Timestamp>,
+    /// The lowest `lam` among them.
+    lowest_lam: Option<u64>,
+}
+
+/// [`read_log_upto`], lowering `deferred` to the `ts` and the `lam` of every event it
+/// leaves out for being past `cutoff`.
+///
+/// A segment that is gone, or holds fewer than its `len` bytes, is an error rather than
+/// a shorter read. A log only grows, so either means another program, such as a file
+/// syncer that deletes and recreates a file, is replacing it (`spec/protocol.md §10.5`).
+/// The caller's lengths, taken before this read, would count the missing lines as read
+/// and the tables built without them as current. A `len` of `u64::MAX` reads the whole
+/// file.
 fn read_upto(
     segments: &[(PathBuf, u64)],
     app: &str,
     cutoff: &str,
-    deferred: &mut Option<jiff::Timestamp>,
+    deferred: &mut Deferred,
 ) -> Result<Vec<Event>, StoreError> {
     let horizon: Option<jiff::Timestamp> = cutoff.parse().ok();
     let mut events = Vec::new();
     for (segment, len) in segments {
-        let bytes = read_range(segment, 0, *len).map_err(unreadable(segment))?;
+        if *len == 0 {
+            continue;
+        }
+        let bytes = match read_range(segment, 0, *len) {
+            Ok(bytes) if *len == u64::MAX || bytes.len() as u64 >= *len => bytes,
+            Ok(_) => return Err(replaced(segment)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Err(replaced(segment));
+            }
+            Err(error) => return Err(unreadable(segment)(error)),
+        };
         let text = whole_lines(&bytes);
-        let lines = envelopes(&text);
+        let lines = envelopes(text);
         let short = batch::incomplete(&heads(&lines));
         keep(lines, &short, app, horizon, deferred, &mut events);
     }
@@ -243,12 +292,14 @@ fn read_tail_within(
     lookback: u64,
 ) -> Result<Option<Vec<Event>>, StoreError> {
     let ends_a_line = |bytes: &[u8]| bytes.last() == Some(&b'\n');
-    let tail = read_range(segment, from, to).map_err(unreadable(segment))?;
+    let Some(tail) = read_present(segment, from, to)? else {
+        return Ok(None);
+    };
     if to <= from || tail.len() as u64 != to - from || !ends_a_line(&tail) {
         return Ok(None);
     }
     let text = whole_lines(&tail);
-    let lines = envelopes(&text);
+    let lines = envelopes(text);
     let tail_heads = heads(&lines);
     if !batch::incomplete(&tail_heads).is_empty() {
         return Ok(None);
@@ -257,7 +308,9 @@ fn read_tail_within(
     let mut reach = lookback.max(1);
     loop {
         let start = from.saturating_sub(reach);
-        let before = read_range(segment, start, from).map_err(unreadable(segment))?;
+        let Some(before) = read_present(segment, start, from)? else {
+            return Ok(None);
+        };
         if before.len() as u64 != from - start || (from > 0 && !ends_a_line(&before)) {
             return Ok(None);
         }
@@ -270,7 +323,7 @@ fn read_tail_within(
             _ => &before[..],
         };
         let earlier_text = whole_lines(whole);
-        let earlier = envelopes(&earlier_text);
+        let earlier = envelopes(earlier_text);
         match batch::separable(&heads(&earlier), cut, &tail_heads) {
             Some(true) => break,
             Some(false) => return Ok(None),
@@ -279,10 +332,10 @@ fn read_tail_within(
     }
 
     let horizon: Option<jiff::Timestamp> = cutoff.parse().ok();
-    let mut deferred = None;
+    let mut deferred = Deferred::default();
     let mut events = Vec::new();
     keep(lines, &[], app, horizon, &mut deferred, &mut events);
-    Ok(deferred.is_none().then_some(events))
+    Ok(deferred.earliest.is_none().then_some(events))
 }
 
 /// The error for a segment that could not be read.
@@ -292,18 +345,44 @@ fn unreadable(segment: &Path) -> impl Fn(std::io::Error) -> StoreError + '_ {
     }
 }
 
-/// A segment's bytes up to its last newline, as text. A syntactically complete JSON
-/// object without its newline is still a torn append; the origin must finish it before
-/// replay (`spec/protocol.md §4.1`).
-fn whole_lines(bytes: &[u8]) -> std::borrow::Cow<'_, str> {
-    let end = bytes.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
-    String::from_utf8_lossy(&bytes[..end])
+/// The error for a segment that is gone, or shorter than it was listed at, when it is read.
+fn replaced(segment: &Path) -> StoreError {
+    StoreError::Schema {
+        problem: format!(
+            "{}: this log file was removed or shortened after it was listed, which \
+             happens while another program such as a file syncer replaces it; try again \
+             once that program has finished",
+            segment.display()
+        ),
+    }
 }
 
-/// Every line of `text` that parses as an envelope, in file order. A blank line and a
-/// line that is not JSON are not lines of the log.
-fn envelopes(text: &str) -> Vec<Line<'_>> {
-    text.lines()
+/// [`read_range`], or `None` when the file is gone. A tail of a file that is gone gives
+/// no answer, and the caller rebuilds from a fresh listing.
+fn read_present(segment: &Path, from: u64, to: u64) -> Result<Option<Vec<u8>>, StoreError> {
+    match read_range(segment, from, to) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(unreadable(segment)(error)),
+    }
+}
+
+/// A segment's bytes up to its last newline. A syntactically complete JSON object
+/// without its newline is still a torn append; the origin must finish it before replay
+/// (`spec/protocol.md §4.1`).
+fn whole_lines(bytes: &[u8]) -> &[u8] {
+    let end = bytes.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
+    &bytes[..end]
+}
+
+/// Every line of `bytes` that parses as an envelope, in file order. A blank line, a line
+/// that is not UTF-8 and a line that is not JSON are not lines of the log, as the log
+/// reader has it too. Decoding a bad byte as a replacement character instead would put
+/// a changed value in the tables.
+fn envelopes(bytes: &[u8]) -> Vec<Line<'_>> {
+    bytes
+        .split(|b| *b == b'\n')
+        .filter_map(|raw| std::str::from_utf8(raw).ok())
         .map(|raw| raw.trim_end_matches('\r'))
         .filter(|raw| !raw.trim().is_empty())
         .filter_map(|raw| serde_json::from_str::<Line<'_>>(raw).ok())
@@ -329,7 +408,7 @@ fn keep(
     short: &[std::ops::Range<usize>],
     app: &str,
     horizon: Option<jiff::Timestamp>,
-    deferred: &mut Option<jiff::Timestamp>,
+    deferred: &mut Deferred,
     events: &mut Vec<Event>,
 ) {
     for (index, line) in lines.into_iter().enumerate() {
@@ -343,16 +422,11 @@ fn keep(
 }
 
 /// Bytes `from..to` of a file, or as many of them as it holds; all of it from `from`
-/// when `to` is `u64::MAX`. A file that vanished reads as empty: a segment listed a
-/// moment ago and gone now is a restore's doing, and a restore does not run while a node
-/// does.
+/// when `to` is `u64::MAX`. A file that is gone is a `NotFound` error, for the caller to
+/// decide about: a segment listed a moment ago and gone now is being replaced.
 fn read_range(path: &Path, from: u64, to: u64) -> std::io::Result<Vec<u8>> {
     use std::io::{Read as _, Seek as _, SeekFrom};
-    let mut file = match fs::File::open(path) {
-        Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(error) => return Err(error),
-    };
+    let mut file = fs::File::open(path)?;
     if from > 0 {
         file.seek(SeekFrom::Start(from))?;
     }
@@ -366,7 +440,7 @@ fn sane(
     line: Line<'_>,
     app: &str,
     horizon: Option<jiff::Timestamp>,
-    deferred: &mut Option<jiff::Timestamp>,
+    deferred: &mut Deferred,
 ) -> Option<Event> {
     if line.app.as_deref() != Some(app) {
         return None;
@@ -376,7 +450,8 @@ fn sane(
         && let Ok(at) = ts.parse::<jiff::Timestamp>()
         && at > horizon
     {
-        *deferred = Some(deferred.map_or(at, |earliest| earliest.min(at)));
+        deferred.earliest = Some(deferred.earliest.map_or(at, |earliest| earliest.min(at)));
+        deferred.lowest_lam = Some(deferred.lowest_lam.map_or(lam, |lowest| lowest.min(lam)));
         return None;
     }
     let op = match line.op.as_deref() {
@@ -513,6 +588,93 @@ mod tests {
         );
     }
 
+    /// A line that is not UTF-8 (`spec/protocol.md §4.1`) is skipped, as the log reader
+    /// skips it, rather than read with its bad bytes replaced, which would put a changed
+    /// value in the tables. The lines around it are read as written.
+    #[test]
+    fn a_line_that_is_not_utf8_is_skipped_not_altered() {
+        const CUTOFF: &str = "2026-06-01T00:00:00.000Z";
+        let one = "2026-01-01T00:00:00.000Z";
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("log");
+        fs::create_dir_all(&log).unwrap();
+        let path = log.join("aaaaaaaa.jsonl");
+        let mut bytes = line(1, one, None, "a").into_bytes();
+        bytes.extend_from_slice(
+            br#"{"seq":2,"lam":2,"ts":"2026-01-01T00:00:00.000Z","dev":"aaaaaaaa","app":"hello","op":"put","tbl":"t","id":"b","d":{"name":"Synthetic "#,
+        );
+        bytes.push(0xFF);
+        bytes.extend_from_slice(b"\"}}\n");
+        bytes.extend_from_slice(line(3, one, None, "c").as_bytes());
+        fs::write(&path, &bytes).unwrap();
+
+        let ids =
+            |events: Vec<Event>| -> Vec<String> { events.into_iter().map(|e| e.id).collect() };
+        assert_eq!(ids(read_log(&log, "hello", CUTOFF).unwrap()), ["a", "c"]);
+        let tail = read_tail(&path, 0, bytes.len() as u64, "hello", CUTOFF).unwrap();
+        assert_eq!(ids(tail.unwrap()), ["a", "c"]);
+    }
+
+    /// An entry of the log folder that cannot be read fails the listing, naming the
+    /// folder, as the cache's own stat of the folder does. Skipping it would leave that
+    /// file's events out of a replay the watermark counts as complete.
+    #[test]
+    fn a_folder_entry_that_cannot_be_read_fails_the_listing() {
+        let dir = Path::new("synthetic/log");
+        let entries = vec![
+            Ok(1),
+            Err(std::io::Error::other("synthetic read failure")),
+            Ok(3),
+        ];
+        let error = listed(entries.into_iter(), dir).unwrap_err().to_string();
+        assert!(error.contains("synthetic/log"), "{error}");
+        assert!(error.contains("synthetic read failure"), "{error}");
+        assert_eq!(listed(vec![Ok(1), Ok(2)].into_iter(), dir).unwrap(), [1, 2]);
+    }
+
+    /// `spec/protocol.md §10.5`: a node MUST notice a segment another program replaced, and
+    /// re-materialize. A listed segment that is gone, or shorter than it was listed at, by
+    /// the time it is read is one a file syncer is replacing. Read as empty or short, it
+    /// would build tables that the lengths taken before the read then count as current,
+    /// so it is an error and no watermark is saved.
+    #[test]
+    fn test_spec_10_5_a_listed_segment_gone_or_shorter_when_read_is_an_error() {
+        const CUTOFF: &str = "2026-06-01T00:00:00.000Z";
+        let one = "2026-01-01T00:00:00.000Z";
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("aaaaaaaa.jsonl");
+        let text = [line(1, one, None, "a"), line(2, one, None, "b")].concat();
+        fs::write(&path, &text).unwrap();
+        let total = text.len() as u64;
+        let read = |segments: &[(PathBuf, u64)]| {
+            read_log_upto(segments, "hello", CUTOFF).map(|(events, _)| events)
+        };
+
+        let gone = dir.path().join("bbbbbbbb.jsonl");
+        let error = read(&[(path.clone(), total), (gone.clone(), 40)])
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("bbbbbbbb.jsonl"), "{error}");
+        let error = read(&[(path.clone(), total + 1)]).unwrap_err().to_string();
+        assert!(error.contains("aaaaaaaa.jsonl"), "{error}");
+
+        assert_eq!(read(&[(path.clone(), total)]).unwrap().len(), 2);
+        assert_eq!(
+            read(&[(path.clone(), u64::MAX)]).unwrap().len(),
+            2,
+            "a segment whose length could not be read is read to its end"
+        );
+        assert!(
+            read(&[(gone.clone(), 0)]).unwrap().is_empty(),
+            "nothing to read of a segment listed as empty"
+        );
+        assert_eq!(
+            read_tail(&gone, 0, 40, "hello", CUTOFF).unwrap(),
+            None,
+            "a tail of a file that is gone gives no answer"
+        );
+    }
+
     /// One line of app `hello`, table `t`, written by device `aaaaaaaa`.
     fn line(seq: u64, ts: &str, batch: Option<u64>, id: &str) -> String {
         let batch = batch.map_or(String::new(), |n| format!(r#""batch":{n},"#));
@@ -532,11 +694,11 @@ mod tests {
         let path = dir.path().join("aaaaaaaa.jsonl");
         fs::write(&path, lines.concat()).unwrap();
         let total = lines.concat().len() as u64;
-        let whole = read_log_upto(&[(path.clone(), total)], "hello", CUTOFF).unwrap();
+        let (whole, _) = read_log_upto(&[(path.clone(), total)], "hello", CUTOFF).unwrap();
 
         let mut from = 0u64;
         for (index, line) in lines.iter().enumerate() {
-            let first = read_log_upto(&[(path.clone(), from)], "hello", CUTOFF).unwrap();
+            let (first, _) = read_log_upto(&[(path.clone(), from)], "hello", CUTOFF).unwrap();
             for lookback in [1, TAIL_LOOKBACK] {
                 let tail = read_tail_within(&path, from, total, "hello", CUTOFF, lookback).unwrap();
                 assert_eq!(

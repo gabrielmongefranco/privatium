@@ -2,7 +2,7 @@
 // crates/privatium-core/src/registry.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-06
-// Last Modified: 2026-12-06
+// Last Modified: 2026-12-28
 // Summary: What the owner edits in the public registry (spec/data-dictionary.md §3.1, §3.2): the node's
 //          display name, a device's label, its revocation, and the hourly last_seen_at mark.
 //          Every change is a put of the whole current row read from the log, so owner-set and
@@ -273,6 +273,22 @@ impl Node {
         id: &str,
         edit: impl FnOnce(&mut Row) -> Result<()>,
     ) -> Result<bool> {
+        let Some(next) = self.amended_sys_row(table, id, edit)? else {
+            return Ok(false);
+        };
+        self.sys_log_mut().put(table, id, &next)?;
+        Ok(true)
+    }
+
+    /// The row as it stands with `edit` applied, for a caller that writes it in a batch
+    /// of its own, or `None` when `edit` changed nothing. A row the log does not hold is
+    /// refused as [`amend_sys_row`](Self::amend_sys_row) refuses it.
+    pub(crate) fn amended_sys_row(
+        &self,
+        table: &str,
+        id: &str,
+        edit: impl FnOnce(&mut Row) -> Result<()>,
+    ) -> Result<Option<Row>> {
         let Some(current) = self.sys_row(table, id)? else {
             return Err(if table == sys::DEVICE {
                 Error::DeviceUnknown {
@@ -288,11 +304,7 @@ impl Node {
             && next
                 .iter()
                 .all(|(key, value)| current.get(key).is_some_and(|old| old.get() == value.get()));
-        if same {
-            return Ok(false);
-        }
-        self.sys_log_mut().put(table, id, &next)?;
-        Ok(true)
+        Ok((!same).then_some(next))
     }
 
     /// A device row that is not this node's own, or the refusal.

@@ -2,7 +2,7 @@
 // crates/privatium-core/src/app/mod.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-02
-// Last Modified: 2026-12-27
+// Last Modified: 2026-12-28
 // Summary: The app loader — the lifecycle of spec/app-contract.md §8 up to and including mount.
 //          Discovers app folders, refuses per app and loudly (§3.1), keeps sys_app as events
 //          (§3.4), and owns each app's log, store and — for Tier 1 — its Lua host. The node's
@@ -36,10 +36,10 @@ use axum::body::Bytes;
 use serde::Serialize;
 use tokio::sync::broadcast;
 
-use crate::config::Mode;
+use crate::config::{Mode, Paths};
 use crate::log::{self, AppLog, Durability};
 use crate::lua::Host;
-use crate::store::{self, Schema, Store, StoreError};
+use crate::store::{self, Restored, Schema, Store, StoreError};
 use crate::{
     Error, Node, Result, audit_recovery, audit_replaced, audit_restore, boxed, io_at, new_ulid,
     note_health, sys,
@@ -47,6 +47,7 @@ use crate::{
 
 pub mod csp;
 pub mod examples;
+pub(crate) mod folder;
 pub mod manifest;
 pub mod scaffold;
 pub mod seed;
@@ -235,6 +236,15 @@ pub enum Warning {
         /// The tag that was not found: `</head>`, `<body>` or `</body>`.
         anchor: &'static str,
     },
+    /// A link in the app folder whose real target lies outside it (`docs/security.md §7`).
+    /// The node neither reads nor serves the file, so a request for it is a 404 and a
+    /// template, module or seed behind it is not loaded.
+    LinkOutsideApp {
+        /// The app.
+        slug: String,
+        /// The link beneath the app folder, as `static/logo.png`.
+        file: String,
+    },
 }
 
 impl Warning {
@@ -247,7 +257,8 @@ impl Warning {
             | Self::SoloAppNotLoaded { slug }
             | Self::RouteShadowed { slug, .. }
             | Self::UnknownIcon { slug, .. }
-            | Self::ChromeAnchorMissing { slug, .. } => slug,
+            | Self::ChromeAnchorMissing { slug, .. }
+            | Self::LinkOutsideApp { slug, .. } => slug,
         }
     }
 
@@ -309,6 +320,12 @@ impl fmt::Display for Warning {
                 "{slug}: {file} has no {anchor}, so the standard chrome is not inserted and the \
                  document is served as written; add the tag, or set [ui] chrome = \"none\" \
                  (spec/app-contract.md §5)"
+            ),
+            Self::LinkOutsideApp { slug, file } => write!(
+                f,
+                "{slug}: {file} is a link that points outside the app folder, so the node does \
+                 not read or serve what it points to; replace the link with a copy of the file \
+                 or folder (docs/security.md §7)"
             ),
         }
     }
@@ -677,8 +694,9 @@ impl App {
     /// `sample/seed.jsonl`, if the folder ships one (`spec/app-contract.md §9`).
     #[must_use]
     pub fn seed_path(&self) -> Option<PathBuf> {
-        let path = self.dir.as_ref()?.join(SEED_PATH);
-        path.is_file().then_some(path)
+        let dir = self.dir.as_ref()?;
+        let path = dir.join(SEED_PATH);
+        folder::is_file_within(dir, &path).then_some(path)
     }
 
     /// The app's live stream, to subscribe to (`spec/data-api.md §3`). Subscribe under
@@ -728,6 +746,60 @@ fn discover(root: &AppRoot) -> Result<Vec<Candidate>> {
     }
     candidates.sort_by(|a, b| a.folder.cmp(&b.folder));
     Ok(candidates)
+}
+
+/// An app folder's `schema.sql`: absent or blank is the empty schema, since a schema is
+/// optional (`spec/app-contract.md §4.5`). The error is the reason the folder is refused.
+fn read_schema(dir: &Path) -> std::result::Result<Schema, String> {
+    match folder::read_to_string(dir, &dir.join(SCHEMA_FILE)) {
+        Ok(sql) if sql.trim().is_empty() => Ok(Schema::empty()),
+        Ok(sql) => Schema::parse(&sql).map_err(|error| error.to_string()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Schema::empty()),
+        Err(error) => Err(format!("{SCHEMA_FILE}: {error}")),
+    }
+}
+
+/// What a restore would do for one app as the data root stands, read with no node open
+/// (`spec/cli.md §7`, `--dry-run`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Prediction {
+    /// The tier the rebuild would use.
+    Tier(Restored),
+    /// No root holds a folder for the app, so its data would stay in place unbuilt.
+    NoFolder,
+    /// The app's folder would be refused as it loads, for this reason.
+    Refused(String),
+}
+
+/// [`Prediction`] for `slug`, from the first of `roots` with a folder of that name, which
+/// is the folder [`Node::load_apps`] would load.
+///
+/// Nothing is opened for writing. Only the folder's `app.toml` is looked for and its
+/// `schema.sql` read, so an app that a later load step would refuse is still predicted.
+pub fn predict_restore(paths: &Paths, roots: &[AppRoot], slug: &str) -> Result<Prediction> {
+    let schema = if slug == sys::SLUG {
+        Schema::parse(store::SYS_DDL).map_err(boxed)?
+    } else {
+        // A folder whose name starts with `_` is never an app (`discover`).
+        let folder = roots
+            .iter()
+            .map(|root| root.dir.join(slug))
+            .find(|dir| dir.is_dir())
+            .filter(|_| !slug.starts_with('_'));
+        let Some(dir) = folder else {
+            return Ok(Prediction::NoFolder);
+        };
+        if !dir.join(MANIFEST_FILE).is_file() {
+            return Ok(Prediction::Refused(format!("{MANIFEST_FILE}: not found")));
+        }
+        match read_schema(&dir) {
+            Ok(schema) => schema,
+            Err(reason) => return Ok(Prediction::Refused(reason)),
+        }
+    };
+    store::predict_restore(paths, slug, schema)
+        .map(Prediction::Tier)
+        .map_err(boxed)
 }
 
 /// Everything `§8` learns about an app before it touches the log.
@@ -878,7 +950,7 @@ impl Node {
         let app = self.apps.get(slug).ok_or_else(|| Error::AppNotLoaded {
             slug: slug.to_owned(),
         })?;
-        if app.log.seq() == 0 && app.log.heads().is_empty() {
+        if app.log.holds_no_event() {
             return Ok(Vec::new());
         }
         let events = app.store.read_log(&store::cutoff_now()).map_err(boxed)?;
@@ -895,7 +967,7 @@ impl Node {
         let app = self.apps.get(slug).ok_or_else(|| Error::AppNotLoaded {
             slug: slug.to_owned(),
         })?;
-        if app.log.seq() == 0 && app.log.heads().is_empty() {
+        if app.log.holds_no_event() {
             return Ok(RecordSummary {
                 records: 0,
                 last_changed: None,
@@ -930,6 +1002,7 @@ impl Node {
         let path = app.seed_path().ok_or_else(|| Error::NoSeed {
             slug: slug.to_owned(),
         })?;
+        let dir = app.dir.clone().unwrap_or_default();
         let records = self.live_records(slug)?.len();
         if records > 0 {
             return Err(Error::SeedRefused {
@@ -938,7 +1011,7 @@ impl Node {
             });
         }
 
-        let text = fs::read_to_string(&path).map_err(io_at(&path))?;
+        let text = folder::read_to_string(&dir, &path).map_err(io_at(&path))?;
         let events = seed::parse(&text).map_err(|error| Error::Seed {
             path: path.clone(),
             line: error.line,
@@ -984,11 +1057,7 @@ impl Node {
     /// what each log keeps in memory.
     #[must_use]
     pub fn welcome_asked(&self) -> bool {
-        self.state.welcome_pending()
-            && self
-                .apps
-                .values()
-                .all(|app| app.log.seq() == 0 && app.log.heads().is_empty())
+        self.state.welcome_pending() && self.apps.values().all(|app| app.log.holds_no_event())
     }
 
     /// Record the owner's answer to the first-start question (`spec/app-contract.md §9`).
@@ -1642,39 +1711,81 @@ impl Node {
         })
     }
 
-    /// Return a zip file of the app's `data/` folder.
+    /// Whether [`Node::backup_app_zip`] has something to zip for `slug`: the app is
+    /// loaded, or it is an app's name and `data/<slug>/` exists. The second case is an
+    /// app that failed to load, whose files are all still there.
+    pub(crate) fn can_back_up(&self, slug: &str) -> bool {
+        manifest::is_valid_slug(slug)
+            && !manifest::is_reserved(slug)
+            && (self.apps.contains_key(slug) || self.paths.data_dir().join(slug).is_dir())
+    }
+
+    /// Return a zip file of the app's `data/` folder: every file under it, at its path
+    /// below that folder.
+    ///
+    /// The zip is whole or it is not made. A file or a folder that cannot be read is
+    /// [`Error::BackupUnreadable`], and an entry that is neither, such as a symbolic
+    /// link, is [`Error::BackupNotAFile`]; each names the path. A folder with more files
+    /// or more bytes than a zip file without Zip64 records holds is
+    /// [`Error::BackupTooLarge`]. An app that has no folder in `data/` yet has nothing to
+    /// save, and its zip is empty.
+    ///
+    /// The zip is built from the files alone, so it is also made for an app that failed
+    /// to load, which is when a copy matters most. [`Error::AppNotLoaded`] is the answer
+    /// for a name that is not an app's, and for an app that is not loaded and has no
+    /// `data/` folder.
     pub fn backup_app_zip(&self, slug: &str) -> Result<Vec<u8>> {
-        let _ = self.apps.get(slug).ok_or_else(|| Error::AppNotLoaded {
-            slug: slug.to_owned(),
-        })?;
+        if !self.can_back_up(slug) {
+            return Err(Error::AppNotLoaded {
+                slug: slug.to_owned(),
+            });
+        }
         let data_dir = self.paths.data_dir().join(slug);
         let mut entries = Vec::new();
-        fn collect(dir: &std::path::Path, prefix: &str, entries: &mut Vec<(String, Vec<u8>)>) {
-            if let Ok(rd) = std::fs::read_dir(dir) {
-                for entry in rd.flatten() {
-                    let path = entry.path();
-                    let name = entry.file_name().to_string_lossy().into_owned();
-                    let entry_path = if prefix.is_empty() {
-                        name.clone()
-                    } else {
-                        format!("{}/{}", prefix, name)
-                    };
-                    if entry.file_type().is_ok_and(|t| t.is_file()) {
-                        if let Ok(bytes) = std::fs::read(&path) {
-                            entries.push((entry_path, bytes));
-                        }
-                    } else if entry.file_type().is_ok_and(|t| t.is_dir()) {
-                        collect(&path, &entry_path, entries);
-                    }
+        fn collect(
+            dir: &std::path::Path,
+            prefix: &str,
+            entries: &mut Vec<(String, Vec<u8>)>,
+        ) -> Result<()> {
+            let unreadable = |path: &std::path::Path| {
+                let path = path.to_path_buf();
+                move |source| Error::BackupUnreadable { path, source }
+            };
+            for entry in std::fs::read_dir(dir).map_err(unreadable(dir))? {
+                let entry = entry.map_err(unreadable(dir))?;
+                let path = entry.path();
+                let name = entry.file_name().to_string_lossy().into_owned();
+                let entry_path = if prefix.is_empty() {
+                    name
+                } else {
+                    format!("{prefix}/{name}")
+                };
+                // The type is the entry's own, so a link is seen as a link and is never
+                // followed out of the app's folder.
+                let kind = entry.file_type().map_err(unreadable(&path))?;
+                if kind.is_file() {
+                    let bytes = std::fs::read(&path).map_err(unreadable(&path))?;
+                    entries.push((entry_path, bytes));
+                } else if kind.is_dir() {
+                    collect(&path, &entry_path, entries)?;
+                } else {
+                    return Err(Error::BackupNotAFile { path });
                 }
             }
+            Ok(())
         }
-        collect(&data_dir, "", &mut entries);
+        match std::fs::symlink_metadata(&data_dir) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            _ => collect(&data_dir, "", &mut entries)?,
+        }
         let refs: Vec<(String, &[u8])> = entries
             .iter()
             .map(|(k, v)| (k.clone(), v.as_slice()))
             .collect();
-        Ok(crate::zip::stored(&refs))
+        crate::zip::stored(&refs).map_err(|source| Error::BackupTooLarge {
+            path: data_dir,
+            source,
+        })
     }
 
     /// One folder through `§8`, writing its row and its audit as it goes.
@@ -1782,7 +1893,7 @@ impl Node {
         };
 
         let path = candidate.dir.join(MANIFEST_FILE);
-        let text = match fs::read_to_string(&path) {
+        let text = match folder::read_to_string(&candidate.dir, &path) {
             Ok(text) => text,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 return Err(refused(
@@ -1836,18 +1947,8 @@ impl Node {
             .check_files(&candidate.dir)
             .map_err(|error| refused_with(Stage::Validate, error.to_string()))?;
 
-        let schema = match fs::read_to_string(candidate.dir.join(SCHEMA_FILE)) {
-            Ok(sql) if sql.trim().is_empty() => Schema::empty(),
-            Ok(sql) => Schema::parse(&sql)
-                .map_err(|error| refused_with(Stage::Schema, error.to_string()))?,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Schema::empty(),
-            Err(error) => {
-                return Err(refused_with(
-                    Stage::Schema,
-                    format!("{SCHEMA_FILE}: {error}"),
-                ));
-            }
-        };
+        let schema =
+            read_schema(&candidate.dir).map_err(|reason| refused_with(Stage::Schema, reason))?;
 
         let slug = &manifest.app.slug;
         let mount = match (manifest.app.tier, self.config.node.mode) {
@@ -1870,6 +1971,14 @@ impl Node {
             .collect();
         if manifest.nav.advertise && slug.len() > MAX_ADVERTISED_SLUG {
             warnings.push(Warning::SlugTooLongToAdvertise { slug: slug.clone() });
+        }
+        // Each link out of the folder is named once here; every read and serve path
+        // refuses the file on its own as well, since the folder can change after load.
+        for file in folder::links_outside(&candidate.dir) {
+            warnings.push(Warning::LinkOutsideApp {
+                slug: slug.clone(),
+                file,
+            });
         }
         // An icon the set lacks is drawn as the fallback glyph, so the app loads and the
         // owner is told — for the launcher's icon and for each menu item's alike.
@@ -1953,7 +2062,7 @@ impl Node {
     /// app and for an embedder's ([`open_app`](Self::open_app)) alike.
     fn materialize(&mut self, slug: &str, schema: Schema, cutoff: &str) -> Result<(AppLog, Store)> {
         for dir in [self.paths.app_log_dir(slug), self.paths.app_snap_dir(slug)] {
-            fs::create_dir_all(&dir).map_err(io_at(&dir))?;
+            crate::config::create_private_dir_all(&dir).map_err(io_at(&dir))?;
         }
 
         let (log, recovered) = AppLog::open(
@@ -2197,7 +2306,8 @@ fn app_row(
 /// framework prefix would shadow in solo mode, as routes (`/settings`, `/static`, …).
 /// Every `.html` file under `web/`, as `web/<path>`, that lacks a chrome anchor, with the
 /// anchor it lacks (`spec/app-contract.md §5`). A file that cannot be read as text is
-/// skipped: the serve path serves it as it is, and nothing can be said about its tags.
+/// skipped: the serve path serves it as it is, and nothing can be said about its tags. So
+/// is a file behind a link out of the app folder, which is never served.
 fn documents_without_anchors(app_dir: &Path) -> Vec<(String, &'static str)> {
     let mut files = Vec::new();
     collect_html(&app_dir.join("web"), "web", &mut files);
@@ -2205,7 +2315,7 @@ fn documents_without_anchors(app_dir: &Path) -> Vec<(String, &'static str)> {
     files
         .into_iter()
         .filter_map(|rel| {
-            let text = fs::read_to_string(app_dir.join(&rel)).ok()?;
+            let text = folder::read_to_string(app_dir, &app_dir.join(&rel)).ok()?;
             crate::http::apps::chrome_anchors(&text)
                 .err()
                 .map(|anchor| (rel, anchor))
@@ -2213,7 +2323,8 @@ fn documents_without_anchors(app_dir: &Path) -> Vec<(String, &'static str)> {
         .collect()
 }
 
-/// Walk `dir`, pushing every `.html` and `.htm` file as `<rel>/<name>`.
+/// Walk `dir`, pushing every `.html` and `.htm` file as `<rel>/<name>`. A linked folder is
+/// not entered, so a link to one of its own parents cannot loop.
 fn collect_html(dir: &Path, rel: &str, into: &mut Vec<String>) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
@@ -2222,8 +2333,10 @@ fn collect_html(dir: &Path, rel: &str, into: &mut Vec<String>) {
         let path = entry.path();
         let name = entry.file_name().to_string_lossy().into_owned();
         let child = format!("{rel}/{name}");
-        if path.is_dir() {
+        if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
             collect_html(&path, &child, into);
+        } else if path.is_dir() {
+            continue;
         } else if path
             .extension()
             .is_some_and(|ext| ext.eq_ignore_ascii_case("html") || ext.eq_ignore_ascii_case("htm"))

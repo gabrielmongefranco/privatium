@@ -3,7 +3,7 @@ This file is part of Privatium
 spec/cli.md
 Author(s): Gabriel Mongefranco
 Created: 2026-08-30
-Last Modified: 2026-12-19
+Last Modified: 2026-12-28
 Summary: NORMATIVE. The command-line interface, including the linter that makes the skills system
          enforceable rather than advisory.
 Notes: See README file for documentation and full license information.
@@ -48,7 +48,10 @@ zip run from Downloads and the same program installed behave the same until the 
 makes that folder. A portable folder that exists and cannot be written is a runtime error
 naming it, never a silent fall-through to the platform directory. Every run of a node
 prints the root it chose and which of the three rules chose it, and the settings data
-page shows the same.
+page shows the same. When the portable folder is the root and the platform data directory
+holds a `data/` folder, the run also names that directory, and the launcher names it above
+the first-start question (`spec/app-contract.md §9`): an owner who made the portable folder
+after using the program has their earlier records there.
 
 `--version` prints the build version and the protocol version it implements on its first
 line, then the project's own facts: the product name, the author, the copyright, the
@@ -107,10 +110,21 @@ Starts the node, mounts every enabled app, begins discovery (`spec/protocol.md �
 prints the LAN URL — the address of the interface the default route uses; every other
 interface under `--verbose`. The node binds every interface on `[node] port`, and there
 is no flag to choose one; a loopback request stays the owner's own, with no pairing
-(`spec/protocol.md §8.4`). `--open` opens a browser on the node and prints a QR code of
-the LAN URL beside the URL in text; on a node with no paired device it also opens one
-pairing window as the node starts and prints the code beneath the QR code
-(`spec/protocol.md §7.1`), and once any device is paired it does that no more.
+(`spec/protocol.md §8.4`). A port below 1024 is refused (`spec/protocol.md §6.6`): on
+`--port` it is a usage error, and in `config.toml` it stops the start and names the file.
+Port 0 asks the operating system for a free port. `--open` opens a browser on the node
+and prints a QR code of the LAN URL beside the URL in text; on a node with no paired
+device it also opens one pairing window as the node starts and prints the code beneath
+the QR code (`spec/protocol.md §7.1`), and once any device is paired it does that no more.
+
+The node bounds the connections it holds open: a number for its own machine, a number for
+every other address together and a smaller one for each address, so a flood from the
+network cannot stop the node from answering the owner's own browser. It closes a connection past a bound at
+once, and closes a connection that takes more than 30 seconds to send a request, the first
+or the next. Where the platform has an open-file limit, the node raises it toward the hard
+limit as it starts, and allows fewer connections if it stays low. A connection closed for a
+bound, and a connection the listener could not accept, is one line on standard error, at
+most once a minute for each reason; `docs/security.md` gives the numbers.
 
 Discovery is mDNS and the UDP responder on port 52525, started together
 (`spec/protocol.md §6.5`), on the port the node actually bound. `--no-discovery` starts
@@ -221,18 +235,44 @@ extracts into `<data-dir>/apps/<slug>/`.
 
 The archive may be flat (`app.toml` at the root) or wrapped in a single top-level folder
 (`<slug>/app.toml`). It must contain a valid `app.toml` specifying an allowed slug
-(`spec/app-contract.md §3`).
+(`spec/app-contract.md §3`). The manifest is checked as solo mode checks it, whatever
+`[node] mode` says, because `--solo` can start the node in solo mode for one run (§2). So
+an app that declares `permissions.cross_origin_isolated`, which is refused at load in host
+mode (`spec/app-contract.md §5.4`), is installed. Before asking for confirmation the
+command says that the app opens only in solo mode and gives the `privatium --solo <slug>`
+command that opens it.
+
+The command reads only a zip file whose files are stored without compression. Most tools
+compress the zip files they make. For a compressed zip file the command writes nothing and
+tells the owner to unzip the file and move the app's folder into `<data-dir>/apps/`.
 
 Before unpacking anything:
-- Refuses archive entries with path-traversal names (such as containing `..` or beginning
-  with `/` or `\`).
+- Refuses the archive when the name of any entry is not a plain relative path. Each part
+  between `/` characters must be non-empty, must not be `.` or `..`, must not contain `:`
+  or `\`, and must not end with a dot or a space. A name with a drive letter or a
+  network share, which Windows would write outside the app's folder, is refused by this
+  rule on every platform.
+- Refuses the archive when the name of any entry holds a control character (U+0000 to
+  U+001F, or U+007F to U+009F). A terminal obeys some of these, so such a name could hide
+  a line of the list below.
+- Refuses the archive when two entries name the same file, compared without regard to
+  letter case. The warnings below describe the first `app.toml`, so no later entry may
+  take its place.
 - Refuses if `<data-dir>/apps/<slug>/` or any target file already exists (`install` never
-  overwrites).
+  overwrites). Each file is created new, so a write that would replace a file fails.
 - Displays the app's title, slug, and destination folder, alongside the list of files to
-  be written.
+  be written. A control character in the title, and a character in the title or in a
+  file name that changes the direction of text, is displayed as an escape such as
+  `\u{1b}` and never sent to the terminal as it is.
 - Displays the security warning (`spec/app-contract.md §9`) and any privacy warnings for
   widened permissions (`spec/app-contract.md §5.4`).
 - Prompts the owner for confirmation before extracting files (`--yes` skips confirmation).
+
+The files are written into a folder beside the app's folder, named
+`_install-<slug>-<number>`. The loader never reads it as an app, because it skips every
+folder whose name starts with `_`. Once every file is written, one rename makes
+that folder `<data-dir>/apps/<slug>/`. If a write or the rename fails, the command removes
+the folder, so nothing is installed and the command can be run again.
 
 ---
 
@@ -266,19 +306,20 @@ Rule IDs are stable. Removing or renumbering one is a breaking change to the ski
 
 **Contract — `PV1xx`**
 
-| ID | Rule |
-|---|---|
-| `PV101` | `app.toml` parses and carries `slug`, `title`, `version`, `api`, `tier` |
-| `PV102` | Slug matches `^[a-z][a-z0-9-]{1,30}$` and is not reserved (`spec/protocol.md §1.1`) |
-| `PV103` | `api` does not exceed the framework's supported version |
-| `PV104` | Slug directory name matches `app.slug` |
-| `PV105` | Tier-required files present — `app.lua` for `lua`, `web/index.html` for `web` — and every `app.lua`, `lib/*.lua` and `views/*.lsp` parses |
-| `PV106` | Every table in `schema.sql` has `id VARCHAR PRIMARY KEY` |
-| `PV107` | `schema.sql` contains only `CREATE TABLE`, `CREATE VIEW`, `CREATE INDEX` and comments |
-| `PV108` | No `UNIQUE` constraint or index beyond `id`'s primary key (`spec/app-contract.md §4.5`) |
-| `PV109` | A document that takes the standard chrome — a Tier 2 HTML document, or the document a `layout()` owns — has `</head>`, `<body>`, `</body>` and a main region with `id="main"` (`spec/app-contract.md §5`) |
-| `PV110` | Every `[ui]` reference resolves: `scripts` and `styles` name files under `static/` and belong to a Tier 1 app, whose frame loads them; every menu item has a label and a mount-relative path; `navigation = "swap"` is not declared by a Tier 2 app (`spec/app-contract.md §3`) |
-| `PV111` | A view of an app with `navigation = "swap"` carries no `<script>` or `<link rel="stylesheet">`; they belong in `[ui] scripts` and `[ui] styles`, which the frame's head loads once (`spec/lua-api.md §4.1`) |
+| ID | Rule | Severity |
+|---|---|---|
+| `PV101` | `app.toml` parses and carries `slug`, `title`, `version`, `api`, `tier` | error |
+| `PV102` | Slug matches `^[a-z][a-z0-9-]{1,30}$` and is not reserved (`spec/protocol.md §1.1`) | error |
+| `PV103` | `api` does not exceed the framework's supported version | error |
+| `PV104` | Slug directory name matches `app.slug` | error |
+| `PV105` | Tier-required files present — `app.lua` for `lua`, `web/index.html` for `web` — and every `app.lua`, `lib/*.lua` and `views/*.lsp` parses | error |
+| `PV106` | Every table in `schema.sql` has `id VARCHAR PRIMARY KEY` | error |
+| `PV107` | `schema.sql` contains only `CREATE TABLE`, `CREATE VIEW`, `CREATE INDEX` and comments | error |
+| `PV108` | No `UNIQUE` constraint or index beyond `id`'s primary key (`spec/app-contract.md §4.5`) | error |
+| `PV109` | A document that takes the standard chrome — a Tier 2 HTML document, or the document a `layout()` owns — has `</head>`, `<body>`, `</body>` and a main region with `id="main"` (`spec/app-contract.md §5`) | error |
+| `PV110` | Every `[ui]` reference resolves: `scripts` and `styles` name files under `static/` and belong to a Tier 1 app, whose frame loads them; every menu item has a label and a mount-relative path; `navigation = "swap"` is not declared by a Tier 2 app (`spec/app-contract.md §3`) | error |
+| `PV111` | A view of an app with `navigation = "swap"` carries no `<script>` or `<link rel="stylesheet">`; they belong in `[ui] scripts` and `[ui] styles`, which the frame's head loads once (`spec/lua-api.md §4.1`) | error |
+| `PV112` | No column in `schema.sql` declares a `DEFAULT`: the framework stores NULL for a key an event leaves out, so a default is never applied (`spec/app-contract.md §4.5`) | warn |
 
 **Security — `PV2xx`**
 
@@ -344,7 +385,7 @@ tags — is judged over a syntax tree, never by pattern-matching the text. A tem
 read through the same front end that compiles it, so a `<? if ?>` is a branch and each
 branch is a state of the page; the HTML between tags is parsed as it would render, with
 `icon()` and `csrf()` standing in for what they emit. `schema.sql` is judged by the
-engine: `PV106` and `PV108` ask the catalog, and `PV107` prepares each statement and
+engine: `PV106`, `PV108` and `PV112` ask the catalog, and `PV107` prepares each statement and
 classifies it by the actions SQLite reports, never by its first word. The SQL literals handed to
 `pv.query`, `pv.query1` and `pv.sql`, and the bodies of `CREATE VIEW`, are tokenized for
 `PV303` and `PV308`. A Tier 2 app's JavaScript is lexed — strings, template literals,
@@ -437,22 +478,32 @@ of every existing snapshot of those apps against its `MANIFEST.json`, records a 
 `restore --from <path>` takes a backup — a `data/` folder as `spec/protocol.md §3` lays it
 out, or a data root containing one (`docs/backup-and-restore.md §1`) — and brings it into
 this node's data root, for `--app` or for every app the backup holds, before rebuilding.
+An `--app` that names no folder in the backup is refused with exit code 1, naming the apps
+the backup holds, before anything is created or locked.
 A log file is copied when this node has none of that name, or when this node's copy is a
-byte-for-byte prefix of the backup's; it is kept when identical or when this node's copy
-is the longer one; and a file that is neither — two writers, or an edited backup — refuses
-the whole restore before anything is written, since a device's log is one writer's
-(`§3.1`). Snapshot directories are copied when absent. `local/` and `cache/` are never
-read from a backup. A copy never overwrites: a log this node lacks is written beside its
-destination and renamed into place, a log this node holds a prefix of grows by the
+byte-for-byte prefix of the backup's; only the backup's whole lines are copied, so bytes
+after its last newline, a line still being written when the backup was taken, are left out
+and the report says so (`spec/protocol.md §4.1`); it is kept when identical or when this
+node's copy is the longer one; and a file that is neither — two writers, or an edited
+backup — refuses the whole restore before anything is written, since a device's log is one
+writer's (`§3.1`). Snapshot directories are copied when absent. `local/` and `cache/` are
+never read from a backup. A copy never overwrites: a log this node lacks is written beside
+its destination and renamed into place, a log this node holds a prefix of grows by the
 backup's suffix, appended and synced, and each file is decided again against the disk at
-the moment it is written; the root's lock (`§1`, `spec/protocol.md §3.1`) is held from
-before the plan is read until the rebuild is done, so a node that is running is refused
-rather than raced. Then each app's cache is rebuilt by `§5.3`'s three tiers, and
+the moment it is written, so a log that stops matching after other files were copied, such
+as a backup a file syncer is still writing, stops the restore there with a message that
+says how many files were copied; the root's lock (`§1`, `spec/protocol.md §3.1`) is held
+from before the plan is read until the rebuild is done, so a node that is running is
+refused rather than raced. Then each app's cache is rebuilt by `§5.3`'s three tiers, and
 `restore` reports which tier it used per app and exits non-zero if it fell through to tier
 3 unexpectedly. An app the backup holds but this node has no folder for keeps its data and
-is not rebuilt. `--dry-run` prints what would be copied and, for each app, the tier the
-rebuild would use *as the node stands* — a prediction over the logs and snapshots already
-present, since nothing is copied.
+is not rebuilt. An app whose folder is here but that does not load keeps its data too;
+`restore` names it with the reason and exits non-zero. `--dry-run` prints what would be
+copied and, for each app, the tier the rebuild would use *as the node stands* — a
+prediction over the logs and snapshots already present, since nothing is copied. It
+opens no node and changes nothing in the data root: a root that does not exist yet is
+not created, so no identity and no log appear. While a node has the root open, a dry
+run is refused as `restore` is.
 
 Neither is required for normal operation — snapshots are written automatically and restore
 is ordinarily "copy the folder back" (`docs/backup-and-restore.md`).
@@ -475,12 +526,23 @@ closed after too many wrong codes and exits 1; running it again opens a new wind
 running node over loopback — `POST /api/v1/pair` to open the window, `GET /api/v1/pair`
 to follow it (`spec/protocol.md §9.2`) — reports the device that paired and exits 0, or
 the expiry and exits 1; with no node running it is a runtime error saying to start one.
-`--open` opens the devices page in a browser.
+The command reports a success only from the window's `outcome`, never from
+`consumed_by` alone: while the outcome is `pending` it keeps following the window, and
+when it is `failed` it says what did not finish, why, and that running the command
+again opens a new window, and exits 1.
+Before it asks anything, it compares the Node ID in the answer of `GET /api/v1/manifest`
+with the one derived from the data directory's `identity/node.pub`, and when they differ
+it exits 1 without asking: the node on that port belongs to another data directory, and
+the message says to set `port` under `[node]` to the port this directory's node uses.
+`--join` makes the same check. `--open` opens the devices page in a browser.
 
 `--node` opens the window **for a node** instead of for devices (`spec/protocol.md
 §7.1`): the code is printed the same way, beside the command to run on the other
-machine, and the command reports the node that was admitted and exits 0. A window of
-the other kind already open is reported and exits 1.
+machine, and the command reports the node that was admitted and exits 0 — or, when the
+exchange decided that this node is the one that joins (`spec/protocol.md §2.3.1`), that
+this node joined the other's cluster. A node whose admission did not finish was not
+admitted, and the command says so and exits 1. A window of the other kind already open
+is reported and exits 1.
 
 `--join <url>` is the other machine's half: it prompts on the terminal for the code the
 first machine shows — the two words, or the four glyph labels — and asks the running

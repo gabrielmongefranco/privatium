@@ -2,7 +2,7 @@
 // crates/privatium-core/src/http/auth.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-03
-// Last Modified: 2026-12-20
+// Last Modified: 2026-12-28
 // Summary: auth_layer (spec/app-contract.md §6) with its real signature — a tower::Layer — and the
 //          bootstrap policy of spec/protocol.md §8.4: a request from this machine is this
 //          node, a channel is its paired device, and public routes carry no device.
@@ -34,8 +34,8 @@ use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use axum::extract::ConnectInfo;
-use axum::http::StatusCode;
 use axum::http::header::HOST;
+use axum::http::{Method, StatusCode};
 use tower::{Layer, Service};
 
 use crate::http::headers;
@@ -170,11 +170,12 @@ where
 
     fn call(&mut self, mut request: Request) -> Self::Future {
         request.extensions_mut().remove::<Device>();
+        // A request another site made is refused before anything else is decided
+        // (`spec/data-api.md §2.1`), except a link followed in the browser window, which
+        // goes on to the owner check or the bootstrap page like any other page load.
         if request.extensions().get::<Session>().is_none()
-            && request
-                .headers()
-                .get("sec-fetch-site")
-                .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"cross-site"))
+            && is_cross_site(&request)
+            && !is_window_navigation(&request)
         {
             return AuthFuture::Refused(Some(headers::text(StatusCode::FORBIDDEN, FORBIDDEN)));
         }
@@ -228,8 +229,32 @@ where
     }
 }
 
+/// Whether a browser marks the request as made by another site (`Sec-Fetch-Site:
+/// cross-site`).
+fn is_cross_site(request: &Request) -> bool {
+    header_is(request, "sec-fetch-site", "cross-site")
+}
+
+/// Whether the request loads a page into the browser window: a GET or HEAD the browser
+/// marks `Sec-Fetch-Mode: navigate` and `Sec-Fetch-Dest: document`. A site that links
+/// here cannot read that response. A page inside a frame, a fetch, and a form POST do not
+/// qualify (`spec/data-api.md §2.1`).
+fn is_window_navigation(request: &Request) -> bool {
+    (request.method() == Method::GET || request.method() == Method::HEAD)
+        && header_is(request, "sec-fetch-mode", "navigate")
+        && header_is(request, "sec-fetch-dest", "document")
+}
+
+/// Whether the header `name` is present and equals `value`, ignoring ASCII case.
+fn header_is(request: &Request, name: &str, value: &str) -> bool {
+    request
+        .headers()
+        .get(name)
+        .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(value.as_bytes()))
+}
+
 /// What a refused caller reads: how to use the authenticated channel, with no node data.
-const FORBIDDEN: &str = "403 Forbidden — pair this device and use the encrypted channel; \
+pub(crate) const FORBIDDEN: &str = "403 Forbidden — pair this device and use the encrypted channel; \
                          web apps use pv.js (spec/protocol.md §8.4).\n";
 
 /// What a request through a proxy on this machine reads: why it is refused and what works.

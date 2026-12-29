@@ -2,7 +2,7 @@
 // crates/privatium-core/src/pair/handshake.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-05
-// Last Modified: 2026-12-07
+// Last Modified: 2026-12-28
 // Summary: The messages of /ws/pair (spec/protocol.md §7.4.2) as data, for both roles: the node's side
 //          takes the window and the identity and yields what to send, the client's side takes
 //          a code and yields the same; for a node as the client, the signatures, the direction
@@ -82,6 +82,11 @@ pub fn direction(node: Flags, client: Flags) -> Result<Direction, PairError> {
         (false, false) => Err(PairError::TwoClusters),
     }
 }
+
+/// Why an admitter refuses an expired node whose key its registry does not hold
+/// (`§2.3.1`): that node belongs to another cluster, and admitting it would merge the
+/// two. Short enough to fit a WebSocket close reason whole.
+pub(crate) const EXPIRED_ELSEWHERE: &str = "an expired node is re-admitted only by a node of its own cluster; pair it with one of those instead";
 
 /// A text frame is a few base64 keys; a sealed frame is a certificate plus a label.
 const MAX_MESSAGE_BYTES: usize = 8192;
@@ -341,7 +346,10 @@ impl Joiner {
         let certificate = Certificate::from_base64(&admit.cert).map_err(|_| PairError::Admit)?;
         certificate
             .verify(&public, now)
-            .map_err(|_| PairError::Admit)?;
+            .map_err(|error| match error {
+                crate::identity::CertificateError::Clock => PairError::Clock,
+                _ => PairError::Admit,
+            })?;
         if certificate.node_id != own_id
             || certificate.node_pub != STANDARD.encode(own_pub.as_bytes())
         {
@@ -432,6 +440,9 @@ pub struct Exchange {
     device_pub: String,
     kind: String,
     source: IpAddr,
+    /// The ID of the window the attempt was counted against. A window the owner has
+    /// since closed or replaced is closed for the attempt (`spec/protocol.md §7.4.2`).
+    window: String,
     /// The window's code generation the attempt was counted against. A `cA` for a code
     /// the window has since replaced cannot finish (`spec/protocol.md §7.4.2`).
     generation: u32,
@@ -493,6 +504,7 @@ impl Exchange {
         let pa = decode32(&start.pa)?;
 
         let w = pairing.begin_attempt(source, now)?;
+        let window = pairing.id().to_owned();
         let generation = pairing.generation();
         let ids = Identities::new(&start.public, &identity.public_key_base64());
         let state = State::start_with(Side::B, &w, secret).map_err(|_| PairError::Format)?;
@@ -515,6 +527,7 @@ impl Exchange {
                 device_pub: start.public,
                 kind: start.kind,
                 source,
+                window,
                 generation,
                 shared,
             },
@@ -540,6 +553,12 @@ impl Exchange {
         self.source
     }
 
+    /// The ID of the window the attempt was counted against.
+    #[must_use]
+    pub fn window(&self) -> &str {
+        &self.window
+    }
+
     /// Whether the client is a node asking to be admitted (`§7.4.2`).
     #[must_use]
     pub fn is_node(&self) -> bool {
@@ -548,13 +567,15 @@ impl Exchange {
 
     /// Verify the device's `cA` at `now`. The window is checked before the message is
     /// read: a code the window has replaced since `pA` is [`PairError::Exhausted`], and a
-    /// window another device has consumed or that has expired is [`PairError::Closed`]
-    /// — neither seals anything (`spec/protocol.md §7.4.2`). A confirmation that does
-    /// not verify is the wrong code: the failure is recorded on the window and
-    /// [`PairError::WrongCode`] returned. On success the node's sealed message is
-    /// returned as the bytes to send, and the state moves on to the device's sealed
-    /// message. For a node client, `flags` is this node's own state and the message
-    /// carries it beside the node's signature over the transcript; a browser gets neither.
+    /// window another device has consumed, that has expired, or that is not the window
+    /// the attempt was counted against is [`PairError::Closed`] — neither seals anything
+    /// (`spec/protocol.md §7.4.2`). A confirmation that does not verify is the wrong
+    /// code: the failure is recorded on the window and [`PairError::WrongCode`] returned.
+    /// One that cannot be read is recorded the same way and is [`PairError::Format`]
+    /// (`§7.5`). On success the node's sealed message is returned as the bytes to send,
+    /// and the state moves on to the device's sealed message. For a node client, `flags`
+    /// is this node's own state and the message carries it beside the node's signature
+    /// over the transcript; a browser gets neither.
     pub fn confirm(
         self,
         identity: &Identity,
@@ -563,14 +584,24 @@ impl Exchange {
         now: jiff::Timestamp,
         flags: Option<(Flags, Option<String>)>,
     ) -> Result<(Sealed, Vec<u8>), PairError> {
+        if pairing.id() != self.window {
+            return Err(PairError::Closed);
+        }
         if pairing.generation() != self.generation {
             return Err(PairError::Exhausted);
         }
         if !pairing.is_open(now) {
             return Err(PairError::Closed);
         }
-        let confirm: ClientConfirm = parse(text)?;
-        let ca = decode32(&confirm.ca)?;
+        // A confirmation that cannot be read spends the attempt as a wrong one does
+        // (§7.5), so a fifth replaces the code now rather than at the next `pA`.
+        let ca = match parse::<ClientConfirm>(text).and_then(|confirm| decode32(&confirm.ca)) {
+            Ok(ca) => ca,
+            Err(error) => {
+                pairing.record_failure()?;
+                return Err(error);
+            }
+        };
         if !self.shared.verify(&ca) {
             pairing.record_failure()?;
             return Err(PairError::WrongCode);
@@ -598,10 +629,12 @@ impl Exchange {
             .map_err(|_| PairError::Format)?;
         Ok((
             Sealed {
+                cluster_id: identity.cluster_id().to_string(),
                 device: self.device,
                 device_pub: self.device_pub,
                 kind: self.kind,
                 source: self.source,
+                window: self.window,
                 send,
                 receive,
                 transcript: self.shared.transcript.clone(),
@@ -627,6 +660,11 @@ pub struct Sealed {
     device_pub: String,
     kind: String,
     source: IpAddr,
+    /// The ID of the window the attempt was counted against.
+    window: String,
+    /// This node's cluster as the sealed message named it, which an admission that
+    /// follows checks is still this node's before it writes (`§2.3.1`).
+    cluster_id: String,
     send: Frame,
     receive: Frame,
     transcript: Zeroizing<Vec<u8>>,
@@ -645,6 +683,12 @@ impl Sealed {
     #[must_use]
     pub fn source(&self) -> IpAddr {
         self.source
+    }
+
+    /// The ID of the window the attempt was counted against.
+    #[must_use]
+    pub fn window(&self) -> &str {
+        &self.window
     }
 
     /// Whether the client is a node asking to be admitted (`§7.4.2`).
@@ -709,6 +753,7 @@ impl Sealed {
                 expired,
             },
             own,
+            cluster_id: self.cluster_id,
             send: self.send,
             receive: self.receive,
         }))
@@ -733,11 +778,20 @@ pub struct NodePeer {
     pub flags: Flags,
     /// This side's own flags, as it sent them.
     pub own: Flags,
+    /// This side's cluster when it sent its flags.
+    cluster_id: String,
     send: Frame,
     receive: Frame,
 }
 
 impl NodePeer {
+    /// This side's cluster when it sent its flags: the cluster the admission was decided
+    /// for (`§2.3.1`).
+    #[must_use]
+    pub fn cluster_id(&self) -> &str {
+        &self.cluster_id
+    }
+
     /// Which side admits (`§2.3.1`), from this side's flags as the node's and the peer's
     /// as the client's.
     pub fn direction(&self) -> Result<Direction, PairError> {
@@ -1126,6 +1180,7 @@ impl Client {
             // A node being re-admitted presents the certificate that expired; its key is
             // proven by `sig`, and the direction rule decides what happens next.
             Err(crate::identity::CertificateError::Expired) if node_client => {}
+            Err(crate::identity::CertificateError::Clock) => return Err(PairError::Clock),
             Err(_) => return Err(PairError::Format),
         }
         if cluster_pub.is_weak()

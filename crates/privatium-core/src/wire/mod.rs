@@ -2,7 +2,7 @@
 // crates/privatium-core/src/wire/mod.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-03
-// Last Modified: 2026-12-27
+// Last Modified: 2026-12-28
 // Summary: core::handle(Request) -> Response (ADR 0003): the one entry point for application traffic.
 //          Bodies are streams in both directions. The router is built from Node::mounts(); the
 //          auth layer runs here so every adapter gets it; the §9.3 headers go on every
@@ -124,6 +124,8 @@ pub struct Handler {
     revoked: tokio::sync::broadcast::Sender<String>,
     /// How long a `/ws` or `/ws/pair` peer may take over its handshake.
     timeouts: channel::ChannelTimeouts,
+    /// The `/ws` sockets that have not finished the handshake, which are bounded.
+    handshakes: channel::Handshakes,
 }
 
 impl std::fmt::Debug for Handler {
@@ -156,6 +158,7 @@ impl Handler {
             handoffs: handoff::Handoffs::default(),
             revoked: tokio::sync::broadcast::channel(64).0,
             timeouts: channel::ChannelTimeouts::default(),
+            handshakes: channel::Handshakes::default(),
         }
     }
 
@@ -367,6 +370,7 @@ impl Handler {
                         .is_some_and(|t| t.trim().eq_ignore_ascii_case("text/html"))
                 })
             });
+        let cross_site = data::is_cross_site(request);
         let public = self
             .peek(move |node| {
                 let route =
@@ -379,6 +383,14 @@ impl Handler {
                     | Route::Health
                     | Route::Manifest
                     | Route::Static { .. } => Some(Public::Asset),
+                    // A link from another site to the data API gets no bootstrap page,
+                    // whose channel would load the API address without that marking
+                    // (`spec/data-api.md §2.1`).
+                    Route::App { rest, .. }
+                        if cross_site && (rest == "/api" || rest.starts_with("/api/")) =>
+                    {
+                        None
+                    }
                     _ if html => Some(Public::Page),
                     Route::App { slug, rest, .. }
                         if rest != "/api" && !rest.starts_with("/api/") =>
@@ -604,11 +616,18 @@ impl Handler {
                 if !get {
                     return headers::method_not_allowed("GET, HEAD");
                 }
-                let etag = skills::bundle_etag();
+                let (Ok(bundle), Some(etag)) = (skills::bundle(), skills::bundle_etag()) else {
+                    return headers::text(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "This build of Privatium could not make the skills zip file. To save \
+                         the skills as files instead, run `privatium skill export` on the \
+                         computer that runs Privatium.",
+                    );
+                };
                 let mut response = if headers::matches_etag(request.headers(), etag) {
                     headers::with_body(StatusCode::NOT_MODIFIED, headers::ZIP, Body::empty())
                 } else {
-                    headers::with_body(StatusCode::OK, headers::ZIP, skills::bundle())
+                    headers::with_body(StatusCode::OK, headers::ZIP, bundle)
                 };
                 headers::cache_asset(&mut response, false, etag);
                 response
@@ -695,6 +714,9 @@ impl Handler {
     async fn app(&self, slug: &str, mount: &str, rest: &str, request: Request) -> Response {
         let origin = self.origin_of(&request);
         let path = request.uri().path().to_owned();
+        // The auth layer gives every request it admits a device, except a stranger's
+        // request for the bootstrap set (`spec/protocol.md §8.4`).
+        let stranger = request.extensions().get::<Device>().is_none();
         let (app_slug, app_mount, app_rest) = (slug.to_owned(), mount.to_owned(), rest.to_owned());
         // One blocking thread reads the app's folder, decides what to serve, and then
         // runs the callbacks for batches received by sync, which need the lock released.
@@ -709,6 +731,12 @@ impl Handler {
             Ok(plan) => plan,
             Err(response) => return *response,
         };
+        // A stranger was let in on the tier the node held in memory, and the plan read
+        // the app's folder again since. Only an app's `web/` and `static/` files are
+        // public, so a stranger is held to the tier that is actually served.
+        if stranger && !matches!(plan, Plan::Web { .. } | Plan::Static { .. }) {
+            return headers::text(StatusCode::FORBIDDEN, http::auth::FORBIDDEN);
+        }
         match plan {
             Plan::Api => self.data_api(slug, rest, request).await,
             Plan::Web {
@@ -831,6 +859,7 @@ impl Handler {
                         facts: node_facts(&node, slug),
                         ui: ui_settings(&node),
                         csrf_token: self.csrf.token(mount),
+                        max_body: ApiSettings::read(&node).max_body,
                     }))
                 }
                 None => Plan::Done(apps::no_handler(slug, &csp, self.solo())),
@@ -979,6 +1008,7 @@ impl Handler {
             device,
             ui: plan.ui,
             csrf_token: plan.csrf_token.clone(),
+            max_body: plan.max_body,
         };
         let host = Arc::clone(&plan.host);
         let mut frame = plan.frame;
@@ -1120,6 +1150,7 @@ impl Handler {
                 facts,
                 ui: ui_settings(&node),
                 csrf_token: self.csrf.token(&mount),
+                max_body: ApiSettings::read(&node).max_body,
             };
             (Arc::clone(host), ctx)
         };
@@ -1170,23 +1201,35 @@ impl Handler {
     }
 
     /// [`Handler::drain_sync`] for a caller already on a blocking thread.
+    ///
+    /// Each app is brought up to date on its own, and every app's callbacks run, so one
+    /// app that cannot be refreshed holds back none of the others. The first such
+    /// failure is returned once all of them were tried. An edit that did not load is not
+    /// a failure here: the received lines are already on disk, and the reason is
+    /// recorded in `sys_app.last_error` and shown when the owner opens that app.
     pub fn drain_sync_now(&self) -> crate::Result<()> {
-        let slugs = {
+        let (slugs, failure) = {
             let mut node = self.lock();
             node.refresh()?;
             let slugs = node
                 .apps()
                 .map(|app| app.slug().to_owned())
                 .collect::<Vec<_>>();
+            let mut failure = None;
             for slug in &slugs {
-                node.refresh_app(slug)?;
+                match node.refresh_app(slug) {
+                    Ok(_) | Err(crate::Error::AppReloadFailed { .. }) => {}
+                    Err(error) => {
+                        failure.get_or_insert(error);
+                    }
+                }
             }
-            slugs
+            (slugs, failure)
         };
         for slug in slugs {
             self.fire_pending_now(&slug);
         }
-        Ok(())
+        failure.map_or(Ok(()), Err)
     }
 
     /// `POST /settings/apps/<slug>/seed`: the owner's explicit act
@@ -1432,6 +1475,8 @@ struct LuaPlan {
     ui: UiSettings,
     /// The mount's token: what `csrf()` emits and the frame hands htmx.
     csrf_token: String,
+    /// `api.max_body`: the most bytes one append may write.
+    max_body: usize,
 }
 
 /// The 413 a Tier 1 request gets for a body past `http::FORM_LIMIT`.
@@ -1800,5 +1845,148 @@ mod tests {
             read.await.unwrap();
         });
         done_rx.recv_timeout(BOUND).unwrap();
+    }
+
+    /// A paired device reads the apps page but cannot download a backup, so the page
+    /// does not offer it the button or the note about the file. A session that asks for
+    /// the file by its address is still refused.
+    #[test]
+    fn a_paired_device_is_not_offered_backup_data_and_cannot_download_it() {
+        use crate::app::AppRoot;
+        use crate::http::auth::{Session, SessionKind};
+        const LINK: &str = "/settings/apps/notes/backup.zip";
+        let root = tempfile::tempdir().unwrap();
+        let mut node = Node::open(root.path()).unwrap();
+        let apps = node.paths().apps_dir();
+        std::fs::create_dir_all(apps.join("notes")).unwrap();
+        std::fs::write(
+            apps.join("notes").join("app.toml"),
+            "[app]\nslug = \"notes\"\ntitle = \"Notes\"\nversion = \"1.0.0\"\napi = 1\ntier = \"lua\"\n",
+        )
+        .unwrap();
+        std::fs::write(apps.join("notes").join("app.lua"), "").unwrap();
+        let report = node.load_apps(&[AppRoot::local(apps)]).unwrap();
+        assert!(node.app("notes").is_some(), "the app loaded");
+        assert!(node.paths().data_dir().join("notes").is_dir());
+        let id = node.id().clone();
+        let handler = Handler::new(node, report);
+
+        let ask = |path: &str, paired: bool| {
+            let mut request = axum::http::Request::builder()
+                .uri(path)
+                .body(Body::empty())
+                .unwrap();
+            if paired {
+                request.extensions_mut().insert(Session {
+                    device: id.clone(),
+                    node: id.clone(),
+                    x25519: String::new(),
+                    kind: SessionKind::Device,
+                });
+            }
+            request
+        };
+        current_thread().block_on(async {
+            let text = |response: Response| async move {
+                let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+                String::from_utf8_lossy(&bytes).into_owned()
+            };
+
+            let owner = handler.dispatch(ask("/settings/apps", false)).await;
+            assert_eq!(owner.status(), StatusCode::OK);
+            let owner = text(owner).await;
+            assert!(owner.contains(LINK), "{owner}");
+            assert!(owner.contains("id=\"backup-note-notes\""), "{owner}");
+
+            let paired = handler.dispatch(ask("/settings/apps", true)).await;
+            assert_eq!(paired.status(), StatusCode::OK);
+            let paired = text(paired).await;
+            assert!(paired.contains("id=\"app-notes\""), "{paired}");
+            assert!(!paired.contains("backup.zip"), "{paired}");
+            assert!(!paired.contains("backup-note-notes"), "{paired}");
+            assert!(!paired.contains("Backup data"), "{paired}");
+
+            let refused = handler.dispatch(ask(LINK, true)).await;
+            assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+            let allowed = handler.dispatch(ask(LINK, false)).await;
+            assert_eq!(allowed.status(), StatusCode::OK);
+        });
+    }
+
+    /// A new space in the portable folder, on a computer whose platform folder holds
+    /// data, tells its owner where that folder is before the first-start question. A
+    /// paired device is not told, and a space with no such folder shows nothing.
+    #[test]
+    fn the_launcher_names_an_unused_platform_data_folder_before_the_first_question() {
+        use crate::http::auth::{Session, SessionKind};
+        let beside = tempfile::tempdir().unwrap();
+        let platform = tempfile::tempdir().unwrap();
+        std::fs::create_dir(beside.path().join(crate::PORTABLE_DIR)).unwrap();
+        std::fs::create_dir(platform.path().join("data")).unwrap();
+        let paths = crate::Paths::resolve_among(None, None, Some(beside.path()), || {
+            Ok(platform.path().to_path_buf())
+        })
+        .unwrap();
+        let other = crate::icons::escape(&platform.path().display().to_string());
+        let mut node = Node::open_paths(paths).unwrap();
+        let report = node.load_apps(&[]).unwrap();
+        assert!(node.welcome_asked(), "the first-start question waits");
+        let id = node.id().clone();
+        let handler = Handler::new(node, report);
+
+        let ask = |paired: bool| {
+            let mut request = axum::http::Request::builder()
+                .uri("/")
+                .body(Body::empty())
+                .unwrap();
+            if paired {
+                request.extensions_mut().insert(Session {
+                    device: id.clone(),
+                    node: id.clone(),
+                    x25519: String::new(),
+                    kind: SessionKind::Device,
+                });
+            }
+            request
+        };
+        current_thread().block_on(async {
+            let text = |response: Response| async move {
+                let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+                String::from_utf8_lossy(&bytes).into_owned()
+            };
+
+            let owner = text(handler.dispatch(ask(false)).await).await;
+            let findings = crate::lint::html::element_findings(&crate::lint::html::parse(&owner));
+            assert!(findings.is_empty(), "{findings:#?}");
+            assert!(owner.contains("id=\"pv-other-folder\""), "{owner}");
+            assert!(owner.contains(&format!("<code>{other}</code>")), "{owner}");
+            assert!(
+                owner.contains("do not answer the question below"),
+                "{owner}"
+            );
+            let notice = owner.find("id=\"pv-other-folder\"").unwrap();
+            let question = owner.find("id=\"pv-welcome-heading\"").unwrap();
+            assert!(notice < question, "the notice comes before the question");
+
+            let paired = text(handler.dispatch(ask(true)).await).await;
+            assert!(!paired.contains("pv-other-folder"), "{paired}");
+            assert!(!paired.contains(&other), "{paired}");
+        });
+
+        let alone = tempfile::tempdir().unwrap();
+        let mut node = Node::open(alone.path()).unwrap();
+        let report = node.load_apps(&[]).unwrap();
+        let handler = Handler::new(node, report);
+        current_thread().block_on(async {
+            let request = axum::http::Request::builder()
+                .uri("/")
+                .body(Body::empty())
+                .unwrap();
+            let response = handler.dispatch(request).await;
+            let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+            let page = String::from_utf8_lossy(&bytes);
+            assert!(page.contains("id=\"pv-welcome-heading\""), "{page}");
+            assert!(!page.contains("pv-other-folder"), "{page}");
+        });
     }
 }

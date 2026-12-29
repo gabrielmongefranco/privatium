@@ -2,7 +2,7 @@
 // crates/privatium-core/src/lint/lua.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-05
-// Last Modified: 2026-09-06
+// Last Modified: 2026-12-28
 // Summary: The Lua rules over a full_moon AST, never a regex: PV201 concatenated SQL, PV203 the
 //          sandbox's removed names, PV301 a literal mount path, PV302 a DECIMAL or BIGINT
 //          column treated as a number, PV303 and PV308 over the SQL literals handed to
@@ -203,7 +203,8 @@ struct Walker<'a> {
     module_locals: BTreeSet<String>,
     /// Names declared inside a function, which may shadow a module local.
     inner_locals: BTreeSet<String>,
-    /// Locals assigned from a concatenation (`PV201` through a variable).
+    /// Names assigned from a concatenation, when declared or later (`PV201` through a
+    /// variable).
     tainted: BTreeSet<String>,
     depth: u32,
     in_batch: u32,
@@ -294,31 +295,85 @@ fn column_of(expression: &Expression) -> Option<String> {
     }
 }
 
+/// A string or number written in the source.
+fn literal(expression: &Expression) -> bool {
+    matches!(expression, Expression::String(_) | Expression::Number(_))
+}
+
+/// Whether a call to a function of this name builds a string out of its arguments.
+/// `table.concat` over a list of literals joined by a literal builds nothing from a value.
+fn builds_a_string(name: &str, args: &FunctionArgs) -> bool {
+    match name {
+        "format" | "rep" | "gsub" => true,
+        "concat" => {
+            let args = args_of(args);
+            let only_literals = matches!(
+                args.first(),
+                Some(Expression::TableConstructor(table))
+                    if table.fields().iter().all(|field| matches!(field, Field::NoKey(value) if literal(value)))
+            );
+            !(only_literals && args.iter().skip(1).all(|arg| literal(arg)))
+        }
+        _ => false,
+    }
+}
+
+/// Whether a call builds a string: any call in its chain is to `format`, `rep`, `gsub`
+/// or `concat`, as a function or as a method, or it starts from a string that was built.
+/// The start may be a name, a string in parentheses or any other expression.
+fn call_concatenates(call: &ast::FunctionCall, tainted: &BTreeSet<String>) -> bool {
+    let mut name = match call.prefix() {
+        Prefix::Name(token) => {
+            let name = ident(token);
+            if name.as_ref().is_some_and(|n| tainted.contains(n)) {
+                return true;
+            }
+            name
+        }
+        Prefix::Expression(expression) => {
+            if concatenates(expression, tainted) {
+                return true;
+            }
+            None
+        }
+        _ => None,
+    };
+    for suffix in call.suffixes() {
+        match suffix {
+            Suffix::Index(Index::Dot { name: field, .. }) => name = ident(field),
+            Suffix::Index(Index::Brackets {
+                expression: Expression::String(token),
+                ..
+            }) => name = string_literal(token),
+            Suffix::Call(Call::AnonymousCall(args)) => {
+                if name.take().is_some_and(|n| builds_a_string(&n, args)) {
+                    return true;
+                }
+            }
+            Suffix::Call(Call::MethodCall(method)) => {
+                name = None;
+                if ident(method.name()).is_some_and(|n| builds_a_string(&n, method.args())) {
+                    return true;
+                }
+            }
+            _ => name = None,
+        }
+    }
+    false
+}
+
 /// Whether an expression concatenates anything that is not a literal, or formats.
 fn concatenates(expression: &Expression, tainted: &BTreeSet<String>) -> bool {
     match expression {
         Expression::BinaryOperator { lhs, binop, rhs } => {
-            if matches!(binop, BinOp::TwoDots(_)) {
-                let literal =
-                    |e: &Expression| matches!(e, Expression::String(_) | Expression::Number(_));
-                if !(literal(lhs) && literal(rhs)) {
-                    return true;
-                }
+            if matches!(binop, BinOp::TwoDots(_)) && !(literal(lhs) && literal(rhs)) {
+                return true;
             }
             concatenates(lhs, tainted) || concatenates(rhs, tainted)
         }
         Expression::Parentheses { expression, .. } => concatenates(expression, tainted),
         Expression::Var(Var::Name(token)) => ident(token).is_some_and(|n| tainted.contains(&n)),
-        Expression::FunctionCall(call) => {
-            let suffixes: Vec<&Suffix> = call.suffixes().collect();
-            match callee(call.prefix(), &suffixes) {
-                Some((path, _)) => {
-                    let last = path.last().map(String::as_str).unwrap_or_default();
-                    matches!(last, "format" | "rep" | "gsub")
-                }
-                None => false,
-            }
-        }
+        Expression::FunctionCall(call) => call_concatenates(call, tainted),
         _ => false,
     }
 }
@@ -527,7 +582,20 @@ impl Walker<'_> {
                 for var in assignment.variables().iter() {
                     self.assigned(var, line(stmt));
                 }
-                for expression in assignment.expressions().iter() {
+                let names: Vec<Option<String>> = assignment
+                    .variables()
+                    .iter()
+                    .map(|var| match var {
+                        Var::Name(token) => ident(token),
+                        _ => None,
+                    })
+                    .collect();
+                for (i, expression) in assignment.expressions().iter().enumerate() {
+                    if concatenates(expression, &self.tainted)
+                        && let Some(Some(name)) = names.get(i)
+                    {
+                        self.tainted.insert(name.clone());
+                    }
                     self.expression(expression);
                 }
             }
@@ -1162,6 +1230,43 @@ mod tests {
         let (_, facts) = walk(&ast, &env());
         assert_eq!(facts.routes, vec!["/x/:id"]);
         assert!(facts.rendered.contains("show"));
+    }
+
+    /// SQL built from a value is reported however the string is put together: a name
+    /// assigned again, `table.concat`, or a method called on a string.
+    #[test]
+    fn concatenated_sql_is_reported_however_it_is_built() {
+        let head = "local pv = require 'privatium'\npv.get('/', function(req)\n";
+        let built = [
+            "local q = 'SELECT id FROM fill WHERE id = '\nq = q .. req.params.id\nreturn pv.query(q)",
+            "local q\nq = 'SELECT id FROM fill WHERE id = ' .. req.params.id\nreturn pv.query(q)",
+            "return pv.query(table.concat({'SELECT id FROM fill WHERE id = ', req.params.id}))",
+            "local parts = {'SELECT id FROM fill WHERE id = '}\nparts[2] = req.params.id\nreturn pv.query(table.concat(parts))",
+            "return pv.query(('SELECT id FROM fill WHERE id = %s'):format(req.params.id))",
+            "return pv.query1(('SELECT id FROM fill WHERE id = X'):gsub('X', req.params.id))",
+            "local q = ('SELECT id FROM fill WHERE id = %s'):format(req.params.id)\nreturn pv.sql(q)",
+            "local sql = { list = 'SELECT id FROM fill WHERE n = ' }\nreturn pv.query(sql.list:rep(1) .. req.params.n)",
+            "local q = 'SELECT id FROM fill'\nlocal same = q .. ' WHERE id = ' .. req.params.id\nlocal other = same\nreturn pv.query(other)",
+        ];
+        for body in built {
+            let code = format!("{head}{body}\nend)");
+            let found = rules_in(&code);
+            assert!(
+                found.iter().any(|(rule, _)| *rule == RuleId::PV201),
+                "PV201 did not fire on:\n{code}\nfound {found:?}"
+            );
+        }
+        let bound = [
+            "local q = 'SELECT id FROM fill WHERE id = ?'\nreturn pv.query(q, {req.params.id})",
+            "local q\nq = 'SELECT id FROM fill WHERE id = ?'\nreturn pv.query(q, {req.params.id})",
+            "return pv.query(table.concat({'SELECT id FROM fill', 'WHERE id = ?'}, ' '), {req.params.id})",
+            "local name = ('fill'):upper()\nreturn pv.query('SELECT id FROM fill WHERE id = ?', {name .. req.params.id})",
+        ];
+        for body in bound {
+            let code = format!("{head}{body}\nend)");
+            let found = rules_in(&code);
+            assert!(found.is_empty(), "{found:?} on:\n{code}");
+        }
     }
 
     #[test]

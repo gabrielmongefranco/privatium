@@ -2,7 +2,7 @@
 // crates/privatium-core/src/wire/owner.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-06
-// Last Modified: 2026-12-27
+// Last Modified: 2026-12-28
 // Summary: What only the owner may do (spec/protocol.md §9.2, §7.1, §2.3.1): open and close a pairing
 //          window — for devices or for a node — over /api/v1/pair and from the devices page,
 //          join another node's cluster over /api/v1/join and from the node page, name the
@@ -393,13 +393,24 @@ impl Handler {
             ),
             OwnerAction::Join => {
                 // The socket work runs here with the lock released (§2.3.1); the code is
-                // parsed by shape first so a typo never dials anything.
+                // parsed by shape first so a typo never dials anything. An address typed
+                // without a scheme is read as `http://`.
+                let typed = field("url");
                 let outcome = match Code::parse(&field("code")) {
-                    Ok(code) => self.run_join(field("url").trim(), code).await,
-                    Err(error) => Err(Error::InvalidText {
-                        field: "code",
-                        problem: error.to_string(),
-                    }),
+                    Ok(code) => {
+                        self.run_join(&join::typed_url(&typed), code)
+                            .await
+                            .map_err(|error| {
+                                (
+                                    failure_status(&error),
+                                    devices::JoinFailure::new(&typed, &error),
+                                )
+                            })
+                    }
+                    Err(error) => Err((
+                        StatusCode::BAD_REQUEST,
+                        devices::JoinFailure::code(&typed, &error),
+                    )),
                 };
                 match outcome {
                     Ok(joined) => {
@@ -431,7 +442,11 @@ impl Handler {
                             })
                             .await;
                     }
-                    Err(error) => (SettingsPage::Node, Err(error)),
+                    Err((status, failure)) => {
+                        return self
+                            .blocking(move |handler| handler.join_failed(status, &failure))
+                            .await;
+                    }
                 }
             }
             OwnerAction::PairClose => (
@@ -490,13 +505,7 @@ impl Handler {
                 response
             }
             Err(error) => {
-                let status = match &error {
-                    Error::InvalidText { .. } | Error::OwnDevice => StatusCode::BAD_REQUEST,
-                    Error::DeviceUnknown { .. } => StatusCode::NOT_FOUND,
-                    Error::Pair(_) | Error::Join { .. } => StatusCode::BAD_REQUEST,
-                    Error::CertificateExpired | Error::NodeRevoked => StatusCode::CONFLICT,
-                    _ => StatusCode::INTERNAL_SERVER_ERROR,
-                };
+                let status = failure_status(&error);
                 let text = error.to_string();
                 self.blocking(move |handler| {
                     handler.settings_notice(page, status, NoticeKind::Warn, text)
@@ -642,13 +651,43 @@ impl Handler {
             return headers::method_not_allowed("GET, HEAD");
         }
         let head = request.method() == Method::HEAD;
-        let node = self.lock();
-        let response = match node.backup_app_zip(slug) {
+        let slug = slug.to_owned();
+        let response = self
+            .blocking(move |handler| handler.backup_download(&slug))
+            .await;
+        if head {
+            headers::strip_body(response)
+        } else {
+            response
+        }
+    }
+
+    /// The zip of an app's data as a download, or, when the zip could not be made whole,
+    /// the Apps page with a warning that says why and what to do. A partial zip is never
+    /// sent, because the owner could not tell it from a whole one. Reads the app's files
+    /// and takes the node lock, so it runs on a blocking thread.
+    fn backup_download(&self, slug: &str) -> Response {
+        // The lock is released at the end of this statement; the notice takes it again.
+        let made = {
+            let node = self.lock();
+            if !node.can_back_up(slug) {
+                // Said in the page's own words: the error for a missing store is about the
+                // program's state, and the owner asked about their files.
+                let detail = format!(
+                    "{slug} has no saved data on this computer, so there is nothing to back up. \
+                     The Apps tab of Space settings shows a Backup data button for each app \
+                     that has data."
+                );
+                let page = shell::error(StatusCode::NOT_FOUND, &detail, self.solo());
+                return headers::html(StatusCode::NOT_FOUND, page);
+            }
+            node.backup_app_zip(slug)
+        };
+        match made {
             Ok(bytes) => {
                 let mut response = headers::with_body(StatusCode::OK, headers::ZIP, bytes);
                 if let Ok(value) = axum::http::HeaderValue::from_str(&format!(
-                    "attachment; filename=\"{}-backup.zip\"",
-                    slug
+                    "attachment; filename=\"{slug}-backup.zip\""
                 )) {
                     response
                         .headers_mut()
@@ -656,12 +695,37 @@ impl Handler {
                 }
                 response
             }
+            Err(
+                error @ (Error::BackupUnreadable { .. }
+                | Error::BackupNotAFile { .. }
+                | Error::BackupTooLarge { .. }),
+            ) => self.settings_notice(
+                SettingsPage::Apps,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                NoticeKind::Warn,
+                error.to_string(),
+            ),
             Err(error) => self.failure(&error),
+        }
+    }
+
+    /// The node page after a join from its form failed, under `status`, with the address
+    /// kept and the error beside the field it is about. Takes the node lock and reads
+    /// `_sys`, so it runs on a blocking thread.
+    fn join_failed(&self, status: StatusCode, failure: &devices::JoinFailure) -> Response {
+        let mut node = self.lock();
+        if let Err(error) = node.refresh() {
+            return self.failure(&error);
+        }
+        let cx = Context {
+            node: &node,
+            report: &self.report,
+            csrf: &self.csrf,
+            owner: true,
         };
-        if head {
-            headers::strip_body(response)
-        } else {
-            response
+        match shell::node_page_after_join(&cx, failure) {
+            Ok(html) => headers::html(status, html),
+            Err(error) => self.failure(&error),
         }
     }
 
@@ -690,6 +754,17 @@ impl Handler {
             Ok(html) => headers::html(status, html),
             Err(error) => self.failure(&error),
         }
+    }
+}
+
+/// The status a refused owner form post answers with.
+fn failure_status(error: &Error) -> StatusCode {
+    match error {
+        Error::InvalidText { .. } | Error::OwnDevice => StatusCode::BAD_REQUEST,
+        Error::DeviceUnknown { .. } => StatusCode::NOT_FOUND,
+        Error::Pair(_) | Error::Join { .. } => StatusCode::BAD_REQUEST,
+        Error::CertificateExpired | Error::NodeRevoked => StatusCode::CONFLICT,
+        _ => StatusCode::INTERNAL_SERVER_ERROR,
     }
 }
 

@@ -2,7 +2,7 @@
 // crates/privatium-core/src/lua/mod.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-03
-// Last Modified: 2026-12-26
+// Last Modified: 2026-12-28
 // Summary: The Lua host (spec/lua-api.md): one pool of sandboxed VMs per Tier 1 app, every VM loading
 //          app.lua identically so the router can hold (method, pattern, index) from VM 0
 //          (§2.4); one request holds one VM on a blocking thread with a read-only connection
@@ -29,7 +29,6 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 
@@ -241,7 +240,7 @@ impl SourceContext {
 #[must_use]
 pub fn context_in(dir: &Path, message: &str) -> Option<SourceContext> {
     let (file, reported) = locate(message)?;
-    let text = fs::read_to_string(dir.join(&file)).ok()?;
+    let text = crate::app::folder::read_to_string(dir, &dir.join(&file)).ok()?;
     let count = text.lines().count() as u32;
     if count == 0 {
         return None;
@@ -375,6 +374,9 @@ pub struct RequestCtx {
     /// What `csrf()` emits: the token bound to the app's mount (`spec/lua-api.md §4.1`).
     /// The issuer stays outside the VM.
     pub csrf_token: String,
+    /// `api.max_body` as it was when the run started: the most bytes one append may
+    /// write, which bounds what `pv.append` and a `pv.batch` build before they write.
+    pub max_body: usize,
 }
 
 impl fmt::Debug for RequestCtx {
@@ -410,11 +412,17 @@ pub(crate) struct VmData {
     pub ctx: Option<RequestCtx>,
     /// The events staged by the `pv.batch` in progress.
     pub batch: Option<Vec<crate::app::Event>>,
+    /// A count of the bytes those events take in the log, never more than the true size.
+    pub batch_bytes: usize,
+    /// This VM's limits, for the host functions that do long work outside the VM.
+    pub limits: Arc<Limits>,
     /// The templates this run resolves against — one snapshot for the whole run, so a
     /// reload mid-request never mixes generations on one page (R3).
     pub views: Option<Arc<ViewMap>>,
     /// How many renders are in progress: the view is 1, a partial inside it 2.
     pub render_depth: u32,
+    /// How many `pv.on('append')` dispatches are in progress, one inside the other.
+    pub append_depth: u32,
     /// The layout the view asked for, applied when the view returns.
     pub layout: Option<String>,
     /// The menu items the view added with `menu()`, returned with the view.
@@ -689,14 +697,17 @@ impl Host {
         lua.set_app_data(VmData {
             slug: self.slug.clone(),
             mount: self.mount.clone(),
-            lib_dir: fs::canonicalize(self.dir.join("lib")).ok(),
+            lib_dir: crate::app::folder::real_path_within(&self.dir, &self.dir.join("lib")).ok(),
             schema: Arc::clone(&self.schema),
             phase: Phase::Loading,
             routes: Vec::new(),
             ctx: None,
             batch: None,
+            batch_bytes: 0,
+            limits: Arc::clone(&limits),
             views: None,
             render_depth: 0,
+            append_depth: 0,
             layout: None,
             menu: Vec::new(),
         });
@@ -706,7 +717,8 @@ impl Host {
         let env = sandbox::install_env(&lua).map_err(|error| error.to_string())?;
 
         let path = self.dir.join("app.lua");
-        let source = fs::read(&path).map_err(|error| format!("app.lua: {error}"))?;
+        let source = crate::app::folder::read(&self.dir, &path)
+            .map_err(|error| format!("app.lua: {error}"))?;
         let loaded = lua
             .load(source)
             .set_name("@app.lua")
@@ -835,6 +847,7 @@ impl Vm {
             data.batch = None;
             data.views = Some(views);
             data.render_depth = 0;
+            data.append_depth = 0;
             data.layout = None;
             data.menu.clear();
         }
