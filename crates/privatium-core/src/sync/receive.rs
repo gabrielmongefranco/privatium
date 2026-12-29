@@ -113,7 +113,13 @@ impl Node {
                 head: after,
                 lines: 0,
             }),
-            Compared::Beyond { at } => {
+            Compared::Beyond {
+                torn: Some(offset), ..
+            } => Err(Error::PartialLine {
+                path: self.paths.app_log(app, self.id()),
+                offset,
+            }),
+            Compared::Beyond { at, torn: None } => {
                 let range = BTreeMap::from([(own.clone(), bytes[at..].to_vec())]);
                 self.receive_into(app, &range, true)?
                     .remove(&own)
@@ -508,14 +514,15 @@ enum Compared {
     Within { head: u64 },
     /// The file is a prefix of the page, which goes on past the file's end. The range to
     /// receive starts `at` bytes into the page: the whole lines after the file's last
-    /// envelope, which the receiver recognizes as held, and what follows them.
-    Beyond { at: usize },
+    /// envelope, which the receiver recognizes as held, and what follows them. `torn` is
+    /// where the file's unfinished last line starts, if it ends in one; the range cannot
+    /// be received then.
+    Beyond { at: usize, torn: Option<u64> },
 }
 
 /// Compare `bytes`, a peer's page of this node's own log for `app` after envelope
 /// `after`, with this node's own file from the same envelope on. The file is read up to
-/// its last whole line; one that ends in an unfinished line, or a log in more than one
-/// segment, is refused rather than compared.
+/// its last whole line. A log in more than one segment is refused rather than compared.
 fn compare_own(
     paths: &crate::Paths,
     app: &str,
@@ -538,16 +545,10 @@ fn compare_own(
                 problem: "the page does not follow this node's own lines",
             });
         }
-        return Ok(Compared::Beyond { at: 0 });
+        return Ok(Compared::Beyond { at: 0, torn: None });
     };
     let path = segment.path();
     let tail = inspect_tail(path, limit)?;
-    if !tail.torn.is_empty() {
-        return Err(Error::PartialLine {
-            path: path.to_path_buf(),
-            offset: tail.complete,
-        });
-    }
     let mut file = std::fs::File::open(path).map_err(crate::io_at(path))?;
     // Just past envelope `after`, where the page starts.
     let mut start = 0;
@@ -597,6 +598,7 @@ fn compare_own(
     }
     let at = tail.after_seq.max(start) - start;
     Ok(Compared::Beyond {
+        torn: (!tail.torn.is_empty()).then_some(tail.complete),
         at: usize::try_from(at).map_err(|_| Error::ForeignLine {
             problem: "this node's own log is too long to compare",
         })?,
@@ -801,5 +803,42 @@ mod tests {
         assert_eq!(agrees.lines, 0);
         assert_eq!(node.own_log_hold(APP), Some(Hold::Diverged));
         assert_eq!(std::fs::read(&path).unwrap(), file);
+    }
+
+    /// A peer's copy of this node's own log is compared with the whole lines of the file
+    /// even when the file ends in an unfinished line, so the comparison a pass makes does
+    /// not stop at a tear the node writes nothing after anyway (`spec/protocol.md §4.1`).
+    #[test]
+    fn a_torn_own_tail_does_not_stop_the_comparison_of_whole_lines() {
+        let root = tempfile::tempdir().unwrap();
+        let mut node = Node::open(root.path()).unwrap();
+        node.open_app(
+            APP,
+            "CREATE TABLE profile (id TEXT PRIMARY KEY, display_name TEXT);",
+        )
+        .unwrap();
+        for id in ["one", "two"] {
+            node.append(
+                APP,
+                crate::Event::put("profile", id, serde_json::json!({"display_name": "x"})),
+            )
+            .unwrap();
+        }
+        let own = node.id().to_string();
+        let path = root.path().join(format!("data/{APP}/log/{own}.jsonl"));
+        let file = std::fs::read(&path).unwrap();
+        let first_line = file.iter().position(|byte| *byte == b'\n').unwrap() + 1;
+        let mut torn = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        std::io::Write::write_all(&mut torn, b"{\"seq\":3,\"lam\"").unwrap();
+        drop(torn);
+
+        let compared = node
+            .receive_own(APP, PEER, 1, &file[first_line..], 2, false)
+            .unwrap();
+        assert_eq!(compared.lines, 0);
+        assert_eq!(node.own_log_hold(APP), None);
     }
 }
