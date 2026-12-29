@@ -1735,8 +1735,9 @@ travel inside the encrypted channel of §8.3, using its existing frames.
 - Received ranges MUST update caches from replay order (§4.5), fold accepted Lamport
   counters (§4.3), and publish each accepted event to app subscribers. Short batches
   and rejected future events produce no app callbacks or append frames.
-- Peer heads, endpoint attempts, where served pages ended, and how the latest pass with
-  each peer ended are node-local, in memory in the reference node, rebuilt at start. They MUST NOT be events or sync. A page that
+- Peer heads, endpoint attempts, where served pages ended, and when a pass with each
+  peer last completed and why the latest did not (§10.4) are node-local, in memory in
+  the reference node, rebuilt at start. They MUST NOT be events or sync. A page that
   follows another starts where that one ended, after checking that the line there is
   still the envelope it ended with, so a catch-up does not read the log from its start
   for every page. The receive inbox holds at most 64 items (received pages, control
