@@ -335,7 +335,8 @@ cluster before it saves anything:
   happens when a computer has already run with an older copy and written new lines.
   This computer then saves nothing more in that app, and the app's page says that its
   records here do not match the copy on another computer. The **Devices** page on this
-  computer also says, under that computer, that syncing with it does not finish.
+  computer also says, under that computer, that syncing with it does not finish. After
+  a restart, this computer checks again at its first sync with that computer.
   Privatium never changes the files to make them match. To fix it, stop Privatium and
   restore your newest copy of `data/`, or start again without `identity/` as the steps
   below describe.

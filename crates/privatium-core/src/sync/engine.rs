@@ -96,6 +96,9 @@ pub(super) struct Engine {
     events: watch::Sender<u64>,
     candidates: BTreeMap<String, endpoints::Candidates>,
     seen: BTreeSet<String>,
+    /// The peers and apps whose copy of this node's own log has been compared with the
+    /// file since the engine started, `(peer, app)` (`spec/protocol.md §10.2`).
+    checked_own: std::sync::Mutex<BTreeSet<(String, String)>>,
     answered: bool,
     /// [`PEER_PASS_LIMIT`], held here so a test can shorten it.
     peer_limit: Duration,
@@ -122,6 +125,7 @@ impl Engine {
             events,
             candidates: BTreeMap::new(),
             seen: BTreeSet::new(),
+            checked_own: std::sync::Mutex::new(BTreeSet::new()),
             answered: false,
             peer_limit: PEER_PASS_LIMIT,
             last_refusal: None,
@@ -311,8 +315,9 @@ impl Engine {
     }
 
     /// Hand one page of this node's own log, as the peer holds it after envelope `after`,
-    /// to the node, which compares it with its own file and receives what lies past the
-    /// file's end (`spec/protocol.md §10.2`).
+    /// to the node, which compares it with its own file (`spec/protocol.md §10.2`). With
+    /// `hold`, the node closes its writer for the log first and receives what lies past
+    /// the file's end; without it, the page is only compared.
     async fn receive_own(
         &self,
         peer: &PeerEntry,
@@ -320,6 +325,7 @@ impl Engine {
         after: u64,
         peer_head: u64,
         bytes: Vec<u8>,
+        hold: bool,
     ) -> Outcome<super::ReceiveReport> {
         self.authorized(peer)?;
         let (done, answer) = oneshot::channel();
@@ -329,6 +335,7 @@ impl Engine {
             after,
             peer_head,
             bytes,
+            hold,
             done,
         })
         .await?;
@@ -651,7 +658,9 @@ impl Engine {
     /// This node's own log is first read from the peer and compared with this node's
     /// file when the peer holds more of it, or when the node holds the log until a pass
     /// confirms its head (`spec/protocol.md §4.1`); the lines the file lacks are copied
-    /// back, and the rest of the log goes on as usual.
+    /// back, and the rest of the log goes on as usual. Otherwise the peer's last line of
+    /// it is compared with the file once per peer and app while the engine runs, so a
+    /// difference found before a restart is found again before anything is pushed.
     async fn sync_log(
         &self,
         client: &mut Client,
@@ -669,6 +678,8 @@ impl Engine {
             let held = self.peers.borrow().held.contains(app);
             if theirs > ours || (theirs > 0 && held) {
                 ours = ours.max(self.pull_own(client, peer, app, theirs, report).await?);
+            } else if theirs > 0 && !self.own_checked(&peer.id, app) {
+                self.check_own(client, peer, app, theirs).await?;
             }
             // Every line of this node's own that the peer holds here is now on this disk,
             // so a log held for its head can open (`spec/protocol.md §4.1`).
@@ -815,16 +826,9 @@ impl Engine {
                 return Err(Refused::Log("pull page made no valid sequence progress"));
             }
             let received = self
-                .receive_own(peer, app, after, theirs, response.body)
+                .receive_own(peer, app, after, theirs, response.body, true)
                 .await
-                .map_err(|reason| {
-                    // A closed inbox is the node going away, not this log's problem.
-                    if self.inbox.is_closed() {
-                        Refused::Fault(reason)
-                    } else {
-                        Refused::Log(reason)
-                    }
-                })?;
+                .map_err(|reason| self.own_refusal(reason))?;
             if received.head != next {
                 return Err(Refused::Log(
                     "pull cursor differs from the durable received head",
@@ -840,6 +844,62 @@ impl Engine {
             }
         }
         Ok(after)
+    }
+
+    /// A refusal of a page of this node's own log: the node going away when its inbox is
+    /// closed, and otherwise a problem with this one log.
+    fn own_refusal(&self, reason: &'static str) -> Refused {
+        if self.inbox.is_closed() {
+            Refused::Fault(reason)
+        } else {
+            Refused::Log(reason)
+        }
+    }
+
+    /// Whether the peer's copy of this node's own log for `app` has been compared with
+    /// the file since the engine started.
+    fn own_checked(&self, peer: &str, app: &str) -> bool {
+        self.checked_own
+            .lock()
+            .is_ok_and(|checked| checked.contains(&(peer.to_owned(), app.to_owned())))
+    }
+
+    /// Compare the peer's last line of this node's own log for `app`, at `theirs`, with
+    /// the same line of this node's file, without writing anything (`spec/protocol.md
+    /// §10.2`). A difference closes the log, and the pass sends the peer nothing of it.
+    async fn check_own(
+        &self,
+        client: &mut Client,
+        peer: &PeerEntry,
+        app: &str,
+        theirs: u64,
+    ) -> std::result::Result<(), Refused> {
+        let dev = self.facts.id.as_str();
+        let after = theirs.saturating_sub(1);
+        self.authorized(peer)?;
+        let response = client
+            .request(
+                "GET",
+                &format!("/api/v1/sync/pull?app={app}&dev={dev}&after={after}"),
+                Vec::new(),
+                self.limit().saturating_mul(2),
+            )
+            .await?;
+        if response.status != 200 {
+            return Err(Refused::Log("peer refused a pull range"));
+        }
+        let next = response.number("pv-next")?;
+        let head = response.number("pv-head")?;
+        if next <= after || next > head || response.body.is_empty() {
+            return Err(Refused::Log("pull page made no valid sequence progress"));
+        }
+        self.receive_own(peer, app, after, theirs, response.body, false)
+            .await
+            .map_err(|reason| self.own_refusal(reason))?;
+        if let Ok(mut checked) = self.checked_own.lock() {
+            checked.insert((peer.id.clone(), app.to_owned()));
+        }
+        Ok(())
     }
 }
 

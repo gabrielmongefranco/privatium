@@ -76,13 +76,14 @@ impl Node {
     /// its envelope `after`, as the peer holds them, its head for this node there being
     /// `peer_head` (`spec/protocol.md §4.1`, `§10.2`).
     ///
-    /// The log is held first, so nothing of this node's is written to it before the pass
-    /// that brought the page completes. The page is compared byte for byte with this
-    /// node's own file from the same envelope on. Where the file holds the page or the
-    /// start of it, nothing is written; the part past the file's end is received as any
-    /// origin's range is, and the log's counters follow it. A page that differs from the
-    /// file closes the log for as long as the node runs, tells the owner, and is refused;
-    /// the file is never changed.
+    /// With `hold`, the log is held first, so nothing of this node's is written to it
+    /// before the pass that brought the page completes. The page is compared byte for
+    /// byte with this node's own file from the same envelope on. Where the file holds the
+    /// page or the start of it, nothing is written; with `hold`, the part past the file's
+    /// end is received as any origin's range is, and the log's counters follow it, and
+    /// without it nothing is received. A page that differs from the file closes the log
+    /// for as long as the node runs, tells the owner, and is refused; the file is never
+    /// changed.
     pub(crate) fn receive_own(
         &mut self,
         app: &str,
@@ -90,10 +91,13 @@ impl Node {
         after: u64,
         bytes: &[u8],
         peer_head: u64,
+        hold: bool,
     ) -> Result<ReceiveReport> {
         let own = self.id().as_str().to_owned();
         crate::log::foreign::validate_destination(app, &own)?;
-        self.hold_own_log(app);
+        if hold {
+            self.hold_own_log(app);
+        }
         let limit = ApiSettings::read(self).max_body;
         match compare_own(&self.paths, app, &own, after, bytes, limit)? {
             Compared::Differs => {
@@ -104,6 +108,11 @@ impl Node {
                 })
             }
             Compared::Within { head } => Ok(ReceiveReport { head, lines: 0 }),
+            // Only compared: the file agrees with the page as far as it goes.
+            Compared::Beyond { .. } if !hold => Ok(ReceiveReport {
+                head: after,
+                lines: 0,
+            }),
             Compared::Beyond { at } => {
                 let range = BTreeMap::from([(own.clone(), bytes[at..].to_vec())]);
                 self.receive_into(app, &range, true)?
@@ -772,7 +781,9 @@ mod tests {
         );
         let differs = [&file[..first_line], other.as_bytes()].concat();
 
-        let refused = node.receive_own(APP, PEER, 0, &differs, 2).unwrap_err();
+        let refused = node
+            .receive_own(APP, PEER, 0, &differs, 2, true)
+            .unwrap_err();
         assert!(
             matches!(
                 refused,
@@ -783,7 +794,9 @@ mod tests {
             ),
             "{refused}"
         );
-        let agrees = node.receive_own(APP, "cccccccc", 0, &file, 2).unwrap();
+        let agrees = node
+            .receive_own(APP, "cccccccc", 0, &file, 2, true)
+            .unwrap();
         assert_eq!(agrees.head, 2);
         assert_eq!(agrees.lines, 0);
         assert_eq!(node.own_log_hold(APP), Some(Hold::Diverged));

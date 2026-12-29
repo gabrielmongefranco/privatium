@@ -1712,8 +1712,10 @@ travel inside the encrypted channel of §8.3, using its existing frames.
 
 For A's own device the pass differs. Where B holds more of A's own log than A does, or
 where A's writer for that log waits for a pass (§4.1), A pulls B's copy from `after=0`
-and compares it with its own file before anything else in that log (§10.2). When the
-two differ, A pushes nothing of that log to B.
+and compares it with its own file before anything else in that log (§10.2). Otherwise,
+the first time A's running node meets B's copy of A's own log in an app, A pulls B's
+last line of it and compares it with the same line of its own file, writing nothing.
+When the two differ, A pushes nothing of that log to B.
 
 ### 10.2 Requirements
 
@@ -1740,10 +1742,12 @@ two differ, A pushes nothing of that log to B.
   file, because it holds another line under one of this node's `(dev, seq)` or because
   the file is not a prefix of the copy, the node MUST NOT append to that log for as long
   as it runs. It MUST NOT change its own file (§3.1). It records the peer's head as a
-  number it has issued (§4.1), so a later start waits for a pass again and finds the
-  same difference. It MUST tell the owner what happened and what to do, which is to
-  restore the newest backup or to start with a new identity and join: on its error
-  stream, on the app's page, and once with a `log.diverged` audit row
+  number it has issued (§4.1). A later start finds the same difference: it waits for a
+  pass when that head is above its own file, and otherwise its first pass with the peer
+  compares the peer's last line of the log (§10.1) before it pushes anything of that
+  log. It MUST tell the owner what happened and what to do, which is to restore the
+  newest backup or to start with a new identity and join: on its error stream, on the
+  app's page, and once with a `log.diverged` audit row
   (`spec/data-dictionary.md §3.10`). For `_sys`'s own log the row cannot be written. The
   pass with that peer MUST carry on with the remaining apps and devices, and MUST NOT
   complete. A pass with another peer MUST still compare that peer's copy the same way,

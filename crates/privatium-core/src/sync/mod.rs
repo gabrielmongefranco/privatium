@@ -889,13 +889,15 @@ pub(crate) enum Item {
     },
     /// A page of this node's own log as a peer holds it: the lines after envelope
     /// `after`, the peer's head for this node there being `peer_head`
-    /// (`spec/protocol.md §10.2`).
+    /// (`spec/protocol.md §10.2`). With `hold`, the writer for the log closes first and
+    /// what lies past the file's end is received; without it, the page is only compared.
     Own {
         peer: PeerEntry,
         app: String,
         after: u64,
         peer_head: u64,
         bytes: Vec<u8>,
+        hold: bool,
         done: oneshot::Sender<std::result::Result<ReceiveReport, &'static str>>,
     },
     /// A request for one log's length-frozen source. The node answers it between its
@@ -1369,8 +1371,9 @@ impl Node {
                     after,
                     peer_head,
                     bytes,
+                    hold,
                     done,
-                } => owns.push((peer, app, after, peer_head, bytes, done)),
+                } => owns.push((peer, app, after, peer_head, bytes, hold, done)),
                 Item::Source {
                     app,
                     dev,
@@ -1394,7 +1397,7 @@ impl Node {
         let result = (|| {
             // Pages of this node's own log, in the order they came: a pass sends the next
             // only once this one is answered.
-            for (peer, app, after, peer_head, bytes, done) in owns {
+            for (peer, app, after, peer_head, bytes, hold, done) in owns {
                 let table = self.peer_table()?;
                 if table
                     .until
@@ -1404,7 +1407,8 @@ impl Node {
                     let _ = done.send(Err("range sender expired, was revoked, or changed pins"));
                     continue;
                 }
-                let report = match self.receive_own(&app, &peer.id, after, &bytes, peer_head) {
+                let report = match self.receive_own(&app, &peer.id, after, &bytes, peer_head, hold)
+                {
                     Ok(report) => Ok(report),
                     Err(crate::Error::OwnLogHeld {
                         hold: log::Hold::Diverged,

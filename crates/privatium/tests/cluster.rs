@@ -1016,6 +1016,59 @@ async fn test_spec_10_2_a_peer_holding_another_line_under_this_nodes_seq_keeps_t
     assert!(body.contains("do not match"), "{body}");
 }
 
+/// `spec/protocol.md §10.2`: a log found to differ from a peer's copy is found to differ
+/// again after a restart, even when this node's own file is as long as the peer's copy,
+/// so no recorded head makes the next start wait. The first pass with that peer after the
+/// restart compares the peer's last line of this node's log with the file, closes the log
+/// again, and sends the peer nothing of it, so a line written before that pass does not
+/// spread.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_spec_10_2_a_diverged_own_log_is_found_again_after_a_restart() {
+    let (b, root, dev, held_by_b) = restored_from_an_older_backup(&["r1"], &["r2"]).await;
+    let own = root
+        .path()
+        .join(format!("data/{}/log/{dev}.jsonl", common::APP));
+    let mut file = fs::OpenOptions::new().append(true).open(&own).unwrap();
+    file.write_all(own_item(&dev, 2, "other").as_bytes())
+        .unwrap();
+    drop(file);
+
+    let a = common::Fixture::open(root).await;
+    teach_address(&a, &b);
+    assert!(!a.pass().await.peers[0].completed);
+    let root = a.stop().await;
+
+    let a = common::Fixture::open(root).await;
+    teach_address(&a, &b);
+    if a.handler
+        .node()
+        .lock()
+        .unwrap()
+        .own_log_hold(common::APP)
+        .is_none()
+    {
+        a.append("written-before-the-pass", "after the restart");
+    }
+    let report = a.pass().await;
+    let peer = &report.peers[0];
+    assert!(!peer.completed, "{report:?}");
+    assert!(
+        peer.refusals
+            .iter()
+            .any(|reason| reason == "this node's own log differs from the peer's copy"),
+        "{report:?}"
+    );
+    assert_eq!(
+        a.handler.node().lock().unwrap().own_log_hold(common::APP),
+        Some(privatium_core::log::Hold::Diverged)
+    );
+    assert_eq!(
+        b.bytes(&dev),
+        held_by_b,
+        "the peer received nothing of the log"
+    );
+}
+
 /// A put of one synthetic item through `app`'s data API, as a page sends it.
 fn api_put(app: &str) -> privatium_core::Request {
     let events = serde_json::json!({ "events": [{
