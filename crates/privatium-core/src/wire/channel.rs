@@ -1101,7 +1101,9 @@ async fn still_active(handler: &Handler, session: &Session) -> bool {
     handler.peek(move |node| active(node, &session)).await
 }
 
-/// Registry rows supersede bootstrap hints even when their keys or kind are invalid.
+/// Registry rows supersede bootstrap hints even when their keys or kind are invalid. The
+/// pins are revoked when the row carries `revoked_at` or either revocation table names the
+/// device (`spec/data-dictionary.md §3.2b`), whichever put won the row.
 pub(crate) fn peer_pins(
     node: &Node,
     dev: &str,
@@ -1136,7 +1138,7 @@ pub(crate) fn peer_pins(
             NodeId::from_peer(dev)?,
             DevicePins {
                 x25519: Some(hint.x25519_pub),
-                revoked: node.node_revoked(dev).unwrap_or(true),
+                revoked: node.device_revoked(dev).unwrap_or(true),
                 signed_by: None,
             },
             SessionKind::Node,
@@ -1158,7 +1160,7 @@ pub(crate) fn peer_pins(
         id,
         DevicePins {
             x25519,
-            revoked: revoked || node.node_revoked(dev).unwrap_or(true),
+            revoked: revoked || node.device_revoked(dev).unwrap_or(true),
             // A node's row never carries the declaration (`spec/data-dictionary.md
             // §3.2`), and a node peer does not sign, so only a device is asked.
             signed_by: (signed_sessions && kind == SessionKind::Device).then_some(key),

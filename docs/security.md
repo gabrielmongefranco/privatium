@@ -462,9 +462,20 @@ Therefore:
 
 ## 8. Revocation
 
-Revoking a device sets `revoked_at` on its `sys_device` row. Because that row is
-replicated, revocation propagates to every node. Sessions are checked per request, so
-revocation is immediate on any node that has received the event.
+Revoking a device does two things. It sets `revoked_at` on the device's `sys_device` row,
+and it writes a row for the device in `sys_device_revocation`
+(`spec/data-dictionary.md §3.2b`). Both are replicated, so revocation propagates to every
+node. Sessions are checked per request, so revocation is immediate on any node that has
+received it.
+
+The second row is needed because nodes write to a device's row for other reasons too. A
+node notes when it last saw the device, and the owner can relabel a device on any node.
+A node that has not heard of the revocation yet writes the row without `revoked_at`, and
+when the nodes sync, that copy can replace the revoked one. No node writes to the
+revocation row that way, so every node keeps refusing the device. A device revoked by an
+earlier version has `revoked_at` alone, and it still counts as revoked. A node that runs
+an earlier version reads `revoked_at` alone, so in that case it can accept the device
+again. Update every node in the cluster to close that gap.
 
 Revocation is not a delete. The record of what was paired and when survives permanently —
 that history is a security feature.
@@ -476,16 +487,17 @@ screen then appears. To use that browser again, open a new pairing code on the n
 enter it there.
 
 **Revoking a node** (`spec/protocol.md §2.3.4`) is the same button on the devices page,
-on a row whose kind is a space. It marks the node's device row revoked and writes a
-`sys_node_revocation` row beside it, both of which replicate; every node that holds them
-refuses that node's channels and never admits its key again. The revoked node itself,
-once the row reaches it, stops syncing, refuses every channel, and tells its owner; to
-use that machine again, stop it, delete its `identity/` folder, start it, and admit it as
-a new space. A phone or a browser that never syncs keeps trusting the revoked node's
-certificate until that certificate expires, at most 180 days. There is one exception: a
-revoked node that has not heard of its revocation, and finds no other active space of its
-cluster in its own records, renews its own certificate (`spec/protocol.md §2.3.1`), so
-that limit does not hold for it. An owner who needs a hard cut rotates the cluster.
+on a row whose kind is a space. It revokes the node's device row as it revokes any
+device's, and writes a `sys_node_revocation` row beside it, all of which replicate; every
+node that holds them refuses that node's channels and never admits its key again. The
+revoked node itself, once the row reaches it, stops syncing, refuses every channel, and
+tells its owner; to use that machine again, stop it, delete its `identity/` folder, start
+it, and admit it as a new space. A phone or a browser that never syncs keeps trusting the
+revoked node's certificate until that certificate expires, at most 180 days. There is one
+exception: a revoked node that has not heard of its revocation, and finds no other active
+space of its cluster in its own records, renews its own certificate
+(`spec/protocol.md §2.3.1`), so that limit does not hold for it. An owner who needs a hard
+cut rotates the cluster.
 
 **Rotating the cluster** (`spec/protocol.md §2.3.5`) is a procedure, not a command. On
 each node you keep, stop it, delete its whole `identity/` folder, and start it again.

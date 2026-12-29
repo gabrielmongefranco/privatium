@@ -801,6 +801,62 @@ fn test_spec_3_2_last_seen_at_is_written_at_most_hourly() {
     ));
 }
 
+/// `spec/data-dictionary.md §3.2b` — revoking a device writes one `sys_device_revocation`
+/// row beside the `revoked_at` put, naming this node as the one that revoked and keeping
+/// the reason; revoking again writes nothing. A row revoked by `revoked_at` alone, as
+/// earlier builds revoked one, gains its record when the owner revokes it again, and its
+/// `sys_device` row is not written a second time.
+#[test]
+fn test_spec_3_2b_revoking_a_device_writes_one_revocation_row() {
+    const LEGACY: &str = "c4pp9v3r";
+    let root = tempfile::tempdir().unwrap();
+    let mut node = Node::open(root.path()).unwrap();
+    let mut legacy = device_row("Old tablet", "synthetic agent");
+    legacy["revoked_at"] = json!("2026-09-05T12:00:00.000Z");
+    node.sys_log_mut()
+        .put(
+            sys::DEVICE,
+            DEVICE,
+            &device_row("Pixel 9", "synthetic agent"),
+        )
+        .unwrap();
+    node.sys_log_mut()
+        .put(sys::DEVICE, LEGACY, &legacy)
+        .unwrap();
+    node.refresh().unwrap();
+    let lines = |node: &Node, tbl: &str, id: &str| -> Vec<Value> {
+        std::fs::read_to_string(node.paths().app_log(sys::SLUG, node.id()))
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .filter(|event| event["tbl"] == tbl && event["id"] == id)
+            .collect()
+    };
+    let t0 = at("2026-09-06T12:00:00.000Z");
+    node.revoke_device(DEVICE, Some("Lost on a train"), t0)
+        .unwrap();
+    let records = lines(&node, "sys_device_revocation", DEVICE);
+    assert_eq!(records.len(), 1, "one revocation row");
+    assert_eq!(records[0]["op"], "put");
+    let record = &records[0]["d"];
+    assert_eq!(record["revoked_at"], "2026-09-06T12:00:00.000Z");
+    assert_eq!(record["revoked_by"], node.id().as_str());
+    assert_eq!(record["reason"], "Lost on a train");
+    assert_eq!(lines(&node, sys::DEVICE, DEVICE).len(), 2);
+    node.revoke_device(DEVICE, None, t0).unwrap();
+    assert_eq!(lines(&node, "sys_device_revocation", DEVICE).len(), 1);
+    assert_eq!(lines(&node, sys::DEVICE, DEVICE).len(), 2);
+
+    assert!(lines(&node, "sys_device_revocation", LEGACY).is_empty());
+    node.revoke_device(LEGACY, None, t0).unwrap();
+    assert_eq!(lines(&node, "sys_device_revocation", LEGACY).len(), 1);
+    assert_eq!(
+        lines(&node, sys::DEVICE, LEGACY).len(),
+        1,
+        "the row already said revoked"
+    );
+}
+
 // ---------------------------------------------------------------------------------------
 // §6.1 — the display name
 // ---------------------------------------------------------------------------------------

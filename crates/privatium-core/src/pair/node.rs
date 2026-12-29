@@ -858,8 +858,11 @@ impl Node {
     ) -> Result<super::join::RegisteredNode> {
         use super::join::RegisteredNode;
         let sql = format!(
-            "SELECT d.kind, d.revoked_at IS NOT NULL, n.cluster_id, n.cert_expires_at \
+            "SELECT d.kind, \
+             d.revoked_at IS NOT NULL OR EXISTS (SELECT 1 FROM {} r WHERE r.id = d.id), \
+             n.cluster_id, n.cert_expires_at \
              FROM {} d LEFT JOIN {} n ON n.id = d.id WHERE d.id = ?",
+            sys::DEVICE_REVOCATION,
             sys::DEVICE,
             sys::NODE
         );
@@ -929,9 +932,9 @@ impl Node {
     /// §2.3.1`): no revocation names it, and its `sys_node` table holds no other active
     /// member of its cluster, so no member exists that could re-admit it. Another node's
     /// row is an active member while its `cluster_id` is this cluster's, its
-    /// `cert_expires_at` is after `now`, its `sys_device` row is not revoked and
-    /// `sys_node_revocation` does not name it. An expiry that cannot be read counts as
-    /// active, so doubt keeps the node waiting for re-admission.
+    /// `cert_expires_at` is after `now`, its `sys_device` row is not revoked and neither
+    /// `sys_node_revocation` nor `sys_device_revocation` names it. An expiry that cannot be
+    /// read counts as active, so doubt keeps the node waiting for re-admission.
     pub fn renews_alone(&self, now: jiff::Timestamp) -> Result<bool> {
         let own = self.identity.id().as_str();
         if self.node_revoked(own)? {
@@ -940,10 +943,12 @@ impl Node {
         let sql = format!(
             "SELECT n.cert_expires_at FROM {} n LEFT JOIN {} d ON d.id = n.id \
              WHERE n.id <> ?1 AND n.cluster_id = ?2 AND d.revoked_at IS NULL \
-             AND n.id NOT IN (SELECT id FROM {})",
+             AND n.id NOT IN (SELECT id FROM {}) \
+             AND NOT EXISTS (SELECT 1 FROM {} r WHERE r.id = n.id)",
             sys::NODE,
             sys::DEVICE,
-            sys::REVOCATION
+            sys::REVOCATION,
+            sys::DEVICE_REVOCATION
         );
         let sql_error = |error| Error::Store(Box::new(StoreError::Sql(error)));
         let conn = self.store.conn();
@@ -966,10 +971,10 @@ impl Node {
         Ok(true)
     }
 
-    /// Revoke a node (`spec/protocol.md §2.3.4`): its `sys_device` row marked revoked as
-    /// any device's is, a `sys_node_revocation` row, and `node.revoked` (alert). A row
-    /// that is not a node's, this node's own, or unknown is refused; revoking twice
-    /// writes nothing new.
+    /// Revoke a node (`spec/protocol.md §2.3.4`): its `sys_device` row marked revoked and
+    /// its `sys_device_revocation` row written as any device's are, a `sys_node_revocation`
+    /// row, and `node.revoked` (alert). A row that is not a node's, this node's own, or
+    /// unknown is refused; revoking twice writes nothing new.
     pub fn revoke_node(
         &mut self,
         node: &str,

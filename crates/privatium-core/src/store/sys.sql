@@ -2,7 +2,7 @@
 -- crates/privatium-core/src/store/sys.sql
 -- Author(s): Gabriel Mongefranco
 -- Created: 2026-09-01
--- Last Modified: 2026-12-07
+-- Last Modified: 2026-12-28
 -- Summary: The framework's own schema.sql (spec/data-dictionary.md §3). `_sys` is an app and is
 --          materialized by exactly the machinery any app gets; this is the file it would have
 --          shipped if it had a folder.
@@ -87,6 +87,16 @@ CREATE TABLE sys_device (
     signed_sessions BOOLEAN                -- NULL means false; true demands a signed confirm (protocol §8.3)
 );
 
+-- One row per revoked device of any kind (§3.2b). A separate table because rows merge whole
+-- (protocol §4.5): a later put of the sys_device row from a node that had not heard of the
+-- revocation wins that row, and cannot remove this one.
+CREATE TABLE sys_device_revocation (
+    id         VARCHAR PRIMARY KEY,        -- the revoked device's Node ID (§3.2b)
+    revoked_at TIMESTAMPTZ,
+    revoked_by VARCHAR,
+    reason     VARCHAR
+);
+
 CREATE TABLE sys_app (
     id            VARCHAR PRIMARY KEY,     -- the slug; slugs are the natural key (§3.4)
     title         VARCHAR,
@@ -167,8 +177,13 @@ CREATE VIEW v_app_nav AS
     WHERE enabled
     ORDER BY nav_order NULLS LAST, title;
 
+-- A device is revoked when its row carries revoked_at or either revocation table names it
+-- (§3.2b, §3.1c); rows revoked before sys_device_revocation existed carry revoked_at alone.
 CREATE VIEW v_device_active AS
-    SELECT * FROM sys_device WHERE revoked_at IS NULL;
+    SELECT * FROM sys_device AS d
+    WHERE d.revoked_at IS NULL
+      AND NOT EXISTS (SELECT 1 FROM sys_device_revocation AS r WHERE r.id = d.id)
+      AND NOT EXISTS (SELECT 1 FROM sys_node_revocation AS n WHERE n.id = d.id);
 
 CREATE VIEW v_audit_recent AS
     SELECT * FROM sys_audit ORDER BY "at" DESC LIMIT 200;

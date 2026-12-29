@@ -817,6 +817,96 @@ async fn test_spec_8_3_either_side_can_start_the_first_pass_after_admission() {
     assert!(b.pass().await.peers.is_empty());
 }
 
+/// The label `device`'s `sys_device` row holds on `f`, and whether `f` lists the device
+/// as active.
+fn label_and_active(f: &common::Fixture, device: &str) -> (Option<String>, bool) {
+    let node = f.handler.node().lock().unwrap();
+    let conn = node.store().conn();
+    let label = conn
+        .query_row("SELECT label FROM sys_device WHERE id = ?", [device], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    let active: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM v_device_active WHERE id = ?",
+            [device],
+            |r| r.get(0),
+        )
+        .unwrap();
+    (label, active > 0)
+}
+
+/// `spec/data-dictionary.md §3.2b`, `spec/protocol.md §4.5`: a node that has not heard of
+/// a revocation, and whose `_sys` counter ran ahead while it was apart, marks the device
+/// seen and relabels it. Its puts outrank the revocation and win the `sys_device` row on
+/// both nodes once they sync, yet the device stays revoked on both: neither lists it as
+/// active nor opens a channel for it, and the node that wrote the stale puts writes no
+/// further mark.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_spec_3_2b_a_later_last_seen_or_label_write_from_another_node_leaves_the_device_revoked()
+ {
+    const LABEL: &str = "Relabeled while apart";
+    let a = common::Fixture::new().await;
+    let b = common::Fixture::new().await;
+    b.join(&a).await;
+    let browser = a.pair_browser().await;
+    assert!(b.pass().await.peers[0].completed);
+    let later = jiff::Timestamp::now()
+        .checked_add(jiff::SignedDuration::from_hours(2))
+        .unwrap();
+    {
+        let mut node = b.handler.node().lock().unwrap();
+        node.sys_log_mut()
+            .batch(|batch| {
+                for _ in 0..20 {
+                    batch.put(
+                        "sys_audit",
+                        &privatium_core::new_ulid(),
+                        &serde_json::json!({
+                            "at": privatium_core::log::now(),
+                            "kind": "sync.peer_seen",
+                            "severity": "info",
+                            "detail": "{}"
+                        }),
+                    )?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        node.refresh().unwrap();
+        assert!(node.note_device_seen(&browser.device, later).unwrap());
+        node.label_device(&browser.device, LABEL).unwrap();
+    }
+    a.handler
+        .node()
+        .lock()
+        .unwrap()
+        .revoke_device(&browser.device, None, jiff::Timestamp::now())
+        .unwrap();
+    assert!(b.pass().await.peers[0].completed);
+    for node in [&a, &b] {
+        assert_eq!(
+            label_and_active(node, &browser.device),
+            (Some(LABEL.to_owned()), false),
+            "the later puts won the row and the device is still revoked"
+        );
+        node.refused(&browser.device).await;
+    }
+    let much_later = later
+        .checked_add(jiff::SignedDuration::from_hours(2))
+        .unwrap();
+    assert!(
+        !b.handler
+            .node()
+            .lock()
+            .unwrap()
+            .note_device_seen(&browser.device, much_later)
+            .unwrap(),
+        "a revoked device is not marked seen"
+    );
+}
+
 /// `spec/protocol.md §10.1`: the whole of sync, across several apps at once — each side
 /// says how far it has each device's log, sends what the other lacks and asks for what
 /// it lacks. Both end with the same bytes and the same tables.

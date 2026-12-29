@@ -1888,7 +1888,7 @@ fn test_sys_materializes_the_bootstrap_rows() {
             |row| row.get(0),
         )
         .unwrap();
-    assert_eq!(tables, 9);
+    assert_eq!(tables, 10);
 
     // §4's views resolve, `v_health` included: a first run is the replay, with no snapshot.
     let devices: i64 = node

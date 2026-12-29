@@ -258,7 +258,8 @@ tablets, and browsers receive the public key only.
 #### 2.3.4 Revoking a node
 
 Revocation writes a `sys_node_revocation` event, which replicates, beside the revoked
-node's `sys_device` row marked revoked (`spec/data-dictionary.md §3.1c`, `§3.2`). A
+node's `sys_device` row marked revoked and its `sys_device_revocation` row, as for any
+device (`spec/data-dictionary.md §3.1c`, `§3.2`, `§3.2b`). A
 replica — a node, or a native client holding the logs — that has synced since the
 revocation refuses that node: it opens no channel to it, admits none from it, and
 refuses its certificate however fresh. A browser holds the cluster public key alone and
@@ -1291,7 +1292,12 @@ The static keys are the X25519 keys exchanged at pairing (§7.4); both sides der
 keys above. The node MUST close with code 4403 on a `dev` that is not an active,
 unrevoked `sys_device` row with an X25519 key — its own row included, since a node never
 pairs with itself — and on a confirm that does not open, before it answers a hello in
-the first case. The exception is a node peer remembered at admission: while no
+the first case. A device is revoked when its row carries `revoked_at`, or when
+`sys_device_revocation` or `sys_node_revocation` names it
+(`spec/data-dictionary.md §3.2b`). A later put of the row that lacks `revoked_at`, from a
+node that had not heard of the revocation, does not make it unrevoked. The node MUST
+apply the same test again before it answers each request on an open channel, so a
+revocation that reaches it by sync refuses the device's next request. The exception is a node peer remembered at admission: while no
 `sys_device` row for its ID exists, its pinned X25519 key in the local peer hint MAY
 admit a node session. Any existing row supersedes the hint, including a malformed,
 non-node, or revoked row; `sys_node_revocation` MUST override both sources.

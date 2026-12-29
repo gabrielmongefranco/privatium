@@ -6,7 +6,9 @@
 // Summary: What the owner edits in the public registry (spec/data-dictionary.md §3.1, §3.2): the node's
 //          display name, a device's label, its revocation, and the hourly last_seen_at mark.
 //          Every change is a put of the whole current row read from the log, so owner-set and
-//          unknown fields survive (spec/protocol.md §4.2), and a revocation is never a del.
+//          unknown fields survive (spec/protocol.md §4.2), and a revocation is never a del. A
+//          revocation also writes a sys_device_revocation row, which no later put of the device
+//          row can undo (spec/data-dictionary.md §3.2b).
 // Notes: See README file for documentation and full license information.
 //
 // Copyright © 2026 Gabriel Mongefranco
@@ -130,11 +132,13 @@ impl Node {
         Ok(())
     }
 
-    /// Revoke a device now (`spec/data-dictionary.md §3.2`): a `put` with `revoked_at`
-    /// and `revoked_reason` set on the row as it stands, never a `del`, so the record of
-    /// what was paired survives; then `device.revoked`. The device's next request is
-    /// refused (`spec/protocol.md §8.3`); the channel closes its open socket. This
-    /// node's own row and an unknown device are refused; revoking twice is a no-op.
+    /// Revoke a device now (`spec/data-dictionary.md §3.2`, `§3.2b`): a `put` with
+    /// `revoked_at` and `revoked_reason` set on the row as it stands, never a `del`, so the
+    /// record of what was paired survives; a `sys_device_revocation` row naming this node
+    /// as the one that revoked; then `device.revoked`, all in one batch. The device's next
+    /// request is refused (`spec/protocol.md §8.3`); the channel closes its open socket.
+    /// This node's own row and an unknown device are refused. Revoking twice writes
+    /// nothing; a row that already carries `revoked_at` gains only its revocation row.
     pub fn revoke_device(
         &mut self,
         device: &str,
@@ -144,7 +148,7 @@ impl Node {
         self.require_other_device(device)?;
         let at = log::format_ts(now);
         let reason = reason.and_then(|reason| clean_text(reason, LABEL_MAX));
-        let changed = self.amend_sys_row(sys::DEVICE, device, |row| {
+        let row = self.amended_sys_row(sys::DEVICE, device, |row| {
             // A `null` and an absent key are the same value (`spec/data-dictionary.md
             // §2.1`): a row that spells the null out is not a revoked row.
             if row.get("revoked_at").is_some_and(|at| at.get() != "null") {
@@ -161,11 +165,29 @@ impl Node {
             }
             Ok(())
         })?;
-        if changed {
-            let detail = serde_json::to_string(&serde_json::json!({ "by": "owner" }))?;
-            self.audit(KIND_DEVICE_REVOKED, false, Some(device), &detail)?;
-            self.refresh()?;
+        let recorded = self.sys_row(sys::DEVICE_REVOCATION, device)?.is_some();
+        if row.is_none() && recorded {
+            return Ok(());
         }
+        let by = self.id().as_str().to_owned();
+        let record = sys::RevocationRow {
+            revoked_at: &at,
+            revoked_by: &by,
+            reason: reason.as_deref(),
+        };
+        let detail = serde_json::to_string(&serde_json::json!({ "by": "owner" }))?;
+        let audit_at = log::now();
+        let audit = sys::AuditRow::info(&audit_at, KIND_DEVICE_REVOKED, Some(device), &detail);
+        self.sys.batch(|batch| {
+            if let Some(row) = &row {
+                batch.put(sys::DEVICE, device, row)?;
+            }
+            if !recorded {
+                batch.put(sys::DEVICE_REVOCATION, device, &record)?;
+            }
+            batch.put(sys::AUDIT, &new_ulid(), &audit)
+        })?;
+        self.refresh()?;
         Ok(())
     }
 
@@ -173,17 +195,15 @@ impl Node {
     /// `last_seen_at` only when the row holds none or one more than [`SEEN_INTERVAL`]
     /// old (`spec/data-dictionary.md §3.2`): at most hourly, never per request, and
     /// never per page navigation, each of which opens a channel of its own. Returns
-    /// whether a row was written. An unknown or revoked device writes nothing.
+    /// whether a row was written. An unknown or revoked device writes nothing: revoked as
+    /// `v_device_active` decides, by either revocation table as well as `revoked_at`.
     pub fn note_device_seen(&mut self, device: &str, now: jiff::Timestamp) -> Result<bool> {
-        let sql = format!(
-            "SELECT last_seen_at FROM {} WHERE id = ? AND revoked_at IS NULL",
-            sys::DEVICE
-        );
+        let sql = "SELECT last_seen_at FROM v_device_active WHERE id = ?";
         let last: Option<String> =
             match self
                 .store()
                 .conn()
-                .query_row(&sql, rusqlite::params![device], |row| {
+                .query_row(sql, rusqlite::params![device], |row| {
                     row.get::<_, Option<String>>(0)
                 }) {
                 Ok(last) => last,

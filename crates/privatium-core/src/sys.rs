@@ -2,7 +2,7 @@
 // crates/privatium-core/src/sys.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-01
-// Last Modified: 2026-12-23
+// Last Modified: 2026-12-28
 // Summary: Public node and cluster records, device and app registries, snapshot facts, and audit kinds,
 //          written through the same event log apps use (spec/data-dictionary.md §3).
 // Notes: See README file for documentation and full license information.
@@ -42,6 +42,10 @@ pub const CLUSTER: &str = "sys_cluster";
 /// `sys_node_revocation`, one row per revoked node (`spec/data-dictionary.md §3.1c`).
 pub const REVOCATION: &str = "sys_node_revocation";
 
+/// `sys_device_revocation`, one row per revoked device of any kind, nodes included
+/// (`spec/data-dictionary.md §3.2b`).
+pub const DEVICE_REVOCATION: &str = "sys_device_revocation";
+
 /// A node founded a cluster (`spec/data-dictionary.md §3.10`).
 pub const KIND_CLUSTER_CREATED: &str = "cluster.created";
 
@@ -65,8 +69,9 @@ pub const KIND_NODE_ADMITTED: &str = "node.admitted";
 /// A node was revoked (`spec/protocol.md §2.3.4`), or found itself revoked. Alert.
 pub const KIND_NODE_REVOKED: &str = "node.revoked";
 
-/// The `d` of a `sys_node_revocation` row (`spec/data-dictionary.md §3.1c`); `id` is the
-/// envelope's and is the revoked node's ID.
+/// The `d` of a `sys_node_revocation` or `sys_device_revocation` row
+/// (`spec/data-dictionary.md §3.1c`, `§3.2b`), which share their columns; `id` is the
+/// envelope's and is the revoked node's or device's ID.
 #[derive(Debug, Serialize)]
 pub(crate) struct RevocationRow<'a> {
     pub revoked_at: &'a str,

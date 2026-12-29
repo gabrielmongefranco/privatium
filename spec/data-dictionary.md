@@ -204,7 +204,7 @@ Every paired device, including browsers and other nodes.
 | `paired_via` | `VARCHAR` | `lan` \| `iroh` \| `onion` \| `tunnel` |
 | `last_seen_at` | `TIMESTAMPTZ` | Written at the channel handshake (`spec/protocol.md §8.3`) when the row holds none or one more than an hour old, and by the first request an hour or more after the last write — at most hourly, never per request, and never per page navigation, each of which opens a channel of its own |
 | `user_agent` | `VARCHAR` | Nullable; browsers only |
-| `revoked_at` | `TIMESTAMPTZ` | Nullable. Set = access denied immediately. |
+| `revoked_at` | `TIMESTAMPTZ` | Nullable. Set = access denied immediately. A device is revoked as well when `sys_device_revocation` (§3.2b) or `sys_node_revocation` (§3.1c) names it, whatever this column holds. |
 | `revoked_reason` | `VARCHAR` | Nullable |
 | `signed_sessions` | `BOOLEAN` | Nullable; absent means `false`. `true` when the device declared at pairing that it signs every session handshake; the node then refuses a session from it without a valid signature (`spec/protocol.md §8.3`). Written once, at pairing. Never `true` on a `kind = 'node'` row. |
 
@@ -222,8 +222,33 @@ writes its own after folding the admitter's counter, so that row outranks its bo
 row. `paired_via` is `lan` for a URL the owner typed beyond the LAN too. Every later
 amendment by either side carries every field forward (`§4.2`).
 
-Revocation is a `put` with `revoked_at` set, never a `del`. The historical record of what
-was paired MUST survive.
+Revocation is a `put` with `revoked_at` set, never a `del`, written together with a
+`sys_device_revocation` row (§3.2b). The historical record of what was paired MUST
+survive.
+
+### 3.2b `sys_device_revocation`
+
+One row per revoked device, of any kind, nodes included; `id` is the device's Node ID.
+
+| Column | Type | Notes |
+|---|---|---|
+| `id` | `VARCHAR` | Revoked device's Node ID |
+| `revoked_at` | `TIMESTAMPTZ` | |
+| `revoked_by` | `VARCHAR` | Node ID that issued the revocation |
+| `reason` | `VARCHAR` | Nullable |
+
+Replicated. This table exists because rows merge whole (`spec/protocol.md §4.5`). A
+`sys_device` row has many writers: any node marks `last_seen_at`, and the owner can
+relabel a device on any node. A node that has not yet heard of a revocation writes the
+row without `revoked_at`, and its put can outrank the revocation and win the row. The
+revocation row has no such writer, so a later put of the `sys_device` row cannot undo it.
+
+Every revocation writes this row and the `revoked_at` put of §3.2. A node MUST treat a
+device as revoked when any one of three things holds: this table names it,
+`sys_node_revocation` names it, or its `sys_device` row carries `revoked_at`. It MUST NOT
+let a later `sys_device` put that lacks `revoked_at` make the device active again. Rows
+revoked before this table existed carry `revoked_at` alone and still count as revoked. A
+node MUST NOT write a `del` for a row of this table.
 
 ### 3.3 `sys_pairing` — **in memory only**
 
@@ -517,7 +542,7 @@ cannot: the attachment is read-only, as `main` is, and cannot be detached.
 | View | Returns |
 |---|---|
 | `sys.v_app_nav` | Enabled apps, ordered, with icon and title — powers the launcher |
-| `sys.v_device_active` | Devices where `revoked_at IS NULL` |
+| `sys.v_device_active` | Devices that are not revoked: `revoked_at IS NULL`, and neither `sys_device_revocation` nor `sys_node_revocation` names the device (§3.2b) |
 | `sys.v_health` | Restore tier in use, last snapshot age, log sizes, `unsynced_peers`: active node peers other than this node that have not completed a pass since this process started; NULL before `start_sync` |
 | `sys.v_audit_recent` | Last 200 audit rows, newest first |
 

@@ -789,6 +789,7 @@ pub(crate) mod tests {
                 "sys_audit",
                 "sys_cluster",
                 "sys_device",
+                "sys_device_revocation",
                 "sys_node",
                 "sys_node_revocation",
                 "sys_setting",

@@ -815,6 +815,25 @@ impl Node {
             .map_err(|error| boxed(StoreError::Sql(error)))
     }
 
+    /// Whether `device`, of any kind, is revoked (`spec/data-dictionary.md §3.2b`):
+    /// `sys_device_revocation` or `sys_node_revocation` names it, or its `sys_device` row
+    /// carries `revoked_at`. The two tables are read as well as the row because a later
+    /// put of the row from a node that had not heard of the revocation wins the row.
+    pub(crate) fn device_revoked(&self, device: &str) -> Result<bool> {
+        let sql = format!(
+            "SELECT EXISTS (SELECT 1 FROM {} WHERE id = ?1) \
+             OR EXISTS (SELECT 1 FROM {} WHERE id = ?1) \
+             OR EXISTS (SELECT 1 FROM {} WHERE id = ?1 AND revoked_at IS NOT NULL)",
+            sys::DEVICE_REVOCATION,
+            sys::REVOCATION,
+            sys::DEVICE
+        );
+        self.store
+            .conn()
+            .query_row(&sql, rusqlite::params![device], |row| row.get::<_, bool>(0))
+            .map_err(|error| boxed(StoreError::Sql(error)))
+    }
+
     /// Write `cert.expired` or `node.revoked` about this node, once per certificate and
     /// once per revocation rather than once per start: the row is skipped while the
     /// audit table already holds one naming the same expiry. Returns whether a row was
