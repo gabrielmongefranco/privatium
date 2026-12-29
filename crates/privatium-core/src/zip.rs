@@ -562,6 +562,13 @@ pub enum ZipError {
         /// The name.
         name: String,
     },
+    /// A part of an entry name is one Windows reads as a device, such as `CON` or
+    /// `nul.txt`. Windows would open the device instead of writing a file in the app's
+    /// folder, so the name is refused on every platform.
+    DeviceName {
+        /// The name.
+        name: String,
+    },
 }
 
 /// What a person can do about a [`ZipError`]. Each command says it in its own words.
@@ -597,7 +604,8 @@ impl ZipError {
             | ZipError::DirectoryTooLarge => Remedy::UnzipElsewhere,
             ZipError::BadName
             | ZipError::PathTraversal { .. }
-            | ZipError::ControlCharacter { .. } => Remedy::AskForAnother,
+            | ZipError::ControlCharacter { .. }
+            | ZipError::DeviceName { .. } => Remedy::AskForAnother,
             ZipError::Read { .. } | ZipError::Write { .. } => Remedy::CheckFile,
         }
     }
@@ -694,6 +702,13 @@ impl std::fmt::Display for ZipError {
                 f,
                 "the file name {name:?} in this zip file is not allowed, because it holds a \
                  control character, which can hide text on the screen. {NOTHING}"
+            ),
+            ZipError::DeviceName { name } => write!(
+                f,
+                "zip: the file name {name:?} in this zip file is not allowed, because Windows \
+                 uses part of it as the name of a device, such as CON or NUL, and cannot save \
+                 a file under it. Nothing was written. Ask the app's author for a corrected \
+                 zip file."
             ),
         }
     }
@@ -820,6 +835,9 @@ impl<R: std::io::Read + std::io::Seek> Archive<R> {
             }
             if !is_plain_path(&name) {
                 return Err(ZipError::PathTraversal { name });
+            }
+            if name.split('/').any(crate::device_name::is_device_name) {
+                return Err(ZipError::DeviceName { name });
             }
             if flags & (ENCRYPTED | STRONG_ENCRYPTION) != 0 {
                 return Err(ZipError::Encrypted { name });
@@ -1459,6 +1477,53 @@ pub(crate) mod tests {
                 "{name:?} was accepted"
             );
         }
+    }
+
+    /// A part Windows reads as a device, in any letter case and with any extension, is
+    /// refused on every platform, as a file and as a folder above one. Windows would
+    /// open the device instead of writing a file in the app's folder.
+    #[test]
+    fn names_windows_reserves_for_devices_are_refused() {
+        for name in [
+            "CON",
+            "con.txt",
+            "web/nul",
+            "web/NUL.html",
+            "Aux/notes.txt",
+            "prn.tar.gz",
+            "com1",
+            "web/COM9.js",
+            "lpt1.txt",
+            "Lpt9/x.txt",
+            "con .txt",
+            "COM\u{b9}.txt",
+            "lpt\u{b3}",
+        ] {
+            let zip = stored(&[(name.to_owned(), b"bad".as_slice())]).unwrap();
+            let error = match entries(&zip) {
+                Err(error @ ZipError::DeviceName { .. }) => error.to_string(),
+                other => panic!("{name:?} gave {other:?}"),
+            };
+            assert!(error.contains("device"), "{error}");
+            assert!(error.contains("Nothing was written"), "{error}");
+        }
+
+        let names = [
+            "console.txt",
+            "web/icon.svg",
+            "com10.txt",
+            "lpt.txt",
+            "connect/x.txt",
+            "nul_x",
+            "web/.con",
+        ];
+        let listed: Vec<(String, &[u8])> = names
+            .iter()
+            .map(|name| ((*name).to_owned(), b"ok".as_slice()))
+            .collect();
+        let got = entries(&stored(&listed).unwrap()).unwrap();
+        let got: Vec<&str> = got.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(got, names);
     }
 
     /// A name with a control character is refused, whether it names a file or a folder:

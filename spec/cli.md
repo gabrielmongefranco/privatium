@@ -296,6 +296,12 @@ Before unpacking anything:
   or `\`, and must not end with a dot or a space. A name with a drive letter or a
   network share, which Windows would write outside the app's folder, is refused by this
   rule on every platform.
+- Refuses the archive when any part of the name of an entry is a name Windows reserves
+  for a device: `CON`, `PRN`, `AUX`, `NUL`, `COM1` to `COM9`, `LPT1` to `LPT9`, or `COM`
+  or `LPT` followed by a superscript 1, 2 or 3. The name counts in any letter case, alone
+  or followed by spaces or by a dot and an extension, such as `nul.txt` or `web/Con.html`.
+  Windows would open the device instead of writing a file, so such a name is refused on
+  every platform.
 - Refuses the archive when the name of any entry holds a control character (U+0000 to
   U+001F, or U+007F to U+009F). A terminal obeys some of these, so such a name could hide
   a line of the list below.

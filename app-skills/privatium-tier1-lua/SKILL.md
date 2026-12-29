@@ -255,7 +255,8 @@ text.
 Leave `DEFAULT` out of a column: the framework never applies one, so set the value in the
 handler that writes the row (`PV112`). A `REFERENCES` clause is accepted and not enforced.
 Names that start with `pv_` belong to the framework, so an app that declares one does not
-load.
+load. A table may not be named for a Windows device, such as `con`, `nul`, `com1` or
+`lpt1`, in any letter case, because its snapshot files are named after it.
 
 Changing `schema.sql` rematerializes from the logs. This is safe at any time and loses
 nothing; new columns are simply NULL for old events.

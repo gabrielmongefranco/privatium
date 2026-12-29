@@ -43,6 +43,7 @@ use thiserror::Error;
 pub mod app;
 pub mod backup;
 pub mod config;
+mod device_name;
 pub mod discover;
 mod durable;
 pub mod http;

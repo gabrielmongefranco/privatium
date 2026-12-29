@@ -104,6 +104,22 @@ fn refuse_name(name: &str, table: Option<&str>) -> StoreError {
     }
 }
 
+/// The refusal for a table named for a Windows device, such as `con` or `nul`
+/// (`spec/app-contract.md §4.5`). Its snapshot files would be named `con.csv` and
+/// `con.sqlite`, and Windows opens the device instead of a file for either.
+fn refuse_device_name(name: &str) -> StoreError {
+    StoreError::Schema {
+        problem: format!(
+            "the table name `{}` is not allowed. Windows uses it as the name of a device, \
+             such as a printer or a serial port, so the table's snapshot files could not be \
+             saved there. CON, PRN, AUX, NUL, COM1 to COM9 and LPT1 to LPT9 are refused as \
+             table names in any letter case (spec/app-contract.md §4.5). Rename it in \
+             schema.sql.",
+            shown(name)
+        ),
+    }
+}
+
 /// How the materializer stores a column, decided from its declared type
 /// (`spec/data-dictionary.md §2`).
 ///
@@ -316,6 +332,9 @@ fn read_tables(conn: &Connection) -> Result<Vec<Table>, StoreError> {
     for name in names {
         if !is_plain_name(&name) {
             return Err(refuse_name(&name, None));
+        }
+        if crate::device_name::is_device_name(&name) {
+            return Err(refuse_device_name(&name));
         }
         let mut statement = conn
             .prepare("SELECT name, type, \"notnull\" FROM pragma_table_info(?) ORDER BY cid")

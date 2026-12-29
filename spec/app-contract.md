@@ -289,6 +289,12 @@ name in a snapshot (`spec/protocol.md §5.1`), so a name that holds a path separ
 `..` would otherwise point outside the app's own data. A table, view or index name that
 starts with `pv_` is the framework's and is refused too (`spec/data-dictionary.md §5`).
 
+A table name MUST NOT be a name Windows reserves for a device: `CON`, `PRN`, `AUX`, `NUL`,
+`COM1` to `COM9` or `LPT1` to `LPT9`, in any letter case. Windows opens the device instead
+of a file for a name such as `con.csv`, so the table's snapshot files could not be written.
+Such a name is refused at load on every platform, so an app that loads on one computer
+loads on every other. A column or a view never becomes a file and may use such a name.
+
 Changing `schema.sql` rematerializes from the logs. Safe at any time, loses nothing; new
 columns are NULL for old events. A table, view or index that the file no longer declares
 is removed from the cache by that rebuild, and its events stay in the log, so declaring it
