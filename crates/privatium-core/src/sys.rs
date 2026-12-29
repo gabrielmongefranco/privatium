@@ -153,6 +153,10 @@ pub const KIND_LOG_REPLACED: &str = "log.replaced";
 /// to that log until the owner sets the line aside. An `alert`.
 pub const KIND_LOG_UNFINISHED: &str = "log.unfinished";
 
+/// Another device's log file of an app could not be opened or read, so the node serves
+/// the app without it until it can (`spec/protocol.md §10.5`). A `warn`.
+pub const KIND_LOG_UNREADABLE: &str = "log.unreadable";
+
 /// A batch in a log file has fewer lines than its first line announced
 /// (`spec/protocol.md §4.1`): a crash between the write and the disk. Its lines are
 /// skipped by every reader and stay in the file; this row is written once.

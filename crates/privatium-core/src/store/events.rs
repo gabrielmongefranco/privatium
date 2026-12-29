@@ -136,6 +136,39 @@ pub(crate) fn read_log_deferring(
     app: &str,
     cutoff: &str,
 ) -> Result<LogRead, StoreError> {
+    read_log_leaving_out(log_dir, app, cutoff, None)
+}
+
+/// Which segments a reading may leave out when they cannot be opened or read
+/// (`spec/protocol.md §10.5`): those of every device but `own`, whose file is never left
+/// out. The file names of the segments it left out are added to `names`.
+#[derive(Debug)]
+pub(crate) struct LeaveOut<'a> {
+    /// The device whose file is never left out.
+    pub own: &'a str,
+    /// The file names of the segments left out.
+    pub names: Vec<String>,
+}
+
+impl LeaveOut<'_> {
+    /// Whether `segment` belongs to another device than [`own`](Self::own).
+    fn may_leave_out(&self, segment: &Path) -> bool {
+        segment
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(crate::log::parse_segment_name)
+            .is_some_and(|(dev, _)| dev != self.own)
+    }
+}
+
+/// [`read_log_deferring`], leaving out another device's segment that cannot be opened or
+/// read when `leave_out` says so, instead of failing.
+pub(crate) fn read_log_leaving_out(
+    log_dir: &Path,
+    app: &str,
+    cutoff: &str,
+    leave_out: Option<&mut LeaveOut<'_>>,
+) -> Result<LogRead, StoreError> {
     let mut segments: Vec<(PathBuf, u64)> = match fs::read_dir(log_dir) {
         Ok(entries) => listed(entries, log_dir)?
             .into_iter()
@@ -156,7 +189,7 @@ pub(crate) fn read_log_deferring(
     };
     segments.sort();
     let mut deferred = Deferred::default();
-    let (events, read) = read_upto(&segments, app, cutoff, &mut deferred)?;
+    let (events, read) = read_upto(&segments, app, cutoff, &mut deferred, leave_out)?;
     let segments = segments
         .iter()
         .zip(read)
@@ -229,7 +262,7 @@ pub(crate) fn read_log_upto(
     cutoff: &str,
 ) -> Result<(Vec<Event>, Option<u64>), StoreError> {
     let mut deferred = Deferred::default();
-    let (events, _) = read_upto(segments, app, cutoff, &mut deferred)?;
+    let (events, _) = read_upto(segments, app, cutoff, &mut deferred, None)?;
     Ok((events, deferred.lowest_lam))
 }
 
@@ -250,14 +283,16 @@ struct Deferred {
 /// A segment that is gone, or holds fewer than its `len` bytes, is an error rather than
 /// a shorter read. A log only grows, so either means another program, such as a file
 /// syncer that deletes and recreates a file, is replacing it (`spec/protocol.md §10.5`).
-/// The lengths the segments were listed at would count the missing lines as read and
-/// the tables built without them as current. A `len` of `u64::MAX` reads the whole
-/// file.
+/// The lengths the segments were listed at would count the missing lines as read
+/// and the tables built without them as current. A `len` of `u64::MAX` reads the whole
+/// file. With `leave_out`, another device's segment that cannot be opened or read is
+/// left out and named there instead (`spec/protocol.md §10.5`).
 fn read_upto(
     segments: &[(PathBuf, u64)],
     app: &str,
     cutoff: &str,
     deferred: &mut Deferred,
+    mut leave_out: Option<&mut LeaveOut<'_>>,
 ) -> Result<(Vec<Event>, Vec<u64>), StoreError> {
     let horizon: Option<jiff::Timestamp> = cutoff.parse().ok();
     let mut events = Vec::new();
@@ -273,7 +308,21 @@ fn read_upto(
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 return Err(replaced(segment));
             }
-            Err(error) => return Err(unreadable(segment)(error)),
+            Err(error) => {
+                if let Some(leave_out) = leave_out.as_deref_mut()
+                    && leave_out.may_leave_out(segment)
+                {
+                    let name = segment.file_name().map(|name| name.to_string_lossy());
+                    leave_out
+                        .names
+                        .extend(name.map(std::borrow::Cow::into_owned));
+                    // Listed at its listed length, which the store sets aside for this
+                    // segment rather than counting as read.
+                    read.push(*len);
+                    continue;
+                }
+                return Err(unreadable(segment)(error));
+            }
         };
         read.push(bytes.len() as u64);
         let text = whole_lines(&bytes);

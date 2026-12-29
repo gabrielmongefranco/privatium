@@ -2159,6 +2159,7 @@ impl Node {
             .get(slug)
             .and_then(|record| record.materialized.restore.clone());
         let mut store = Store::open_with(&self.paths, slug, schema).map_err(boxed)?;
+        store.leave_out_unreadable_except(self.identity.id().as_str());
         if let Some(record) = self.state.get(slug) {
             store.restore_watermark(record.materialized.clone());
         }

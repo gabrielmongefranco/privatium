@@ -30,7 +30,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::store::events::{self, Event};
 use crate::store::snapshot::{self, Manifest, SnapshotId};
-use crate::store::{Store, StoreError, csv, materialize};
+use crate::store::{LogRead, Store, StoreError, csv, materialize};
 
 /// One of `§5.3`'s three tiers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -255,10 +255,11 @@ impl Store {
     /// The log is read once, here, and every tier and check works from that reading.
     pub fn restore(&mut self, cutoff: &str) -> Result<Restored, StoreError> {
         // The watermark is the lengths this reading took, as `materialize` records them.
-        let events::LogRead {
+        let LogRead {
             events,
             deferred,
             segments,
+            left_out,
         } = self.read_log_deferring(cutoff)?;
         let attempt = self.attempt(&events, true)?;
         let restored = match attempt.loaded {
@@ -285,6 +286,7 @@ impl Store {
         self.record_restore(&restored);
         self.watermark.segments = segments;
         self.set_deferred(deferred);
+        self.note_left_out(left_out);
         Ok(restored)
     }
 

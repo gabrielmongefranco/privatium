@@ -202,12 +202,8 @@ impl Node {
                     let before = held_before(&self.paths, app, &added, &cutoff)?;
                     let recovered = loaded.log.rescan()?;
                     audit_recovery(&mut self.sys, app, &recovered)?;
-                    let events::LogRead {
-                        events: after,
-                        deferred,
-                        ..
-                    } = events::read_log_deferring(loaded.log.log_dir(), app, &cutoff)
-                        .map_err(boxed)?;
+                    let read = loaded.store.read_log_deferring(&cutoff).map_err(boxed)?;
+                    let (after, deferred) = (read.events, read.deferred);
                     // Only a device whose file was opened for its range can hold new
                     // events; one refused before anything was written added none.
                     let accepted = after
@@ -343,13 +339,17 @@ impl Node {
                 (_, known) => {
                     let known = known.unwrap_or_default();
                     let reader = crate::log::Reader::open(&self.paths.app_log_dir(app))?;
-                    let recovered = crate::log::recover(
+                    let mut recovered = crate::log::recover(
                         &reader,
                         self.id(),
                         known.lam,
                         &known.heads,
                         jiff::Timestamp::now(),
+                        app != sys::SLUG,
                     )?;
+                    // No app is served from this data, so nothing is shown without a file
+                    // left out here; the owner hears about it when the app loads.
+                    recovered.unreadable.clear();
                     audit_recovery(&mut self.sys, app, &recovered)?;
                     self.state.set(app, recovered.lam.get(), recovered.heads);
                 }

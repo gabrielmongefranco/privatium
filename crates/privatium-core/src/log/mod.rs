@@ -22,7 +22,7 @@
 // You should have received a copy of the GNU General Public License along
 // with this program. If not, see <https://www.gnu.org/licenses/>.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
@@ -45,6 +45,7 @@ pub use envelope::Op;
 pub use lamport::Lamport;
 pub use reader::{
     Incomplete, Line, Lines, Malformed, Reader, Recovered, Rejected, Segment, Skew, Unfinished,
+    Unreadable,
 };
 pub use writer::{Batch, Durability, Writer};
 
@@ -126,6 +127,9 @@ pub struct AppLog {
     unfinished: Option<u64>,
     /// The unfinished line the owner was last told about, so each is reported once.
     unfinished_reported: Option<u64>,
+    /// Other devices' files the last scan left out because they could not be read
+    /// (`spec/protocol.md §10.5`), so each is reported once while it stays unreadable.
+    unreadable_reported: BTreeSet<PathBuf>,
 }
 
 /// What [`AppLog::set_aside_unfinished_line`] moved.
@@ -138,6 +142,32 @@ pub struct SetAside {
     pub bytes: u64,
     /// What the scan after the move found, for the owner to hear about as at open.
     pub recovered: Recovered,
+}
+
+/// Whether a scan of `slug`'s log leaves out another device's file it cannot read
+/// (`spec/protocol.md §10.5`). Every app's does. `_sys`'s does not, because its files
+/// hold the revocations that decide who may connect (`§2.3.4`), and building it without
+/// one could let a removed device connect again.
+fn skips_unreadable(slug: &str) -> bool {
+    slug != crate::sys::SLUG
+}
+
+/// Say on standard error which of another device's files a scan of `slug` left out,
+/// whose they are, and what the owner can do. The caller writes the audit row.
+fn report_unreadable(slug: &str, left_out: &[Unreadable]) {
+    for file in left_out {
+        eprintln!(
+            "privatium: {slug}: {}: this log file from another device ({}) cannot be read \
+             ({}). Privatium shows this app without that device's records until it can read \
+             the file. If a file sync program keeps this folder, let it download the file, \
+             for example by keeping the folder on this computer. Otherwise check that your \
+             user account may read the file. Privatium reads the file when it next starts, \
+             or when this app's files next change.",
+            file.segment.display(),
+            file.dev,
+            file.problem
+        );
+    }
 }
 
 impl AppLog {
@@ -163,8 +193,15 @@ impl AppLog {
         let known_heads = known.map_or(&empty, |record| &record.heads);
 
         let reader = Reader::open(&log_dir)?;
-        let recovered =
-            reader::recover(&reader, dev, known_lam, known_heads, jiff::Timestamp::now())?;
+        let recovered = reader::recover(
+            &reader,
+            dev,
+            known_lam,
+            known_heads,
+            jiff::Timestamp::now(),
+            skips_unreadable(slug),
+        )?;
+        report_unreadable(slug, &recovered.unreadable);
 
         if let Some(on_disk) = recovered.own_missing_after {
             eprintln!(
@@ -213,6 +250,11 @@ impl AppLog {
             unfinished,
             // Reported by the caller from what comes back here.
             unfinished_reported: unfinished,
+            unreadable_reported: recovered
+                .unreadable
+                .iter()
+                .map(|left_out| left_out.segment.clone())
+                .collect(),
         };
         // The whole lines before the unfinished one are read and served; nothing is
         // appended after it until it is finished or set aside (`§4.1`).
@@ -399,12 +441,13 @@ impl AppLog {
     /// until a later scan reads the file to its end on a line boundary (`§4.1`).
     fn scan(&mut self) -> Result<Recovered> {
         let reader = Reader::open(&self.log_dir)?;
-        let recovered = reader::recover(
+        let mut recovered = reader::recover(
             &reader,
             &self.dev,
             self.lamport.get(),
             &self.heads,
             jiff::Timestamp::now(),
+            skips_unreadable(&self.slug),
         )?;
         // Every whole line was read, so the counters follow them even while the writer
         // stays closed over an unfinished line.
@@ -421,6 +464,20 @@ impl AppLog {
         }
         self.unfinished = None;
         self.writer.reconcile(recovered.own_seq)?;
+        // Only a file newly left out is reported; one that reads again is forgotten, so
+        // it is reported again if it stops reading later.
+        let previous = std::mem::replace(
+            &mut self.unreadable_reported,
+            recovered
+                .unreadable
+                .iter()
+                .map(|left_out| left_out.segment.clone())
+                .collect(),
+        );
+        recovered
+            .unreadable
+            .retain(|left_out| !previous.contains(&left_out.segment));
+        report_unreadable(&self.slug, &recovered.unreadable);
         Ok(recovered)
     }
 

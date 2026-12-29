@@ -470,8 +470,8 @@ Security-relevant events. Replicated, so a pairing on the laptop is visible from
 `device.revoked`, `key.mismatch`, `app.installed`, `app.enabled`, `app.disabled`,
 `app.load_failed`, `lua.limit_exceeded`, `snapshot.created`, `snapshot.pruned`,
 `restore.tier2`, `restore.tier3`, `clock.skew`, `event.rejected`, `batch.incomplete`,
-`log.replaced`, `log.unfinished`, `sync.peer_seen`, `sync.incomplete`, `sync.diverged`,
-`config.changed`.
+`log.replaced`, `log.unfinished`, `log.unreadable`, `sync.peer_seen`, `sync.incomplete`,
+`sync.diverged`, `config.changed`.
 
 `lua.limit_exceeded` (`spec/lua-api.md §5`) is `warn`, its `subject` the app, and its
 `detail` names the route, which limit (`instructions` | `memory` | `seconds`), and what
@@ -502,6 +502,12 @@ log and once when a running node finds it. Its `subject` is the app, and its `de
 names the app, the segment and the byte offset where the unfinished line starts. When the
 file is `_sys`'s own, the row cannot be written, and the node reports it on standard error
 and on its settings page instead.
+
+`log.unreadable` (`spec/protocol.md §10.5`) is `warn`, written by a node that could not
+open or read another device's log file of an app and serves the app without it until it
+can, once each time it opens that app's log and once when a running node finds it. Its
+`subject` is the app, and its `detail` names the app, the segment and the device. A
+`_sys` file that cannot be read stops the node instead, so it has no row.
 
 `key.mismatch`, `node.admitted`, `node.revoked`, `cluster.rotated`, `restore.tier3`,
 `log.replaced` and `log.unfinished` MUST be `alert` and MUST surface in the UI, not only

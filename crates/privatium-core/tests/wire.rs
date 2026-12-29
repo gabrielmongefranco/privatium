@@ -1529,6 +1529,46 @@ async fn test_settings_set_aside_moves_the_incomplete_line_of_the_space() {
     assert_eq!(fs::read(&sys_log).unwrap(), before[..whole]);
 }
 
+/// An app served without another device's log file that cannot be read says so on its
+/// card, names the file and what to do, and the warning goes once the file reads again
+/// (`spec/protocol.md §10.5`). File modes are how the test makes the file unreadable.
+#[cfg(unix)]
+#[tokio::test]
+async fn test_settings_apps_names_a_log_file_of_another_device_that_cannot_be_read() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let root = tempfile::tempdir().unwrap();
+    let (handler, log) = write_cleared(&root);
+    drop(handler);
+    let peer = log.with_file_name("k7m2q9xf.jsonl");
+    hand_append(
+        &peer,
+        r#"{"seq":1,"lam":1,"ts":"2026-01-01T00:00:00.000Z","dev":"k7m2q9xf","app":"cleared","op":"put","tbl":"profile","id":"p","d":{"display_name":"Example"}}"#,
+        "\n",
+    );
+    fs::set_permissions(&peer, fs::Permissions::from_mode(0o000)).unwrap();
+    // An administrator account reads a file whatever its mode says, and then there is
+    // nothing here to check.
+    if fs::File::open(&peer).is_ok() {
+        return;
+    }
+    let handler = self::handler(&root);
+    let apps = body_of(handler.handle(get("/settings/apps")).await).await;
+    fs::set_permissions(&peer, fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(apps.contains("Some records of"), "{apps}");
+    assert!(apps.contains("<code>k7m2q9xf.jsonl</code>"), "{apps}");
+    assert!(apps.contains("file sync program"), "{apps}");
+    assert!(a11y::check(&apps, Unit::Document).is_empty());
+
+    hand_append(
+        &peer,
+        r#"{"seq":2,"lam":2,"ts":"2026-01-01T00:00:01.000Z","dev":"k7m2q9xf","app":"cleared","op":"put","tbl":"profile","id":"q","d":{"display_name":"Example"}}"#,
+        "\n",
+    );
+    let apps = body_of(handler.handle(get("/settings/apps")).await).await;
+    assert!(!apps.contains("Some records of"), "{apps}");
+}
+
 // ---------------------------------------------------------------------------------------
 // Backup data
 // ---------------------------------------------------------------------------------------

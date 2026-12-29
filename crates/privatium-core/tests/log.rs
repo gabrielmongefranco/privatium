@@ -754,12 +754,12 @@ fn test_spec_4_1_line_naming_another_device_than_its_file_moves_no_head() {
     assert_eq!(saved.get(foreign_dev), Some(&1));
 }
 
-/// A log file of another device that this node cannot read stops the scan with an error
-/// that says whose file it is and what the owner can do, and the scan succeeds again
-/// once the file can be read.
+/// A log file of another device that this node cannot read is left out of an app's log
+/// and named, with its device and what the operating system said, so the owner can be
+/// told (`spec/protocol.md §10.5`). The next scan reads it once it can be read.
 #[cfg(unix)]
 #[test]
-fn test_an_unreadable_log_of_another_device_says_what_to_do() {
+fn test_an_unreadable_app_log_of_another_device_is_left_out_and_named() {
     use std::os::unix::fs::PermissionsExt as _;
 
     let root = tempfile::tempdir().unwrap();
@@ -781,20 +781,18 @@ fn test_an_unreadable_log_of_another_device_says_what_to_do() {
         return;
     }
 
-    let error = Session::try_open(root.path()).unwrap_err();
+    let session = Session::open(root.path());
     fs::set_permissions(&peer, fs::Permissions::from_mode(0o600)).unwrap();
-
-    assert!(
-        matches!(error, Error::ForeignUnreadable { .. }),
-        "{error:?}"
-    );
-    let message = error.to_string();
-    assert!(message.contains("k7m2q9xf.jsonl"), "{message}");
-    assert!(message.contains("another device"), "{message}");
-    assert!(message.contains("file sync program"), "{message}");
-    assert!(message.contains("Then try again"), "{message}");
+    let left_out = &session.recovered.unreadable;
+    assert_eq!(left_out.len(), 1, "{left_out:?}");
+    assert_eq!(left_out[0].segment, peer);
+    assert_eq!(left_out[0].dev, "k7m2q9xf");
+    assert!(!left_out[0].problem.is_empty());
+    assert_eq!(session.recovered.heads.get("k7m2q9xf"), None);
+    session.close();
 
     let session = Session::open(root.path());
+    assert!(session.recovered.unreadable.is_empty());
     assert_eq!(session.recovered.heads.get("k7m2q9xf"), Some(&1));
 }
 

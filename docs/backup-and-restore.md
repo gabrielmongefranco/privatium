@@ -93,10 +93,18 @@ log files, so two computers never edit the same file. When a copy arrives, Priva
 it on the next page load. It ignores the temporary files a syncer leaves beside the logs.
 
 With Dropbox, OneDrive or Drive, set the folder to be kept on this computer, not
-online-only. Privatium has to read every log file. If a log file from another computer
-cannot be read, for example because it is online-only and the computer is offline,
-Privatium does not start, or does not load that app. The message names the file and says
-what to do. Nothing is lost, and Privatium works again once the file can be read.
+online-only. Privatium has to read every log file. A log file from another computer may
+not be readable, for example because it is online-only and this computer is offline.
+
+- For an app, Privatium shows the app without that computer's records. It says so once in
+  a message when it starts, and the app's card on the **Apps** settings page names the file
+  until Privatium can read it. Privatium reads the file when it next starts, or when the
+  file next changes.
+- For Privatium's own records, Privatium does not start. Those records include which
+  devices and computers you removed, and without them a removed device could connect
+  again.
+
+Either message names the file and says what to do. Nothing is lost.
 
 Syncthing can also keep two computers in step, each running Privatium, as long as the two
 were never joined into one cluster. That works the same way, and each computer shows the

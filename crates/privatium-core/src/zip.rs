@@ -1521,7 +1521,7 @@ pub(crate) mod tests {
             .iter()
             .map(|name| ((*name).to_owned(), b"ok".as_slice()))
             .collect();
-        let got = entries(&stored(&listed).unwrap()).unwrap();
+        let got = entries(&stored(&listed).unwrap(), Limits::APP).unwrap();
         let got: Vec<&str> = got.iter().map(|(name, _)| name.as_str()).collect();
         assert_eq!(got, names);
     }

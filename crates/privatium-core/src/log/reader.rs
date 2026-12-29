@@ -375,6 +375,22 @@ pub struct Recovered {
     /// Set when this node's own file ends in the middle of a line (`§4.1`): where that
     /// unfinished line starts. Every whole line before it was read.
     pub unfinished: Option<Unfinished>,
+    /// Another device's files that could not be opened or read and were left out of this
+    /// scan, when the caller asked for that (`§10.5`). Their devices keep the heads
+    /// recorded before.
+    pub unreadable: Vec<Unreadable>,
+}
+
+/// Another device's log file that could not be opened or read, such as one a file sync
+/// program keeps online only, and was left out of a scan (`§10.5`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unreadable {
+    /// The segment.
+    pub segment: PathBuf,
+    /// The device it belongs to.
+    pub dev: String,
+    /// What the operating system said.
+    pub problem: String,
 }
 
 /// This node's own file ends in the middle of a line (`§4.1`): what a power cut, a crash
@@ -424,12 +440,18 @@ struct Parsed {
 /// **On this node's own torn tail.** The scan reads every whole line before it and records
 /// where it starts in [`Recovered::unfinished`]; what to do about it is the caller's
 /// decision (`§4.1`).
+///
+/// **On another device's file that cannot be read.** With `skip_unreadable`, which an
+/// app's log passes, the whole file is left out and named in [`Recovered::unreadable`]
+/// (`§10.5`). Without it, as for `_sys`, whose files decide who may connect, the scan
+/// stops with [`Error::ForeignUnreadable`]. This node's own file is never left out.
 pub(crate) fn recover(
     reader: &Reader,
     own: &NodeId,
     known_lam: u64,
     known_heads: &BTreeMap<String, u64>,
     now: jiff::Timestamp,
+    skip_unreadable: bool,
 ) -> Result<Recovered> {
     let mut out = Recovered {
         lam: Lamport::new(known_lam),
@@ -450,7 +472,27 @@ pub(crate) fn recover(
             Error::Io { path, source } if foreign => Error::ForeignUnreadable { path, source },
             other => other,
         };
-        for line in segment.lines().map_err(named)? {
+        // Left out whole, as the tables leave it out (`store::events`), so the counters
+        // and the tables agree on what was read.
+        let skip = |out: &mut Recovered, source: &std::io::Error| {
+            out.unreadable.push(Unreadable {
+                segment: segment.path().to_path_buf(),
+                dev: segment.dev().to_owned(),
+                problem: source.to_string(),
+            });
+        };
+        let lines = match segment.lines() {
+            Ok(lines) => lines,
+            Err(Error::Io { source, .. })
+                if foreign && skip_unreadable && source.kind() != std::io::ErrorKind::NotFound =>
+            {
+                skip(&mut out, &source);
+                continue;
+            }
+            Err(error) => return Err(named(error)),
+        };
+        let mut readable = true;
+        for line in lines {
             // Another device's torn tail is a line its origin has not finished; the
             // receiver completes it when the rest arrives (`§10.2`), so the scan stops
             // there. This node's own torn tail is its own failed append (`§4.1`).
@@ -461,6 +503,11 @@ pub(crate) fn recover(
                         segment: path,
                         offset,
                     });
+                    break;
+                }
+                Err(Error::Io { source, .. }) if foreign && skip_unreadable => {
+                    skip(&mut out, &source);
+                    readable = false;
                     break;
                 }
                 other => other.map_err(named)?,
@@ -493,7 +540,9 @@ pub(crate) fn recover(
                 offset: line.offset(),
             });
         }
-        segments.push((segment, parsed));
+        if readable {
+            segments.push((segment, parsed));
+        }
     }
     let mut on_disk: BTreeMap<&str, u64> = BTreeMap::new();
     for (segment, parsed) in &segments {
@@ -587,6 +636,15 @@ pub(crate) fn recover(
             if is_ours {
                 own_tail_ts = Some(meta.ts);
             }
+        }
+    }
+
+    // A device whose file was left out keeps the head recorded before, so what it
+    // wrote is not reported again once the file reads.
+    for left_out in &out.unreadable {
+        if let Some(&known) = known_heads.get(&left_out.dev) {
+            let head = out.heads.entry(left_out.dev.clone()).or_default();
+            *head = (*head).max(known);
         }
     }
 

@@ -1027,6 +1027,15 @@ fn apps_page(cx: &Context<'_>, body: &mut String) -> Result<()> {
                 row.title.as_deref().unwrap_or(&row.slug),
             ));
         }
+        if let Some(app) = loaded {
+            let left_out: Vec<&str> = app.store().left_out().collect();
+            if !left_out.is_empty() {
+                body.push_str(&unreadable_notice(
+                    row.title.as_deref().unwrap_or(&row.slug),
+                    &left_out,
+                ));
+            }
+        }
 
         // Both actions are the owner's alone, so a session is shown neither. Backup data
         // copies files, so it is offered for an app that did not load as long as the app
@@ -1300,6 +1309,33 @@ fn unfinished_notice(cx: &Context<'_>, slug: &str, title: &str) -> String {
         "<div class=\"pv-notice pv-notice-alert\">{}<div><p>{what} A power cut, a crash or a \
          full disk during a write leaves one behind.</p>{next}</div></div>\n",
         icon("shield-exclamation")
+    )
+}
+
+/// The warning an app's card shows while the app is served without another device's log
+/// files that could not be read (`spec/protocol.md §10.5`): which files, and what the
+/// owner can do. `title` names the app. Shown with its icon and its words, so it does
+/// not depend on color.
+fn unreadable_notice(title: &str, files: &[&str]) -> String {
+    let title = escape(title);
+    let names = files
+        .iter()
+        .map(|file| format!("<code>{}</code>", escape(file)))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let (some, which, changes) = if files.len() == 1 {
+        ("a history file", "it", "it next changes")
+    } else {
+        ("history files", "them", "they next change")
+    };
+    format!(
+        "<div class=\"pv-notice pv-notice-warn\">{}<div><p>Some records of {title} from \
+         other devices are not shown, because Privatium cannot read {some} on this \
+         computer: {names}.</p><p>If a file sync program keeps this folder, let it download \
+         {which}, for example by keeping the folder on this computer. Otherwise check that \
+         your user account may read {which}. Privatium reads {which} when it next starts, or \
+         when {changes}.</p></div></div>\n",
+        icon("exclamation-triangle")
     )
 }
 

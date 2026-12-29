@@ -168,11 +168,12 @@ pub enum Error {
         /// Byte offset of the incomplete line.
         offset: u64,
     },
-    /// A log file of another device could not be opened or read. The scan stops rather
-    /// than leave the file out: the tables built from `_sys` decide who may connect, and
-    /// a build without a device's lines would forget what that device recorded.
+    /// A `_sys` log file of another device could not be opened or read. The scan stops
+    /// rather than leave the file out: the tables built from `_sys` decide who may
+    /// connect, and a build without a device's lines would forget the devices and nodes
+    /// it removed (`spec/protocol.md §10.5`). An app's log leaves such a file out instead.
     #[error(
-        "{path}: this log file from another device cannot be read ({source}). Privatium stops here rather than work without that device's records. If a file sync program keeps this folder, wait until it has downloaded the file. Otherwise check that your user account may read the file. Then try again"
+        "{path}: this log file from another device cannot be read ({source}). It holds Privatium's own records from that device, including which devices and computers were removed from your space, so Privatium does not start without it: a removed device could otherwise connect again. If a file sync program keeps this folder, wait until it has downloaded the file. Otherwise check that your user account may read the file. Then try again"
     )]
     ForeignUnreadable {
         /// The log file.
@@ -1977,6 +1978,22 @@ fn audit_scan_findings(sys_log: &mut AppLog, app: &str, recovered: &log::Recover
 
     if let Some(unfinished) = &recovered.unfinished {
         audit_unfinished(sys_log, app, &unfinished.segment, unfinished.offset)?;
+    }
+
+    // Another device's file of this app that could not be read, left out until it can
+    // (`spec/protocol.md §10.5`). The log said so on standard error as it found it.
+    for left_out in &recovered.unreadable {
+        let detail = serde_json::to_string(&serde_json::json!({
+            "app": app,
+            "segment": file_name(&left_out.segment),
+            "device": left_out.dev,
+        }))?;
+        let at = log::now();
+        sys_log.put(
+            sys::AUDIT,
+            &new_ulid(),
+            &sys::AuditRow::warn(&at, sys::KIND_LOG_UNREADABLE, Some(app), &detail),
+        )?;
     }
 
     Ok(())
