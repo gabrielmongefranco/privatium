@@ -590,14 +590,12 @@ fn attach(conn: &Connection, alias: &str, path: &std::path::Path) -> Result<(), 
     .map_err(|e| crate::store::schema::first_line(&e.to_string()))
 }
 
-/// A file path as the part of an SQLite `file:` address after `file:`, for the platform
-/// this program runs on.
+/// A file path as the part of an SQLite `file:` address after `file:`.
 fn uri_path(path: &std::path::Path) -> String {
-    uri_path_for(&path.display().to_string(), cfg!(windows))
+    uri_path_for(&path.display().to_string())
 }
 
-/// A file path as the part of an SQLite `file:` address after `file:`; `windows` says
-/// whether `text` is a Windows path.
+/// A file path, as text, as the part of an SQLite `file:` address after `file:`.
 ///
 /// SQLite reads `?` as the start of the options, `#` as the end of the file name and `%`
 /// as the start of an escape, so each of them is written as its escape, and so is a
@@ -605,32 +603,17 @@ fn uri_path(path: &std::path::Path) -> String {
 /// make SQLite create an empty file named by the text before it.
 ///
 /// SQLite refuses an address whose `//` is followed by anything but `/` or `localhost`,
-/// so an absolute path is written after an empty authority (`file:///home/...`), and a
-/// network share keeps its two leading slashes (`file:////server/share/...`).
+/// so a path that starts with a slash is written after an empty authority
+/// (`file:///home/...`), and one with two leading slashes keeps them
+/// (`file:////server/share/...`).
 ///
-/// On Windows a backslash becomes a slash, which is how such an address spells a Windows
-/// path, and the long-path forms `\\?\C:\` and `\\?\UNC\server\share\` become the
-/// ordinary forms they stand for, since `?` cannot appear in the address as itself. Such a
-/// path longer than the ordinary Windows limit then fails to open, and the restore moves
-/// on to the next tier. A backslash is an ordinary character in a Unix file name, so it is
-/// kept there.
-fn uri_path_for(text: &str, windows: bool) -> String {
+/// Every other character is kept as it is. SQLite gives a backslash no meaning in an
+/// address, and Windows needs one in a long-path form such as `\\?\C:\` or
+/// `\\?\UNC\server\share\`, which `fs::canonicalize` gives and which lets Windows open
+/// a file whose path is longer than 260 characters. A backslash is an ordinary character
+/// in a Unix file name.
+fn uri_path_for(path: &str) -> String {
     use std::fmt::Write as _;
-    let mut path = std::borrow::Cow::Borrowed(text);
-    if windows {
-        if let Some(rest) = text.strip_prefix(r"\\?\") {
-            let share = rest
-                .get(..4)
-                .filter(|unc| unc.eq_ignore_ascii_case(r"UNC\"))
-                .and(rest.get(4..));
-            if let Some(share) = share {
-                path = format!(r"\\{share}").into();
-            } else if rest.as_bytes().get(1) == Some(&b':') {
-                path = rest.into();
-            }
-        }
-        path = path.replace('\\', "/").into();
-    }
     let mut out = String::with_capacity(path.len() + 2);
     if path.starts_with('/') {
         out.push_str("//");
@@ -791,30 +774,29 @@ mod tests {
         assert!(!rescued.unexpected());
     }
 
-    /// A Windows path becomes an address SQLite opens: a drive path as it is with forward
-    /// slashes, and a network share or a long-path (`\\?\`) form behind an empty
-    /// authority, since SQLite refuses any host name in that place.
+    /// A Windows path becomes an address SQLite opens with its backslashes kept: a drive
+    /// path, a network share, and a long-path (`\\?\`) form, whose `?` is escaped so the
+    /// prefix reaches Windows whole. A path spelled with forward slashes is written after an
+    /// empty authority, since SQLite refuses any host name in that place.
     #[test]
     fn a_windows_path_becomes_an_address_sqlite_accepts() {
         for (path, address) in [
-            (r"C:\Users\a\t.sqlite", "C:/Users/a/t.sqlite"),
+            (r"C:\Users\a\t.sqlite", r"C:\Users\a\t.sqlite"),
             (
                 r"\\server\share\data\t.sqlite",
-                "////server/share/data/t.sqlite",
+                r"\\server\share\data\t.sqlite",
             ),
-            (r"\\?\C:\data\t.sqlite", "C:/data/t.sqlite"),
+            (r"\\?\C:\data\t.sqlite", r"\\%3F\C:\data\t.sqlite"),
             (
                 r"\\?\UNC\server\share\t.sqlite",
-                "////server/share/t.sqlite",
+                r"\\%3F\UNC\server\share\t.sqlite",
             ),
-            (
-                r"\\?\unc\server\share\t.sqlite",
-                "////server/share/t.sqlite",
-            ),
-            (r"\\.\D:\t.sqlite", "////./D:/t.sqlite"),
-            (r"C:\My #1 ?%\t.sqlite", "C:/My %231 %3F%25/t.sqlite"),
+            (r"\\.\D:\t.sqlite", r"\\.\D:\t.sqlite"),
+            ("//server/share/t.sqlite", "////server/share/t.sqlite"),
+            ("C:/data/t.sqlite", "C:/data/t.sqlite"),
+            (r"C:\My #1 ?%\t.sqlite", r"C:\My %231 %3F%25\t.sqlite"),
         ] {
-            assert_eq!(uri_path_for(path, true), address, "{path}");
+            assert_eq!(uri_path_for(path), address, "{path}");
         }
     }
 
@@ -831,8 +813,24 @@ mod tests {
             ("/home/a\nb/t.sqlite", "///home/a%0Ab/t.sqlite"),
             ("relative/t.sqlite", "relative/t.sqlite"),
         ] {
-            assert_eq!(uri_path_for(path, false), address, "{path}");
+            assert_eq!(uri_path_for(path), address, "{path}");
         }
+    }
+
+    /// A small table file for the attach tests, made at `path`.
+    fn table_file(path: &std::path::Path) {
+        Connection::open(path)
+            .unwrap()
+            .execute_batch("CREATE TABLE t (id TEXT); INSERT INTO t VALUES ('a');")
+            .unwrap();
+    }
+
+    /// The one row of the table file attached from `path`.
+    fn attached_row(path: &std::path::Path) -> String {
+        let conn = Connection::open_in_memory().unwrap();
+        attach(&conn, "snap", path).unwrap();
+        conn.query_row("SELECT id FROM snap.t", [], |row| row.get(0))
+            .unwrap()
     }
 
     /// SQLite opens the address made for a path that starts with two slashes, which the
@@ -843,17 +841,32 @@ mod tests {
     fn sqlite_attaches_a_file_named_by_a_path_with_two_leading_slashes() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("t.sqlite");
-        Connection::open(&file)
-            .unwrap()
-            .execute_batch("CREATE TABLE t (id TEXT); INSERT INTO t VALUES ('a');")
-            .unwrap();
+        table_file(&file);
         let doubled = std::path::PathBuf::from(format!("/{}", file.display()));
-        let conn = Connection::open_in_memory().unwrap();
-        attach(&conn, "snap", &doubled).unwrap();
-        let id: String = conn
-            .query_row("SELECT id FROM snap.t", [], |row| row.get(0))
-            .unwrap();
-        assert_eq!(id, "a");
+        assert_eq!(attached_row(&doubled), "a");
+    }
+
+    /// SQLite opens a table file named by a long-path (`\\?\`) form, the form
+    /// `fs::canonicalize` gives on Windows, including one longer than the 260 characters
+    /// an ordinary Windows path may have.
+    #[cfg(windows)]
+    #[test]
+    fn sqlite_attaches_a_file_named_by_a_long_windows_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("t.sqlite");
+        table_file(&file);
+        let verbatim = std::fs::canonicalize(&file).unwrap();
+        assert!(verbatim.display().to_string().starts_with(r"\\?\"));
+        assert_eq!(attached_row(&verbatim), "a");
+
+        let mut deep = std::fs::canonicalize(dir.path()).unwrap();
+        while deep.as_os_str().len() < 300 {
+            deep.push("a-folder-name-of-forty-characters-or-so");
+        }
+        std::fs::create_dir_all(&deep).unwrap();
+        let long = deep.join("t.sqlite");
+        std::fs::rename(&verbatim, &long).unwrap();
+        assert_eq!(attached_row(&long), "a");
     }
 
     /// The audit detail is JSON a person can read: the reason is tagged, not numbered.
