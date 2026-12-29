@@ -1449,10 +1449,11 @@ async fn test_backup_data_holds_every_file_of_the_app() {
         "attachment; filename=\"cleared-backup.zip\""
     );
     let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
-    let zipped: std::collections::BTreeMap<String, Vec<u8>> = privatium_core::zip::entries(&bytes)
-        .unwrap()
-        .into_iter()
-        .collect();
+    let zipped: std::collections::BTreeMap<String, Vec<u8>> =
+        privatium_core::zip::entries(&bytes, privatium_core::zip::Limits::BACKUP)
+            .unwrap()
+            .into_iter()
+            .collect();
     let on_disk = files_below(&app_data);
     assert!(
         on_disk.contains_key("snap/deep/extra.txt"),
@@ -1489,7 +1490,7 @@ async fn test_backup_data_makes_no_file_when_a_file_cannot_be_read() {
     let response = handler.handle(get(BACKUP)).await;
     assert_eq!(response.status(), StatusCode::OK);
     let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
-    let zipped = privatium_core::zip::entries(&bytes).unwrap();
+    let zipped = privatium_core::zip::entries(&bytes, privatium_core::zip::Limits::BACKUP).unwrap();
     assert!(
         zipped
             .iter()

@@ -271,9 +271,21 @@ mode (`spec/app-contract.md §5.4`), is installed. Before asking for confirmatio
 command says that the app opens only in solo mode and gives the `privatium --solo <slug>`
 command that opens it.
 
-The command reads only a zip file whose files are stored without compression. Most tools
-compress the zip files they make. For a compressed zip file the command writes nothing and
-tells the owner to unzip the file and move the app's folder into `<data-dir>/apps/`.
+The command reads a zip file whose files are stored as they are (method 0) or compressed
+with deflate (method 8), which is what most zip tools and `git archive --format=zip` make.
+It takes each file's sizes and CRC-32 from the central directory, so a file written with a
+data descriptor is read like any other. It refuses a file compressed with any other method,
+an encrypted file, a zip file with Zip64 records, and a zip file split into parts; for
+each it writes nothing and tells the owner to unzip the file with their computer's own
+tool and move the app's folder into `<data-dir>/apps/`.
+
+The command holds the app's files in memory while the owner reads what it will write, so
+it refuses a zip file whose files would unpack to more than 512 MiB, one file or all of
+them together. The check uses the sizes the central directory gives, before anything is
+unpacked, and unpacking stops with an error as soon as a file grows past the size given
+for it, so a small zip file that would unpack to far more fills neither memory nor a
+disk. A file whose data does not unpack to exactly that size, or whose CRC-32 does not
+match, is refused as damaged.
 
 Before unpacking anything:
 - Refuses the archive when the name of any entry is not a plain relative path. Each part

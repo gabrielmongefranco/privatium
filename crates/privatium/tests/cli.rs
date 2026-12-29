@@ -969,11 +969,47 @@ tier = "web"
     assert!(Path::new(&dir).join("apps/cool-app/app.toml").is_file());
 }
 
-/// `§4.1` — a compressed zip file, which is what most tools make, cannot be read. The
-/// command writes nothing and tells the owner the other way to install the app: unzip the
-/// file and move the app's folder into the `apps` folder, which the message names.
+/// `§4.1` — the command reads a zip file whose files are compressed, which is what most
+/// tools make. The fixture is the `hello` example as `git archive --format=zip` writes it,
+/// with deflated files, folder entries and extra fields. Every file arrives byte for byte.
 #[test]
-fn test_spec_cli_4_1_install_tells_the_owner_what_to_do_with_a_compressed_zip() {
+fn test_spec_cli_4_1_install_reads_a_compressed_zip() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = data_dir(&root);
+    let zip_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("fixtures")
+        .join("hello-git-archive.zip");
+
+    let (code, out, err) = privatium(
+        root.path(),
+        &[
+            "--data-dir",
+            &dir,
+            "install",
+            zip_path.to_str().unwrap(),
+            "--yes",
+        ],
+    );
+    assert_eq!(code, 0, "{out}{err}");
+    let installed = Path::new(&dir).join("apps").join("hello");
+    for file in ["app.toml", "app.lua", "views/index.lsp", "static/hello.css"] {
+        assert!(out.contains(&format!("hello/{file}")), "{file}: {out}");
+        assert_eq!(
+            fs::read(installed.join(file)).unwrap(),
+            fs::read(repo().join("apps").join("hello").join(file)).unwrap(),
+            "{file} differs from apps/hello; if that file changed, remake the zip file as \
+             tests/fixtures/README.md says"
+        );
+    }
+}
+
+/// `§4.1` — a zip file whose files would unpack to more than the command reads is
+/// refused before anything is written, however small the zip file is.
+#[test]
+fn test_spec_cli_4_1_install_refuses_a_zip_that_unpacks_to_too_much() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = data_dir(&root);
     let manifest = r#"[app]
 slug = "cool-app"
 title = "Cool App"
@@ -981,18 +1017,20 @@ version = "0.1.0"
 api = 1
 tier = "web"
 "#;
-    let root = tempfile::tempdir().unwrap();
-    let dir = data_dir(&root);
     let mut zip_bytes = privatium_core::zip::stored(&[
-        ("cool-app/app.toml".to_owned(), manifest.as_bytes()),
-        (
-            "cool-app/web/index.html".to_owned(),
-            b"<h1>Cool</h1>".as_slice(),
-        ),
+        ("app.toml".to_owned(), manifest.as_bytes()),
+        ("web/index.html".to_owned(), b"<h1>Cool</h1>".as_slice()),
     ])
     .unwrap();
-    // The method field of the first local file header: 8 is deflate.
-    zip_bytes[8] = 8;
+    // Claim 600 MiB, packed and unpacked, for the second file in its central directory
+    // entry, which gives the sizes a reader checks before it unpacks anything.
+    let central = zip_bytes
+        .windows(4)
+        .rposition(|w| w == [0x50, 0x4b, 0x01, 0x02])
+        .unwrap();
+    for field in [central + 20, central + 24] {
+        zip_bytes[field..field + 4].copy_from_slice(&(600u32 << 20).to_le_bytes());
+    }
     let zip_path = root.path().join("cool-app.zip");
     fs::write(&zip_path, zip_bytes).unwrap();
     let before = walk(root.path());
@@ -1009,12 +1047,9 @@ tier = "web"
     );
     assert_ne!(code, 0, "{out}{err}");
     assert!(out.is_empty(), "{out}");
-    assert!(err.contains("is compressed"), "{err}");
-    assert!(err.contains("Nothing was installed"), "{err}");
-    assert!(err.contains("unzip the file"), "{err}");
-    let apps = Path::new(&dir).join("apps");
-    assert!(err.contains(&apps.display().to_string()), "{err}");
-    assert!(!err.contains("method"), "{err}");
+    assert!(err.contains("web/index.html"), "{err}");
+    assert!(err.contains("512 MB"), "{err}");
+    assert!(err.contains("Nothing was written"), "{err}");
     assert_eq!(walk(root.path()), before, "a file was written");
 }
 

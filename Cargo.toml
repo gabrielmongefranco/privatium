@@ -127,6 +127,16 @@ full_moon = { version = "2.2.0", default-features = false }
 thiserror = "2.0.20"
 anyhow    = "1.0.104"
 
+# Inflate for the zip reader (crates/privatium-core/src/zip.rs): `privatium install` and
+# `privatium restore` read deflated zip files (method 8), which is what most zip tools
+# make. Default features only, so the backend is miniz_oxide, written in Rust, and no C
+# zlib is built. MIT OR Apache-2.0, maintained under the rust-lang organization. 1.1.11
+# (2026-11-06) with miniz_oxide 0.9.1, crc32fast 1.5.6, adler2 2.0.1 and simd-adler32
+# 0.3.10: checked on 2026-12-28, the RustSec advisory database names none of them.
+# Cargo.lock also lists zlib-rs 0.6.10, an optional backend that is not built; its one
+# advisory, RUSTSEC-2024-0401, was fixed in 0.4.0.
+flate2 = "1.1.11"
+
 # Embedding icons, shell assets, and pv.js into the binary.
 include_dir = "0.7.4"
 

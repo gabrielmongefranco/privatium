@@ -8,8 +8,9 @@
 //          end-of-central-directory record — method 0, no data descriptors, no zip64,
 //          and an error instead of an archive when a size, an offset or the entry count
 //          does not fit its field.
-//          Reader: walks local file headers, validates CRC-32, and accepts only names
-//          that are plain relative paths and hold no control character.
+//          Reader: reads the central directory, accepts stored and deflated files (deflate
+//          through flate2), bounds what they unpack to, validates CRC-32, and accepts only
+//          names that are plain relative paths and hold no control character.
 // Notes: See README file for documentation and full license information.
 //
 // Copyright © 2026 Gabriel Mongefranco
@@ -224,18 +225,13 @@ pub fn stored(entries: &[(String, &[u8])]) -> Result<Vec<u8>, TooLarge> {
     Ok(out)
 }
 
-/// CRC-32 (IEEE 802.3, reflected, polynomial `0xEDB88320`), as zip requires.
+/// CRC-32 (IEEE 802.3, reflected, polynomial `0xEDB88320`), as zip requires. The same
+/// implementation the reader checks unpacked files with.
 #[must_use]
 pub fn crc32(data: &[u8]) -> u32 {
-    let mut crc = 0xFFFF_FFFFu32;
-    for byte in data {
-        crc ^= u32::from(*byte);
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
-        }
-    }
-    !crc
+    let mut crc = flate2::Crc::new();
+    crc.update(data);
+    crc.sum()
 }
 
 fn put16(out: &mut Vec<u8>, value: u16) {
@@ -248,155 +244,630 @@ fn put32(out: &mut Vec<u8>, value: u32) {
 
 // ── Reader ─────────────────────────────────────────────────────────────────────
 
-/// Errors from [`entries`].
+const LOCAL_SIGNATURE: u32 = 0x0403_4b50;
+const CENTRAL_SIGNATURE: u32 = 0x0201_4b50;
+const END_SIGNATURE: u32 = 0x0605_4b50;
+const ZIP64_LOCATOR_SIGNATURE: u32 = 0x0706_4b50;
+
+/// The length of the end-of-central-directory record before its comment, and of the
+/// Zip64 locator that comes just before that record when a zip file has one.
+const END_LEN: usize = 22;
+const ZIP64_LOCATOR_LEN: usize = 20;
+
+/// Compression methods (APPNOTE 4.4.5): stored as they are, and deflate.
+const STORED: u16 = 0;
+const DEFLATED: u16 = 8;
+
+/// General purpose flags (APPNOTE 4.4.4): bit 0 marks an encrypted file and bit 6 strong
+/// encryption. Bit 3, sizes and CRC-32 after the data, needs nothing here, because the
+/// reader takes both from the central directory.
+const ENCRYPTED: u16 = 1 << 0;
+const STRONG_ENCRYPTION: u16 = 1 << 6;
+
+/// The longest central directory the reader holds in memory. It lists every file once,
+/// so a backup of 65,534 files with names of a few dozen bytes uses a few megabytes.
+const MAX_DIRECTORY: u64 = 64 << 20;
+
+/// How many bytes are unpacked at a time.
+const CHUNK: usize = 64 * 1024;
+
+/// The largest size a zip file without Zip64 records can give, since all ones tells a
+/// reader to look for one (APPNOTE 4.4.8).
+const LARGEST: u64 = 0xFFFF_FFFE;
+
+/// How much the files in one zip file may unpack to, checked against the sizes the
+/// central directory gives before anything is unpacked. Unpacking stops at a file that
+/// grows past the size given for it, so a small zip file that would unpack to far more,
+/// a zip bomb, never fills memory or a disk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Limits {
+    /// The most one file may unpack to, in bytes.
+    pub file: u64,
+    /// The most all the files together may unpack to, in bytes.
+    pub total: u64,
+}
+
+impl Limits {
+    /// An app's zip file. `privatium install` holds every file in memory while the owner
+    /// reads what it will write, so this stays well below a computer's memory.
+    pub const APP: Self = Self {
+        file: 512 << 20,
+        total: 512 << 20,
+    };
+    /// A backup: what one zip file without Zip64 records can hold, which is the most a
+    /// Backup data file holds.
+    pub const BACKUP: Self = Self {
+        file: LARGEST,
+        total: LARGEST,
+    };
+}
+
+/// Errors from [`Archive`] and [`entries`].
 #[derive(Debug)]
 pub enum ZipError {
-    /// The byte slice does not contain a valid local file header signature at `offset`.
-    BadSignature { offset: usize },
-    /// A local file header field points past the end of the slice.
+    /// No end-of-central-directory record: not a zip file, or one cut short.
+    NotAZip,
+    /// A header does not start with its signature at `offset`.
+    BadSignature {
+        /// Where, in bytes from the start of the zip file.
+        offset: u64,
+    },
+    /// A record or a file's data reaches past where it may end.
     Truncated,
-    /// The stored CRC-32 does not match the data (`entry_name` names the entry).
-    Crc { name: String },
-    /// The compression method is not "stored" (0). This reader cannot decompress, so an
-    /// archive that most zip tools would make is refused at its first compressed entry.
-    Compressed { name: String, method: u16 },
+    /// The CRC-32 of a file's unpacked data does not match the one stored for it.
+    Crc {
+        /// The file.
+        name: String,
+    },
+    /// A file's data does not unpack to the size stored for it, its deflate stream is
+    /// damaged, or its local header names another file or another method than the
+    /// central directory does.
+    Damaged {
+        /// The file.
+        name: String,
+    },
+    /// A file is compressed with a method other than stored (0) or deflate (8).
+    Unsupported {
+        /// The file.
+        name: String,
+        /// The method number.
+        method: u16,
+    },
+    /// A file is encrypted.
+    Encrypted {
+        /// The file.
+        name: String,
+    },
+    /// The zip file has Zip64 records, which this reader does not read.
+    Zip64,
+    /// The zip file is split across several parts.
+    Split,
+    /// A file would unpack to more than [`Limits::file`].
+    FileTooLarge {
+        /// The file.
+        name: String,
+        /// The limit, in bytes.
+        limit: u64,
+    },
+    /// The files together would unpack to more than [`Limits::total`].
+    TotalTooLarge {
+        /// The limit, in bytes.
+        limit: u64,
+    },
+    /// The central directory is longer than [`MAX_DIRECTORY`].
+    DirectoryTooLarge,
+    /// The zip file could not be read.
+    Read {
+        /// What the OS said.
+        source: std::io::Error,
+    },
+    /// An unpacked file could not be written where the caller asked.
+    Write {
+        /// What the OS said.
+        source: std::io::Error,
+    },
     /// An entry name is not valid UTF-8.
     BadName,
     /// An entry name is not a plain relative path (see `is_plain_path`): joined onto a
     /// target folder it could be written outside that folder or over another entry's
     /// file. Refused before any file is written.
-    PathTraversal { name: String },
+    PathTraversal {
+        /// The name.
+        name: String,
+    },
     /// An entry name holds a control character (U+0000 to U+001F, or U+007F to U+009F).
     /// A terminal obeys some of these, so a name printed for the owner could move the
     /// cursor or erase a line of what the owner is asked to approve.
-    ControlCharacter { name: String },
+    ControlCharacter {
+        /// The name.
+        name: String,
+    },
+}
+
+/// What a person can do about a [`ZipError`]. Each command says it in its own words.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Remedy {
+    /// The zip file is damaged or cut short, so a new copy of it may work.
+    GetAgain,
+    /// The zip file uses something this reader does not read, or holds more than it
+    /// unpacks, so the computer's own zip tool may open it.
+    UnzipElsewhere,
+    /// A name in the zip file is refused, so only whoever made it can correct it.
+    AskForAnother,
+    /// The zip file could not be read from the disk.
+    CheckFile,
+}
+
+impl ZipError {
+    /// What a person can do about this error.
+    #[must_use]
+    pub fn remedy(&self) -> Remedy {
+        match self {
+            ZipError::NotAZip
+            | ZipError::BadSignature { .. }
+            | ZipError::Truncated
+            | ZipError::Crc { .. }
+            | ZipError::Damaged { .. } => Remedy::GetAgain,
+            ZipError::Unsupported { .. }
+            | ZipError::Encrypted { .. }
+            | ZipError::Zip64
+            | ZipError::Split
+            | ZipError::FileTooLarge { .. }
+            | ZipError::TotalTooLarge { .. }
+            | ZipError::DirectoryTooLarge => Remedy::UnzipElsewhere,
+            ZipError::BadName
+            | ZipError::PathTraversal { .. }
+            | ZipError::ControlCharacter { .. } => Remedy::AskForAnother,
+            ZipError::Read { .. } | ZipError::Write { .. } => Remedy::CheckFile,
+        }
+    }
+}
+
+/// A size limit as a person reads it: "512 MB" or "about 4 GB".
+fn size_in_words(bytes: u64) -> String {
+    const MB: u64 = 1 << 20;
+    const GB: u64 = 1 << 30;
+    if bytes >= GB {
+        format!("about {} GB", bytes.saturating_add(GB / 2) / GB)
+    } else {
+        format!("{} MB", bytes / MB)
+    }
 }
 
 impl std::fmt::Display for ZipError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        const NOTHING: &str = "Nothing was written.";
         match self {
-            ZipError::BadSignature { offset } => {
-                write!(f, "zip: bad signature at byte {offset}")
-            }
-            ZipError::Truncated => write!(f, "zip: file is truncated"),
-            ZipError::Crc { name } => write!(f, "zip: CRC mismatch in {name:?}"),
-            ZipError::Compressed { name, .. } => write!(
+            ZipError::NotAZip => write!(
                 f,
-                "zip: the file {name:?} in this zip file is compressed, and only a zip file \
-                 that is not compressed can be read"
+                "this is not a zip file, or the end of the zip file is missing. {NOTHING}"
             ),
-            ZipError::BadName => write!(f, "zip: entry name is not valid UTF-8"),
+            ZipError::BadSignature { offset } => write!(
+                f,
+                "the zip file is damaged: the data at byte {offset} is not what its list of \
+                 files says. {NOTHING}"
+            ),
+            ZipError::Truncated => write!(f, "the zip file is damaged or cut short. {NOTHING}"),
+            ZipError::Crc { name } => write!(
+                f,
+                "the file {name:?} in the zip file is damaged: its contents do not match the \
+                 check value stored with them. {NOTHING}"
+            ),
+            ZipError::Damaged { name } => write!(
+                f,
+                "the file {name:?} in the zip file is damaged and cannot be unpacked. {NOTHING}"
+            ),
+            ZipError::Unsupported { name, .. } => write!(
+                f,
+                "the file {name:?} in the zip file is compressed in a way Privatium cannot \
+                 unpack. Privatium reads files that are stored as they are or compressed the \
+                 usual way, called deflate. {NOTHING}"
+            ),
+            ZipError::Encrypted { name } => write!(
+                f,
+                "the file {name:?} in the zip file is protected with a password, and \
+                 Privatium cannot read it. {NOTHING}"
+            ),
+            ZipError::Zip64 => write!(
+                f,
+                "the zip file uses the format for zip files of about 4 GB or more, which \
+                 Privatium cannot read. {NOTHING}"
+            ),
+            ZipError::Split => write!(
+                f,
+                "the zip file is split into parts, and Privatium can read only a zip file in \
+                 one part. {NOTHING}"
+            ),
+            ZipError::FileTooLarge { name, limit } => write!(
+                f,
+                "the file {name:?} in the zip file would unpack to more than {}, which is \
+                 the most Privatium unpacks for one file here. {NOTHING}",
+                size_in_words(*limit)
+            ),
+            ZipError::TotalTooLarge { limit } => write!(
+                f,
+                "the files in the zip file would unpack to more than {} in all, which is the \
+                 most Privatium unpacks here. {NOTHING}",
+                size_in_words(*limit)
+            ),
+            ZipError::DirectoryTooLarge => write!(
+                f,
+                "the list of files in the zip file is longer than {}, which is the most \
+                 Privatium reads. {NOTHING}",
+                size_in_words(MAX_DIRECTORY)
+            ),
+            ZipError::Read { source } => {
+                write!(f, "the zip file could not be read ({source}). {NOTHING}")
+            }
+            ZipError::Write { source } => write!(f, "a file could not be written ({source})."),
+            ZipError::BadName => write!(
+                f,
+                "a file name in the zip file is not valid UTF-8 text. {NOTHING}"
+            ),
             ZipError::PathTraversal { name } => write!(
                 f,
-                "zip: the file name {name:?} in this zip file is not allowed, because it \
-                 could be written outside the app's folder or over another file. Nothing \
-                 was written. Ask the app's author for a corrected zip file."
+                "the file name {name:?} in this zip file is not allowed, because it could be \
+                 written outside the folder it is unpacked into or over another file. \
+                 {NOTHING}"
             ),
             ZipError::ControlCharacter { name } => write!(
                 f,
-                "zip: the file name {name:?} in this zip file is not allowed, because it \
-                 holds a control character, which can hide text on the screen. Nothing was \
-                 written. Ask the app's author for a corrected zip file."
+                "the file name {name:?} in this zip file is not allowed, because it holds a \
+                 control character, which can hide text on the screen. {NOTHING}"
             ),
         }
     }
 }
 
-impl std::error::Error for ZipError {}
-
-/// Walk every local file header in `data` and return `(name, file_data)` pairs in order.
-///
-/// Only method 0 (stored) is accepted. CRC-32 is verified for every entry. An entry name
-/// that is not a plain relative path (`is_plain_path`) is refused, so a returned name
-/// joined onto a target folder names a file inside that folder on every platform. A
-/// name that holds a control character is refused, so a returned name can be printed.
-///
-/// Directory entries (names ending with `/`) are silently skipped; callers need files.
-pub fn entries(data: &[u8]) -> Result<Vec<(String, Vec<u8>)>, ZipError> {
-    let mut pos = 0usize;
-    let mut out = Vec::new();
-
-    while pos + 4 <= data.len() {
-        // Central directory and end-of-central-directory start with different signatures;
-        // stop when we leave the local-file-header section.
-        let sig = u32::from_le_bytes(
-            data[pos..pos + 4]
-                .try_into()
-                .map_err(|_| ZipError::Truncated)?,
-        );
-        if sig == 0x0201_4b50 || sig == 0x0605_4b50 {
-            // Central directory or EOCD record — we have seen every local header.
-            break;
+impl std::error::Error for ZipError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            ZipError::Read { source } | ZipError::Write { source } => Some(source),
+            _ => None,
         }
-        if sig != 0x0403_4b50 {
-            return Err(ZipError::BadSignature { offset: pos });
-        }
+    }
+}
 
-        // Local file header: 30 bytes fixed, then name and extra field.
-        if pos + 30 > data.len() {
+/// One file in a zip file, as its central directory entry gives it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Entry {
+    /// Its path inside the zip file: a plain relative path with no control character.
+    pub name: String,
+    /// How many bytes it unpacks to.
+    pub size: u64,
+    crc: u32,
+    method: u16,
+    compressed: u64,
+    offset: u64,
+}
+
+/// A zip file opened for reading: its central directory read and checked, and each file
+/// unpacked on request.
+///
+/// Opening checks every entry before any file is unpacked: its name (`is_plain_path`,
+/// no control character), its method (stored or deflate), that it is not encrypted, and
+/// its size against the [`Limits`]. Sizes, CRC-32 values and methods come from the
+/// central directory, so a file written with a data descriptor (flag bit 3), whose local
+/// header holds zeros, is read like any other. Folder entries are left out, and Zip64
+/// records and zip files split into parts are refused.
+#[derive(Debug)]
+pub struct Archive<R> {
+    reader: R,
+    files: Vec<Entry>,
+    /// Where the central directory starts. Every file's data ends before it.
+    directory_at: u64,
+}
+
+impl<R: std::io::Read + std::io::Seek> Archive<R> {
+    /// Read and check the central directory of the zip file in `reader`.
+    pub fn open(mut reader: R, limits: Limits) -> Result<Self, ZipError> {
+        use std::io::SeekFrom;
+
+        // The end record sits in the last 22 bytes plus at most a 65,535-byte comment.
+        let len = reader
+            .seek(SeekFrom::End(0))
+            .map_err(|source| ZipError::Read { source })?;
+        let tail_len = len.min((END_LEN + usize::from(u16::MAX)) as u64);
+        let tail_at = len - tail_len;
+        let tail = read_at(&mut reader, tail_at, tail_len)?;
+        let end = find_end(&tail).ok_or(ZipError::NotAZip)?;
+        if end >= ZIP64_LOCATOR_LEN
+            && le32(&tail[end - ZIP64_LOCATOR_LEN..]) == ZIP64_LOCATOR_SIGNATURE
+        {
+            return Err(ZipError::Zip64);
+        }
+        let record = &tail[end..end + END_LEN];
+        let (disk, directory_disk) = (le16(&record[4..]), le16(&record[6..]));
+        let (here, count) = (le16(&record[8..]), le16(&record[10..]));
+        let (directory_len, directory_at) = (le32(&record[12..]), le32(&record[16..]));
+        if count == u16::MAX || directory_len == u32::MAX || directory_at == u32::MAX {
+            return Err(ZipError::Zip64);
+        }
+        if disk != 0 || directory_disk != 0 || here != count {
+            return Err(ZipError::Split);
+        }
+        let (directory_len, directory_at) = (u64::from(directory_len), u64::from(directory_at));
+        if directory_len > MAX_DIRECTORY {
+            return Err(ZipError::DirectoryTooLarge);
+        }
+        if directory_at + directory_len > tail_at + end as u64 {
             return Err(ZipError::Truncated);
         }
-        let method = u16::from_le_bytes([data[pos + 8], data[pos + 9]]);
-        let stored_crc = u32::from_le_bytes([
-            data[pos + 14],
-            data[pos + 15],
-            data[pos + 16],
-            data[pos + 17],
-        ]);
-        let comp_size = u32::from_le_bytes([
-            data[pos + 18],
-            data[pos + 19],
-            data[pos + 20],
-            data[pos + 21],
-        ]) as usize;
-        let name_len = u16::from_le_bytes([data[pos + 26], data[pos + 27]]) as usize;
-        let extra_len = u16::from_le_bytes([data[pos + 28], data[pos + 29]]) as usize;
+        let directory = read_at(&mut reader, directory_at, directory_len)?;
 
-        let name_start = pos + 30;
-        let data_start = name_start + name_len + extra_len;
-        let data_end = data_start + comp_size;
+        let mut files = Vec::new();
+        let mut total = 0u64;
+        let mut at = 0usize;
+        for _ in 0..count {
+            let fixed = directory
+                .get(at..at + CENTRAL_ENTRY_LEN as usize)
+                .ok_or(ZipError::Truncated)?;
+            if le32(fixed) != CENTRAL_SIGNATURE {
+                return Err(ZipError::BadSignature {
+                    offset: directory_at + at as u64,
+                });
+            }
+            let flags = le16(&fixed[8..]);
+            let method = le16(&fixed[10..]);
+            let crc = le32(&fixed[16..]);
+            let compressed = le32(&fixed[20..]);
+            let size = le32(&fixed[24..]);
+            let name_len = usize::from(le16(&fixed[28..]));
+            let extra_len = usize::from(le16(&fixed[30..]));
+            let comment_len = usize::from(le16(&fixed[32..]));
+            let offset = le32(&fixed[42..]);
+            let name_at = at + CENTRAL_ENTRY_LEN as usize;
+            let name = directory
+                .get(name_at..name_at + name_len)
+                .ok_or(ZipError::Truncated)?;
+            at = name_at + name_len + extra_len + comment_len;
+            if at > directory.len() {
+                return Err(ZipError::Truncated);
+            }
 
-        if data_end > data.len() {
-            return Err(ZipError::Truncated);
+            let name = std::str::from_utf8(name)
+                .map_err(|_| ZipError::BadName)?
+                .to_owned();
+            if name.chars().any(char::is_control) {
+                return Err(ZipError::ControlCharacter { name });
+            }
+            if compressed == u32::MAX || size == u32::MAX || offset == u32::MAX {
+                return Err(ZipError::Zip64);
+            }
+            // A folder entry has no data; the folders a file needs are made for it.
+            if name.ends_with('/') {
+                continue;
+            }
+            if !is_plain_path(&name) {
+                return Err(ZipError::PathTraversal { name });
+            }
+            if flags & (ENCRYPTED | STRONG_ENCRYPTION) != 0 {
+                return Err(ZipError::Encrypted { name });
+            }
+            if method != STORED && method != DEFLATED {
+                return Err(ZipError::Unsupported { name, method });
+            }
+            if method == STORED && compressed != size {
+                return Err(ZipError::Damaged { name });
+            }
+            let size = u64::from(size);
+            if size > limits.file {
+                return Err(ZipError::FileTooLarge {
+                    name,
+                    limit: limits.file,
+                });
+            }
+            total += size;
+            if total > limits.total {
+                return Err(ZipError::TotalTooLarge {
+                    limit: limits.total,
+                });
+            }
+            files.push(Entry {
+                name,
+                size,
+                crc,
+                method,
+                compressed: u64::from(compressed),
+                offset: u64::from(offset),
+            });
         }
-
-        let name = std::str::from_utf8(&data[name_start..name_start + name_len])
-            .map_err(|_| ZipError::BadName)?
-            .to_owned();
-
-        if name.chars().any(char::is_control) {
-            return Err(ZipError::ControlCharacter { name });
-        }
-
-        // Skip directory entries — they have no payload we need.
-        if name.ends_with('/') {
-            pos = data_end;
-            continue;
-        }
-
-        if !is_plain_path(&name) {
-            return Err(ZipError::PathTraversal { name });
-        }
-
-        // Only method 0 (stored) is supported. Deflate needs an inflate implementation
-        // and none of the app bundles this binary produces need it.
-        if method != 0 {
-            return Err(ZipError::Compressed { name, method });
-        }
-
-        let file_data = data[data_start..data_end].to_vec();
-
-        // Verify the stored CRC-32, so a truncated download is caught before writing.
-        let actual_crc = crc32(&file_data);
-        if actual_crc != stored_crc {
-            return Err(ZipError::Crc { name });
-        }
-
-        out.push((name, file_data));
-        pos = data_end;
+        Ok(Self {
+            reader,
+            files,
+            directory_at,
+        })
     }
 
+    /// Every file in the zip file, in the order of its central directory.
+    #[must_use]
+    pub fn files(&self) -> &[Entry] {
+        &self.files
+    }
+
+    /// Unpack `entry`, one of [`Archive::files`], into `out`.
+    ///
+    /// The local header must name the same file and method as the central directory.
+    /// The data must unpack to exactly the size given for it, and unpacking stops as soon
+    /// as it would grow past that size. The CRC-32 is checked once all of it is written,
+    /// so a caller that keeps what it wrote discards it on an error.
+    pub fn extract(
+        &mut self,
+        entry: &Entry,
+        out: &mut impl std::io::Write,
+    ) -> Result<(), ZipError> {
+        use std::io::{Read as _, SeekFrom};
+
+        let local = read_at(&mut self.reader, entry.offset, LOCAL_HEADER_LEN)?;
+        if le32(&local) != LOCAL_SIGNATURE {
+            return Err(ZipError::BadSignature {
+                offset: entry.offset,
+            });
+        }
+        let method = le16(&local[8..]);
+        let name_len = u64::from(le16(&local[26..]));
+        let extra_len = u64::from(le16(&local[28..]));
+        let name = read_at(&mut self.reader, entry.offset + LOCAL_HEADER_LEN, name_len)?;
+        if name != entry.name.as_bytes() || method != entry.method {
+            return Err(ZipError::Damaged {
+                name: entry.name.clone(),
+            });
+        }
+        let data_at = entry.offset + LOCAL_HEADER_LEN + name_len + extra_len;
+        if data_at + entry.compressed > self.directory_at {
+            return Err(ZipError::Truncated);
+        }
+        self.reader
+            .seek(SeekFrom::Start(data_at))
+            .map_err(|source| ZipError::Read { source })?;
+        let raw = (&mut self.reader).take(entry.compressed);
+        if entry.method == DEFLATED {
+            copy_checked(flate2::read::DeflateDecoder::new(raw), entry, out, true)
+        } else {
+            copy_checked(raw, entry, out, false)
+        }
+    }
+}
+
+/// Copy `source` into `out`, refusing more or fewer bytes than `entry.size` and a CRC-32
+/// that differs from `entry.crc`. A read error from a deflate stream means the stream is
+/// damaged.
+fn copy_checked(
+    mut source: impl std::io::Read,
+    entry: &Entry,
+    out: &mut impl std::io::Write,
+    deflated: bool,
+) -> Result<(), ZipError> {
+    use std::io::ErrorKind;
+
+    let damaged = || ZipError::Damaged {
+        name: entry.name.clone(),
+    };
+    let mut buffer = vec![0u8; CHUNK];
+    let mut crc = flate2::Crc::new();
+    let mut written = 0u64;
+    loop {
+        let read = match source.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(read) => read,
+            Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+            Err(error)
+                if deflated
+                    && matches!(
+                        error.kind(),
+                        ErrorKind::InvalidInput | ErrorKind::InvalidData | ErrorKind::UnexpectedEof
+                    ) =>
+            {
+                return Err(damaged());
+            }
+            Err(source) => return Err(ZipError::Read { source }),
+        };
+        written += read as u64;
+        // Checked before the bytes are written, so a file never grows past its size.
+        if written > entry.size {
+            return Err(damaged());
+        }
+        let piece = &buffer[..read];
+        crc.update(piece);
+        out.write_all(piece)
+            .map_err(|source| ZipError::Write { source })?;
+    }
+    if written != entry.size {
+        return Err(if deflated {
+            damaged()
+        } else {
+            ZipError::Truncated
+        });
+    }
+    if crc.sum() != entry.crc {
+        return Err(ZipError::Crc {
+            name: entry.name.clone(),
+        });
+    }
+    Ok(())
+}
+
+/// Where the end-of-central-directory record starts in `tail`, the last bytes of a zip
+/// file: the last signature whose comment fits in the bytes after it.
+fn find_end(tail: &[u8]) -> Option<usize> {
+    (0..=tail.len().checked_sub(END_LEN)?).rev().find(|&at| {
+        le32(&tail[at..]) == END_SIGNATURE
+            && at + END_LEN + usize::from(le16(&tail[at + 20..])) <= tail.len()
+    })
+}
+
+/// `len` bytes of `reader` from `at`. Bytes that end too soon are [`ZipError::Truncated`].
+fn read_at(
+    reader: &mut (impl std::io::Read + std::io::Seek),
+    at: u64,
+    len: u64,
+) -> Result<Vec<u8>, ZipError> {
+    reader
+        .seek(std::io::SeekFrom::Start(at))
+        .map_err(|source| ZipError::Read { source })?;
+    let len = usize::try_from(len).map_err(|_| ZipError::Truncated)?;
+    let mut buffer = vec![0u8; len];
+    reader.read_exact(&mut buffer).map_err(|source| {
+        if source.kind() == std::io::ErrorKind::UnexpectedEof {
+            ZipError::Truncated
+        } else {
+            ZipError::Read { source }
+        }
+    })?;
+    Ok(buffer)
+}
+
+/// The little-endian `u16` at the start of `bytes`, which holds at least two.
+fn le16(bytes: &[u8]) -> u16 {
+    u16::from_le_bytes([bytes[0], bytes[1]])
+}
+
+/// The little-endian `u32` at the start of `bytes`, which holds at least four.
+fn le32(bytes: &[u8]) -> u32 {
+    u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
+}
+
+/// Every file in the zip file `data`, as `(name, unpacked bytes)`, in the order of its
+/// central directory, read through [`Archive`] with `limits`.
+///
+/// A returned name joined onto a target folder names a file inside that folder on every
+/// platform, and can be printed. Folder entries are left out; callers need files.
+pub fn entries(data: &[u8], limits: Limits) -> Result<Vec<(String, Vec<u8>)>, ZipError> {
+    let mut archive = Archive::open(std::io::Cursor::new(data), limits)?;
+    let files = archive.files().to_vec();
+    let mut out = Vec::with_capacity(files.len());
+    for entry in files {
+        let mut bytes = Vec::new();
+        archive.extract(&entry, &mut bytes)?;
+        out.push((entry.name, bytes));
+    }
     Ok(out)
+}
+
+/// Where the entry `name`, one [`Archive`] accepted, is written under `target`.
+///
+/// Each `/`-separated part is added by itself, and only when this platform reads it as
+/// one ordinary name. A part the platform reads as a drive, a root, the current folder
+/// or the parent folder is refused whatever the reader accepted, because joining it
+/// would replace or leave `target`. The result is confirmed to be inside `target`.
+pub fn destination(target: &std::path::Path, name: &str) -> Result<std::path::PathBuf, ZipError> {
+    use std::path::{Component, Path};
+
+    let refused = || ZipError::PathTraversal {
+        name: name.to_owned(),
+    };
+    let mut on_disk = target.to_path_buf();
+    for part in name.split('/') {
+        let mut components = Path::new(part).components();
+        match (components.next(), components.next()) {
+            (Some(Component::Normal(plain)), None) if plain == part => on_disk.push(plain),
+            _ => return Err(refused()),
+        }
+    }
+    if !on_disk.starts_with(target) {
+        return Err(refused());
+    }
+    Ok(on_disk)
 }
 
 /// Whether `name` is a relative path of plain parts separated by `/`.
@@ -424,7 +895,7 @@ mod tests {
         let hello = b"hello world".as_slice();
         let empty = b"".as_slice();
         let zip = stored(&[("a/b.txt".to_owned(), hello), ("a/c.txt".to_owned(), empty)]).unwrap();
-        let got = entries(&zip).expect("parse");
+        let got = entries(&zip, Limits::APP).expect("parse");
         assert_eq!(got.len(), 2);
         assert_eq!(got[0].0, "a/b.txt");
         assert_eq!(got[0].1, hello);
@@ -438,7 +909,7 @@ mod tests {
         let mut zip = stored(&[("x.txt".to_owned(), b"x".as_slice())]).unwrap();
         zip[0] = 0xFF;
         assert!(matches!(
-            entries(&zip),
+            entries(&zip, Limits::APP),
             Err(ZipError::BadSignature { offset: 0 })
         ));
     }
@@ -450,38 +921,311 @@ mod tests {
         // Flip a byte in the payload (past the 30-byte header + 5-char name).
         let payload_pos = 30 + 5;
         zip[payload_pos] ^= 0xFF;
-        assert!(matches!(entries(&zip), Err(ZipError::Crc { .. })));
+        assert!(matches!(
+            entries(&zip, Limits::APP),
+            Err(ZipError::Crc { .. })
+        ));
     }
 
-    /// A compressed entry is refused, and the message says so in plain words instead of
-    /// naming a method number.
+    /// A zip file of `files`, each deflated, laid out as most zip tools write one. With
+    /// `descriptor`, each local header holds zeros for the CRC-32 and the sizes, flag
+    /// bit 3 is set, and a data descriptor follows the data, as a tool that writes to a
+    /// stream does.
+    fn deflated(files: &[(&str, &[u8])], descriptor: bool) -> Vec<u8> {
+        use std::io::Write as _;
+
+        let flags: u16 = 0x0800 | if descriptor { 0x0008 } else { 0 };
+        let mut out = Vec::new();
+        let mut central = Vec::new();
+        for (name, data) in files {
+            let mut encoder =
+                flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
+            encoder.write_all(data).unwrap();
+            let packed = encoder.finish().unwrap();
+            let crc = crc32(data);
+            let (packed_len, len) = (packed.len() as u32, data.len() as u32);
+            let offset = out.len() as u32;
+
+            put32(&mut out, LOCAL_SIGNATURE);
+            put16(&mut out, 20);
+            put16(&mut out, flags);
+            put16(&mut out, DEFLATED);
+            put16(&mut out, DOS_TIME);
+            put16(&mut out, DOS_DATE);
+            for value in if descriptor {
+                [0, 0, 0]
+            } else {
+                [crc, packed_len, len]
+            } {
+                put32(&mut out, value);
+            }
+            put16(&mut out, name.len() as u16);
+            put16(&mut out, 0);
+            out.extend_from_slice(name.as_bytes());
+            out.extend_from_slice(&packed);
+            if descriptor {
+                for value in [0x0807_4b50, crc, packed_len, len] {
+                    put32(&mut out, value);
+                }
+            }
+
+            put32(&mut central, CENTRAL_SIGNATURE);
+            put16(&mut central, 20);
+            put16(&mut central, 20);
+            put16(&mut central, flags);
+            put16(&mut central, DEFLATED);
+            put16(&mut central, DOS_TIME);
+            put16(&mut central, DOS_DATE);
+            put32(&mut central, crc);
+            put32(&mut central, packed_len);
+            put32(&mut central, len);
+            put16(&mut central, name.len() as u16);
+            for _ in 0..4 {
+                put16(&mut central, 0);
+            }
+            put32(&mut central, 0);
+            put32(&mut central, offset);
+            central.extend_from_slice(name.as_bytes());
+        }
+        let central_at = out.len() as u32;
+        out.extend_from_slice(&central);
+        put32(&mut out, END_SIGNATURE);
+        put16(&mut out, 0);
+        put16(&mut out, 0);
+        put16(&mut out, files.len() as u16);
+        put16(&mut out, files.len() as u16);
+        put32(&mut out, central.len() as u32);
+        put32(&mut out, central_at);
+        put16(&mut out, 0);
+        out
+    }
+
+    /// Where the first central directory entry starts.
+    fn first_central(zip: &[u8]) -> usize {
+        zip.windows(4)
+            .position(|w| w == CENTRAL_SIGNATURE.to_le_bytes())
+            .unwrap()
+    }
+
+    /// Text that compresses well and is longer than one piece the reader unpacks at a time.
+    fn long_text() -> Vec<u8> {
+        b"Synthetic line of a history file.\n".repeat(6_000)
+    }
+
+    /// Deflated files, which most zip tools make, unpack to their bytes, with and without
+    /// data descriptors.
     #[test]
-    fn compressed_entry_is_refused_in_plain_words() {
+    fn deflated_files_are_read_with_and_without_data_descriptors() {
+        let long = long_text();
+        let files: [(&str, &[u8]); 3] = [
+            ("app/app.toml", b"[app]\nslug = \"x\"\n"),
+            ("app/empty.txt", b""),
+            ("app/long.txt", &long),
+        ];
+        for descriptor in [false, true] {
+            let zip = deflated(&files, descriptor);
+            assert!(zip.len() < long.len() / 10, "{descriptor}: not compressed");
+            let got = entries(&zip, Limits::APP).unwrap();
+            let want: Vec<(String, Vec<u8>)> = files
+                .iter()
+                .map(|(name, data)| ((*name).to_owned(), data.to_vec()))
+                .collect();
+            assert_eq!(got, want, "descriptor: {descriptor}");
+        }
+    }
+
+    /// Sizes and the CRC-32 come from the central directory, so a local header that
+    /// holds zeros under flag bit 3 is no reason to refuse, and the same zeros without
+    /// the flag are not trusted either.
+    #[test]
+    fn sizes_come_from_the_central_directory() {
+        let zip = deflated(&[("a.txt", b"hello hello hello")], true);
+        assert_eq!(le32(&zip[14..]), 0, "local CRC-32 left at zero");
+        let archive = Archive::open(std::io::Cursor::new(&zip), Limits::APP).unwrap();
+        assert_eq!(archive.files()[0].size, 17);
+    }
+
+    /// A small zip file that claims a file larger than the limit is refused before
+    /// anything is unpacked, by name. So are files that only together pass the limit.
+    #[test]
+    fn a_zip_bomb_is_refused_from_the_sizes_it_gives() {
+        let limits = Limits {
+            file: 1 << 20,
+            total: 1 << 20,
+        };
+        let zeros = vec![0u8; 4 << 20];
+        let bomb = deflated(&[("big.bin", &zeros)], false);
+        assert!(bomb.len() < 64 * 1024, "{}", bomb.len());
+        assert!(matches!(
+            Archive::open(std::io::Cursor::new(&bomb), limits),
+            Err(ZipError::FileTooLarge { ref name, limit }) if name == "big.bin" && limit == 1 << 20
+        ));
+
+        let part = vec![0u8; 600 << 10];
+        let two = deflated(&[("a.bin", &part), ("b.bin", &part)], false);
+        assert!(matches!(
+            Archive::open(std::io::Cursor::new(&two), limits),
+            Err(ZipError::TotalTooLarge { limit }) if limit == 1 << 20
+        ));
+        assert!(entries(&two, Limits::APP).is_ok());
+    }
+
+    /// A zip file that gives a small size for a file whose data unpacks to far more is
+    /// stopped at that size: no more than the size it gave is ever written.
+    #[test]
+    fn unpacking_stops_at_the_size_the_central_directory_gives() {
+        let zeros = vec![0u8; 4 << 20];
+        let mut bomb = deflated(&[("big.bin", &zeros)], false);
+        let central = first_central(&bomb);
+        bomb[central + 24..central + 28].copy_from_slice(&100u32.to_le_bytes());
+
+        let mut archive = Archive::open(std::io::Cursor::new(&bomb), Limits::APP).unwrap();
+        let entry = archive.files()[0].clone();
+        let mut written = Vec::new();
+        let error = archive.extract(&entry, &mut written).unwrap_err();
+        assert!(matches!(error, ZipError::Damaged { ref name } if name == "big.bin"));
+        assert!(written.len() <= 100, "{}", written.len());
+    }
+
+    /// A deflate stream that cannot be decoded is refused as damaged, naming the file,
+    /// and so is one whose data decodes to bytes that fail the CRC-32 check.
+    #[test]
+    fn a_damaged_deflate_stream_is_refused() {
+        let mut zip = deflated(&[("note.txt", &long_text())], false);
+        let data_at = LOCAL_HEADER_LEN as usize + "note.txt".len();
+        // A final block of the reserved type 3, which no decoder accepts.
+        zip[data_at] = 0xFF;
+        let error = entries(&zip, Limits::APP).unwrap_err();
+        assert!(matches!(error, ZipError::Damaged { ref name } if name == "note.txt"));
+        assert!(error.to_string().contains("damaged"), "{error}");
+        assert_eq!(error.remedy(), Remedy::GetAgain);
+
+        let mut zip = deflated(&[("note.txt", b"some synthetic text")], false);
+        let central = first_central(&zip);
+        zip[central + 16] ^= 0xFF;
+        assert!(matches!(
+            entries(&zip, Limits::APP),
+            Err(ZipError::Crc { ref name }) if name == "note.txt"
+        ));
+    }
+
+    /// A method other than stored and deflate is refused in plain words, without a
+    /// method number, and so is an encrypted file.
+    #[test]
+    fn other_methods_and_encryption_are_refused_in_plain_words() {
         let mut zip = stored(&[("x.txt".to_owned(), b"x".as_slice())]).unwrap();
-        // The method field of the first local file header: 8 is deflate.
-        zip[8] = 8;
-        let error = entries(&zip).unwrap_err();
+        let central = first_central(&zip);
+        // bzip2, in the local header and the central directory.
+        zip[8] = 12;
+        zip[central + 10] = 12;
+        let error = entries(&zip, Limits::APP).unwrap_err();
         assert!(matches!(
             error,
-            ZipError::Compressed { ref name, method: 8 } if name == "x.txt"
+            ZipError::Unsupported { ref name, method: 12 } if name == "x.txt"
         ));
         let text = error.to_string();
-        assert!(text.contains("is compressed"), "{text}");
+        assert!(text.contains("cannot unpack"), "{text}");
         assert!(!text.contains("method"), "{text}");
+        assert_eq!(error.remedy(), Remedy::UnzipElsewhere);
+
+        let mut zip = stored(&[("x.txt".to_owned(), b"x".as_slice())]).unwrap();
+        let central = first_central(&zip);
+        zip[central + 8] |= 1;
+        let error = entries(&zip, Limits::APP).unwrap_err();
+        assert!(matches!(error, ZipError::Encrypted { ref name } if name == "x.txt"));
+        assert!(error.to_string().contains("password"), "{error}");
+    }
+
+    /// A local header that names another file than its central directory entry is
+    /// refused, so no tool that reads the local headers sees a file this one does not.
+    #[test]
+    fn a_local_header_that_disagrees_with_the_central_directory_is_refused() {
+        let mut zip = stored(&[("a.txt".to_owned(), b"x".as_slice())]).unwrap();
+        zip[LOCAL_HEADER_LEN as usize] = b'b';
+        assert!(matches!(
+            entries(&zip, Limits::APP),
+            Err(ZipError::Damaged { ref name }) if name == "a.txt"
+        ));
+    }
+
+    /// Zip64 records, a zip file in parts and bytes that are not a zip file are refused.
+    #[test]
+    fn zip64_split_and_non_zip_files_are_refused() {
+        let zip = stored(&[("a.txt".to_owned(), b"x".as_slice())]).unwrap();
+        let end = zip.len() - END_LEN;
+
+        let mut zip64 = zip.clone();
+        zip64[end + 10..end + 12].copy_from_slice(&u16::MAX.to_le_bytes());
+        assert!(matches!(entries(&zip64, Limits::APP), Err(ZipError::Zip64)));
+
+        let mut zip64 = zip.clone();
+        let central = first_central(&zip64);
+        zip64[central + 24..central + 28].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(matches!(entries(&zip64, Limits::APP), Err(ZipError::Zip64)));
+
+        let mut split = zip.clone();
+        split[end + 4] = 1;
+        assert!(matches!(entries(&split, Limits::APP), Err(ZipError::Split)));
+
+        for not_a_zip in [&b""[..], b"plain text, not a zip file", &zip[..end]] {
+            assert!(matches!(
+                entries(not_a_zip, Limits::APP),
+                Err(ZipError::NotAZip)
+            ));
+        }
+    }
+
+    /// A limit reads as a person would say it.
+    #[test]
+    fn limits_are_said_in_megabytes_or_gigabytes() {
+        assert_eq!(size_in_words(Limits::APP.total), "512 MB");
+        assert_eq!(size_in_words(Limits::BACKUP.total), "about 4 GB");
+        assert_eq!(size_in_words(MAX_DIRECTORY), "64 MB");
+    }
+
+    /// An ordinary path lands inside the target folder. A part that is not one ordinary
+    /// name is refused, so no joined path replaces or leaves the folder.
+    #[test]
+    fn destination_stays_inside_the_target_folder() {
+        let target = std::path::Path::new("apps").join("sample");
+        assert_eq!(
+            destination(&target, "web/index.html").unwrap(),
+            target.join("web").join("index.html")
+        );
+        for rel in ["..", "web/../../x", "", "web//x", ".", "web/./x", "/x"] {
+            assert!(destination(&target, rel).is_err(), "{rel:?} was accepted");
+        }
+    }
+
+    /// On Windows a drive letter or a network share in a part replaces the folder it is
+    /// joined onto, and a backslash separates two names.
+    #[cfg(windows)]
+    #[test]
+    fn destination_refuses_a_drive_a_share_and_a_backslash_on_windows() {
+        let target = std::path::Path::new("apps").join("sample");
+        for rel in ["C:x", "C:/x", "C:\\x", "\\\\server\\share\\x", "web\\x"] {
+            assert!(destination(&target, rel).is_err(), "{rel:?} was accepted");
+        }
     }
 
     /// Path traversal with `..` is refused.
     #[test]
     fn path_traversal_dotdot() {
         let zip = stored(&[("../evil.txt".to_owned(), b"bad".as_slice())]).unwrap();
-        assert!(matches!(entries(&zip), Err(ZipError::PathTraversal { .. })));
+        assert!(matches!(
+            entries(&zip, Limits::APP),
+            Err(ZipError::PathTraversal { .. })
+        ));
     }
 
     /// Absolute path is refused.
     #[test]
     fn path_traversal_absolute() {
         let zip = stored(&[("/etc/passwd".to_owned(), b"bad".as_slice())]).unwrap();
-        assert!(matches!(entries(&zip), Err(ZipError::PathTraversal { .. })));
+        assert!(matches!(
+            entries(&zip, Limits::APP),
+            Err(ZipError::PathTraversal { .. })
+        ));
     }
 
     /// Windows reads a drive letter, a colon, a backslash and a network share in a name,
@@ -504,7 +1248,10 @@ mod tests {
         ] {
             let zip = stored(&[(name.to_owned(), b"bad".as_slice())]).unwrap();
             assert!(
-                matches!(entries(&zip), Err(ZipError::PathTraversal { .. })),
+                matches!(
+                    entries(&zip, Limits::APP),
+                    Err(ZipError::PathTraversal { .. })
+                ),
                 "{name:?} was accepted"
             );
         }
@@ -525,7 +1272,10 @@ mod tests {
         ] {
             let zip = stored(&[(name.to_owned(), b"bad".as_slice())]).unwrap();
             assert!(
-                matches!(entries(&zip), Err(ZipError::PathTraversal { .. })),
+                matches!(
+                    entries(&zip, Limits::APP),
+                    Err(ZipError::PathTraversal { .. })
+                ),
                 "{name:?} was accepted"
             );
         }
@@ -548,7 +1298,7 @@ mod tests {
             "web/\u{9b}2Knote.txt",
         ] {
             let zip = stored(&[(name.to_owned(), b"bad".as_slice())]).unwrap();
-            let error = match entries(&zip) {
+            let error = match entries(&zip, Limits::APP) {
                 Err(error @ ZipError::ControlCharacter { .. }) => error.to_string(),
                 other => panic!("{name:?} gave {other:?}"),
             };
@@ -580,7 +1330,7 @@ mod tests {
             u16::from_le_bytes([fits[eocd + 10], fits[eocd + 11]]),
             65_534
         );
-        assert_eq!(entries(&fits).unwrap().len(), 65_534);
+        assert_eq!(entries(&fits, Limits::APP).unwrap().len(), 65_534);
     }
 
     /// A name's length is a 16-bit field. A longer name is refused instead of written
@@ -596,7 +1346,7 @@ mod tests {
 
         let longest = "a".repeat(65_535);
         let zip = stored(&[(longest.clone(), b"x".as_slice())]).unwrap();
-        let got = entries(&zip).unwrap();
+        let got = entries(&zip, Limits::APP).unwrap();
         assert_eq!(got, [(longest, b"x".to_vec())]);
     }
 
@@ -661,7 +1411,7 @@ mod tests {
             .iter()
             .map(|name| ((*name).to_owned(), b"ok".as_slice()))
             .collect();
-        let got = entries(&stored(&listed).unwrap()).unwrap();
+        let got = entries(&stored(&listed).unwrap(), Limits::APP).unwrap();
         let got: Vec<&str> = got.iter().map(|(name, _)| name.as_str()).collect();
         assert_eq!(got, names);
     }
