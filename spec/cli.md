@@ -117,6 +117,15 @@ and prints a QR code of the LAN URL beside the URL in text; on a node with no pa
 device it also opens one pairing window as the node starts and prints the code beneath
 the QR code (`spec/protocol.md §7.1`), and once any device is paired it does that no more.
 
+**The port in use.** `--port` holds for one run and is never written to `config.toml`, so
+the node records the port it actually bound in `local/port` (`spec/data-dictionary.md
+§1`), where `privatium pair` finds it (`§8`). The file holds the port in decimal digits
+followed by a line feed, such as `8421`. The node writes it after the listener binds and
+before it prints the LAN URL, under a temporary name that it then renames, so a reader
+never sees part of a number. It removes the file when it stops cleanly, on Ctrl-C or
+after an error. A node that crashes or is killed leaves the file behind, and the next
+start replaces it.
+
 The node bounds the connections it holds open: a number for its own machine, a number for
 every other address together and a smaller one for each address, so a flood from the
 network cannot stop the node from answering the owner's own browser. It closes a connection past a bound at
@@ -530,10 +539,16 @@ The command reports a success only from the window's `outcome`, never from
 `consumed_by` alone: while the outcome is `pending` it keeps following the window, and
 when it is `failed` it says what did not finish, why, and that running the command
 again opens a new window, and exits 1.
+It looks for the node on the port in the data directory's `local/port` (`§2`), and on
+`[node] port` from `config.toml` when that file is missing. A file that does not hold a
+port number from 1024 to 65535 is reported in one line and treated as missing.
 Before it asks anything, it compares the Node ID in the answer of `GET /api/v1/manifest`
 with the one derived from the data directory's `identity/node.pub`, and when they differ
-it exits 1 without asking: the node on that port belongs to another data directory, and
-the message says to set `port` under `[node]` to the port this directory's node uses.
+it exits 1 without asking. On the port from `local/port`, a different answer or none
+means the file was left by a run that did not stop cleanly: the message says this data
+directory's node does not seem to be running and gives the command that starts it. On
+the configured port, the node there belongs to another data directory, and the message
+says to set `port` under `[node]` to the port this directory's node uses.
 `--join` makes the same check. `--open` opens the devices page in a browser.
 
 `--node` opens the window **for a node** instead of for devices (`spec/protocol.md

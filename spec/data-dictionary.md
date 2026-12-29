@@ -29,6 +29,7 @@ the type system apps are written against.
 |---|---|---|---|---|
 | **Replicated** | `data/_sys/log/<dev>.jsonl` | ✔ | ✔ | Device registry, app index, settings, grants, audit |
 | **Local** | `local/state.jsonl` | ✘ | ✘ | Pairing codes, sync cursors, the highest `seq` this node has issued per app (`spec/protocol.md §4.1`), peer addresses, cache watermarks, whether the first-start question of `spec/app-contract.md §9` waits for an answer |
+| **Local** | `local/port` | ✘ | ✘ | The port the running node bound, in decimal digits and a line feed, which `privatium pair` reads (`spec/cli.md §2`, `§8`). Present only while a node runs, or after one that did not stop cleanly |
 
 Anything an owner would expect to see on all their devices is replicated. Anything that
 would be actively wrong to copy to another machine is local. Getting this split wrong is
@@ -240,8 +241,8 @@ was paired MUST survive.
 | `closed` | `VARCHAR` | Nullable — `attempts` once the window's last code was exhausted and the window closed (`spec/protocol.md §7.5`) |
 | `node` | `BOOLEAN` | Whether the window was opened for a node (`spec/protocol.md §7.1`); `false` is a window for devices |
 
-Never written — neither to `data/` nor to `local/`, which keeps its two files
-(`spec/protocol.md §3`). The node holds the one open window in memory: the code, which
+Never written — neither to `data/` nor to `local/`, which holds only the files
+`spec/protocol.md §3` lists. The node holds the one open window in memory: the code, which
 `GET /api/v1/pair` and the settings page show again on request (`spec/protocol.md
 §9.2`), and the PAKE secret `w` derived from it (`§7.4.1`). A hash of a sixteen-bit code
 kept next to the secret that answers the handshake would protect nothing, so there is

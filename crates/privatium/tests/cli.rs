@@ -9,7 +9,8 @@
 //          naming the app (§3); new for each tier and from hello (§4); skill list and export
 //          (§6); snapshot, --verify, and restore from a backup with its tier reported, a
 //          diverged log refused, only whole lines copied, and an app that did not load
-//          named (§7); `pair` against a running node and without one (§8);
+//          named (§7); `pair` against a running node and without one, and finding a node
+//          started with --port through local/port, stale or removed on exit (§8, §2);
 //          `--open`'s QR code and the first-run window (§2); firewall parsing and refusing
 //          (§9); the commands §10 keeps absent.
 // Notes: See README file for documentation and full license information.
@@ -2746,6 +2747,157 @@ fn test_cli_pair_refuses_the_node_of_another_data_folder() {
     assert_eq!(code, 1, "{err}");
     assert!(err.contains("port under [node]"), "{err}");
     assert!(!err.contains("Type the code"), "{err}");
+}
+
+/// The port `local/port` names, once the node that writes it has started.
+fn recorded_port(dir: &str) -> String {
+    fs::read_to_string(Path::new(dir).join("local").join("port")).unwrap()
+}
+
+/// `§8` — a node started with `--port` records the port it bound in `local/port`, and
+/// `pair` finds it there although `config.toml` names another port.
+#[test]
+fn test_cli_pair_finds_a_node_started_with_port_through_local_port() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = data_dir_on(&root, free_port());
+    let node = Captured::start(
+        &["--data-dir", &dir, "--port", "0", "--no-discovery"],
+        &[],
+        Duration::ZERO,
+    );
+    assert_eq!(recorded_port(&dir), format!("{}\n", node.port));
+
+    let mut pair = Command::new(BIN)
+        .args(["--data-dir", &dir, "pair", "--timeout", "60"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let started = Instant::now();
+    let opened = loop {
+        let (status, body) = http(node.port, "GET", "/api/v1/pair", "");
+        assert_eq!(status, 200);
+        if body.trim() != "null" {
+            break true;
+        }
+        if pair.try_wait().unwrap().is_some() || started.elapsed() > Duration::from_secs(20) {
+            break false;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let _ = pair.kill();
+    let _ = pair.wait();
+    assert!(opened, "pair opened no window on the node it recorded");
+}
+
+/// `§8` — a `local/port` left behind by a run that did not stop names a port where this
+/// folder's space does not answer. Whether another space or nothing listens there, `pair`
+/// says this folder's space does not seem to be running and how to start it, and opens
+/// no window on the other space. A file that does not hold a port is not used.
+#[test]
+fn test_cli_pair_with_a_stale_local_port_says_the_space_is_not_running() {
+    let root_a = tempfile::tempdir().unwrap();
+    let a = data_dir_on(&root_a, free_port());
+    let other = Captured::start(
+        &["--data-dir", &a, "--port", "0", "--no-discovery"],
+        &[],
+        Duration::ZERO,
+    );
+    let root_b = tempfile::tempdir().unwrap();
+    let configured = free_port();
+    let b = data_dir_on(&root_b, configured);
+    let (code, _, err) = privatium(
+        root_b.path(),
+        &["--data-dir", &b, "snapshot", "--app", "_sys"],
+    );
+    assert_eq!(code, 0, "{err}");
+    let port_file = Path::new(&b).join("local").join("port");
+
+    for stale in [other.port, free_port()] {
+        fs::write(&port_file, format!("{stale}\n")).unwrap();
+        let (code, out, err) =
+            privatium(root_b.path(), &["--data-dir", &b, "pair", "--timeout", "3"]);
+        assert_eq!(code, 1, "{out}\n{err}");
+        assert!(err.contains("does not seem to be running"), "{err}");
+        assert!(err.contains(&format!("port {stale}")), "{err}");
+        assert!(err.contains("privatium --data-dir"), "{err}");
+        assert!(!out.contains("four emoji"), "{out}");
+
+        let (code, _, err) = privatium(
+            root_b.path(),
+            &["--data-dir", &b, "pair", "--join", "http://127.0.0.1:9"],
+        );
+        assert_eq!(code, 1, "{err}");
+        assert!(err.contains("does not seem to be running"), "{err}");
+        assert!(!err.contains("Type the code"), "{err}");
+    }
+    let (status, body) = http(other.port, "GET", "/api/v1/pair", "");
+    assert_eq!(status, 200);
+    assert_eq!(
+        body.trim(),
+        "null",
+        "a window opened on the other space: {body}"
+    );
+
+    // Contents no node writes are not taken as a port: the configured one is tried.
+    for junk in ["80\n", "99999\n", "8420; rm -rf ~\n", "\u{feff}8420", ""] {
+        fs::write(&port_file, junk).unwrap();
+        let (code, _, err) = privatium(root_b.path(), &["--data-dir", &b, "pair"]);
+        assert_eq!(code, 1, "{junk:?}: {err}");
+        assert!(
+            err.contains(&format!("no node is running on 127.0.0.1:{configured}")),
+            "{junk:?}: {err}"
+        );
+        assert!(
+            err.contains("does not hold a port number"),
+            "{junk:?}: {err}"
+        );
+    }
+}
+
+/// `§2` — a node that stops on Ctrl-C removes `local/port`, so the next `pair` does not
+/// look for it on a port it no longer holds. Ctrl-C is a signal on Unix, and Windows has
+/// no equivalent a test can send to another process.
+#[cfg(unix)]
+#[test]
+fn test_cli_local_port_is_removed_when_the_node_stops() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = data_dir(&root);
+    let mut node = Captured::start(
+        &["--data-dir", &dir, "--port", "0", "--no-discovery"],
+        &[],
+        Duration::ZERO,
+    );
+    assert_eq!(recorded_port(&dir), format!("{}\n", node.port));
+    // The node listens for Ctrl-C from the moment it starts serving, and a request it
+    // answers shows that moment has passed. An earlier signal would stop it outright.
+    let (status, _) = http(node.port, "GET", "/api/v1/manifest", "");
+    assert_eq!(status, 200);
+
+    rustix::process::kill_process(
+        rustix::process::Pid::from_child(&node.child),
+        rustix::process::Signal::INT,
+    )
+    .unwrap();
+    let started = Instant::now();
+    let status = loop {
+        if let Some(status) = node.child.try_wait().unwrap() {
+            break status;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(60),
+            "the node did not stop on Ctrl-C; stderr: {}",
+            node.err()
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert!(status.success(), "{status}; stderr: {}", node.err());
+    assert!(
+        !Path::new(&dir).join("local").join("port").exists(),
+        "local/port is left behind"
+    );
+    assert!(!Path::new(&dir).join("local").join("port.tmp").exists());
 }
 
 /// `§8` — with no node running, `pair` is a runtime error that says to start one, and

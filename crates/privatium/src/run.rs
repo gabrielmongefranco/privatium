@@ -10,7 +10,8 @@
 //          next request (§3, spec/lua-api.md §7), so there is nothing for this file to watch.
 //          The weekly snapshots of spec/protocol.md §5 are written by a daily pass here, since
 //          a node with no request loop of its own had nobody to write them, and the same pass
-//          renews the node certificate when it is due (§2.3.1).
+//          renews the node certificate when it is due (§2.3.1). While it serves, the bound port
+//          is in local/port, so `privatium pair` finds a node started with --port (§2, §8).
 // Notes: See README file for documentation and full license information.
 //
 // Copyright © 2026 Gabriel Mongefranco
@@ -27,7 +28,7 @@
 // You should have received a copy of the GNU General Public License along
 // with this program. If not, see <https://www.gnu.org/licenses/>.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -97,6 +98,7 @@ pub fn run(global: &Global, options: Options) -> Result<u8> {
     }
 
     let port = node.config().node.port;
+    let port_file = node.paths().local_port();
     let slugs: Vec<String> = report.loaded.clone();
     let handler = Arc::new(Handler::new(node, report));
 
@@ -112,6 +114,8 @@ pub fn run(global: &Global, options: Options) -> Result<u8> {
                 anyhow::Error::new(error).context(said)
             })?;
             let addr = listener.local_addr()?;
+            // Before the announce line, so whoever reads that line finds the file too.
+            let _recorded = PortFile::write(port_file, addr.port());
             print!("{}", adapter::announce(addr));
             // Where the data is and which rule of spec/cli.md §1 put it there, every
             // start: the platform directory is hidden on Windows, and a portable folder
@@ -331,7 +335,7 @@ fn open_folder_warning(paths: &Paths) -> Option<String> {
 
 /// A path as a shell reads it: as it is when it holds only characters a shell leaves
 /// alone, otherwise in single quotes, with each single quote inside written as `'\''`.
-fn shell_quoted(path: &Path) -> String {
+pub(crate) fn shell_quoted(path: &Path) -> String {
     let text = path.display().to_string();
     let plain = !text.is_empty()
         && text
@@ -359,6 +363,53 @@ fn bind_failure(port: u16, kind: std::io::ErrorKind) -> String {
              program that refused it"
         ),
         _ => format!("Privatium could not listen on port {port}"),
+    }
+}
+
+/// `local/port` while the node serves (`spec/cli.md §2`): written once the listener is
+/// bound and removed when this value is dropped, which every way out of `run` after the
+/// bind does. A crash leaves the file behind, and `privatium pair` checks the Node ID of
+/// whatever answers on the port it names, so a stale file is never trusted.
+struct PortFile {
+    path: PathBuf,
+}
+
+impl PortFile {
+    /// Write `port` under a temporary name and rename it into place, so a reader never
+    /// sees half a number. A failure is reported, and the node serves anyway.
+    fn write(path: PathBuf, port: u16) -> Option<Self> {
+        let temp = path.with_extension("tmp");
+        let written =
+            std::fs::write(&temp, format!("{port}\n")).and_then(|()| std::fs::rename(&temp, &path));
+        match written {
+            Ok(()) => Some(Self { path }),
+            Err(error) => {
+                eprintln!(
+                    "privatium: could not write {}, so `privatium pair` looks for this space \
+                     on the port in config.toml instead: {error}",
+                    path.display()
+                );
+                // Best effort: a file an earlier run left would name a port this run does
+                // not hold, and the write that just failed may well fail to remove it too.
+                let _ = std::fs::remove_file(&temp);
+                let _ = std::fs::remove_file(&path);
+                None
+            }
+        }
+    }
+}
+
+impl Drop for PortFile {
+    fn drop(&mut self) {
+        match std::fs::remove_file(&self.path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => eprintln!(
+                "privatium: could not remove {}: {error}. `privatium pair` checks which space \
+                 answers on the port it names, so you can leave the file or delete it",
+                self.path.display()
+            ),
+        }
     }
 }
 

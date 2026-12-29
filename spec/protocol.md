@@ -329,6 +329,7 @@ write beside its executable except into such a folder the owner made.
 │       └── snap/<snapshot-id>/
 ├── local/                       node-local state, NEVER synced, NOT required for restore
 │   ├── lock                     held exclusively by the process that has this root open (§3.1)
+│   ├── port                     the port the running node bound (spec/cli.md §2), while it runs
 │   └── state.jsonl              per-app counters, the peer hints of spec/data-dictionary.md §3.7,
 │                                and the first-start question of spec/app-contract.md §9
 └── cache/                       fully disposable

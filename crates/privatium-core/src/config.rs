@@ -255,6 +255,14 @@ impl Paths {
         self.local_dir().join(crate::lock::LOCK_FILE)
     }
 
+    /// `local/port` — the port the running node bound, so `privatium pair` finds a node
+    /// started with `--port` (`spec/cli.md §2`, `§8`). Present only while a node runs, or
+    /// after one that did not stop cleanly.
+    #[must_use]
+    pub fn local_port(&self) -> PathBuf {
+        self.local_dir().join("port")
+    }
+
     /// `cache/` — fully disposable. Deleting it must lose zero data.
     #[must_use]
     pub fn cache_dir(&self) -> PathBuf {
