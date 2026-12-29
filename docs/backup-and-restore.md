@@ -350,7 +350,9 @@ cluster before it saves anything:
 A log file can be closed to new changes for both reasons at once: an incomplete line at
 its end, as the section above describes, and a sync that has not happened yet. Then
 Privatium saves nothing there until you have set the line aside and the sync has
-finished. You can do the two in either order.
+finished. Set the line aside first. Until you do, this computer cannot copy back any of
+its own lines that come after that line, so the sync does not finish if the other
+computer holds some.
 
 Lines that the old computer wrote and never sent to another computer are only in your
 backups. If you find a newer backup that holds them, restore it before this computer
