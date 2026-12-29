@@ -371,9 +371,13 @@ Privatium writes the CSV files so that they are safe to open in a spreadsheet:
   number.
 
 When Privatium restores from a CSV file, it removes that one quote again, so you get back
-exactly what was stored. If you copy a value out of a CSV file by hand, leave off the
-first `'` of a cell that starts with one. Snapshots made by older versions of Privatium
-have no marker and no added quotes, and Privatium reads them exactly as they are.
+exactly what was stored. Snapshots made by older versions of Privatium have no marker and
+no added quotes, and Privatium reads them exactly as they are.
+
+To tell the two kinds apart, open the snapshot's `MANIFEST.json`. A snapshot with the
+added quotes has the line `"csv_format": 2`. If you copy a value out of one of its CSV
+files by hand, leave off the first `'` of a cell that starts with one. In a snapshot
+without that line, a `'` at the start of a cell is part of the value, so keep it.
 
 Snapshots are a convenience, not a backup. They speed up startup and give you clean exports
 for analysis. Deleting all of them loses nothing.
