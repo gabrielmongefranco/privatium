@@ -885,6 +885,55 @@ mod tests {
         ));
     }
 
+    /// `§4.1`: a log can be closed both because its own head waits for a pass and because
+    /// its own file ends in the middle of a line. Opening it after the pass leaves it closed
+    /// over the line, and the rows kept meanwhile are neither lost nor written after the
+    /// line; they are written once the owner sets the line aside.
+    #[test]
+    fn rows_kept_while_held_wait_for_an_unfinished_line_to_be_set_aside() {
+        let root = tempfile::tempdir().unwrap();
+        let path = {
+            let mut log = a_log(root.path());
+            log.put("note", "a", &serde_json::json!({})).unwrap();
+            log.path().to_path_buf()
+        };
+        {
+            use std::io::Write as _;
+            let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
+            file.write_all(br#"{"seq":2,"lam":2,"ts":"2026-09-05T00:0"#)
+                .unwrap();
+        }
+        let mut log = a_log(root.path());
+        assert!(log.unfinished_line().is_some());
+        log.hold_until_confirmed();
+
+        log.put_when_open("note", "kept", &serde_json::json!({}))
+            .unwrap();
+        assert!(matches!(
+            log.put("note", "b", &serde_json::json!({})).unwrap_err(),
+            crate::Error::OwnLogHeld { .. }
+        ));
+        let before = fs::read(&path).unwrap();
+
+        assert!(log.confirm().unwrap(), "the hold is lifted");
+        assert_eq!(log.hold(), None);
+        assert_eq!(fs::read(&path).unwrap(), before, "nothing after the tear");
+        assert!(matches!(
+            log.put("note", "b", &serde_json::json!({})).unwrap_err(),
+            crate::Error::PartialLine { .. }
+        ));
+
+        assert!(log.set_aside_unfinished_line().unwrap().is_some());
+        log.write_kept_rows().unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert_eq!(text.lines().count(), 2, "{text}");
+        assert!(
+            text.lines().nth(1).unwrap().contains(r#""id":"kept""#),
+            "{text}"
+        );
+        assert_eq!(log.put("note", "b", &serde_json::json!({})).unwrap(), 3);
+    }
+
     /// `§3.1`: a writer closed by a failed append whose file is then replaced by one it
     /// did not write refuses as a replaced file, not as a failed append, and the report
     /// is left for whoever sees that refusal, once.
