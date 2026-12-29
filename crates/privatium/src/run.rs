@@ -333,16 +333,26 @@ fn open_folder_warning(paths: &Paths) -> Option<String> {
     ))
 }
 
-/// A path as a shell reads it: as it is when it holds only characters a shell leaves
-/// alone, otherwise in single quotes, with each single quote inside written as `'\''`.
+/// A path as this computer's shell reads it, for a command the owner is told to type.
 pub(crate) fn shell_quoted(path: &Path) -> String {
-    let text = path.display().to_string();
+    quoted_for(&path.display().to_string(), cfg!(windows))
+}
+
+/// `text` as it is when it holds only characters a shell leaves alone. Otherwise, on
+/// Windows, in double quotes, which cmd.exe and PowerShell both read as one argument and
+/// which a Windows path cannot contain; elsewhere in single quotes, with each single quote
+/// inside written as `'\''`.
+fn quoted_for(text: &str, windows: bool) -> String {
+    // PowerShell reads `,` and `@` as operators, so on Windows they are quoted too.
+    let plain_marks = if windows { "\\/._-:" } else { "/._-+,:@%=" };
     let plain = !text.is_empty()
         && text
             .chars()
-            .all(|c| c.is_ascii_alphanumeric() || "/._-+,:@%=".contains(c));
+            .all(|c| c.is_ascii_alphanumeric() || plain_marks.contains(c));
     if plain {
-        text
+        text.to_owned()
+    } else if windows {
+        format!("\"{text}\"")
     } else {
         format!("'{}'", text.replace('\'', "'\\''"))
     }
@@ -628,7 +638,7 @@ mod tests {
 
     #[cfg(unix)]
     use super::open_folder_warning;
-    use super::{bind_failure, shell_quoted};
+    use super::{bind_failure, quoted_for, shell_quoted};
 
     /// A port the system would not give this program is not blamed on another program,
     /// and a port another program holds is. Both say what the owner can do.
@@ -662,6 +672,24 @@ mod tests {
         );
         assert_eq!(shell_quoted(Path::new("/tmp/it's")), "'/tmp/it'\\''s'");
         assert_eq!(shell_quoted(Path::new("/tmp/$HOME")), "'/tmp/$HOME'");
+        assert_eq!(quoted_for("/home/x/My Data", false), "'/home/x/My Data'");
+    }
+
+    /// On Windows a path is quoted the way both cmd.exe and PowerShell read it as one
+    /// argument: in double quotes, since single quotes reach the program in cmd.exe.
+    #[test]
+    fn a_windows_path_is_quoted_in_double_quotes() {
+        assert_eq!(
+            quoted_for(r"C:\Users\x\privatium-data", true),
+            r"C:\Users\x\privatium-data"
+        );
+        assert_eq!(
+            quoted_for(r"C:\Users\Ana Example\privatium-data", true),
+            r#""C:\Users\Ana Example\privatium-data""#
+        );
+        assert_eq!(quoted_for(r"D:\it's", true), r#""D:\it's""#);
+        assert_eq!(quoted_for(r"D:\100%", true), r#""D:\100%""#);
+        assert_eq!(quoted_for(r"D:\a,b", true), r#""D:\a,b""#);
     }
 
     /// One warning names whichever folders others can open, with one command for both,

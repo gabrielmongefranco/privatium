@@ -2794,7 +2794,7 @@ fn test_cli_pair_finds_a_node_started_with_port_through_local_port() {
 /// `§8` — a `local/port` left behind by a run that did not stop names a port where this
 /// folder's space does not answer. Whether another space or nothing listens there, `pair`
 /// says this folder's space does not seem to be running and how to start it, and opens
-/// no window on the other space. A file that does not hold a port is not used.
+/// no window on the other space.
 #[test]
 fn test_cli_pair_with_a_stale_local_port_says_the_space_is_not_running() {
     let root_a = tempfile::tempdir().unwrap();
@@ -2824,12 +2824,26 @@ fn test_cli_pair_with_a_stale_local_port_says_the_space_is_not_running() {
         assert!(err.contains("privatium --data-dir"), "{err}");
         assert!(!out.contains("four emoji"), "{out}");
 
+        // The start command keeps the flags this command was given, and `--join` is
+        // told to run itself again rather than `pair`, which would open a window.
+        let config = Path::new(&b).join("config.toml");
+        let config = config.to_str().unwrap();
         let (code, _, err) = privatium(
             root_b.path(),
-            &["--data-dir", &b, "pair", "--join", "http://127.0.0.1:9"],
+            &[
+                "--data-dir",
+                &b,
+                "--config",
+                config,
+                "pair",
+                "--join",
+                "http://127.0.0.1:9",
+            ],
         );
         assert_eq!(code, 1, "{err}");
         assert!(err.contains("does not seem to be running"), "{err}");
+        assert!(err.contains("--config"), "{err}");
+        assert!(!err.contains("run `privatium pair` again"), "{err}");
         assert!(!err.contains("Type the code"), "{err}");
     }
     let (status, body) = http(other.port, "GET", "/api/v1/pair", "");
@@ -2839,8 +2853,17 @@ fn test_cli_pair_with_a_stale_local_port_says_the_space_is_not_running() {
         "null",
         "a window opened on the other space: {body}"
     );
+}
 
-    // Contents no node writes are not taken as a port: the configured one is tried.
+/// `§8` — a `local/port` that does not hold a port number a node could have bound is
+/// untrusted input: it is reported and not used, and `pair` tries the configured port.
+#[test]
+fn test_cli_pair_ignores_a_local_port_that_holds_no_port_number() {
+    let root_b = tempfile::tempdir().unwrap();
+    let configured = free_port();
+    let b = data_dir_on(&root_b, configured);
+    let port_file = Path::new(&b).join("local").join("port");
+    fs::create_dir_all(port_file.parent().unwrap()).unwrap();
     for junk in ["80\n", "99999\n", "8420; rm -rf ~\n", "\u{feff}8420", ""] {
         fs::write(&port_file, junk).unwrap();
         let (code, _, err) = privatium(root_b.path(), &["--data-dir", &b, "pair"]);

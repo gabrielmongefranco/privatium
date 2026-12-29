@@ -217,18 +217,21 @@ fn loopback(global: &Global) -> Result<SocketAddr> {
         {
             return Ok(node);
         }
-        let start = match &global.data_dir {
-            Some(_) => format!(
-                "privatium --data-dir {}",
-                crate::run::shell_quoted(paths.root())
-            ),
-            None => "privatium".to_owned(),
-        };
+        // The flags this command was given choose the same data folder and config file.
+        let mut start = "privatium".to_owned();
+        if global.data_dir.is_some() {
+            start.push_str(" --data-dir ");
+            start.push_str(&crate::run::shell_quoted(paths.root()));
+        }
+        if let Some(config) = &global.config {
+            start.push_str(" --config ");
+            start.push_str(&crate::run::shell_quoted(config));
+        }
         bail!(
             "the space for the data folder {} does not seem to be running. {} says it uses \
              port {port}, but it does not answer there, so the file is probably left from a \
              run that did not stop cleanly. Start it with `{start}` in another terminal, then \
-             run `privatium pair` again",
+             run this command again",
             paths.root().display(),
             paths.local_port().display()
         );
