@@ -31,7 +31,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::Duration;
 
-use axum::body::to_bytes;
+use axum::body::{Bytes, to_bytes};
 use axum::http::header::{CONTENT_LENGTH, CONTENT_TYPE};
 use axum::http::{Method, StatusCode};
 use serde::Deserialize;
@@ -673,11 +673,15 @@ impl Handler {
 
     /// The zip of an app's data as a download, or, when the zip could not be made whole,
     /// the Apps page with a warning that says why and what to do. A partial zip is never
-    /// sent, because the owner could not tell it from a whole one. Reads the app's files
-    /// and takes the node lock, so it runs on a blocking thread.
+    /// sent knowingly, because the owner could not tell it from a whole one.
+    ///
+    /// The files are listed under the node lock, so every log is listed between two
+    /// appends. Each file is then read once without the lock for its CRC-32, and the zip
+    /// is sent as a stream with its length declared (`zip_body`). Runs on a blocking
+    /// thread.
     fn backup_download(&self, slug: &str) -> Response {
         // The lock is released at the end of this statement; the notice takes it again.
-        let made = {
+        let listed = {
             let node = self.lock();
             if !node.can_back_up(slug) {
                 // Said in the page's own words: the error for a missing store is about the
@@ -690,11 +694,16 @@ impl Handler {
                 let page = shell::error(StatusCode::NOT_FOUND, &detail, self.solo());
                 return headers::html(StatusCode::NOT_FOUND, page);
             }
-            node.backup_app_zip(slug)
+            node.backup_app_files(slug)
         };
-        match made {
-            Ok(bytes) => {
-                let mut response = headers::with_body(StatusCode::OK, headers::ZIP, bytes);
+        match listed.and_then(crate::app::BackupFiles::into_zip) {
+            Ok(archive) => {
+                let length = archive.len();
+                let mut response =
+                    headers::with_body(StatusCode::OK, headers::ZIP, zip_body(slug, archive));
+                response
+                    .headers_mut()
+                    .insert(CONTENT_LENGTH, axum::http::HeaderValue::from(length));
                 if let Ok(value) = axum::http::HeaderValue::from_str(&format!(
                     "attachment; filename=\"{slug}-backup.zip\""
                 )) {
@@ -763,6 +772,89 @@ impl Handler {
             Ok(html) => headers::html(status, html),
             Err(error) => self.failure(&error),
         }
+    }
+}
+
+/// How many bytes of a zip file are sent as one piece of the response.
+const ZIP_PIECE: usize = 64 * 1024;
+
+/// The body of a **Backup data** download: `archive` written on a blocking thread and
+/// sent in pieces of [`ZIP_PIECE`] bytes through a short channel, so at most a few
+/// pieces are in memory at once. A file that changed since it was planned ends the body
+/// with an error, so the connection closes before the declared length and the browser
+/// reports the download as failed. A download that is cancelled, or a `HEAD` request
+/// whose body is dropped, closes the channel, and the writing stops there.
+fn zip_body(slug: &str, archive: crate::zip::FileArchive) -> axum::body::Body {
+    let (sender, receiver) = tokio::sync::mpsc::channel::<std::io::Result<Bytes>>(4);
+    let slug = slug.to_owned();
+    tokio::task::spawn_blocking(move || {
+        let mut pieces = Pieces {
+            sender: &sender,
+            buffer: Vec::with_capacity(ZIP_PIECE),
+        };
+        let written = archive
+            .write_to(&mut pieces)
+            .and_then(|()| std::io::Write::flush(&mut pieces));
+        if let Err(error) = written
+            && !sender.is_closed()
+        {
+            eprintln!("privatium: {slug}: the Backup data download stopped: {error}");
+            let _ = sender.blocking_send(Err(error));
+        }
+    });
+    axum::body::Body::from_stream(ZipPieces(receiver))
+}
+
+/// A writer that sends what it is given down a channel in pieces of [`ZIP_PIECE`] bytes.
+struct Pieces<'a> {
+    sender: &'a tokio::sync::mpsc::Sender<std::io::Result<Bytes>>,
+    buffer: Vec<u8>,
+}
+
+impl Pieces<'_> {
+    /// Send the buffered bytes as one piece. A closed channel means nobody reads the
+    /// body any more, which stops the writer.
+    fn send(&mut self) -> std::io::Result<()> {
+        if self.buffer.is_empty() {
+            return Ok(());
+        }
+        let piece = Bytes::from(std::mem::replace(
+            &mut self.buffer,
+            Vec::with_capacity(ZIP_PIECE),
+        ));
+        self.sender.blocking_send(Ok(piece)).map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::BrokenPipe, "the download was cancelled")
+        })
+    }
+}
+
+impl std::io::Write for Pieces<'_> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let room = ZIP_PIECE - self.buffer.len();
+        let taken = bytes.len().min(room);
+        self.buffer.extend_from_slice(&bytes[..taken]);
+        if self.buffer.len() == ZIP_PIECE {
+            self.send()?;
+        }
+        Ok(taken)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.send()
+    }
+}
+
+/// The receiving end of [`zip_body`]'s channel as a stream of body pieces.
+struct ZipPieces(tokio::sync::mpsc::Receiver<std::io::Result<Bytes>>);
+
+impl futures_core::Stream for ZipPieces {
+    type Item = std::io::Result<Bytes>;
+
+    fn poll_next(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        self.0.poll_recv(cx)
     }
 }
 

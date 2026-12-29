@@ -2,7 +2,7 @@
 // crates/privatium-core/src/app/manifest.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-02
-// Last Modified: 2026-10-04
+// Last Modified: 2026-12-28
 // Summary: app.toml (spec/app-contract.md §3) — the manifest as a type, its validation against §3.1,
 //          protocol §1.1's reserved slugs and §12's api ceiling, the [permissions] table of
 //          §5.4 with the plain-language widenings it implies, and the [ui] table: the menu
@@ -703,6 +703,13 @@ pub fn is_ui_asset_path(entry: &str, extension: &str) -> bool {
 #[must_use]
 pub fn is_reserved(slug: &str) -> bool {
     RESERVED_SLUGS.contains(&slug)
+}
+
+/// Whether `name` may name a folder in `data/` (`spec/protocol.md §3`): `_sys`, or a valid
+/// slug that is not reserved.
+#[must_use]
+pub fn is_data_folder(name: &str) -> bool {
+    name == crate::sys::SLUG || (is_valid_slug(name) && !is_reserved(name))
 }
 
 /// `^[a-z][a-z0-9-]{1,30}$` (`spec/protocol.md §1`), by hand — no regex crate in the

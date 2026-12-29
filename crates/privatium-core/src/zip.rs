@@ -7,7 +7,8 @@
 //          the same format. Writer: local file headers, a central directory, and the
 //          end-of-central-directory record — method 0, no data descriptors, no zip64,
 //          and an error instead of an archive when a size, an offset or the entry count
-//          does not fit its field.
+//          does not fit its field. The archive is planned from each entry's name, length
+//          and CRC-32 first, so files on disk are written as a stream of known length.
 //          Reader: reads the central directory, accepts stored and deflated files (deflate
 //          through flate2), bounds what they unpack to, validates CRC-32, and accepts only
 //          names that are plain relative paths and hold no control character.
@@ -94,6 +95,10 @@ impl std::error::Error for TooLarge {}
 /// Where one entry goes, in the widths its fields have.
 #[derive(Debug)]
 struct Placed {
+    /// Its name inside the archive.
+    name: String,
+    /// The CRC-32 of its data.
+    crc: u32,
     /// Where its local file header starts.
     offset: u32,
     /// The length of its data.
@@ -102,7 +107,11 @@ struct Placed {
     name_len: u16,
 }
 
-/// Where every part of an archive goes, in the widths its fields have.
+/// Where every part of an archive goes, in the widths its fields have, planned from each
+/// entry's name, length and CRC-32 before a byte is written. Because the length of the
+/// whole archive is known in advance, it can be sent as a stream with that length
+/// declared, and an archive cut short on the way is one a reader can tell from a whole
+/// one.
 #[derive(Debug)]
 struct Layout {
     /// One per entry, in order.
@@ -112,10 +121,10 @@ struct Layout {
     count: u16,
 }
 
-/// Plan the archive of `entries`, given as `(name, data length)`, from the names and
-/// lengths alone. Every value the archive records is checked against its field before a
-/// byte is written, so a value that does not fit is an error and never a wrong header.
-fn layout<'a>(entries: impl ExactSizeIterator<Item = (&'a str, u64)>) -> Result<Layout, TooLarge> {
+/// Plan the archive of `entries`, given as `(name, data length, CRC-32)`. Every value the
+/// archive records is checked against its field before a byte is written, so a value
+/// that does not fit is an error and never a wrong header.
+fn layout(entries: impl ExactSizeIterator<Item = (String, u64, u32)>) -> Result<Layout, TooLarge> {
     let total = entries.len();
     let count = u16::try_from(total)
         .ok()
@@ -126,16 +135,17 @@ fn layout<'a>(entries: impl ExactSizeIterator<Item = (&'a str, u64)>) -> Result<
     let mut placed = Vec::with_capacity(total);
     let mut next_offset = 0u64;
     let mut central_size = 0u64;
-    for (name, size) in entries {
-        let name_len = u16::try_from(name.len()).map_err(|_| TooLarge::Name {
-            name: name.to_owned(),
-        })?;
+    for (name, size, crc) in entries {
+        let name_len =
+            u16::try_from(name.len()).map_err(|_| TooLarge::Name { name: name.clone() })?;
         let size32 = fits(size).ok_or_else(|| TooLarge::File {
-            name: name.to_owned(),
+            name: name.clone(),
             size,
         })?;
         let offset = fits(next_offset).ok_or(TooLarge::Archive)?;
         placed.push(Placed {
+            name,
+            crc,
             offset,
             size: size32,
             name_len,
@@ -153,76 +163,246 @@ fn layout<'a>(entries: impl ExactSizeIterator<Item = (&'a str, u64)>) -> Result<
     })
 }
 
+impl Layout {
+    /// Plan a stored archive of `entries`, in the order given.
+    ///
+    /// Returns [`TooLarge`] when the entries do not fit a zip file without Zip64 records:
+    /// more than 65,534 entries, a name longer than 65,535 bytes, or a file or the whole
+    /// archive of about 4 GiB or more.
+    fn plan(entries: Vec<Planned>) -> Result<Self, TooLarge> {
+        layout(
+            entries
+                .into_iter()
+                .map(|entry| (entry.name, entry.size, entry.crc)),
+        )
+    }
+
+    /// The length of the whole archive in bytes.
+    #[must_use]
+    fn len(&self) -> u64 {
+        u64::from(self.central_offset) + u64::from(self.central_size) + END_LEN as u64
+    }
+
+    /// Whether the archive holds no entry.
+    #[must_use]
+    fn is_empty(&self) -> bool {
+        self.placed.is_empty()
+    }
+
+    /// For each entry in order: its local file header, then the length and CRC-32 its
+    /// data must have. The data follows each header directly.
+    fn local_headers(&self) -> impl ExactSizeIterator<Item = (Vec<u8>, u64, u32)> + '_ {
+        self.placed.iter().map(|placed| {
+            let mut out = Vec::with_capacity(LOCAL_HEADER_LEN as usize + placed.name.len());
+            put32(&mut out, LOCAL_SIGNATURE);
+            put16(&mut out, 20); // version needed: 2.0
+            put16(&mut out, 0x0800); // flags: UTF-8 names
+            put16(&mut out, STORED);
+            put16(&mut out, DOS_TIME);
+            put16(&mut out, DOS_DATE);
+            put32(&mut out, placed.crc);
+            put32(&mut out, placed.size);
+            put32(&mut out, placed.size);
+            put16(&mut out, placed.name_len);
+            put16(&mut out, 0); // extra
+            out.extend_from_slice(placed.name.as_bytes());
+            (out, u64::from(placed.size), placed.crc)
+        })
+    }
+
+    /// The central directory and the end-of-central-directory record, which follow the
+    /// last entry's data.
+    #[must_use]
+    fn trailer(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(self.central_size as usize + END_LEN);
+        for placed in &self.placed {
+            put32(&mut out, CENTRAL_SIGNATURE);
+            put16(&mut out, 20); // version made by
+            put16(&mut out, 20); // version needed
+            put16(&mut out, 0x0800);
+            put16(&mut out, STORED);
+            put16(&mut out, DOS_TIME);
+            put16(&mut out, DOS_DATE);
+            put32(&mut out, placed.crc);
+            put32(&mut out, placed.size);
+            put32(&mut out, placed.size);
+            put16(&mut out, placed.name_len);
+            put16(&mut out, 0); // extra
+            put16(&mut out, 0); // comment
+            put16(&mut out, 0); // disk
+            put16(&mut out, 0); // internal attributes
+            put32(&mut out, 0); // external attributes
+            put32(&mut out, placed.offset);
+            out.extend_from_slice(placed.name.as_bytes());
+        }
+        put32(&mut out, END_SIGNATURE);
+        put16(&mut out, 0); // this disk
+        put16(&mut out, 0); // central directory disk
+        put16(&mut out, self.count);
+        put16(&mut out, self.count);
+        put32(&mut out, self.central_size);
+        put32(&mut out, self.central_offset);
+        put16(&mut out, 0); // comment
+        out
+    }
+}
+
+/// One entry for [`Layout::plan`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Planned {
+    /// Its name inside the archive.
+    name: String,
+    /// The length of its data.
+    size: u64,
+    /// The CRC-32 of its data.
+    crc: u32,
+}
+
 /// Write `entries` as `(name, bytes)`, in the order given.
 ///
 /// Returns [`TooLarge`], and writes nothing, when the entries do not fit a zip file
 /// without Zip64 records: more than 65,534 entries, a name longer than 65,535 bytes, or
 /// a file or the whole archive of about 4 GiB or more.
 pub fn stored(entries: &[(String, &[u8])]) -> Result<Vec<u8>, TooLarge> {
-    let layout = layout(
-        entries
-            .iter()
-            .map(|(name, data)| (name.as_str(), u64::try_from(data.len()).unwrap_or(u64::MAX))),
-    )?;
-    let mut out = Vec::new();
-    let mut central = Vec::new();
-    for ((name, data), placed) in entries.iter().zip(&layout.placed) {
-        let name = name.as_bytes();
-        let crc = crc32(data);
-        let Placed {
-            offset,
-            size,
-            name_len,
-        } = *placed;
-
-        // Local file header.
-        put32(&mut out, 0x0403_4b50);
-        put16(&mut out, 20); // version needed: 2.0
-        put16(&mut out, 0x0800); // flags: UTF-8 names
-        put16(&mut out, 0); // method: stored
-        put16(&mut out, DOS_TIME);
-        put16(&mut out, DOS_DATE);
-        put32(&mut out, crc);
-        put32(&mut out, size);
-        put32(&mut out, size);
-        put16(&mut out, name_len);
-        put16(&mut out, 0); // extra
-        out.extend_from_slice(name);
+    let layout = layout(entries.iter().map(|(name, data)| {
+        let size = u64::try_from(data.len()).unwrap_or(u64::MAX);
+        (name.clone(), size, crc32(data))
+    }))?;
+    let mut out = Vec::with_capacity(usize::try_from(layout.len()).unwrap_or(0));
+    for ((header, _, _), (_, data)) in layout.local_headers().zip(entries) {
+        out.extend_from_slice(&header);
         out.extend_from_slice(data);
+    }
+    out.extend_from_slice(&layout.trailer());
+    Ok(out)
+}
 
-        // Central directory entry.
-        put32(&mut central, 0x0201_4b50);
-        put16(&mut central, 20); // version made by
-        put16(&mut central, 20); // version needed
-        put16(&mut central, 0x0800);
-        put16(&mut central, 0);
-        put16(&mut central, DOS_TIME);
-        put16(&mut central, DOS_DATE);
-        put32(&mut central, crc);
-        put32(&mut central, size);
-        put32(&mut central, size);
-        put16(&mut central, name_len);
-        put16(&mut central, 0); // extra
-        put16(&mut central, 0); // comment
-        put16(&mut central, 0); // disk
-        put16(&mut central, 0); // internal attributes
-        put32(&mut central, 0); // external attributes
-        put32(&mut central, offset);
-        central.extend_from_slice(name);
+/// One file on disk for [`FileArchive::plan`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileEntry {
+    /// Its name inside the archive.
+    pub name: String,
+    /// Where it is.
+    pub path: std::path::PathBuf,
+    /// How many of its bytes go into the archive: its length when it was listed.
+    pub size: u64,
+}
+
+/// Why [`FileArchive::plan`] made no archive.
+#[derive(Debug)]
+pub enum FileArchiveError {
+    /// The files do not fit a zip file without Zip64 records.
+    TooLarge(TooLarge),
+    /// A file could not be read, or held fewer bytes than its listed size.
+    Unreadable {
+        /// The file.
+        path: std::path::PathBuf,
+        /// What the OS said.
+        source: std::io::Error,
+    },
+}
+
+/// A stored archive of files on disk, planned from each file's listed size and CRC-32
+/// and written as a stream by [`FileArchive::write_to`]. No file is held in memory: each
+/// is read once to plan the archive and once to write it.
+///
+/// A file only grows or stays as it is between the two reads (a log is append-only, and
+/// a snapshot is never changed once written), and only its first `size` bytes are read
+/// each time. A file that changed in those bytes, or became shorter, ends the stream with
+/// an error rather than send an entry whose CRC-32 or length is wrong.
+#[derive(Debug)]
+pub struct FileArchive {
+    layout: Layout,
+    paths: Vec<std::path::PathBuf>,
+}
+
+impl FileArchive {
+    /// Read the first `size` bytes of each file for its CRC-32 and plan the archive.
+    pub fn plan(files: Vec<FileEntry>) -> Result<Self, FileArchiveError> {
+        let mut planned = Vec::with_capacity(files.len());
+        let mut paths = Vec::with_capacity(files.len());
+        for file in files {
+            let crc = file_crc(&file.path, file.size, &mut std::io::sink()).map_err(|source| {
+                FileArchiveError::Unreadable {
+                    path: file.path.clone(),
+                    source,
+                }
+            })?;
+            planned.push(Planned {
+                name: file.name,
+                size: file.size,
+                crc,
+            });
+            paths.push(file.path);
+        }
+        let layout = Layout::plan(planned).map_err(FileArchiveError::TooLarge)?;
+        Ok(Self { layout, paths })
     }
 
-    out.extend_from_slice(&central);
+    /// The length of the whole archive in bytes, which [`FileArchive::write_to`] writes
+    /// exactly when it succeeds.
+    #[must_use]
+    pub fn len(&self) -> u64 {
+        self.layout.len()
+    }
 
-    // End of central directory.
-    put32(&mut out, 0x0605_4b50);
-    put16(&mut out, 0); // this disk
-    put16(&mut out, 0); // central directory disk
-    put16(&mut out, layout.count);
-    put16(&mut out, layout.count);
-    put32(&mut out, layout.central_size);
-    put32(&mut out, layout.central_offset);
-    put16(&mut out, 0); // comment
-    Ok(out)
+    /// Whether the archive holds no file.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.layout.is_empty()
+    }
+
+    /// Write the archive to `out`, reading each file again in pieces. A file that no
+    /// longer holds the bytes it was planned from is an error naming it, returned after
+    /// the bytes already written.
+    pub fn write_to(&self, out: &mut impl std::io::Write) -> std::io::Result<()> {
+        for ((header, size, crc), path) in self.layout.local_headers().zip(&self.paths) {
+            out.write_all(&header)?;
+            let sent = file_crc(path, size, out).map_err(|error| {
+                std::io::Error::new(error.kind(), format!("{}: {error}", path.display()))
+            })?;
+            if sent != crc {
+                return Err(std::io::Error::other(format!(
+                    "{}: the file changed while the zip file was being made",
+                    path.display()
+                )));
+            }
+        }
+        out.write_all(&self.layout.trailer())
+    }
+}
+
+/// Copy the first `size` bytes of the file at `path` to `out` and return their CRC-32.
+/// A file with fewer bytes is an error.
+fn file_crc(
+    path: &std::path::Path,
+    size: u64,
+    out: &mut impl std::io::Write,
+) -> std::io::Result<u32> {
+    use std::io::Read as _;
+
+    let mut file = std::fs::File::open(path)?.take(size);
+    let mut buffer = vec![0u8; CHUNK];
+    let mut crc = flate2::Crc::new();
+    let mut copied = 0u64;
+    loop {
+        let read = match file.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(read) => read,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        };
+        crc.update(&buffer[..read]);
+        out.write_all(&buffer[..read])?;
+        copied += read as u64;
+    }
+    if copied != size {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "the file became shorter while the zip file was being made",
+        ));
+    }
+    Ok(crc.sum())
 }
 
 /// CRC-32 (IEEE 802.3, reflected, polynomial `0xEDB88320`), as zip requires. The same
@@ -886,7 +1066,7 @@ fn is_plain_path(name: &str) -> bool {
 // tests inside src/, so each one opts out where it is declared.
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// Round-trip: write with `stored`, read back with `entries`.
@@ -931,7 +1111,7 @@ mod tests {
     /// `descriptor`, each local header holds zeros for the CRC-32 and the sizes, flag
     /// bit 3 is set, and a data descriptor follows the data, as a tool that writes to a
     /// stream does.
-    fn deflated(files: &[(&str, &[u8])], descriptor: bool) -> Vec<u8> {
+    pub(crate) fn deflated(files: &[(&str, &[u8])], descriptor: bool) -> Vec<u8> {
         use std::io::Write as _;
 
         let flags: u16 = 0x0800 | if descriptor { 0x0008 } else { 0 };
@@ -1357,7 +1537,7 @@ mod tests {
     #[test]
     fn layout_refuses_a_size_or_an_offset_that_32_bits_do_not_hold() {
         const LARGEST: u64 = 0xFFFF_FFFE;
-        let one = |size: u64| layout([("a", size)].into_iter());
+        let one = |size: u64| layout([("a".to_owned(), size, 0)].into_iter());
 
         assert!(matches!(
             one(LARGEST + 1),
@@ -1372,10 +1552,24 @@ mod tests {
         assert!(matches!(one(LARGEST), Err(TooLarge::Archive)));
 
         let two_gib = 1u64 << 31;
-        let two = layout([("a", two_gib), ("b", two_gib - 100)].into_iter()).unwrap();
+        let two = layout(
+            [
+                ("a".to_owned(), two_gib, 0),
+                ("b".to_owned(), two_gib - 100, 0),
+            ]
+            .into_iter(),
+        )
+        .unwrap();
         assert_eq!(u64::from(two.placed[1].offset), two_gib + 31);
         assert!(matches!(
-            layout([("a", two_gib), ("b", two_gib), ("c", 0)].into_iter()),
+            layout(
+                [
+                    ("a".to_owned(), two_gib, 0),
+                    ("b".to_owned(), two_gib, 0),
+                    ("c".to_owned(), 0, 0)
+                ]
+                .into_iter()
+            ),
             Err(TooLarge::Archive)
         ));
     }
@@ -1414,5 +1608,142 @@ mod tests {
         let got = entries(&stored(&listed).unwrap(), Limits::APP).unwrap();
         let got: Vec<&str> = got.iter().map(|(name, _)| name.as_str()).collect();
         assert_eq!(got, names);
+    }
+
+    /// The planned length is the archive's length: a local header and the data for each
+    /// entry, a central directory entry for each, and the end record. Checked with
+    /// synthetic sizes, so no gigabytes are written.
+    #[test]
+    fn the_planned_length_adds_up_for_large_synthetic_sizes() {
+        let three_gib = 3u64 << 30;
+        let layout = Layout::plan(vec![
+            Planned {
+                name: "a/big".to_owned(),
+                size: three_gib,
+                crc: 0,
+            },
+            Planned {
+                name: "a/small".to_owned(),
+                size: 1_000,
+                crc: 0,
+            },
+        ])
+        .unwrap();
+        let locals = (30 + 5) + three_gib + (30 + 7) + 1_000;
+        let central = (46 + 5) + (46 + 7);
+        assert_eq!(layout.len(), locals + central + 22);
+        assert_eq!(u64::from(layout.central_offset), locals);
+
+        let small = stored(&[("x.txt".to_owned(), b"hello".as_slice())]).unwrap();
+        let planned = Layout::plan(vec![Planned {
+            name: "x.txt".to_owned(),
+            size: 5,
+            crc: crc32(b"hello"),
+        }])
+        .unwrap();
+        assert_eq!(planned.len(), small.len() as u64);
+    }
+
+    /// Files on disk are written as the same bytes `stored` makes of their contents, in
+    /// the length planned, and a reader gets every file back.
+    #[test]
+    fn a_file_archive_writes_what_was_planned() {
+        let dir = tempfile::tempdir().unwrap();
+        let long = long_text();
+        std::fs::write(dir.path().join("a.jsonl"), b"{\"seq\":1}\n").unwrap();
+        std::fs::write(dir.path().join("b.txt"), &long).unwrap();
+        let archive = FileArchive::plan(vec![
+            FileEntry {
+                name: "app/log/a.jsonl".to_owned(),
+                path: dir.path().join("a.jsonl"),
+                size: 10,
+            },
+            FileEntry {
+                name: "app/snap/b.txt".to_owned(),
+                path: dir.path().join("b.txt"),
+                size: long.len() as u64,
+            },
+        ])
+        .unwrap();
+        let mut written = Vec::new();
+        archive.write_to(&mut written).unwrap();
+        assert_eq!(written.len() as u64, archive.len());
+        let expected = stored(&[
+            ("app/log/a.jsonl".to_owned(), b"{\"seq\":1}\n".as_slice()),
+            ("app/snap/b.txt".to_owned(), long.as_slice()),
+        ])
+        .unwrap();
+        assert_eq!(written, expected);
+        assert_eq!(entries(&written, Limits::BACKUP).unwrap().len(), 2);
+    }
+
+    /// A log that grew after it was listed is written as the bytes it had then, so the
+    /// entry still matches its planned length and CRC-32.
+    #[test]
+    fn a_file_that_grew_is_written_as_it_was_listed() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("a.jsonl");
+        std::fs::write(&log, b"{\"seq\":1}\n").unwrap();
+        let archive = FileArchive::plan(vec![FileEntry {
+            name: "app/log/a.jsonl".to_owned(),
+            path: log.clone(),
+            size: 10,
+        }])
+        .unwrap();
+        std::fs::write(&log, b"{\"seq\":1}\n{\"seq\":2}\n").unwrap();
+        let mut written = Vec::new();
+        archive.write_to(&mut written).unwrap();
+        let got = entries(&written, Limits::BACKUP).unwrap();
+        assert_eq!(
+            got,
+            [("app/log/a.jsonl".to_owned(), b"{\"seq\":1}\n".to_vec())]
+        );
+    }
+
+    /// A file that changed or became shorter after it was planned ends the stream with an
+    /// error that names it, and is never sent with a wrong CRC-32 or length.
+    #[test]
+    fn a_file_that_changed_after_it_was_planned_stops_the_stream() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("snap.txt");
+        std::fs::write(&path, b"first contents").unwrap();
+        let plan = || {
+            FileArchive::plan(vec![FileEntry {
+                name: "app/snap.txt".to_owned(),
+                path: path.clone(),
+                size: 14,
+            }])
+            .unwrap()
+        };
+
+        let archive = plan();
+        std::fs::write(&path, b"other contents").unwrap();
+        let error = archive.write_to(&mut Vec::new()).unwrap_err();
+        assert!(error.to_string().contains("snap.txt"), "{error}");
+        assert!(error.to_string().contains("changed"), "{error}");
+
+        let archive = plan();
+        std::fs::write(&path, b"short").unwrap();
+        let error = archive.write_to(&mut Vec::new()).unwrap_err();
+        assert!(error.to_string().contains("snap.txt"), "{error}");
+        assert!(error.to_string().contains("shorter"), "{error}");
+    }
+
+    /// A file that cannot be read when the archive is planned is named, and no archive
+    /// is planned.
+    #[test]
+    fn a_missing_file_is_named_when_the_archive_is_planned() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("gone.txt");
+        let error = FileArchive::plan(vec![FileEntry {
+            name: "app/gone.txt".to_owned(),
+            path: missing.clone(),
+            size: 3,
+        }])
+        .unwrap_err();
+        assert!(matches!(
+            error,
+            FileArchiveError::Unreadable { ref path, .. } if *path == missing
+        ));
     }
 }

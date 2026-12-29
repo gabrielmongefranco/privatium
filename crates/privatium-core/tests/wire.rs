@@ -1432,7 +1432,8 @@ async fn assert_no_backup_was_made(handler: &Handler, path: &std::path::Path) {
 }
 
 /// **Backup data** downloads a zip that holds every file under the app's folder in
-/// `data/`, byte for byte, at the path it has there.
+/// `data/`, byte for byte, below a folder named after the app, so the zip file unzips to
+/// `<slug>/log/...`, the layout `privatium restore` reads.
 #[tokio::test]
 async fn test_backup_data_holds_every_file_of_the_app() {
     let root = tempfile::tempdir().unwrap();
@@ -1454,14 +1455,66 @@ async fn test_backup_data_holds_every_file_of_the_app() {
             .unwrap()
             .into_iter()
             .collect();
-    let on_disk = files_below(&app_data);
+    let on_disk: std::collections::BTreeMap<String, Vec<u8>> = files_below(&app_data)
+        .into_iter()
+        .map(|(name, data)| (format!("cleared/{name}"), data))
+        .collect();
     assert!(
-        on_disk.contains_key("snap/deep/extra.txt"),
+        on_disk.contains_key("cleared/snap/deep/extra.txt"),
         "{:?}",
         on_disk.keys()
     );
-    assert!(on_disk.keys().any(|name| name.starts_with("log/")));
+    assert!(on_disk.keys().any(|name| name.starts_with("cleared/log/")));
     assert_eq!(zipped, on_disk);
+}
+
+/// The zip file is sent as a stream, in pieces, with its whole length declared first, so
+/// the node never holds it in memory and a browser can tell a download that was cut
+/// short from a whole one. A `HEAD` request declares the same length and sends nothing.
+#[tokio::test]
+async fn test_backup_data_is_sent_in_pieces_with_its_length_declared() {
+    let root = tempfile::tempdir().unwrap();
+    let (handler, log) = write_cleared(&root);
+    let app_data = log.parent().unwrap().parent().unwrap().to_path_buf();
+    fs::create_dir_all(app_data.join("snap")).unwrap();
+    let large = b"Synthetic snapshot row.\n".repeat(20_000);
+    fs::write(app_data.join("snap").join("large.csv"), &large).unwrap();
+
+    let response = handler.handle(get(BACKUP)).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let declared: usize = header(&response, &axum::http::header::CONTENT_LENGTH)
+        .parse()
+        .unwrap();
+    let mut body = response.into_body();
+    let mut pieces = 0usize;
+    let mut bytes = Vec::new();
+    while let Some(frame) = std::future::poll_fn(|cx| Pin::new(&mut body).poll_frame(cx)).await {
+        if let Ok(data) = frame.unwrap().into_data() {
+            pieces += 1;
+            bytes.extend_from_slice(&data);
+        }
+    }
+    assert_eq!(bytes.len(), declared);
+    assert!(pieces > 1, "the zip file came in one piece");
+    let zipped = privatium_core::zip::entries(&bytes, privatium_core::zip::Limits::BACKUP).unwrap();
+    assert!(
+        zipped
+            .iter()
+            .any(|(name, data)| name == "cleared/snap/large.csv" && *data == large)
+    );
+
+    let head = handler.handle(request(Method::HEAD, BACKUP)).await;
+    assert_eq!(head.status(), StatusCode::OK);
+    assert_eq!(
+        header(&head, &axum::http::header::CONTENT_LENGTH),
+        declared.to_string()
+    );
+    assert!(
+        to_bytes(head.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .is_empty()
+    );
 }
 
 /// A file that cannot be read is not left out of the zip in silence: no file downloads,
@@ -1494,7 +1547,7 @@ async fn test_backup_data_makes_no_file_when_a_file_cannot_be_read() {
     assert!(
         zipped
             .iter()
-            .any(|(name, data)| name == "snap/keep-me.txt" && data == b"kept"),
+            .any(|(name, data)| name == "cleared/snap/keep-me.txt" && data == b"kept"),
         "{:?}",
         zipped.iter().map(|(name, _)| name).collect::<Vec<_>>()
     );

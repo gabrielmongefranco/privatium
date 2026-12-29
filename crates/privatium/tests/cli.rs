@@ -167,6 +167,27 @@ impl Running {
         let status: u16 = head.split(' ').nth(1).unwrap().parse().unwrap();
         (status, body.to_owned())
     }
+
+    /// [`get`](Self::get) for a body that is not text: status, the head as text, and
+    /// the body's bytes as they arrived.
+    fn get_bytes(&self, path: &str) -> (u16, String, Vec<u8>) {
+        let mut stream = TcpStream::connect(("127.0.0.1", self.port)).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        write!(
+            stream,
+            "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n",
+            self.port
+        )
+        .unwrap();
+        let mut raw = Vec::new();
+        stream.read_to_end(&mut raw).unwrap();
+        let split = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        let head = String::from_utf8_lossy(&raw[..split]).into_owned();
+        let status: u16 = head.split(' ').nth(1).unwrap().parse().unwrap();
+        (status, head, raw[split + 4..].to_vec())
+    }
 }
 
 impl Drop for Running {
@@ -1930,6 +1951,190 @@ fn test_spec_cli_7_restore_names_an_app_that_did_not_load() {
     assert!(out.contains("incomplete line"), "{out}");
     assert!(!out.contains("no app folder loaded"), "{out}");
     assert!(err.contains("1 app did not load"), "{err}");
+}
+
+/// `§7` — `restore --from` reads the zip file that **Backup data** downloads. The test
+/// downloads it from a running node, as a browser would, and restores it into a new data
+/// folder, where the app shows the record again.
+#[test]
+fn test_spec_cli_7_restore_reads_a_backup_data_zip_file() {
+    let root = tempfile::tempdir().unwrap();
+    let a = root.path().join("a").to_string_lossy().into_owned();
+    let b = root.path().join("b").to_string_lossy().into_owned();
+    drop(Running::start(&["--data-dir", &a, "--port", "0"]));
+    let a_log = fs::read_dir(Path::new(&a).join("data").join("hello").join("log"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let dev = a_log.file_stem().unwrap().to_string_lossy().into_owned();
+    fs::write(
+        &a_log,
+        format!(
+            "{{\"seq\":1,\"lam\":1,\"ts\":\"2026-09-04T00:00:00.000Z\",\"dev\":\"{dev}\",\"app\":\"hello\",\"op\":\"put\",\"tbl\":\"profile\",\"id\":\"01K4B0000000000000000000AB\",\"d\":{{\"display_name\":\"From The Zip\"}}}}\n"
+        ),
+    )
+    .unwrap();
+
+    let node = Running::start(&["--data-dir", &a, "--port", "0"]);
+    let (status, head, zip_bytes) = node.get_bytes("/settings/apps/hello/backup.zip");
+    drop(node);
+    assert_eq!(status, 200, "{head}");
+    assert!(
+        head.to_ascii_lowercase()
+            .contains(&format!("content-length: {}", zip_bytes.len())),
+        "{head}"
+    );
+    let zip_path = root.path().join("hello-backup.zip");
+    fs::write(&zip_path, &zip_bytes).unwrap();
+
+    let (code, out, err) = privatium(
+        root.path(),
+        &[
+            "--data-dir",
+            &b,
+            "restore",
+            "--from",
+            zip_path.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(code, 0, "{out}\n{err}");
+    assert!(
+        out.contains(&format!("restore from {}", zip_path.display())),
+        "{out}"
+    );
+    assert!(
+        out.contains(&format!("copy  hello/log/{dev}.jsonl (absent here)")),
+        "{out}"
+    );
+    assert_eq!(
+        fs::read(
+            Path::new(&b)
+                .join("data")
+                .join("hello")
+                .join("log")
+                .join(format!("{dev}.jsonl"))
+        )
+        .unwrap(),
+        fs::read(&a_log).unwrap()
+    );
+    let node = Running::start(&["--data-dir", &b, "--port", "0"]);
+    let (status, body) = node.get("/a/hello/");
+    assert_eq!(status, 200);
+    assert!(body.contains("From The Zip"), "{body}");
+}
+
+/// `§7` — every folder directly inside a backup must be named after an app. A backup
+/// that holds any other folder, as a folder or as a zip file, is refused before anything
+/// is created, and the message names that folder. A zip file with a name that would
+/// leave the folder it is unpacked into is refused the same way.
+#[test]
+fn test_spec_cli_7_restore_refuses_a_backup_folder_that_is_not_an_app() {
+    let line = "{\"seq\":1}\n";
+    let root = tempfile::tempdir().unwrap();
+    let dir = data_dir(&root);
+
+    let folder = root.path().join("Downloads");
+    for app in ["hello", "My Notes"] {
+        fs::create_dir_all(folder.join(app).join("log")).unwrap();
+        fs::write(folder.join(app).join("log").join("dev1.jsonl"), line).unwrap();
+    }
+    let not_an_app = privatium_core::zip::stored(&[
+        ("hello/log/dev1.jsonl".to_owned(), line.as_bytes()),
+        ("Hello Backup/log/dev1.jsonl".to_owned(), line.as_bytes()),
+    ])
+    .unwrap();
+    let leaves = privatium_core::zip::stored(&[
+        ("hello/log/dev1.jsonl".to_owned(), line.as_bytes()),
+        ("hello/../../outside.jsonl".to_owned(), line.as_bytes()),
+    ])
+    .unwrap();
+    let not_an_app_zip = root.path().join("not-an-app.zip");
+    let leaves_zip = root.path().join("leaves.zip");
+    fs::write(&not_an_app_zip, not_an_app).unwrap();
+    fs::write(&leaves_zip, leaves).unwrap();
+
+    for (from, named) in [
+        (&folder, "\"My Notes\""),
+        (&not_an_app_zip, "\"Hello Backup\""),
+        (&leaves_zip, "hello/../../outside.jsonl"),
+    ] {
+        let (code, out, err) = privatium(
+            root.path(),
+            &[
+                "--data-dir",
+                &dir,
+                "restore",
+                "--from",
+                from.to_str().unwrap(),
+            ],
+        );
+        assert_eq!(code, 1, "{from:?}: {out}\n{err}");
+        assert!(err.contains(named), "{from:?}: {err}");
+        assert!(err.contains("Nothing was"), "{from:?}: {err}");
+        assert!(
+            !Path::new(&dir).exists(),
+            "{from:?}: the data folder was created"
+        );
+        assert!(!root.path().join("outside.jsonl").exists());
+    }
+}
+
+/// `§7` — an app the backup holds that is not installed here is named: its data is
+/// copied, and the line says that the app's records appear once the app is installed.
+#[test]
+fn test_spec_cli_7_restore_names_an_app_that_is_not_installed() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = data_dir(&root);
+    let zip_bytes = privatium_core::zip::stored(&[(
+        "notes-app/log/dev1.jsonl".to_owned(),
+        b"{\"seq\":1}\n".as_slice(),
+    )])
+    .unwrap();
+    let zip_path = root.path().join("notes-app-backup.zip");
+    fs::write(&zip_path, zip_bytes).unwrap();
+
+    let (code, out, err) = privatium(
+        root.path(),
+        &[
+            "--data-dir",
+            &dir,
+            "restore",
+            "--from",
+            zip_path.to_str().unwrap(),
+            "--dry-run",
+        ],
+    );
+    assert_eq!(code, 0, "{out}\n{err}");
+    assert!(
+        out.contains("notes-app: no app named notes-app is installed here"),
+        "{out}"
+    );
+
+    let (code, out, err) = privatium(
+        root.path(),
+        &[
+            "--data-dir",
+            &dir,
+            "restore",
+            "--from",
+            zip_path.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(code, 0, "{out}\n{err}");
+    assert!(
+        out.contains("notes-app: no app named notes-app is installed here"),
+        "{out}"
+    );
+    assert!(
+        Path::new(&dir)
+            .join("data")
+            .join("notes-app")
+            .join("log")
+            .join("dev1.jsonl")
+            .is_file()
+    );
 }
 
 fn copy_dir(from: &Path, to: &Path) {

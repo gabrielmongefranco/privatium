@@ -297,9 +297,7 @@ impl Receiver {
 }
 
 pub(crate) fn validate_destination(app: &str, dev: &str) -> Result<()> {
-    if !(app == "_sys"
-        || (crate::app::manifest::is_valid_slug(app) && !crate::app::manifest::is_reserved(app)))
-    {
+    if !crate::app::manifest::is_data_folder(app) {
         return Err(invalid("invalid app slug"));
     }
     if !NodeId::is_valid(dev) {

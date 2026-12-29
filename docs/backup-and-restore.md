@@ -132,8 +132,9 @@ because Privatium keeps nothing important in a database file.
 ### The Backup data button
 
 The **Apps** tab of **Space settings** has a **Backup data** button for each app. It
-downloads a file named `<app>-backup.zip`. The file holds that app's folder from `data/`:
-its history files and its snapshots.
+downloads a file named `<app>-backup.zip`. The file holds a folder named after the app,
+such as `hello`, with that app's history files and snapshots from `data/` in it.
+`privatium restore` reads the file as it is, so you do not need to unzip it.
 
 The file is complete, or it is not made. If Privatium cannot read one of the app's files,
 or finds a link where it expects a file, nothing downloads. The **Apps** tab then shows a
@@ -158,19 +159,31 @@ events to the end of this computer's history file for the app. `privatium restor
 only lines that a history file here lacks. The file holds no such lines, so the records
 stay deleted.
 
-To read the records again, open the file in a folder of its own:
+To read the records again, restore the file into a data folder of its own:
 
 1. Make a new, empty folder outside your real Privatium folder. Section 4 calls such a
-   folder `privatium-test`.
-2. Unzip the file into `privatium-test/data/<app>/`, so that
-   `privatium-test/data/<app>/log` exists. `<app>` is the file's name without
-   `-backup.zip`, such as `hello` for `hello-backup.zip`. If the app is not one of the
-   examples, copy your `apps` folder into `privatium-test` as well.
+   folder `privatium-test`. If the app is not one of the examples, copy your `apps`
+   folder into `privatium-test`.
+2. Run this command, with the path to your file in place of `hello-backup.zip`:
+
+   ```sh
+   privatium --data-dir privatium-test restore --from hello-backup.zip
+   ```
+
+   It lists each file it copies, on lines that start with `copy`. If the app is not one
+   of the examples and is not in `privatium-test/apps`, a line says that no app of that
+   name is installed there. Copy your `apps` folder in as step 1 says, and then go on.
 3. Start Privatium on the test folder and open the app. Steps 3 and 4 of section 4 give
    the command and the address to open.
 
-If the page asks whether this is your first Privatium computer, the test is not reading
-the file. Do not choose an answer. Stop the test and check step 2.
+`restore` unpacks the file into a temporary folder that only your account can open, and
+deletes that folder when it finishes. Your computer needs enough free space for the
+unpacked files.
+
+You can also unzip the file with your computer's own tool into `privatium-test/data/`,
+so that `privatium-test/data/<app>/log` exists. If the page then asks whether this is
+your first Privatium computer, the test is not reading the file. Do not choose an
+answer. Stop the test and check where the folder went.
 
 Never join the test folder to your real computer, and never sync the two. The delete
 events would reach the test folder, and the records would disappear there as well. When
@@ -217,6 +230,15 @@ history size this takes seconds.
 `privatium restore --from <the backup>` copies the backup's `data/` in for you and
 rebuilds the database from the copied files. It tells you which of the three tiers below
 it read from. It does not start Privatium, so do step 5 yourself when it finishes.
+`<the backup>` can be your copy of `data/`, the folder that holds it, or a file that
+**Backup data** made, such as `hello-backup.zip`.
+
+Every folder directly inside the backup must be named after an app, such as `hello`, or
+`_sys` for Privatium's own records. If `restore` finds another folder, for example
+because you named your Downloads folder, it names that folder and copies nothing. Name
+the folder that holds only the app folders instead. If the backup holds an app that is
+not installed here, `restore` copies its data and says so. The records appear once you
+put the app's folder in `apps/`.
 
 `restore` never copies `identity/`, even when the backup holds one. On a new computer,
 do steps 2 and 4 by hand before you run it. Without your keys in place, it makes new

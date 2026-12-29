@@ -287,6 +287,9 @@ for it, so a small zip file that would unpack to far more fills neither memory n
 disk. A file whose data does not unpack to exactly that size, or whose CRC-32 does not
 match, is refused as damaged.
 
+`privatium restore` reads a backup zip file with the same reader, which refuses the same
+names, methods and sizes, with the limits of §7.
+
 Before unpacking anything:
 - Refuses the archive when the name of any entry is not a plain relative path. Each part
   between `/` characters must be non-empty, must not be `.` or `..`, must not contain `:`
@@ -517,8 +520,33 @@ of every existing snapshot of those apps against its `MANIFEST.json`, records a 
 `sys_snapshot.verified_at`, and exits non-zero on any mismatch.
 
 `restore --from <path>` takes a backup — a `data/` folder as `spec/protocol.md §3` lays it
-out, or a data root containing one (`docs/backup-and-restore.md §1`) — and brings it into
-this node's data root, for `--app` or for every app the backup holds, before rebuilding.
+out, a data root containing one (`docs/backup-and-restore.md §1`), or a zip file that
+holds such a `data/` folder's contents — and brings it into this node's data root, for
+`--app` or for every app the backup holds, before rebuilding.
+
+The **Backup data** file that the Apps page downloads is such a zip file. It holds every
+file of the app's folder in `data/` at `<slug>/<path below that folder>`, stored without
+compression, so it unzips to a folder named after the app. It is sent as a stream with its
+length declared, and it is refused with a plain message, and not sent, when it would need
+Zip64 records: more than 65,534 files, or a file or the whole zip file of about 4 GiB or
+more.
+When `--from` names a file, `restore` reads it with the zip reader of §4.1. The reader
+refuses a name that is not a plain relative path or that holds a control character, a
+method other than stored or deflate, encryption, Zip64 records and a split zip file, and
+it stops unpacking a file that grows past its given size. One file, or all of them
+together, may unpack to at most 0xFFFF_FFFE bytes, the most a zip file without Zip64
+records holds. `restore` unpacks the zip file into a new folder in the system's temporary
+folder, which only the owner's account can open, before anything in the data root is
+created or locked, and removes that folder when the restore ends; `--dry-run` reads a zip
+file the same way. A refused zip file is named with what is wrong with it and what the
+owner can do.
+
+Every folder directly inside the backup's `data/`, and every folder at the top of a zip
+file, must be named after an app: `_sys`, or a valid slug that is not reserved
+(`spec/protocol.md §1`). A backup that holds any other folder, such as a Downloads folder
+given as `--from`, is refused with exit code 1, naming that folder, before anything is
+created or locked. A hidden folder, whose name starts with `.`, such as a file sync
+program's `.stfolder`, is left out, and so is a file at the top of a zip file.
 An `--app` that names no folder in the backup is refused with exit code 1, naming the apps
 the backup holds, before anything is created or locked.
 A log file is copied when this node has none of that name, or when this node's copy is a
@@ -537,8 +565,9 @@ says how many files were copied; the root's lock (`§1`, `spec/protocol.md §3.1
 from before the plan is read until the rebuild is done, so a node that is running is
 refused rather than raced. Then each app's cache is rebuilt by `§5.3`'s three tiers, and
 `restore` reports which tier it used per app and exits non-zero if it fell through to tier
-3 unexpectedly. An app the backup holds but this node has no folder for keeps its data and
-is not rebuilt. An app whose folder is here but that does not load keeps its data too;
+3 unexpectedly. An app the backup holds but this node has no folder for in `apps/` keeps
+its data and is not rebuilt; `restore` names it as not installed here, and its records
+appear once the app is installed. An app whose folder is here but that does not load keeps its data too;
 `restore` names it with the reason and exits non-zero. `--dry-run` prints what would be
 copied and, for each app, the tier the rebuild would use *as the node stands* — a
 prediction over the logs and snapshots already present, since nothing is copied. It

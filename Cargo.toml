@@ -140,7 +140,8 @@ flate2 = "1.1.11"
 # Embedding icons, shell assets, and pv.js into the binary.
 include_dir = "0.7.4"
 
-# Test-only: an isolated data root per test, removed on drop.
+# An isolated data root per test, removed on drop; and the folder `privatium restore`
+# unpacks a zip file into (crates/privatium/src/data.rs).
 tempfile = "3.27.0"
 
 # `panic` stays at its default, unwind, and that is load-bearing: mlua raises a Lua error

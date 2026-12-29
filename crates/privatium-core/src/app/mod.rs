@@ -759,6 +759,38 @@ fn read_schema(dir: &Path) -> std::result::Result<Schema, String> {
     }
 }
 
+/// The files of one app's folder in `data/`, listed by [`Node::backup_app_files`] for a
+/// **Backup data** zip file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BackupFiles {
+    /// The app's folder in `data/`.
+    folder: PathBuf,
+    /// Every file under it, with its name in the zip file and its listed length.
+    files: Vec<crate::zip::FileEntry>,
+}
+
+impl BackupFiles {
+    /// Read each file once for its CRC-32 and plan the zip file, which
+    /// [`crate::zip::FileArchive::write_to`] then writes as a stream of known length.
+    ///
+    /// Takes no node lock. A log only grows, a snapshot is never changed once written, and
+    /// only the length listed for each file is read. A file that cannot be read now, such
+    /// as a snapshot removed since it was listed, is [`Error::BackupUnreadable`]. A folder
+    /// with more files or more bytes than a zip file without Zip64 records holds is
+    /// [`Error::BackupTooLarge`], so no zip file with wrong sizes in it is ever made.
+    pub fn into_zip(self) -> Result<crate::zip::FileArchive> {
+        crate::zip::FileArchive::plan(self.files).map_err(|error| match error {
+            crate::zip::FileArchiveError::TooLarge(source) => Error::BackupTooLarge {
+                path: self.folder,
+                source,
+            },
+            crate::zip::FileArchiveError::Unreadable { path, source } => {
+                Error::BackupUnreadable { path, source }
+            }
+        })
+    }
+}
+
 /// What a restore would do for one app as the data root stands, read with no node open
 /// (`spec/cli.md §7`, `--dry-run`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1711,7 +1743,7 @@ impl Node {
         })
     }
 
-    /// Whether [`Node::backup_app_zip`] has something to zip for `slug`: the app is
+    /// Whether [`Node::backup_app_files`] has something to list for `slug`: the app is
     /// loaded, or it is an app's name and `data/<slug>/` exists. The second case is an
     /// app that failed to load, whose files are all still there.
     pub(crate) fn can_back_up(&self, slug: &str) -> bool {
@@ -1720,32 +1752,35 @@ impl Node {
             && (self.apps.contains_key(slug) || self.paths.data_dir().join(slug).is_dir())
     }
 
-    /// Return a zip file of the app's `data/` folder: every file under it, at its path
-    /// below that folder.
+    /// List the files of the app's `data/` folder for a **Backup data** zip file: every
+    /// file under it, named `<slug>/<path below that folder>`, so the zip file unzips to a
+    /// folder named after the app, the layout `privatium restore` reads
+    /// (`spec/cli.md §7`). Each file is listed with its length now, and only that many
+    /// bytes go into the zip file, so a log that grows afterwards is still read as it was
+    /// here. Nothing is read but the folder listings; [`BackupFiles::into_zip`] reads the
+    /// files and needs no lock.
     ///
-    /// The zip is whole or it is not made. A file or a folder that cannot be read is
-    /// [`Error::BackupUnreadable`], and an entry that is neither, such as a symbolic
-    /// link, is [`Error::BackupNotAFile`]; each names the path. A folder with more files
-    /// or more bytes than a zip file without Zip64 records holds is
-    /// [`Error::BackupTooLarge`]. An app that has no folder in `data/` yet has nothing to
-    /// save, and its zip is empty.
+    /// A folder that cannot be listed is [`Error::BackupUnreadable`], and an entry that is
+    /// neither a file nor a folder, such as a symbolic link, is [`Error::BackupNotAFile`];
+    /// each names the path. An app that has no folder in `data/` yet has nothing to save,
+    /// and its zip file is empty.
     ///
-    /// The zip is built from the files alone, so it is also made for an app that failed
+    /// The list is made from the files alone, so it is also made for an app that failed
     /// to load, which is when a copy matters most. [`Error::AppNotLoaded`] is the answer
     /// for a name that is not an app's, and for an app that is not loaded and has no
     /// `data/` folder.
-    pub fn backup_app_zip(&self, slug: &str) -> Result<Vec<u8>> {
+    pub fn backup_app_files(&self, slug: &str) -> Result<BackupFiles> {
         if !self.can_back_up(slug) {
             return Err(Error::AppNotLoaded {
                 slug: slug.to_owned(),
             });
         }
         let data_dir = self.paths.data_dir().join(slug);
-        let mut entries = Vec::new();
+        let mut files = Vec::new();
         fn collect(
             dir: &std::path::Path,
             prefix: &str,
-            entries: &mut Vec<(String, Vec<u8>)>,
+            files: &mut Vec<crate::zip::FileEntry>,
         ) -> Result<()> {
             let unreadable = |path: &std::path::Path| {
                 let path = path.to_path_buf();
@@ -1754,20 +1789,15 @@ impl Node {
             for entry in std::fs::read_dir(dir).map_err(unreadable(dir))? {
                 let entry = entry.map_err(unreadable(dir))?;
                 let path = entry.path();
-                let name = entry.file_name().to_string_lossy().into_owned();
-                let entry_path = if prefix.is_empty() {
-                    name
-                } else {
-                    format!("{prefix}/{name}")
-                };
+                let name = format!("{prefix}/{}", entry.file_name().to_string_lossy());
                 // The type is the entry's own, so a link is seen as a link and is never
                 // followed out of the app's folder.
                 let kind = entry.file_type().map_err(unreadable(&path))?;
                 if kind.is_file() {
-                    let bytes = std::fs::read(&path).map_err(unreadable(&path))?;
-                    entries.push((entry_path, bytes));
+                    let size = entry.metadata().map_err(unreadable(&path))?.len();
+                    files.push(crate::zip::FileEntry { name, path, size });
                 } else if kind.is_dir() {
-                    collect(&path, &entry_path, entries)?;
+                    collect(&path, &name, files)?;
                 } else {
                     return Err(Error::BackupNotAFile { path });
                 }
@@ -1776,15 +1806,11 @@ impl Node {
         }
         match std::fs::symlink_metadata(&data_dir) {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            _ => collect(&data_dir, "", &mut entries)?,
+            _ => collect(&data_dir, slug, &mut files)?,
         }
-        let refs: Vec<(String, &[u8])> = entries
-            .iter()
-            .map(|(k, v)| (k.clone(), v.as_slice()))
-            .collect();
-        crate::zip::stored(&refs).map_err(|source| Error::BackupTooLarge {
-            path: data_dir,
-            source,
+        Ok(BackupFiles {
+            folder: data_dir,
+            files,
         })
     }
 

@@ -10,7 +10,9 @@
 //          only when this root lacks it or holds a strict prefix of it, only its whole lines
 //          are copied, and a divergence refuses the whole restore before a byte moves.
 //          Snapshots are caches and are copied when absent. local/ and cache/ are never read
-//          from a backup (spec/protocol.md §3.1).
+//          from a backup (spec/protocol.md §3.1). A Backup data zip file is unpacked into a
+//          folder first, through the zip reader and its limits, and every folder in a backup
+//          must be named after an app.
 // Notes: See README file for documentation and full license information.
 //
 // Copyright © 2026 Gabriel Mongefranco
@@ -57,6 +59,30 @@ pub enum BackupError {
     NotABackup {
         /// What was given.
         path: PathBuf,
+    },
+
+    /// A folder directly inside the backup is not named after an app, so the backup is
+    /// not a `data/` folder, or holds something else beside the app folders. Found before
+    /// anything was copied.
+    #[error(
+        "refusing to restore: the backup holds a folder named {name:?}, which is not named \
+         after an app. Each folder directly inside a backup must be an app's folder, such as \
+         hello. Nothing was copied. Check that --from names the folder that holds only the \
+         app folders, or the Backup data zip file itself, and then run the restore again"
+    )]
+    NotAnApp {
+        /// The folder's name.
+        name: String,
+    },
+
+    /// A zip file given as the backup could not be read, or holds something the zip
+    /// reader refuses. Found before anything was copied.
+    #[error("{path}: {source}")]
+    Zip {
+        /// The zip file.
+        path: PathBuf,
+        /// Why it was refused.
+        source: crate::zip::ZipError,
     },
 
     /// A log in the backup and the one here have gone different ways. Found before
@@ -369,17 +395,86 @@ pub fn apps_in(from: &Path) -> Result<Vec<String>, BackupError> {
     app_folders(&resolve_data_dir(from)?)
 }
 
-/// The names of the folders directly inside a backup's `data/`, sorted.
+/// The names of the folders directly inside a backup's `data/`, sorted. Each must be
+/// named after an app ([`is_data_folder`](crate::app::manifest::is_data_folder)), or the
+/// backup is refused naming it, so a folder that holds other things beside the app
+/// folders, such as Downloads, is never read as one. A hidden folder is left out: it is
+/// a file sync program's own, such as Syncthing's `.stfolder`, and never an app's.
 fn app_folders(data: &Path) -> Result<Vec<String>, BackupError> {
     let mut names = Vec::new();
     for entry in fs::read_dir(data).map_err(io_at(data))? {
         let entry = entry.map_err(io_at(data))?;
-        if entry.path().is_dir() {
-            names.push(entry.file_name().to_string_lossy().into_owned());
+        if !entry.path().is_dir() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if let Some(name) = app_folder(&name)? {
+            names.push(name.to_owned());
         }
     }
     names.sort();
     Ok(names)
+}
+
+/// `name`, the name of a folder directly inside a backup, when it is an app's folder;
+/// `None` when it is hidden; [`BackupError::NotAnApp`] otherwise.
+fn app_folder(name: &str) -> Result<Option<&str>, BackupError> {
+    if name.starts_with('.') {
+        Ok(None)
+    } else if crate::app::manifest::is_data_folder(name) {
+        Ok(Some(name))
+    } else {
+        Err(BackupError::NotAnApp {
+            name: name.to_owned(),
+        })
+    }
+}
+
+/// Unpack the zip file at `zip`, such as a **Backup data** file, into the empty folder
+/// `into`, which then holds `<slug>/log/...` as a backup folder does.
+///
+/// The zip file is read with [`crate::zip::Archive`] and [`crate::zip::Limits::BACKUP`],
+/// so every name is checked and what the files unpack to is bounded before anything is
+/// written. Every folder at the top of the zip file must be named after an app, as
+/// [`app_folders`] requires of a folder, and a name refused for either reason writes
+/// nothing. A file whose data is damaged stops the unpacking, so the caller removes
+/// `into` on any error. A file at the top, outside any app folder, and a hidden folder are
+/// left out.
+pub fn unpack(zip: &Path, into: &Path) -> Result<(), BackupError> {
+    use std::io::Write as _;
+
+    let refused = |source| BackupError::Zip {
+        path: zip.to_path_buf(),
+        source,
+    };
+    let file = fs::File::open(zip).map_err(io_at(zip))?;
+    let mut archive =
+        crate::zip::Archive::open(std::io::BufReader::new(file), crate::zip::Limits::BACKUP)
+            .map_err(refused)?;
+    let mut wanted = Vec::new();
+    for entry in archive.files() {
+        let Some((top, _)) = entry.name.split_once('/') else {
+            continue;
+        };
+        if app_folder(top)?.is_some() {
+            wanted.push(entry.clone());
+        }
+    }
+    for entry in wanted {
+        let target = crate::zip::destination(into, &entry.name).map_err(refused)?;
+        if let Some(dir) = target.parent() {
+            crate::config::create_private_dir_all(dir).map_err(io_at(dir))?;
+        }
+        let file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&target)
+            .map_err(io_at(&target))?;
+        let mut out = std::io::BufWriter::new(file);
+        archive.extract(&entry, &mut out).map_err(refused)?;
+        out.flush().map_err(io_at(&target))?;
+    }
+    Ok(())
 }
 
 /// `from` itself when it holds `<slug>/log/` directories, else `from/data` when that does.
@@ -1018,5 +1113,125 @@ mod tests {
         let paths = Paths::rooted(dir.path().join("root"));
         let error = Plan::build(dir.path(), &paths, None).unwrap_err();
         assert!(matches!(error, BackupError::NotABackup { .. }), "{error}");
+    }
+
+    /// A folder directly inside a backup that is not named after an app is refused by
+    /// name, and a hidden folder, such as the one a file sync program keeps, is left out.
+    #[test]
+    fn a_backup_folder_that_is_not_an_app_is_refused_by_name() {
+        let backup = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let paths = Paths::rooted(root.path());
+        write(&backup.path().join("hello/log/aaa.jsonl"), "1\n");
+        write(&backup.path().join("_sys/log/aaa.jsonl"), "1\n");
+        write(&backup.path().join(".stfolder/log/aaa.jsonl"), "1\n");
+        assert_eq!(apps_in(backup.path()).unwrap(), ["_sys", "hello"]);
+
+        for name in ["hello-backup.zip unzipped", "API", "api", "x"] {
+            let other = tempfile::tempdir().unwrap();
+            write(&other.path().join("hello/log/aaa.jsonl"), "1\n");
+            write(&other.path().join(name).join("log/aaa.jsonl"), "1\n");
+            let error = Plan::build(other.path(), &paths, None).unwrap_err();
+            assert!(
+                matches!(&error, BackupError::NotAnApp { name: found } if found == name),
+                "{name}: {error}"
+            );
+            assert!(error.to_string().contains(&format!("{name:?}")), "{error}");
+            assert!(apps_in(other.path()).is_err(), "{name}");
+        }
+    }
+
+    /// A zip file is unpacked as the folder it holds, deflated or stored, and what it
+    /// unpacks to is then planned like any other backup.
+    #[test]
+    fn a_zip_file_unpacks_into_the_folder_a_restore_reads() {
+        let zips = tempfile::tempdir().unwrap();
+        let into = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let paths = Paths::rooted(root.path());
+        let zip = zips.path().join("hello-backup.zip");
+        fs::write(
+            &zip,
+            crate::zip::stored(&[
+                ("hello/log/aaa.jsonl".to_owned(), b"1\n2\n".as_slice()),
+                ("hello/snap/2026-W35-aaa-3/MANIFEST.json".to_owned(), b"{}"),
+                (".stfolder/x".to_owned(), b"x"),
+                ("README.txt".to_owned(), b"read me"),
+            ])
+            .unwrap(),
+        )
+        .unwrap();
+        unpack(&zip, into.path()).unwrap();
+        assert_eq!(
+            fs::read(into.path().join("hello/log/aaa.jsonl")).unwrap(),
+            b"1\n2\n"
+        );
+        assert!(!into.path().join(".stfolder").exists());
+        assert!(!into.path().join("README.txt").exists());
+        let plan = Plan::build(into.path(), &paths, None).unwrap();
+        let copied: Vec<&str> = plan.copies.iter().map(|copy| copy.what.as_str()).collect();
+        assert_eq!(copied, ["log/aaa.jsonl", "snap/2026-W35-aaa-3"]);
+
+        let deflated = zips.path().join("deflated.zip");
+        fs::write(
+            &deflated,
+            crate::zip::tests::deflated(&[("hello/log/bbb.jsonl", b"1\n")], true),
+        )
+        .unwrap();
+        let into = tempfile::tempdir().unwrap();
+        unpack(&deflated, into.path()).unwrap();
+        assert_eq!(
+            fs::read(into.path().join("hello/log/bbb.jsonl")).unwrap(),
+            b"1\n"
+        );
+    }
+
+    /// A zip file with a folder that is not named after an app, or with a name that would
+    /// leave the folder it is unpacked into, is refused before any file is written.
+    #[test]
+    fn a_zip_file_with_a_folder_that_is_not_an_app_writes_nothing() {
+        let zips = tempfile::tempdir().unwrap();
+        for (names, refused) in [
+            (
+                ["hello/log/aaa.jsonl", "My Notes/log/aaa.jsonl"],
+                "My Notes",
+            ),
+            (
+                ["hello/log/aaa.jsonl", "hello/../../aaa.jsonl"],
+                "hello/../../aaa.jsonl",
+            ),
+        ] {
+            let zip = zips.path().join("refused.zip");
+            let entries: Vec<(String, &[u8])> = names
+                .iter()
+                .map(|name| ((*name).to_owned(), b"1\n".as_slice()))
+                .collect();
+            fs::write(&zip, crate::zip::stored(&entries).unwrap()).unwrap();
+            let into = tempfile::tempdir().unwrap();
+            let error = unpack(&zip, into.path()).unwrap_err();
+            assert!(error.to_string().contains(refused), "{error}");
+            assert!(error.to_string().contains("Nothing was"), "{error}");
+            assert_eq!(fs::read_dir(into.path()).unwrap().count(), 0, "{error}");
+        }
+    }
+
+    /// A file given as a backup that is not a zip file is named as such.
+    #[test]
+    fn a_file_that_is_not_a_zip_file_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("notes.txt");
+        fs::write(&file, b"not a zip file").unwrap();
+        let into = tempfile::tempdir().unwrap();
+        let error = unpack(&file, into.path()).unwrap_err();
+        assert!(
+            matches!(
+                error,
+                BackupError::Zip {
+                    source: crate::zip::ZipError::NotAZip,
+                    ..
+                }
+            ),
+            "{error}"
+        );
     }
 }
