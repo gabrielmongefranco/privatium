@@ -1754,3 +1754,44 @@ async fn test_settings_join_form_keeps_the_address_and_ties_the_error_to_its_fie
     assert_eq!(join_field(&page, "join-code"), (false, false, None));
     assert!(h.node().lock().unwrap().is_disposable().unwrap());
 }
+
+/// A space that refuses the address it was reached at answers the pairing socket with
+/// 403 (`spec/protocol.md §8.4`). The join form then says that the name is the problem
+/// and how the other space's owner can allow it, rather than that the address is not
+/// Privatium.
+#[tokio::test]
+async fn test_settings_join_form_says_how_to_allow_an_address_the_other_space_refuses() {
+    use std::io::{Read as _, Write as _};
+    let root = tempfile::tempdir().unwrap();
+    let h = handler(&root);
+    let refusing = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = refusing.local_addr().unwrap().port();
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = refusing.accept().unwrap();
+        let mut request = Vec::new();
+        let mut buffer = [0_u8; 1024];
+        while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+            let read = stream.read(&mut buffer).unwrap();
+            if read == 0 {
+                break;
+            }
+            request.extend_from_slice(&buffer[..read]);
+        }
+        stream
+            .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .unwrap();
+    });
+    let typed = format!("127.0.0.1:{port}");
+    let (status, page) = post_join(&h, &typed, "abyss acid").await;
+    server.join().unwrap();
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (invalid, focused, error) = join_field(&page, "join-url");
+    assert!(invalid && focused, "{page}");
+    let error = error.unwrap_or_default();
+    assert!(
+        error.contains("allowed_hosts") && error.contains("config.toml"),
+        "{error}"
+    );
+    assert!(!error.contains("not as Privatium"), "{error}");
+    assert_clean("node page after a refused address", &page);
+}

@@ -34,7 +34,7 @@ use crate::http::pairing::DISCLOSURE;
 use crate::http::shell::{Context, code, dl, query};
 use crate::icons::{escape, icon};
 use crate::identity::NodeId;
-use crate::pair::join::{self, NOT_PRIVATIUM, UNREACHABLE};
+use crate::pair::join::{self, NAME_REFUSED, NOT_PRIVATIUM, UNREACHABLE};
 use crate::pair::{CodeError, PairError, Pairing, PairingSnapshot, qr};
 use crate::{Error, Result, sys};
 
@@ -747,6 +747,13 @@ impl JoinFailure {
                 JoinField::Address,
                 "That address answered, but not as Privatium. Check the address and the port \
                  number."
+                    .to_owned(),
+            ),
+            Error::Join { problem, .. } if problem == NAME_REFUSED => (
+                JoinField::Address,
+                "That space does not answer to the name in this address. Enter the address it \
+                 shows when it starts, or ask its owner to add the name to allowed_hosts under \
+                 [node] in its config.toml."
                     .to_owned(),
             ),
             other => (JoinField::Neither, other.to_string()),

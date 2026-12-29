@@ -57,6 +57,13 @@ pub(crate) const UNREACHABLE: &str =
 pub(crate) const NOT_PRIVATIUM: &str =
     "that address answered, but not as Privatium; check the address and the port number";
 
+/// Why a join failed when the other node refused the name in the address
+/// (`spec/protocol.md §8.4`): a name it does not answer to, such as a DNS name it was
+/// never told about.
+pub(crate) const NAME_REFUSED: &str = "that node does not answer to the name in this address; \
+     use the address it shows when it starts, or ask its owner to add the name to \
+     allowed_hosts under [node] in its config.toml";
+
 /// What a node's side of a join needs once the socket is open, gathered under the lock
 /// by [`Node::join_start`] so nothing on the socket holds it. `Debug` prints no key.
 pub struct JoinClient {
@@ -721,6 +728,12 @@ fn connect_problem(error: &tokio_tungstenite::tungstenite::Error) -> &'static st
     use tokio_tungstenite::tungstenite::Error as Socket;
     match error {
         Socket::Io(_) | Socket::Url(_) => UNREACHABLE,
+        // A node answers 403 before the upgrade only to a name it does not answer to.
+        Socket::Http(response)
+            if response.status() == tokio_tungstenite::tungstenite::http::StatusCode::FORBIDDEN =>
+        {
+            NAME_REFUSED
+        }
         _ => NOT_PRIVATIUM,
     }
 }
