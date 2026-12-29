@@ -944,6 +944,51 @@ tier = "web"
     }
 }
 
+/// `§4.1` — an archive with an entry name that Windows reserves for a device, as a file
+/// or as a folder above one, in any letter case and with any extension, is refused whole
+/// on every platform, and nothing is written. Windows would open the device instead of
+/// writing the file into the app's folder.
+#[test]
+fn test_spec_cli_4_1_install_refuses_a_name_windows_reserves_for_a_device() {
+    let manifest = r#"[app]
+slug = "cool-app"
+title = "Cool App"
+version = "0.1.0"
+api = 1
+tier = "web"
+"#;
+    for bad in ["web/Nul.txt", "web/com1/notes.txt"] {
+        let root = tempfile::tempdir().unwrap();
+        let dir = data_dir(&root);
+        let zip_bytes = privatium_core::zip::stored(&[
+            ("app.toml".to_owned(), manifest.as_bytes()),
+            ("web/index.html".to_owned(), b"<h1>Cool</h1>".as_slice()),
+            (bad.to_owned(), b"synthetic".as_slice()),
+        ])
+        .unwrap();
+        let zip_path = root.path().join("cool-app.zip");
+        fs::write(&zip_path, zip_bytes).unwrap();
+        let before = walk(root.path());
+
+        let (code, out, err) = privatium(
+            root.path(),
+            &[
+                "--data-dir",
+                &dir,
+                "install",
+                zip_path.to_str().unwrap(),
+                "--yes",
+            ],
+        );
+        assert_ne!(code, 0, "{bad:?}: {out}{err}");
+        assert!(out.is_empty(), "{bad:?}: {out}");
+        assert!(err.contains("name of a device"), "{bad:?}: {err}");
+        assert!(err.contains(bad), "{bad:?}: {err}");
+        assert!(err.contains("Nothing was written"), "{bad:?}: {err}");
+        assert_eq!(walk(root.path()), before, "{bad:?}: a file was written");
+    }
+}
+
 /// `§4.1` — the title the command displays comes from the archive. Control characters
 /// and characters that reorder a line reach the terminal as escapes, so the title cannot
 /// erase or rearrange the file list and the warnings printed around it.
