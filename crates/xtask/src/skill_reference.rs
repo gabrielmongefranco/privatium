@@ -372,7 +372,7 @@ fn glossary(root: &Path) -> Result<String> {
 }
 
 fn pv_api(root: &Path) -> Result<String> {
-    let mut surface = String::from("| Function | Section |\n|---|---|\n");
+    let mut surface = String::from("| Name | Section |\n|---|---|\n");
     for (name, section) in SURFACE {
         surface.push_str(&format!("| `pv.{name}` | `spec/lua-api.md §{section}` |\n"));
     }

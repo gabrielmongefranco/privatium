@@ -1786,6 +1786,90 @@ pv.get('/read', function() return pv.text('read') end)
     assert_ne!(lines[1]["id"], "slot");
 }
 
+/// `spec/lua-api.md §3.3` — a `null` inside a JSON array reaches Lua as `pv.null`, so the
+/// array keeps its length and its positions, and a handler that reads it, changes it and
+/// writes it back writes the `null` back where it was. A `null` object field stays an
+/// absent key (`spec/data-dictionary.md §2.1`), and a table keyed by `pv.null` is refused
+/// like any other key that is not a string or a position.
+#[tokio::test]
+async fn test_spec_lua_3_3_a_null_inside_an_array_survives_a_read_modify_write() {
+    let root = tempfile::tempdir().unwrap();
+    configure(&root, LUA_CONFIG);
+    app(
+        &root,
+        "nulls",
+        r#"
+local pv = require 'privatium'
+pv.get('/rmw', function()
+  local tags = pv.get_row('thing', 't1').tags
+  local seen = {
+    n = #tags,
+    first = tags[1],
+    second_is_null = tags[2] == pv.null,
+    third = tags[3],
+    inner_null_absent = tags[4].note == nil,
+    inner_kind = tags[4].kind,
+  }
+  tags[#tags + 1] = 'c'
+  pv.append('thing', 't1', { tags = tags })
+  return pv.json({ seen = seen, back = pv.get_row('thing', 't1').tags })
+end)
+pv.get('/keyed', function()
+  local ok, err = pcall(pv.append, 'thing', 't2', { tags = { [pv.null] = 'x' } })
+  return pv.json({ ok = ok, err = tostring(err) })
+end)
+"#,
+        &[(
+            "schema.sql",
+            "CREATE TABLE thing (id VARCHAR PRIMARY KEY, tags VARCHAR[]);",
+        )],
+    );
+    // The row as another device wrote it, delivered into the log folder by a file syncer.
+    let log_dir = privatium_core::Paths::rooted(root.path()).app_log_dir("nulls");
+    fs::create_dir_all(&log_dir).unwrap();
+    fs::write(
+        log_dir.join("zzzzzzzz.jsonl"),
+        concat!(
+            r#"{"seq":1,"lam":1,"ts":"2026-01-01T00:00:00.000Z","dev":"zzzzzzzz","app":"nulls","op":"put","tbl":"thing","id":"t1","d":{"tags":["a",null,"b",{"kind":"k","note":null}]}}"#,
+            "\n"
+        ),
+    )
+    .unwrap();
+    let handler = handler_for(&root);
+    let log = log_path(&handler, "nulls");
+
+    let body = json_of(handler.handle(get("/a/nulls/rmw")).await).await;
+    assert_eq!(body["seen"]["n"], 4, "{body}");
+    assert_eq!(body["seen"]["first"], "a");
+    assert_eq!(body["seen"]["second_is_null"], true);
+    assert_eq!(body["seen"]["third"], "b");
+    assert_eq!(body["seen"]["inner_null_absent"], true);
+    assert_eq!(body["seen"]["inner_kind"], "k");
+    let expected = serde_json::json!(["a", null, "b", { "kind": "k" }, "c"]);
+    assert_eq!(body["back"], expected, "pv.json writes pv.null as null");
+    let line = log_lines(&log).pop().unwrap();
+    assert_eq!(
+        line["d"]["tags"], expected,
+        "the log holds the null in place"
+    );
+
+    let before = log_lines(&log).len();
+    let keyed = json_of(handler.handle(get("/a/nulls/keyed")).await).await;
+    assert_eq!(keyed["ok"], false, "{keyed}");
+    assert!(
+        keyed["err"]
+            .as_str()
+            .unwrap()
+            .contains("keys are all strings"),
+        "{keyed}"
+    );
+    assert_eq!(
+        log_lines(&log).len(),
+        before,
+        "nothing refused reached the log"
+    );
+}
+
 /// `spec/lua-api.md §3.3`, `spec/data-dictionary.md §2.1` — typed writes: a Lua integer for
 /// a BIGINT and a number for a DECIMAL land as digits, `'yes'` lands as a boolean, and a
 /// date, time or timestamp in any accepted spelling lands in the ISO spelling, with

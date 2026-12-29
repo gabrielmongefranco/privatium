@@ -168,8 +168,10 @@ reads the stream through the encrypted channel for you. The knowledge page of
 
 - Bind SQL parameters: `pv.query('... WHERE drug = ?', {name})`
 - Read a row as SQLite holds it: a `BIGINT` and `count(*)` are Lua integers, a `DECIMAL`
-  is a string, a `BOOLEAN` a boolean, a `JSON` column a table. Print or `fmt.money` a
-  `DECIMAL` as it is; for arithmetic wrap it in `pv.dec()` — `+ - * /` are exact, `/`
+  is a string, a `BOOLEAN` a boolean, a `JSON` column a table. A `null` inside a JSON
+  array is `pv.null`, so the array keeps its positions: test it with `v == pv.null`, and it
+  is written back as `null`. Print or `fmt.money` a `DECIMAL` as it is; for arithmetic
+  wrap it in `pv.dec()` — `+ - * /` are exact, `/`
   rounds half away from zero at the larger scale, `a:div(b, 4)` names the scale
 - Total a `DECIMAL` column with `decimal_sum(col)`, never `SUM(col)`, and add to a `DATE`
   with `date(col, '+30 days')`, never `col + 30` — the linter refuses both (`PV308`)

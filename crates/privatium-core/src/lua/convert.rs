@@ -43,10 +43,19 @@ const MAX_DEPTH: usize = 64;
 /// How many values a conversion visits between two readings of the clock.
 const CLOCK_EVERY: u32 = 1024;
 
-/// A JSON value as a Lua value: objects and arrays as tables, `null` as nothing.
+/// A JSON value as a Lua value: objects and arrays as tables, and `null` as nothing,
+/// except inside an array, where it is `pv.null` (`spec/lua-api.md §3.3`).
 pub fn json_to_lua(lua: &Lua, value: &serde_json::Value) -> mlua::Result<Value> {
+    json_to_lua_as(lua, value, Value::Nil)
+}
+
+/// [`json_to_lua`], with `null` as `null_as`. An array item takes `pv.null`, because a
+/// `nil` there would leave a gap that makes the table no longer an array when it is
+/// written back. An object field stays an absent key, which `spec/data-dictionary.md
+/// §2.1` makes the same as `null`.
+fn json_to_lua_as(lua: &Lua, value: &serde_json::Value, null_as: Value) -> mlua::Result<Value> {
     Ok(match value {
-        serde_json::Value::Null => Value::Nil,
+        serde_json::Value::Null => null_as,
         serde_json::Value::Bool(b) => Value::Boolean(*b),
         serde_json::Value::Number(n) => match n.as_i64() {
             Some(i) => Value::Integer(i),
@@ -56,14 +65,14 @@ pub fn json_to_lua(lua: &Lua, value: &serde_json::Value) -> mlua::Result<Value> 
         serde_json::Value::Array(items) => {
             let table = lua.create_table_with_capacity(items.len(), 0)?;
             for (i, item) in items.iter().enumerate() {
-                table.raw_seti(i + 1, json_to_lua(lua, item)?)?;
+                table.raw_seti(i + 1, json_to_lua_as(lua, item, Value::NULL)?)?;
             }
             Value::Table(table)
         }
         serde_json::Value::Object(fields) => {
             let table = lua.create_table_with_capacity(0, fields.len())?;
             for (key, item) in fields {
-                table.raw_set(key.as_str(), json_to_lua(lua, item)?)?;
+                table.raw_set(key.as_str(), json_to_lua_as(lua, item, Value::Nil)?)?;
             }
             Value::Table(table)
         }
@@ -220,6 +229,7 @@ fn write_json(value: &Value, walk: &mut Walk<'_>, out: &mut Vec<u8>) -> mlua::Re
     walk.visit()?;
     match value {
         Value::Nil => write_bytes(b"null", walk, out),
+        null if null.is_null() => write_bytes(b"null", walk, out),
         Value::Boolean(true) => write_bytes(b"true", walk, out),
         Value::Boolean(false) => write_bytes(b"false", walk, out),
         Value::Integer(i) => write_bytes(i.to_string().as_bytes(), walk, out),
@@ -325,6 +335,10 @@ fn to_json(value: &Value, walk: &mut Walk<'_>) -> mlua::Result<serde_json::Value
     walk.visit()?;
     Ok(match value {
         Value::Nil => {
+            walk.spend(4)?;
+            serde_json::Value::Null
+        }
+        null if null.is_null() => {
             walk.spend(4)?;
             serde_json::Value::Null
         }

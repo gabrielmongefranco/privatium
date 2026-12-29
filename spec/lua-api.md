@@ -147,11 +147,11 @@ a `DECIMAL` column, which is text in the cache, is a **string**: Lua has no exac
 and a float would lose what the text keeps. Two conveniences apply to a column that
 originates in a declared column, read directly or through a view: `BOOLEAN` arrives as a
 Lua boolean (an `INTEGER` `0` would be truthy in Lua), and `JSON` (`VARCHAR[]`) arrives
-decoded into a table. A computed column has no declaration and follows the storage rule
-alone, so `decimal_sum()` is a string. `pv.query1` returns `nil` when there is no row;
-`pv.get_row` returns `nil` for an id that is absent **or whose winning event is a
-tombstone** — `spec/protocol.md §4.5` materializes no row for one, exactly as the data API
-answers 404 for both.
+decoded into a table, with a `null` inside an array as `pv.null` (§3.3). A computed column
+has no declaration and follows the storage rule alone, so `decimal_sum()` is a string.
+`pv.query1` returns `nil` when there is no row; `pv.get_row` returns `nil` for an id that is
+absent **or whose winning event is a tombstone** — `spec/protocol.md §4.5` materializes no
+row for one, exactly as the data API answers 404 for both.
 
 `pv.dec(s)` returns a decimal userdata from a string, an integer or another decimal —
 never from a Lua float, which is refused because it is already inexact. It supports `+`,
@@ -201,11 +201,24 @@ that large could never leave this node (`spec/protocol.md §4.1`, `§10.2`).
 
 **Encoding `data`.** `data` is a Lua table with string keys, written as the JSON object
 `d`: a string as a string, an integer as an integer, a boolean as a boolean, a `pv.dec` as
-its digits in a string, and a nested table as an array when its keys are exactly `1..n`
-(an empty table is an empty array) or an object when they are all strings. A key whose
-value is `nil` is absent (`spec/data-dictionary.md §2.1`). A table that contains itself is
-an error. A table that `data` reaches twice is written twice, and the row is refused as
-soon as its JSON is larger than `api.max_body`, before the whole value is built (§5).
+its digits in a string, `pv.null` as `null`, and a nested table as an array when its keys
+are exactly `1..n` (an empty table is an empty array) or an object when they are all
+strings. A key whose value is `nil` is absent (`spec/data-dictionary.md §2.1`). A table
+that contains itself is an error. A table that `data` reaches twice is written twice, and
+the row is refused as soon as its JSON is larger than `api.max_body`, before the whole
+value is built (§5).
+
+**`pv.null`.** Lua keeps no `nil` in a table, so a JSON `null` inside an array needs a
+value of its own. Wherever the host gives Lua a decoded JSON value, a `null` inside an
+array MUST arrive as `pv.null`, so the array keeps its length and its positions and can be
+written back as it was read. This covers a `JSON` column (§3.2), `pv.setting`, and the `d`
+of a `pv.on('append')` event (§3.4). A `null` object field arrives as an absent key, which
+`spec/data-dictionary.md §2.1` makes the same thing, and a `null` that is the whole value,
+such as a setting stored as `null`, arrives as `nil`. `pv.null` is written as `null`
+wherever a value is written as JSON: in `data`, inside a nested table, and by `pv.json`.
+It is equal only to itself, so test for it with `v == pv.null`. `type(pv.null)` is
+`'userdata'`, and a template prints it as nothing, as it prints `nil`. A table that uses
+`pv.null` as a key is refused like any other key that is not a string or a position.
 
 **Typed writes.** When `schema.sql` declares the table, every value that names a declared
 column is checked and normalized before the append, and a value that is not its type

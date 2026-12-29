@@ -2,7 +2,7 @@
 // crates/privatium-core/src/lua/html.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-03
-// Last Modified: 2026-09-03
+// Last Modified: 2026-12-28
 // Summary: The one value `<?= ?>` emits without escaping (spec/lua-api.md §4): markup the framework
 //          itself produced — icon(), csrf(), render(), a layout's content. A string is data
 //          and is escaped; an Html is markup and passes. Concatenating one into a string
@@ -59,7 +59,7 @@ fn concat_part(lua: &mlua::Lua, value: &Value) -> mlua::Result<String> {
     }
 }
 
-/// What `<?= v ?>` emits for `v` (`spec/lua-api.md §4`): nothing for nil, the markup of an
+/// What `<?= v ?>` emits for `v` (`spec/lua-api.md §4`): nothing for nil or `pv.null`, the markup of an
 /// `Html`, and the escaped text of anything else that has a text — a string, a number, a
 /// boolean, a userdata with `__tostring` such as `pv.dec`. A table or a function has no
 /// text and is an error, which names the template line by way of the traceback.
@@ -82,6 +82,8 @@ pub(crate) fn emit_raw(lua: &mlua::Lua, value: &Value) -> mlua::Result<String> {
 fn text_of(lua: &mlua::Lua, value: &Value, tag: &str) -> mlua::Result<String> {
     match value {
         Value::Nil => Ok(String::new()),
+        // `pv.null`, a JSON `null` read from inside an array, prints as `nil` does.
+        null if null.is_null() => Ok(String::new()),
         Value::String(s) => Ok(s.to_str()?.to_string()),
         Value::Integer(i) => Ok(i.to_string()),
         Value::Boolean(b) => Ok(b.to_string()),
@@ -134,6 +136,7 @@ mod tests {
         assert_eq!(emit_escaped(&lua, &text).unwrap(), "&lt;b&gt;x&lt;/b&gt;");
         assert_eq!(emit_raw(&lua, &text).unwrap(), "<b>x</b>");
         assert_eq!(emit_escaped(&lua, &Value::Nil).unwrap(), "");
+        assert_eq!(emit_escaped(&lua, &Value::NULL).unwrap(), "", "pv.null");
         assert_eq!(emit_escaped(&lua, &Value::Integer(3)).unwrap(), "3");
         assert_eq!(emit_escaped(&lua, &Value::Number(1.5)).unwrap(), "1.5");
         assert_eq!(emit_escaped(&lua, &Value::Number(2.0)).unwrap(), "2.0");
