@@ -744,14 +744,12 @@ mod tests {
     #[test]
     fn a_path_is_quoted_only_when_a_shell_needs_it() {
         use std::path::Path;
+        // A plain path needs no quotes on any platform; the rest is the Linux and macOS
+        // form, which a test below checks for Windows.
         assert_eq!(shell_quoted(Path::new("/srv/privatium")), "/srv/privatium");
-        assert_eq!(
-            shell_quoted(Path::new("/home/x/My Data")),
-            "'/home/x/My Data'"
-        );
-        assert_eq!(shell_quoted(Path::new("/tmp/it's")), "'/tmp/it'\\''s'");
-        assert_eq!(shell_quoted(Path::new("/tmp/$HOME")), "'/tmp/$HOME'");
         assert_eq!(quoted_for("/home/x/My Data", false), "'/home/x/My Data'");
+        assert_eq!(quoted_for("/tmp/it's", false), "'/tmp/it'\\''s'");
+        assert_eq!(quoted_for("/tmp/$HOME", false), "'/tmp/$HOME'");
     }
 
     /// On Windows a path is quoted the way both cmd.exe and PowerShell read it as one
