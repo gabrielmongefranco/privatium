@@ -350,6 +350,14 @@ mod tests {
         assert_eq!(guarded, [true, true, false]);
         assert!(!is_guarded(Kind::Decimal { scale: 2 }));
         assert!(!is_guarded(Kind::Boolean));
+        // A type the data dictionary does not list is stored as unchecked text, so it is
+        // guarded; NUMERIC is a DECIMAL and is not.
+        for declared in ["REAL", "DOUBLE", "STRUCT(a INT)", "INTERVAL"] {
+            assert!(is_guarded(Kind::of(declared)), "{declared}");
+        }
+        for declared in ["NUMERIC(9,2)", "INTEGER", "BOOL"] {
+            assert!(!is_guarded(Kind::of(declared)), "{declared}");
+        }
 
         write(
             &path,

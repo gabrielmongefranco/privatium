@@ -590,9 +590,12 @@ string is `""`. Owners open these files in a spreadsheet, so two more rules appl
    A spreadsheet runs a cell that starts with one of the first six as a formula, and the
    quote makes it read the cell as text. A value that already starts with a single quote
    gets one too, so that removing exactly one quote on reading gives back the value. The
-   text and JSON columns are `id` and every column that `spec/data-dictionary.md §2`
-   stores as `TEXT`, apart from `DECIMAL`. A `DECIMAL`, integer or `BOOLEAN` cell MUST NOT
-   get the quote, because a negative number starts with `-` and must stay a number.
+   text and JSON columns are `id` and every declared column that is not a `DECIMAL` (or
+   `NUMERIC`), an integer type or `BOOLEAN`. That covers every type that
+   `spec/data-dictionary.md §2` stores as `TEXT` apart from `DECIMAL`, and any type it does
+   not list, since such a column is stored as text that nothing checks. A `DECIMAL`,
+   integer or `BOOLEAN` cell MUST NOT get the quote, because a negative number starts with
+   `-` and must stay a number.
 
 ### 5.2 MANIFEST.json
 

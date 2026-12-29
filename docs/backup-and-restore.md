@@ -367,7 +367,8 @@ Privatium writes the CSV files so that they are safe to open in a spreadsheet:
   page. When a text cell starts with one of those characters, a tab, or a single quote,
   Privatium puts one single quote (`'`) in front of it. The spreadsheet then treats the
   cell as text and does not run it. You may see the quote at the start of the cell.
-  Numbers never get the quote, so `-12.50` stays a number.
+  Number columns, such as amounts and counts, never get the quote, so `-12.50` stays a
+  number.
 
 When Privatium restores from a CSV file, it removes that one quote again, so you get back
 exactly what was stored. If you copy a value out of a CSV file by hand, leave off the
