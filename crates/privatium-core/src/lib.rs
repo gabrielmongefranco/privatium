@@ -54,6 +54,7 @@ pub mod local;
 pub mod lock;
 pub mod log;
 pub mod lua;
+mod owner_only;
 pub mod pair;
 pub mod registry;
 pub mod session;

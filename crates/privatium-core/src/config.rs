@@ -197,6 +197,12 @@ impl Paths {
         self.identity_dir().join("node.key")
     }
 
+    /// `identity/cluster.key`, mode `0600` (`spec/protocol.md §2.3`).
+    #[must_use]
+    pub fn cluster_key(&self) -> PathBuf {
+        self.identity_dir().join("cluster.key")
+    }
+
     /// `identity/node.pub`.
     #[must_use]
     pub fn node_pub(&self) -> PathBuf {
@@ -287,13 +293,17 @@ impl Paths {
     /// exception, because the framework's own log must exist before any app is read
     /// (`docs/plans/phase-1.md §2.6`).
     ///
-    /// Every folder it adds is the owner's alone ([`create_private_dir_all`]); one that
-    /// already exists keeps its mode, and [`open_to_others`](Self::open_to_others) is how a
-    /// start finds out that other accounts can open it.
+    /// Every folder it adds is the owner's alone on Unix ([`create_private_dir_all`]). On
+    /// Windows, which has no modes, `identity/` gets an access list for the owner's account
+    /// and SYSTEM alone that inherits nothing from the root, and the other folders take the
+    /// access of the folder above them. A folder that already exists keeps the
+    /// permissions it has, and [`open_to_others`](Self::open_to_others) is how a start
+    /// finds out that other accounts can open it.
     pub fn create_tree(&self) -> Result<()> {
+        create_private_dir_all(&self.root).map_err(io_at(&self.root))?;
+        let identity = self.identity_dir();
+        crate::owner_only::create_dir(&identity).map_err(io_at(&identity))?;
         for dir in [
-            self.root.clone(),
-            self.identity_dir(),
             self.apps_dir(),
             self.data_dir(),
             self.app_log_dir(crate::sys::SLUG),
@@ -306,26 +316,21 @@ impl Paths {
         Ok(())
     }
 
-    /// The data root and `identity/`, whichever of the two other accounts on this
-    /// computer can open: any permission for the group or for others. Unix only, since
-    /// Windows folders carry access lists instead; a folder that does not exist is not
-    /// listed.
+    /// The data root, `identity/`, `node.key` and `cluster.key`, in that order, whichever
+    /// of them other accounts on this computer can open: on Unix any permission for the
+    /// group or for others, and on Windows an entry in the access list for another account
+    /// (`owner_only::open_to_others`). A path that does not exist is not listed.
+    ///
+    /// On Windows the data root is not checked. The node leaves it with the access its
+    /// parent folder gives, as [`create_tree`](Self::create_tree) says, so a warning about
+    /// it would follow every start from a portable folder that Privatium made itself.
     #[must_use]
     pub fn open_to_others(&self) -> Vec<PathBuf> {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            [self.root.clone(), self.identity_dir()]
-                .into_iter()
-                .filter(|dir| {
-                    fs::metadata(dir).is_ok_and(|meta| meta.permissions().mode() & 0o077 != 0)
-                })
-                .collect()
-        }
-        #[cfg(not(unix))]
-        {
-            Vec::new()
-        }
+        let root = (!cfg!(windows)).then(|| self.root.clone());
+        root.into_iter()
+            .chain([self.identity_dir(), self.node_key(), self.cluster_key()])
+            .filter(|path| crate::owner_only::open_to_others(path))
+            .collect()
     }
 }
 
@@ -776,6 +781,64 @@ mod tests {
         std::fs::set_permissions(paths.identity_dir(), std::fs::Permissions::from_mode(0o700))
             .unwrap();
         assert!(paths.open_to_others().is_empty());
+    }
+
+    /// On Windows the keys and `identity/` are the owner's alone even under a data root
+    /// that lets every account read, and that root is not reported, since the node gives
+    /// it the access of its parent folder by design.
+    #[cfg(windows)]
+    #[test]
+    fn on_windows_the_keys_are_for_the_owner_alone_under_an_open_root() {
+        let parent = tempfile::tempdir().unwrap();
+        let root = parent.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        // Everyone (S-1-1-0) may read the root and what is made inside it.
+        let status = std::process::Command::new("icacls")
+            .arg(&root)
+            .args(["/grant", "*S-1-1-0:(OI)(CI)R"])
+            .stdout(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success(), "icacls failed");
+        let paths = Paths::rooted(&root);
+        paths.create_tree().unwrap();
+        crate::Identity::load_or_create(&paths.identity_dir()).unwrap();
+        assert!(paths.node_key().is_file() && paths.cluster_key().is_file());
+
+        assert!(crate::owner_only::open_to_others(&root));
+        assert!(crate::owner_only::open_to_others(&paths.data_dir()));
+        assert!(
+            paths.open_to_others().is_empty(),
+            "{:?}",
+            paths.open_to_others()
+        );
+    }
+
+    /// A private key other accounts can open is reported beside the folders, and one
+    /// that is the owner's alone, or missing, is not.
+    #[cfg(unix)]
+    #[test]
+    fn a_key_file_others_can_open_is_reported() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let parent = tempfile::tempdir().unwrap();
+        let paths = Paths::rooted(parent.path().join("root"));
+        paths.create_tree().unwrap();
+        for key in [paths.node_key(), paths.cluster_key()] {
+            std::fs::write(&key, b"synthetic").unwrap();
+            std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        assert!(paths.open_to_others().is_empty());
+
+        std::fs::set_permissions(paths.cluster_key(), std::fs::Permissions::from_mode(0o644))
+            .unwrap();
+        assert_eq!(paths.open_to_others(), vec![paths.cluster_key()]);
+        std::fs::set_permissions(paths.node_key(), std::fs::Permissions::from_mode(0o640)).unwrap();
+        assert_eq!(
+            paths.open_to_others(),
+            vec![paths.node_key(), paths.cluster_key()]
+        );
+        std::fs::remove_file(paths.node_key()).unwrap();
+        assert_eq!(paths.open_to_others(), vec![paths.cluster_key()]);
     }
 
     #[test]

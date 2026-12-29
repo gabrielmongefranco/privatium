@@ -130,9 +130,9 @@ pub fn run(global: &Global, options: Options) -> Result<u8> {
                     node.paths().root().display(),
                     node.paths().source().describe()
                 );
-                // The node creates its folders for the owner alone and never changes the
-                // mode of one that already exists, so a folder others can open is said
-                // here, with the command that closes it.
+                // The node creates its folders and keys for the owner alone and never
+                // changes the permissions of ones that already exist, so a folder or key
+                // others can open is said here, with how to close it.
                 if let Some(warning) = open_folder_warning(node.paths()) {
                     eprintln!("{warning}");
                 }
@@ -311,14 +311,26 @@ fn write_examples_on_first_run(global: &Global) -> Result<()> {
     Ok(())
 }
 
-/// One warning when other accounts on this computer can open the data root or its
-/// `identity/` folder, naming them and the command that lets only the owner in, or `None`.
+/// One warning when other accounts on this computer can open the data root, its
+/// `identity/` folder or the private keys in it, naming them and how to let only the
+/// owner in, or `None`.
 fn open_folder_warning(paths: &Paths) -> Option<String> {
-    let open = paths.open_to_others();
-    let root_open = open.iter().any(|dir| dir == paths.root());
-    let identity_open = open.iter().any(|dir| *dir == paths.identity_dir());
-    let what = match (root_open, identity_open) {
-        (false, false) => return None,
+    open_warning(paths, &paths.open_to_others(), cfg!(windows))
+}
+
+/// The warning for `open`, the paths [`Paths::open_to_others`] listed, or `None` when it is
+/// empty. `windows` says how the owner closes them: there are no modes on Windows, so the
+/// warning says where its access list is changed instead of giving a `chmod` command.
+fn open_warning(paths: &Paths, open: &[PathBuf], windows: bool) -> Option<String> {
+    let root_open = open.iter().any(|path| path == paths.root());
+    let identity_open = open.iter().any(|path| *path == paths.identity_dir());
+    let folders: Vec<&PathBuf> = open
+        .iter()
+        .filter(|path| *path == paths.root() || **path == paths.identity_dir())
+        .collect();
+    let keys: Vec<&PathBuf> = open.iter().filter(|path| !folders.contains(path)).collect();
+    let mut what = match (root_open, identity_open) {
+        (false, false) => String::new(),
         (true, false) => format!("the data folder {}", paths.root().display()),
         (false, true) => format!(
             "the folder {}, which holds this space's keys",
@@ -329,12 +341,55 @@ fn open_folder_warning(paths: &Paths) -> Option<String> {
             paths.root().display()
         ),
     };
-    let command: Vec<String> = open.iter().map(|dir| shell_quoted(dir)).collect();
+    if !keys.is_empty() {
+        let named: Vec<String> = keys.iter().map(|key| key.display().to_string()).collect();
+        let files = match named.as_slice() {
+            [one] => format!("the key file {one}"),
+            [first @ .., last] => format!("the key files {} and {last}", first.join(", ")),
+            [] => String::new(),
+        };
+        what = if what.is_empty() {
+            files
+        } else {
+            format!("{what}, and {files}")
+        };
+    }
+    if what.is_empty() {
+        return None;
+    }
+    let one = open.len() == 1;
+    let it = if one { "it" } else { "them" };
+    if windows {
+        let each = if one {
+            "its Properties"
+        } else {
+            "the Properties of each one"
+        };
+        return Some(format!(
+            "privatium: other accounts on this computer can open {what}. To let only your \
+             account open {it}, stop Privatium. Then open {each} in File Explorer, choose \
+             Advanced on the Security tab, choose Disable inheritance and then Convert \
+             inherited permissions into explicit permissions on this object, and remove \
+             every entry except your account, SYSTEM and Administrators."
+        ));
+    }
+    let quoted = |list: &[&PathBuf]| -> String {
+        list.iter()
+            .map(|path| shell_quoted(path))
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let mut commands = Vec::new();
+    if !folders.is_empty() {
+        commands.push(format!("chmod 700 {}", quoted(&folders)));
+    }
+    if !keys.is_empty() {
+        commands.push(format!("chmod 600 {}", quoted(&keys)));
+    }
     Some(format!(
         "privatium: other accounts on this computer can open {what}. To let only your \
-         account open {it}, stop Privatium and run: chmod 700 {}",
-        command.join(" "),
-        it = if open.len() == 1 { "it" } else { "them" }
+         account open {it}, stop Privatium and run: {}",
+        commands.join(" && ")
     ))
 }
 
@@ -643,7 +698,7 @@ mod tests {
 
     #[cfg(unix)]
     use super::open_folder_warning;
-    use super::{bind_failure, quoted_for, shell_quoted};
+    use super::{bind_failure, open_warning, quoted_for, shell_quoted};
 
     /// A port the system would not give this program is not blamed on another program,
     /// and a port another program holds is. Both say what the owner can do.
@@ -695,6 +750,81 @@ mod tests {
         assert_eq!(quoted_for(r"D:\it's", true), r#""D:\it's""#);
         assert_eq!(quoted_for(r"D:\100%", true), r#""D:\100%""#);
         assert_eq!(quoted_for(r"D:\a,b", true), r#""D:\a,b""#);
+    }
+
+    /// A key file others can open is named after the folders, with `chmod 600`, and the
+    /// warning reads as a sentence for one path and for several.
+    #[test]
+    fn a_key_file_others_can_open_is_named_with_its_fix() {
+        let paths = privatium_core::Paths::rooted("/srv/privatium");
+        let (root, identity) = (paths.root().to_path_buf(), paths.identity_dir());
+        let (node_key, cluster_key) = (paths.node_key(), paths.cluster_key());
+        assert_eq!(open_warning(&paths, &[], false), None);
+
+        let one = open_warning(&paths, std::slice::from_ref(&node_key), false).unwrap();
+        assert_eq!(
+            one,
+            format!(
+                "privatium: other accounts on this computer can open the key file {key}. To \
+                 let only your account open it, stop Privatium and run: chmod 600 {key}",
+                key = node_key.display()
+            )
+        );
+
+        let all = [
+            root.clone(),
+            identity.clone(),
+            node_key.clone(),
+            cluster_key.clone(),
+        ];
+        let every = open_warning(&paths, &all, false).unwrap();
+        let named = format!(
+            "can open the data folder {} and the keys in its identity folder, and the key \
+             files {} and {}. To let only your account open them,",
+            root.display(),
+            node_key.display(),
+            cluster_key.display()
+        );
+        assert!(every.contains(&named), "{every}");
+        let fix = format!(
+            "run: chmod 700 {} {} && chmod 600 {} {}",
+            root.display(),
+            identity.display(),
+            node_key.display(),
+            cluster_key.display()
+        );
+        assert!(every.ends_with(&fix), "{every}");
+    }
+
+    /// On Windows the warning says where to change the access list, since there is no
+    /// `chmod`, and names each path as Windows writes it, without quotes.
+    #[test]
+    fn on_windows_the_warning_says_how_to_change_the_access_list() {
+        let paths = privatium_core::Paths::rooted("/srv/My Data");
+        let one = open_warning(&paths, &[paths.identity_dir()], true).unwrap();
+        let start = format!(
+            "privatium: other accounts on this computer can open the folder {}, which holds \
+             this space's keys. To let only your account open it, stop Privatium. Then open \
+             its Properties in File Explorer,",
+            paths.identity_dir().display()
+        );
+        assert!(one.starts_with(&start), "{one}");
+        assert!(one.contains("Security tab"), "{one}");
+        assert!(one.contains("Disable inheritance"), "{one}");
+        assert!(
+            one.ends_with("remove every entry except your account, SYSTEM and Administrators."),
+            "{one}"
+        );
+        assert!(!one.contains("chmod"), "{one}");
+        let quoted = format!("'{}", paths.identity_dir().display());
+        assert!(!one.contains(&quoted), "{one}");
+
+        let both = [paths.root().to_path_buf(), paths.identity_dir()];
+        let two = open_warning(&paths, &both, true).unwrap();
+        assert!(
+            two.contains("open them, stop Privatium. Then open the Properties of each one"),
+            "{two}"
+        );
     }
 
     /// One warning names whichever folders others can open, with one command for both,

@@ -60,11 +60,10 @@ rustix = { version = "1.1.7", default-features = false }
 # MIT, 3.0.11 (2026-07-02), no RustSec advisory; a build dependency only, and a no-op on
 # every non-Windows target.
 embed-resource = "3.0.11"
-# Whether privatium.exe is alone on its console, which means Explorer started it and the
-# window closes when the program exits (crates/privatium/src/console.rs). Microsoft's own
-# bindings, MIT or Apache-2.0, already in the graph at this version beneath tokio, mio and
-# socket2; the one feature added is the console API.
-windows-sys = { version = "0.61.2", features = ["Win32_System_Console"] }
+# Microsoft's own bindings to the Windows API, MIT or Apache-2.0, already in the graph at
+# this version beneath tokio, mio and socket2, and named by no RustSec advisory. Each crate
+# that calls Windows names the features it uses in its own manifest.
+windows-sys = { version = "0.61.2" }
 
 # Lua. lua54 (not LuaJIT, not Luau: AGENTS.md), vendored so no system Lua is needed.
 mlua = "0.12.1"

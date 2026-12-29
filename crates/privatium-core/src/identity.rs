@@ -896,13 +896,12 @@ fn load_signing_key(path: &Path) -> Result<SigningKey> {
 /// that every later start would refuse. A temporary file an earlier write left behind is
 /// removed first; it never held a key that was used.
 ///
-/// The mode is set in the `open` call rather than by a `set_permissions` afterwards: the
-/// two-step version leaves a window in which the key exists and is world-readable.
-/// `create_new` refuses to open through a link planted at the temporary name.
-///
-/// Windows has no mode. The file inherits the ACL of its parent, which under
-/// `%LOCALAPPDATA%` is already restricted to the owning user; there is no cross-platform
-/// equivalent to set, and inventing one would be worse than relying on that.
+/// The file is for the owner's account alone before any byte is written to it
+/// ([`owner_only::new_file_options`](crate::owner_only::new_file_options)): mode `0600`
+/// on Unix, and on Windows, which has no modes, an access list for the owner's account
+/// and SYSTEM that inherits nothing from the folder, which in a portable folder or on a
+/// second drive may let every account read. `create_new` refuses to open through a link
+/// planted at the temporary name.
 fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
     let mut name = path.file_name().unwrap_or_default().to_os_string();
     name.push(".tmp");
@@ -913,16 +912,10 @@ fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
         Err(error) => return Err(io_at(&temp)(error)),
     }
 
-    let mut options = fs::OpenOptions::new();
-    options.write(true).create_new(true);
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        options.mode(0o600);
-    }
-
-    let mut file = options.open(&temp).map_err(io_at(&temp))?;
+    let mut file = crate::owner_only::new_file_options()
+        .open(&temp)
+        .map_err(io_at(&temp))?;
+    crate::owner_only::restrict(&file).map_err(io_at(&temp))?;
     file.write_all(bytes).map_err(io_at(&temp))?;
     file.sync_all().map_err(io_at(&temp))?;
     // Windows cannot rename a file that is still open.

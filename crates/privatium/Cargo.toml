@@ -57,9 +57,10 @@ tokio = { workspace = true, features = ["rt-multi-thread", "net", "macros", "io-
 rustix = { workspace = true, features = ["std", "process"] }
 
 # On Windows only: whether the program has a console window of its own, so a startup error
-# stays on screen until the owner presses Enter (src/console.rs).
+# stays on screen until the owner presses Enter (src/console.rs). The console API is the one
+# feature it needs.
 [target.'cfg(windows)'.dependencies]
-windows-sys = { workspace = true }
+windows-sys = { workspace = true, features = ["Win32_System_Console"] }
 
 # The Windows VS_VERSION_INFO resource (build.rs), so the Details tab of the file
 # properties dialog carries the product name, the author, the copyright and the licence.

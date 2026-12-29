@@ -1500,7 +1500,7 @@ pub(crate) mod tests {
             "lpt\u{b3}",
         ] {
             let zip = stored(&[(name.to_owned(), b"bad".as_slice())]).unwrap();
-            let error = match entries(&zip) {
+            let error = match entries(&zip, Limits::APP) {
                 Err(error @ ZipError::DeviceName { .. }) => error.to_string(),
                 other => panic!("{name:?} gave {other:?}"),
             };
