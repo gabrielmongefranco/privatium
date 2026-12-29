@@ -189,6 +189,22 @@ impl Materialized {
     }
 }
 
+/// One reading of an app's log by [`Store::read_log_deferring`].
+#[derive(Debug)]
+pub(crate) struct LogRead {
+    /// Every sane event, in file order.
+    pub events: Vec<Event>,
+    /// The earliest `ts` among the events left out for being past the cutoff
+    /// (`spec/protocol.md §4.4`), or `None`.
+    pub deferred: Option<String>,
+    /// The file names of other devices' segments left out because they could not be
+    /// read (`spec/protocol.md §10.5`).
+    pub left_out: Vec<String>,
+    /// Segment file name → the bytes read of it, which is the watermark a rebuild from
+    /// this reading records (`events::LogRead::segments`).
+    pub segments: BTreeMap<String, u64>,
+}
+
 /// What [`Store::refresh_own`] did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Refreshed {
@@ -246,6 +262,14 @@ pub struct Store {
     fresh: bool,
     /// What the last [`restore`](Self::restore) on this instance did.
     restored: Option<Restored>,
+    /// The device whose file a reading never leaves out, for an app's store that leaves
+    /// out another device's file it cannot read (`spec/protocol.md §10.5`). `None`, as
+    /// for `_sys`, leaves out nothing.
+    own: Option<String>,
+    /// The segments the last rebuild left out because they could not be read, by file
+    /// name, with the length each had then. They are not in the watermark, so a restart
+    /// reads them again, and a change of length makes the tables stale.
+    unreadable: BTreeMap<String, u64>,
 }
 
 impl Store {
@@ -315,7 +339,17 @@ impl Store {
             watermark: Materialized::default(),
             fresh,
             restored: None,
+            own: None,
+            unreadable: BTreeMap::new(),
         })
+    }
+
+    /// Leave out another device's segment that cannot be opened or read, such as a file a
+    /// sync program keeps online only, instead of failing the read (`spec/protocol.md
+    /// §10.5`). `own` is this node's device, whose file is never left out. For an app's
+    /// store only: `_sys` decides who may connect and is never built without a file.
+    pub(crate) fn leave_out_unreadable_except(&mut self, own: &str) {
+        self.own = Some(own.to_owned());
     }
 
     /// Rebuild every table from the log — `spec/protocol.md §4.5`, in full. Tier 3.
@@ -324,15 +358,35 @@ impl Store {
     /// snapshot tiers in [`restore`](Self::restore) are optimizations that must agree with
     /// it (`docs/plans/phase-1.md §2.5`), and when in doubt this is the one that is right.
     pub fn materialize(&mut self, cutoff: &str) -> Result<(), StoreError> {
-        // Stat before reading, so a file that grows while it is read — a file syncer
-        // delivering a new copy (`spec/protocol.md §10.5`) — leaves the tables stale
-        // rather than counted as read.
-        let inputs = self.take_inputs()?;
-        let (events, deferred) = self.read_log_deferring(cutoff)?;
-        self.replay_events(&events)?;
-        self.watermark.segments = inputs.segments;
-        self.watermark.deferred = deferred;
+        // The watermark is the lengths the replay read, so a file that a file syncer
+        // removes or grows around the read (`spec/protocol.md §10.5`) leaves the tables
+        // stale rather than counted as read.
+        let read = self.read_log_deferring(cutoff)?;
+        self.replay_events(&read.events)?;
+        self.watermark.segments = read.segments;
+        self.watermark.deferred = read.deferred;
+        self.note_left_out(read.left_out);
         Ok(())
+    }
+
+    /// The file names of the segments of other devices the last rebuild left out because
+    /// they could not be read (`spec/protocol.md §10.5`), so a page can say which
+    /// records it does not show.
+    pub fn left_out(&self) -> impl Iterator<Item = &str> {
+        self.unreadable.keys().map(String::as_str)
+    }
+
+    /// Take the segments a rebuild left out of the watermark, and remember the length
+    /// each has now, so the tables count as current until one changes and a restart
+    /// reads them again.
+    pub(crate) fn note_left_out(&mut self, left_out: Vec<String>) {
+        self.unreadable = left_out
+            .into_iter()
+            .filter_map(|name| {
+                let len = self.watermark.segments.remove(&name)?;
+                Some((name, len))
+            })
+            .collect();
     }
 
     /// The replay over an already-staged log, in one transaction.
@@ -523,7 +577,7 @@ impl Store {
     /// be applied in place is decided when they are read
     /// ([`refresh_own`](Self::refresh_own)).
     pub(crate) fn moved(&self, own: &str) -> Result<Moved, StoreError> {
-        let current = self.take_inputs()?;
+        let current = self.inputs_now()?;
         if self.watermark.schema_hash.is_empty()
             || self.watermark.schema_hash != current.schema_hash
             || self.watermark.deferred_due(&cutoff_now())
@@ -556,7 +610,7 @@ impl Store {
     /// left out for being too far ahead is now inside `spec/protocol.md §4.4`'s horizon
     /// ([`Materialized::deferred`]). A stat and a clock read, no SQL.
     pub fn is_stale(&self) -> Result<bool, StoreError> {
-        let current = self.take_inputs()?;
+        let current = self.inputs_now()?;
         Ok(!current.same_inputs(&self.watermark)
             || self.watermark.schema_hash.is_empty()
             || self.watermark.deferred_due(&cutoff_now()))
@@ -684,6 +738,11 @@ impl Store {
                 for dev in devs {
                     // `pv/1` rolls nothing, so a device's lines are in `<dev>.jsonl`.
                     let name = format!("{dev}.jsonl");
+                    // A file the last rebuild left out was never read, so the tables do
+                    // not count it as read; once it changes, the next refresh rebuilds.
+                    if self.unreadable.contains_key(&name) {
+                        continue;
+                    }
                     // Not followed through a link, as `take_inputs` does not follow one.
                     match fs::symlink_metadata(self.log_dir.join(&name)) {
                         Ok(meta) if meta.is_file() => {
@@ -822,18 +881,31 @@ impl Store {
         self.watermark.deferred = deferred;
     }
 
-    /// Every sane event of this app, read from the log once (`events::read_log`).
+    /// Every sane event of this app, read from the log once (`events::read_log`),
+    /// leaving out what [`read_log_deferring`](Self::read_log_deferring) leaves out.
     pub(crate) fn read_log(&self, cutoff: &str) -> Result<Vec<Event>, StoreError> {
-        events::read_log(&self.log_dir, &self.slug, cutoff)
+        self.read_log_deferring(cutoff).map(|read| read.events)
     }
 
     /// [`read_log`](Self::read_log), with the earliest `ts` it left out for being past
-    /// `cutoff` (`events::read_log_deferring`).
-    pub(crate) fn read_log_deferring(
-        &self,
-        cutoff: &str,
-    ) -> Result<(Vec<Event>, Option<String>), StoreError> {
-        events::read_log_deferring(&self.log_dir, &self.slug, cutoff)
+    /// `cutoff` (`events::read_log_deferring`), and the file names of the segments of
+    /// other devices it left out because they could not be read, for a store that
+    /// [leaves them out](Self::leave_out_unreadable_except).
+    pub(crate) fn read_log_deferring(&self, cutoff: &str) -> Result<LogRead, StoreError> {
+        let mut leave_out = self.own.as_deref().map(|own| events::LeaveOut {
+            own,
+            names: Vec::new(),
+        });
+        let read =
+            events::read_log_leaving_out(&self.log_dir, &self.slug, cutoff, leave_out.as_mut())?;
+        Ok(LogRead {
+            events: read.events,
+            deferred: read.deferred,
+            segments: read.segments,
+            left_out: leave_out
+                .map(|leave_out| leave_out.names)
+                .unwrap_or_default(),
+        })
     }
 
     /// Every segment of this app's log with its length now — a stat per file, no read.
@@ -1161,6 +1233,18 @@ impl Store {
                 .map_err(StoreError::Sql)?;
             Ok(())
         })
+    }
+
+    /// [`take_inputs`](Self::take_inputs) without each segment the last rebuild left out
+    /// that still has the length it had then, so it does not make the tables stale.
+    fn inputs_now(&self) -> Result<Materialized, StoreError> {
+        let mut current = self.take_inputs()?;
+        for (name, len) in &self.unreadable {
+            if current.segments.get(name) == Some(len) {
+                current.segments.remove(name);
+            }
+        }
+        Ok(current)
     }
 
     /// Stat every segment, so a later run can tell whether the log moved underneath it.

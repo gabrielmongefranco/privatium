@@ -2,7 +2,7 @@
 // crates/privatium/tests/cluster.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-07
-// Last Modified: 2026-12-28
+// Last Modified: 2026-12-29
 // Summary: Nodes of one cluster over real sockets: admission as two child binaries (spec/cli.md §8,
 //          spec/protocol.md §2.3.1) — `pair --node` on one and `pair --join` on the other, in
 //          both directions, a wrong code and the usage error — and synchronization between
@@ -733,11 +733,12 @@ async fn test_a_pulled_page_starts_where_the_page_before_it_ended() {
     assert_eq!(body, lines[next..].concat().as_bytes());
 }
 
-/// `spec/protocol.md §10.2`, `§2.3.1`: a peer that holds more of this node's own log
-/// than this node does, as after an older copy of `data/` was restored, is refused for
-/// that log alone. The other logs still sync, and the pass is not completed.
+/// `spec/protocol.md §10.2`: a peer that holds more of this node's own log than this node
+/// does, as after an older copy of `data/` was restored, gives the missing lines back
+/// when this node's file is a byte prefix of the peer's copy. The other logs sync in the
+/// same pass, and the pass completes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn test_spec_10_2_a_peer_ahead_on_this_nodes_own_log_does_not_stop_the_other_logs() {
+async fn test_spec_10_2_a_peer_ahead_on_this_nodes_own_log_gives_its_lines_back() {
     let a = common::Fixture::new().await;
     let b = common::Fixture::new().await;
     b.join(&a).await;
@@ -755,14 +756,484 @@ async fn test_spec_10_2_a_peer_ahead_on_this_nodes_own_log_does_not_stop_the_oth
 
     let report = b.pass().await;
     let peer = &report.peers[0];
-    assert!(!peer.completed, "{report:?}");
+    assert!(peer.completed, "{report:?}");
+    assert_eq!(a.rows(), vec![("one".to_owned(), "synthetic".to_owned())]);
+    let own = b.root.path().join(format!("data/blocked/log/{dev}.jsonl"));
+    assert_eq!(std::fs::read(&own).unwrap(), lines.concat().as_bytes());
+    assert_eq!(std::fs::read(&copy).unwrap(), lines.concat().as_bytes());
+}
+
+/// Turn off both discovery mechanisms of a node, so that it learns addresses only from
+/// the test.
+fn quiet_discovery(fixture: &common::Fixture) {
+    let mut node = fixture.handler.node().lock().unwrap();
+    for key in ["discovery.mdns", "discovery.udp"] {
+        node.sys_log_mut()
+            .put("sys_setting", key, &serde_json::json!({"value":"false"}))
+            .unwrap();
+    }
+    node.refresh().unwrap();
+}
+
+/// Start `source`'s discovery table and record `target`'s address in it, as discovery
+/// would once it saw `target` on the network.
+fn teach_address(source: &common::Fixture, target: &common::Fixture) {
+    let id = target.id();
+    let mut node = source.handler.node().lock().unwrap();
+    node.serve_discovery().unwrap();
+    let cluster = node.identity().cluster_id().to_string();
+    assert!(node.absorb_discovered(privatium_core::Discovered {
+        id,
+        cluster,
+        name: "Synthetic peer".into(),
+        addrs: vec!["127.0.0.1".parse().unwrap()],
+        port: target.port,
+        apps: vec![],
+        pair: false,
+        seen_at: jiff::Timestamp::now(),
+        instance: String::new()
+    }));
+}
+
+/// Copy a folder and everything in it.
+fn copy_tree(from: &Path, to: &Path) {
+    fs::create_dir_all(to).unwrap();
+    for entry in fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let target = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_tree(&entry.path(), &target);
+        } else {
+            fs::copy(entry.path(), &target).unwrap();
+        }
+    }
+}
+
+/// Node A writes `first`, syncs with B and is copied as a backup of `data/`; A then
+/// writes `later`, which B receives. A stops, its `data/` is replaced by the backup with
+/// `identity/` kept and `local/` removed, as `docs/backup-and-restore.md §3` describes
+/// for an older backup. Returns B, A's root, A's ID and A's own log of the app as B
+/// holds it.
+async fn restored_from_an_older_backup(
+    first: &[&str],
+    later: &[&str],
+) -> (
+    common::Fixture,
+    std::sync::Arc<tempfile::TempDir>,
+    String,
+    Vec<u8>,
+) {
+    let a = common::Fixture::new().await;
+    let b = common::Fixture::new().await;
+    a.join(&b).await;
+    quiet_discovery(&a);
+    quiet_discovery(&b);
+    for id in first {
+        a.append(id, "before the backup");
+    }
+    // The backup's registry holds B only once a pass has carried B's rows across.
+    assert!(a.pass().await.peers[0].completed);
+    let dev = a.id();
+    let root = a.stop().await;
+    let backup = tempfile::tempdir().unwrap();
+    copy_tree(&root.path().join("data"), &backup.path().join("data"));
+
+    let a = common::Fixture::open(root).await;
+    for id in later {
+        a.append(id, "after the backup");
+    }
+    assert!(a.pass().await.peers[0].completed);
+    let root = a.stop().await;
+    fs::remove_dir_all(root.path().join("data")).unwrap();
+    copy_tree(&backup.path().join("data"), &root.path().join("data"));
+    fs::remove_dir_all(root.path().join("local")).unwrap();
+    let held_by_b = b.bytes(&dev);
+    (b, root, dev, held_by_b)
+}
+
+/// One synthetic item of A's own log of the mounted app.
+fn own_item(dev: &str, seq: u64, id: &str) -> String {
+    let ts = privatium_core::log::now();
+    format!(
+        "{{\"seq\":{seq},\"lam\":{seq},\"ts\":\"{ts}\",\"dev\":\"{dev}\",\"app\":\"{}\",\"op\":\"put\",\"tbl\":\"item\",\"id\":\"{id}\",\"d\":{{\"value\":\"written elsewhere\"}}}}\n",
+        common::APP
+    )
+}
+
+/// `spec/protocol.md §4.1`, `§10.2`: a node restored from an older backup with its
+/// `identity/` and without `local/` cannot be sure its own heads are everything it wrote.
+/// It writes nothing of its own until a pass with an active member of its cluster has
+/// brought back its later lines from that member, and then continues after them, so it
+/// never issues a `seq` the member already holds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_spec_4_1_a_restored_node_pulls_its_own_later_lines_before_it_writes() {
+    let (b, root, dev, held_by_b) = restored_from_an_older_backup(&["r1"], &["r2", "r3"]).await;
+    let a = common::Fixture::open(root).await;
+    {
+        let mut node = a.handler.node().lock().unwrap();
+        assert_eq!(
+            node.own_log_hold(common::APP),
+            Some(privatium_core::log::Hold::Unconfirmed)
+        );
+        assert_eq!(
+            node.own_log_hold("_sys"),
+            Some(privatium_core::log::Hold::Unconfirmed)
+        );
+        let refused = node
+            .append(
+                common::APP,
+                privatium_core::Event::put("item", "early", serde_json::json!({"value":"x"})),
+            )
+            .unwrap_err();
+        assert!(
+            matches!(refused, privatium_core::Error::OwnLogHeld { .. }),
+            "{refused}"
+        );
+    }
+    assert_eq!(a.rows().len(), 1, "what the backup holds stays readable");
+    // The app's page says so, and its data API refuses the write for now with a 503,
+    // which a page's outbox keeps and sends again. Reads still answer.
+    let (status, body) = owner_request(&a, api_put(common::APP)).await;
+    assert_eq!(status, 503, "{body}");
+    assert!(body.contains("cannot save changes"), "{body}");
+    let page = format!("/a/{}/", common::APP);
+    let (status, html) = owner_request(&a, owner_get(&page, false)).await;
+    assert_eq!(status, 200, "{html}");
+    assert!(html.contains("id=\"pv-held\""), "{html}");
+    let (_, launcher) = owner_request(&a, owner_get("/", false)).await;
+    assert!(launcher.contains("id=\"pv-held\""), "{launcher}");
+    let reads = format!("/a/{}/api/events?tbl=item", common::APP);
+    assert_eq!(owner_request(&a, owner_get(&reads, false)).await.0, 200);
+
+    teach_address(&a, &b);
+    let report = a.pass().await;
+    assert!(report.peers[0].completed, "{report:?}");
+    {
+        let node = a.handler.node().lock().unwrap();
+        assert_eq!(node.own_log_hold(common::APP), None);
+        assert_eq!(node.own_log_hold("_sys"), None);
+    }
+    assert_eq!(a.bytes(&dev), held_by_b, "A's later lines came back from B");
+    let (_, html) = owner_request(&a, owner_get(&page, false)).await;
+    assert!(!html.contains("id=\"pv-held\""), "{html}");
+
+    a.append("r4", "after the restore");
+    assert!(a.pass().await.peers[0].completed);
+    assert_eq!(a.bytes(&dev), b.bytes(&dev));
+    let seqs: Vec<u64> = String::from_utf8(a.bytes(&dev))
+        .unwrap()
+        .lines()
+        .map(|line| {
+            serde_json::from_str::<serde_json::Value>(line).unwrap()["seq"]
+                .as_u64()
+                .unwrap()
+        })
+        .collect();
+    assert_eq!(seqs, vec![1, 2, 3, 4]);
+    assert_eq!(a.rows(), b.rows());
+    let sys = format!("data/_sys/log/{dev}.jsonl");
     assert_eq!(
-        peer.refusals,
-        ["peer advertises missing lines for this node's own log"],
+        fs::read(a.root.path().join(&sys)).unwrap(),
+        fs::read(b.root.path().join(&sys)).unwrap(),
+        "A's own system records were continued, not numbered again"
+    );
+}
+
+/// `spec/protocol.md §4.1`: a restored node stopped before any pass still waits for one
+/// at its next start. Once a completed pass with an active member has confirmed its own
+/// heads, a restart takes its writes at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_spec_4_1_a_log_a_pass_confirmed_is_not_held_again_after_a_restart() {
+    let held = Some(privatium_core::log::Hold::Unconfirmed);
+    let holds = |fixture: &common::Fixture| {
+        let node = fixture.handler.node().lock().unwrap();
+        (node.own_log_hold(common::APP), node.own_log_hold("_sys"))
+    };
+    let (b, root, dev, held_by_b) = restored_from_an_older_backup(&["r1"], &["r2"]).await;
+    let a = common::Fixture::open(root).await;
+    assert_eq!(holds(&a), (held, held));
+    let root = a.stop().await;
+
+    let a = common::Fixture::open(root).await;
+    assert_eq!(
+        holds(&a),
+        (held, held),
+        "a restart before any pass still waits"
+    );
+    teach_address(&a, &b);
+    let report = a.pass().await;
+    assert!(report.peers[0].completed, "{report:?}");
+    assert_eq!(holds(&a), (None, None));
+    assert_eq!(a.bytes(&dev), held_by_b, "A's later lines came back from B");
+    let root = a.stop().await;
+
+    let a = common::Fixture::open(root).await;
+    assert_eq!(holds(&a), (None, None), "a confirmed log is not held again");
+    a.append("r3", "after the restart");
+    let seqs: Vec<u64> = String::from_utf8(a.bytes(&dev))
+        .unwrap()
+        .lines()
+        .map(|line| {
+            serde_json::from_str::<serde_json::Value>(line).unwrap()["seq"]
+                .as_u64()
+                .unwrap()
+        })
+        .collect();
+    assert_eq!(seqs, vec![1, 2, 3]);
+}
+
+/// `spec/protocol.md §10.2`: when a peer holds a different line under one of this node's
+/// own numbers, this node's file is not a prefix of the peer's copy. The log stays closed
+/// to this node's writes, the owner is told once with a `log.diverged` row, the file is
+/// left as it is, and no pass with that peer completes. Reading still works.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_spec_10_2_a_peer_holding_another_line_under_this_nodes_seq_keeps_the_log_closed() {
+    let (b, root, dev, _) = restored_from_an_older_backup(&["r1"], &["r2"]).await;
+    // A different line under the number B already holds, as a node that wrote after an
+    // older restore leaves behind.
+    let own = root
+        .path()
+        .join(format!("data/{}/log/{dev}.jsonl", common::APP));
+    let mut file = fs::OpenOptions::new().append(true).open(&own).unwrap();
+    file.write_all(own_item(&dev, 2, "other").as_bytes())
+        .unwrap();
+    drop(file);
+    let before = fs::read(&own).unwrap();
+
+    let a = common::Fixture::open(root).await;
+    teach_address(&a, &b);
+    for _ in 0..2 {
+        let report = a.pass().await;
+        let peer = &report.peers[0];
+        assert!(!peer.completed, "{report:?}");
+        assert!(
+            peer.refusals
+                .iter()
+                .any(|reason| reason == "this node's own log differs from the peer's copy"),
+            "{report:?}"
+        );
+    }
+    assert_eq!(
+        fs::read(&own).unwrap(),
+        before,
+        "the own file is never changed"
+    );
+    {
+        let mut node = a.handler.node().lock().unwrap();
+        assert_eq!(
+            node.own_log_hold(common::APP),
+            Some(privatium_core::log::Hold::Diverged)
+        );
+        assert_eq!(node.own_log_hold("_sys"), None, "the other logs opened");
+        let refused = node
+            .append(
+                common::APP,
+                privatium_core::Event::put("item", "late", serde_json::json!({"value":"x"})),
+            )
+            .unwrap_err();
+        assert!(
+            matches!(
+                refused,
+                privatium_core::Error::OwnLogHeld {
+                    hold: privatium_core::log::Hold::Diverged,
+                    ..
+                }
+            ),
+            "{refused}"
+        );
+        node.refresh().unwrap();
+        let alerts: i64 = node
+            .store()
+            .conn()
+            .query_row(
+                "SELECT count(*) FROM sys_audit WHERE kind = 'log.diverged' AND subject = ?",
+                [common::APP],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(alerts, 1);
+    }
+    assert_eq!(a.rows().len(), 2, "reads still work");
+    let (status, body) = owner_request(&a, api_put(common::APP)).await;
+    assert_eq!(status, 503, "{body}");
+    assert!(body.contains("do not match"), "{body}");
+}
+
+/// `spec/protocol.md §10.2`: a log found to differ from a peer's copy is found to differ
+/// again after a restart, even when this node's own file is as long as the peer's copy,
+/// so no recorded head makes the next start wait. The first pass with that peer after the
+/// restart compares the peer's last line of this node's log with the file, closes the log
+/// again, and sends the peer nothing of it, so a line written before that pass does not
+/// spread.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_spec_10_2_a_diverged_own_log_is_found_again_after_a_restart() {
+    let (b, root, dev, held_by_b) = restored_from_an_older_backup(&["r1"], &["r2"]).await;
+    let own = root
+        .path()
+        .join(format!("data/{}/log/{dev}.jsonl", common::APP));
+    let mut file = fs::OpenOptions::new().append(true).open(&own).unwrap();
+    file.write_all(own_item(&dev, 2, "other").as_bytes())
+        .unwrap();
+    drop(file);
+
+    let a = common::Fixture::open(root).await;
+    teach_address(&a, &b);
+    assert!(!a.pass().await.peers[0].completed);
+    let root = a.stop().await;
+
+    let a = common::Fixture::open(root).await;
+    teach_address(&a, &b);
+    if a.handler
+        .node()
+        .lock()
+        .unwrap()
+        .own_log_hold(common::APP)
+        .is_none()
+    {
+        a.append("written-before-the-pass", "after the restart");
+    }
+    let report = a.pass().await;
+    let peer = &report.peers[0];
+    assert!(!peer.completed, "{report:?}");
+    assert!(
+        peer.refusals
+            .iter()
+            .any(|reason| reason == "this node's own log differs from the peer's copy"),
         "{report:?}"
     );
-    assert_eq!(a.rows(), vec![("one".to_owned(), "synthetic".to_owned())]);
-    assert_eq!(std::fs::read(&copy).unwrap(), lines.concat().as_bytes());
+    assert_eq!(
+        a.handler.node().lock().unwrap().own_log_hold(common::APP),
+        Some(privatium_core::log::Hold::Diverged)
+    );
+    assert_eq!(
+        b.bytes(&dev),
+        held_by_b,
+        "the peer received nothing of the log"
+    );
+}
+
+/// `spec/protocol.md §4.1`, `§10.2`: a device's own `seq` may skip numbers, as after a
+/// partial restore. When both nodes hold the same own log with such a gap, the pass
+/// compares the peer's last line with the same line of the file and completes, though the
+/// number just below the peer's head is not in either file.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_spec_4_1_an_own_log_with_a_seq_gap_matches_an_identical_peer_copy() {
+    let a = common::Fixture::new().await;
+    let b = common::Fixture::new().await;
+    b.join(&a).await;
+    let dev = b.id();
+    let log: String = [1, 2, 5]
+        .into_iter()
+        .map(|seq| blocked_line(&dev, seq, 16))
+        .collect();
+    write_blocked_log(&b, log.as_bytes());
+    let copy = a.root.path().join(format!("data/blocked/log/{dev}.jsonl"));
+    fs::create_dir_all(copy.parent().unwrap()).unwrap();
+    fs::write(&copy, log.as_bytes()).unwrap();
+
+    for _ in 0..2 {
+        let report = b.pass().await;
+        let peer = &report.peers[0];
+        assert!(peer.completed, "{report:?}");
+        assert!(peer.refusals.is_empty(), "{report:?}");
+    }
+    let own = b.root.path().join(format!("data/blocked/log/{dev}.jsonl"));
+    assert_eq!(fs::read(&own).unwrap(), log.as_bytes());
+    assert_eq!(fs::read(&copy).unwrap(), log.as_bytes());
+}
+
+/// `spec/protocol.md §4.1`, `§10.2`: a peer that holds another line under this node's
+/// number past a `seq` gap is refused, though both copies agree before the gap and end at
+/// the same number. The log stays closed and the file is left as it is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_spec_10_2_a_peer_copy_that_differs_after_a_seq_gap_is_refused() {
+    let a = common::Fixture::new().await;
+    let b = common::Fixture::new().await;
+    b.join(&a).await;
+    let dev = b.id();
+    let before: String = [1, 2]
+        .into_iter()
+        .map(|seq| blocked_line(&dev, seq, 16))
+        .collect();
+    let log = before.clone() + &blocked_line(&dev, 5, 16);
+    write_blocked_log(&b, log.as_bytes());
+    let other = before + &blocked_line(&dev, 5, 24);
+    let copy = a.root.path().join(format!("data/blocked/log/{dev}.jsonl"));
+    fs::create_dir_all(copy.parent().unwrap()).unwrap();
+    fs::write(&copy, other.as_bytes()).unwrap();
+
+    let report = b.pass().await;
+    let peer = &report.peers[0];
+    assert!(!peer.completed, "{report:?}");
+    assert!(
+        peer.refusals
+            .iter()
+            .any(|reason| reason == "this node's own log differs from the peer's copy"),
+        "{report:?}"
+    );
+    let own = b.root.path().join(format!("data/blocked/log/{dev}.jsonl"));
+    assert_eq!(fs::read(&own).unwrap(), log.as_bytes());
+    assert_eq!(fs::read(&copy).unwrap(), other.as_bytes());
+}
+
+/// `spec/protocol.md §4.1`, `§10.2`: a restored node holds its own log until a pass
+/// confirms its head. When its own file skips a number and a peer holds the same file,
+/// the pass confirms the log, opens it, and the next line follows the highest number.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_spec_4_1_a_held_own_log_with_a_seq_gap_confirms_against_an_identical_copy() {
+    let (b, root, dev, held_by_b) = restored_from_an_older_backup(&["r1"], &["r2"]).await;
+    let log = [held_by_b, own_item(&dev, 5, "r5").into_bytes()].concat();
+    let own = root
+        .path()
+        .join(format!("data/{}/log/{dev}.jsonl", common::APP));
+    fs::write(&own, &log).unwrap();
+    let copy = b
+        .root
+        .path()
+        .join(format!("data/{}/log/{dev}.jsonl", common::APP));
+    fs::write(&copy, &log).unwrap();
+
+    let a = common::Fixture::open(root).await;
+    assert_eq!(
+        a.handler.node().lock().unwrap().own_log_hold(common::APP),
+        Some(privatium_core::log::Hold::Unconfirmed)
+    );
+    teach_address(&a, &b);
+    let report = a.pass().await;
+    let peer = &report.peers[0];
+    assert!(peer.completed, "{report:?}");
+    assert!(peer.refusals.is_empty(), "{report:?}");
+    assert_eq!(
+        a.handler.node().lock().unwrap().own_log_hold(common::APP),
+        None
+    );
+    assert_eq!(fs::read(&own).unwrap(), log);
+
+    a.append("r6", "after the restore");
+    let seqs: Vec<u64> = String::from_utf8(a.bytes(&dev))
+        .unwrap()
+        .lines()
+        .map(|line| {
+            serde_json::from_str::<serde_json::Value>(line).unwrap()["seq"]
+                .as_u64()
+                .unwrap()
+        })
+        .collect();
+    assert_eq!(seqs, vec![1, 2, 5, 6]);
+}
+
+/// A put of one synthetic item through `app`'s data API, as a page sends it.
+fn api_put(app: &str) -> privatium_core::Request {
+    let events = serde_json::json!({ "events": [{
+        "op": "put", "tbl": "item", "id": privatium_core::new_ulid(),
+        "d": { "value": "synthetic" }
+    }] });
+    axum::http::Request::builder()
+        .method("POST")
+        .uri(format!("/a/{app}/api/events"))
+        .header("content-type", "application/json")
+        .body(privatium_core::Body::from(events.to_string()))
+        .unwrap()
 }
 
 /// `spec/protocol.md §2.3.2`: a phone pairs with the cluster, not with one machine.
@@ -815,6 +1286,96 @@ async fn test_spec_8_3_either_side_can_start_the_first_pass_after_admission() {
     }
     b.refused(&id).await;
     assert!(b.pass().await.peers.is_empty());
+}
+
+/// The label `device`'s `sys_device` row holds on `f`, and whether `f` lists the device
+/// as active.
+fn label_and_active(f: &common::Fixture, device: &str) -> (Option<String>, bool) {
+    let node = f.handler.node().lock().unwrap();
+    let conn = node.store().conn();
+    let label = conn
+        .query_row("SELECT label FROM sys_device WHERE id = ?", [device], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    let active: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM v_device_active WHERE id = ?",
+            [device],
+            |r| r.get(0),
+        )
+        .unwrap();
+    (label, active > 0)
+}
+
+/// `spec/data-dictionary.md §3.2b`, `spec/protocol.md §4.5`: a node that has not heard of
+/// a revocation, and whose `_sys` counter ran ahead while it was apart, marks the device
+/// seen and relabels it. Its puts outrank the revocation and win the `sys_device` row on
+/// both nodes once they sync, yet the device stays revoked on both: neither lists it as
+/// active nor opens a channel for it, and the node that wrote the stale puts writes no
+/// further mark.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_spec_3_2b_a_later_last_seen_or_label_write_from_another_node_leaves_the_device_revoked()
+ {
+    const LABEL: &str = "Relabeled while apart";
+    let a = common::Fixture::new().await;
+    let b = common::Fixture::new().await;
+    b.join(&a).await;
+    let browser = a.pair_browser().await;
+    assert!(b.pass().await.peers[0].completed);
+    let later = jiff::Timestamp::now()
+        .checked_add(jiff::SignedDuration::from_hours(2))
+        .unwrap();
+    {
+        let mut node = b.handler.node().lock().unwrap();
+        node.sys_log_mut()
+            .batch(|batch| {
+                for _ in 0..20 {
+                    batch.put(
+                        "sys_audit",
+                        &privatium_core::new_ulid(),
+                        &serde_json::json!({
+                            "at": privatium_core::log::now(),
+                            "kind": "sync.peer_seen",
+                            "severity": "info",
+                            "detail": "{}"
+                        }),
+                    )?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        node.refresh().unwrap();
+        assert!(node.note_device_seen(&browser.device, later).unwrap());
+        node.label_device(&browser.device, LABEL).unwrap();
+    }
+    a.handler
+        .node()
+        .lock()
+        .unwrap()
+        .revoke_device(&browser.device, None, jiff::Timestamp::now())
+        .unwrap();
+    assert!(b.pass().await.peers[0].completed);
+    for node in [&a, &b] {
+        assert_eq!(
+            label_and_active(node, &browser.device),
+            (Some(LABEL.to_owned()), false),
+            "the later puts won the row and the device is still revoked"
+        );
+        node.refused(&browser.device).await;
+    }
+    let much_later = later
+        .checked_add(jiff::SignedDuration::from_hours(2))
+        .unwrap();
+    assert!(
+        !b.handler
+            .node()
+            .lock()
+            .unwrap()
+            .note_device_seen(&browser.device, much_later)
+            .unwrap(),
+        "a revoked device is not marked seen"
+    );
 }
 
 /// `spec/protocol.md §10.1`: the whole of sync, across several apps at once — each side

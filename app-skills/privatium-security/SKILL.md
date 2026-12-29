@@ -129,7 +129,11 @@ everything. Treat it like a script a stranger emailed you.
 
 The node provides live `/ws/pair` and `/ws` transports. Non-loopback clients need a
 paired channel for application data; only bootstrap documents and public assets are
-served without it. Pairing opens only with the owner's standing — the devices page,
+served without it. From another machine, even those answer only a `Host` that names the
+node: one of its addresses, a loopback name, its `<node ID>.local` name, or a name the
+owner lists under `[node] allowed_hosts`. That refusal is what stops DNS rebinding, so
+never loosen it to make a proxy or a DNS name work; list the name instead
+(`spec/protocol.md §8.4`). Pairing opens only with the owner's standing — the devices page,
 `privatium pair`, or `--open` on a node no device has paired with — never from a paired
 session (`spec/protocol.md §9.2`); the same holds for labelling or revoking a device and
 naming the node. A revoked device's open channel is closed at once. Session transports
@@ -150,7 +154,8 @@ A guest on the Wi-Fi is blocked by property 2, on every path including plain HTT
 mode is closed by default, and the code is 16 bits with 5 attempts per code in 120
 seconds. A window for devices closes after its third code (15 attempts) and a window for
 a node after one (5 attempts); the owner then opens pairing again
-(`spec/protocol.md §7.5`).
+(`spec/protocol.md §7.5`). A node runs one pairing at a time, a join it dials included;
+another attempt meanwhile is refused with close code 4429 before it counts.
 
 Pairing persists: the client stores its keypair and the pinned cluster key under the origin
 (browser) or the OS keyring (native). Lost storage means re-pairing — never write a recovery
@@ -211,8 +216,11 @@ verification.
 A node renews its own certificate when fewer than ninety days remain: at start, once a
 day while it runs, and after each completed sync (`spec/protocol.md §2.3.1`). An expired
 certificate requires re-admission, unless the node's `sys_node` table holds no other
-active member of its cluster; that node renews its own certificate, because nobody could
-re-admit it. Do not bypass expiry in any other way, such as by signing a replacement.
+member of its cluster that is not revoked; that node renews its own certificate, because
+nobody could re-admit it. Another node's row counts whatever expiry it records, since that
+expiry stopped changing while this node was offline. An owner whose other nodes are gone
+for good revokes them, and the expired node then renews. Do not bypass expiry in any
+other way, such as by signing a replacement.
 
 The cluster private key lives in `identity/cluster.key` on nodes only. It MUST NOT be sent to
 a phone, tablet, or browser, and MUST NOT appear in any event, log, snapshot, or backup
@@ -224,7 +232,7 @@ failing whenever one particular machine is off. Nodes are machines the owner phy
 controls; devices are not.
 
 Revocation is bounded by the 180-day certificate lifetime, not instant. A revoked node
-that has not heard of its revocation and finds no other active member renews its own
+that has not heard of its revocation and finds no other member renews its own
 certificate, so the bound does not hold for it. An owner needing a hard cut must rotate
 the cluster and re-pair everything.
 

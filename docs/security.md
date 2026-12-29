@@ -22,10 +22,11 @@ Non-normative narrative. Normative requirements live in `spec/protocol.md §7–
 
 **Current build:** the node provides live pairing at `/ws/pair` and the encrypted
 application channel at `/ws`. The node binds IPv4 on every interface and IPv6 where
-available. Unpaired LAN browsers receive only the bootstrap set; a request from the
-node's own machine — loopback, or the node's own LAN address opened from its keyboard —
-keeps the owner's existing access, held to a `Host` header that names the machine the
-same way (`spec/protocol.md §8.4`). The node advertises itself over mDNS and answers UDP probes
+available. Unpaired LAN browsers receive only the bootstrap set, and only when they use
+an address or name the node answers to (§2.1); a request from the node's own machine —
+loopback, or the node's own LAN address opened from its keyboard — keeps the owner's
+existing access, held to a `Host` header that names the machine the same way
+(`spec/protocol.md §8.4`). The node advertises itself over mDNS and answers UDP probes
 (`spec/protocol.md §6`); what it advertises is its public identity and app slugs, never
 data. What it hears back is checked before it is listed — an ID that is not shaped as
 one is dropped, a name is cut to length — and the UDP responder answers a bounded number
@@ -90,7 +91,7 @@ the device's two private keys as keys that scripts cannot read (section 2.3).
 | Another account or program on the node's own computer | **Wins while Privatium runs.** The node treats every request from its own computer as the owner's. See §1.1. |
 | Someone who steals your backup folder | **Wins.** Backups are plain text by design. Encrypt the destination. |
 | A malicious app folder you installed | **Contained, not eliminated.** See §6. |
-| Another account on the same computer, opening the data folder's files directly | **Refused on Linux and macOS** when Privatium created the data folder, because only your account and an administrator can open it. A folder that already existed, such as a `privatium-data` folder you made or one an earlier version created, keeps its permissions, and Privatium warns at start when other accounts can open it. On Windows, the folder's access list decides. File permissions do not stop an account from using Privatium while it runs. |
+| Another account on the same computer, opening the data folder's files directly | **Refused on Linux and macOS** when Privatium created the data folder, because only your account and an administrator can open it. On Windows, Privatium makes the `identity/` folder and each private key in it with an access list that lets in only your account and SYSTEM and ignores the permissions of the folder above it. The rest of the data folder on Windows keeps whatever access its parent folder gives. A folder or key file that already existed, such as a `privatium-data` folder you made or one an earlier version created, keeps its permissions. Privatium warns at start when other accounts can open `identity/`, `node.key` or `cluster.key`, or on Linux and macOS the data folder, and says how to fix it. A Windows drive formatted as FAT32 or exFAT, as many USB drives are, has no access lists, so every account can open every file on it. Privatium warns about that too and asks you to move the data folder to an NTFS drive. File permissions do not stop an account from using Privatium while it runs. |
 | A nation-state | Out of scope. This is a refill tracker. |
 
 ### 1.1 Other accounts and programs on the node's computer
@@ -162,6 +163,33 @@ mDNS. What a guest gets from that:
 A guest is a **passive** adversary, so property 1 never enters into it. Property 2 excludes
 them, and it does so identically on plain HTTP and on TLS.
 
+A web page cannot take the guest's place. DNS rebinding is a trick where a website points
+its own name at your node's address, so a visitor's browser sends that site's requests to
+your node. Such a request names the site in its `Host` header. From another machine, the
+node answers only a `Host` that names the node itself:
+
+- one of the node's own addresses, with or without the port;
+- a loopback name, such as `localhost`;
+- the `.local` name the node advertises, which is its Node ID followed by `.local`;
+- a name you list under `allowed_hosts` in the `[node]` section of `config.toml`.
+
+It refuses every other name before it serves the pairing page, the manifest or a
+WebSocket (`spec/protocol.md §8.4`). The refusal tells the visitor that the node does not
+answer to that address, and that you can add the name to `allowed_hosts`.
+
+What this does not stop:
+
+- A device on your network can still do everything a guest can, because it can use the
+  node's real address. Pairing keeps guests out, not this check.
+- The node trusts every name you list under `allowed_hosts` the same way. List only names
+  you control, such as your own proxy's.
+- Any other name stops working from other machines until you list it. That includes a
+  DNS or dynamic DNS name, a public address that your router forwards to the node, and
+  the computer's own `.local` name, which is not the one the node advertises. For
+  example: `allowed_hosts = ["notes.example.org"]`. Restart the node after you change it.
+- Requests from the node's own computer follow the owner rule of `spec/protocol.md §8.4`,
+  which checks `Host` in its own way.
+
 ### 2.2 Pair once, trusted after
 
 The browser generates its own keypair during pairing and stores it with the pinned cluster
@@ -206,6 +234,9 @@ three things of the proxy:
     or address as `Host`, as nginx does by default, every visitor is treated as the
     owner. If it passes `Host` through, a visitor only has to send that name.
 - The proxy passes the `Host` header through unchanged.
+- The proxy's name is listed under `allowed_hosts` in the `[node]` section of
+  `config.toml`, such as `allowed_hosts = ["notes.example.org"]`. The node refuses any
+  other name from another machine (§2.1).
 - The proxy passes WebSocket connections through, including the `Origin` header.
 
 The proxy still reads the pages from the node over plain HTTP. The certificate protects
@@ -403,6 +434,14 @@ confirmation still on its way is refused and nothing is sealed for it. A device 
 opens the pairing socket and then says nothing is dropped after thirty seconds, with no
 guess counted.
 
+A node runs one pairing at a time (`spec/protocol.md §7.5`). While a device or another
+space is pairing with it, or while it joins another space, any other device that tries is
+told the space is busy and to try again in a moment, and that try is not counted as a
+guess. A join the owner asks for at such a time is refused the same way, before anything
+is dialed. This stops two pairings from acting on an older picture of the node, such as
+a cluster it has just left. Keeping the node busy costs a stranger a guess each time,
+because a pairing starts only when the node accepts a device's first message.
+
 For comparison, a 6-digit banking OTP is roughly 20 bits with far worse ergonomics and
 frequently a 5-minute window.
 
@@ -462,9 +501,25 @@ Therefore:
 
 ## 8. Revocation
 
-Revoking a device sets `revoked_at` on its `sys_device` row. Because that row is
-replicated, revocation propagates to every node. Sessions are checked per request, so
-revocation is immediate on any node that has received the event.
+Revoking a device does two things. It sets `revoked_at` on the device's `sys_device` row,
+and it writes a row for the device in `sys_device_revocation`
+(`spec/data-dictionary.md §3.2b`). Both are replicated, so revocation propagates to every
+node. Sessions are checked per request, so revocation is immediate on any node that has
+received it.
+
+The second row is needed because nodes write to a device's row for other reasons too. A
+node notes when it last saw the device, and the owner can relabel a device on any node.
+A node that has not heard of the revocation yet writes the row without `revoked_at`, and
+when the nodes sync, that copy can replace the revoked one. No node writes to the
+revocation row that way, so every node keeps refusing the device.
+
+Two gaps remain while the cluster mixes versions. A node that runs an earlier version
+reads `revoked_at` alone, so it can accept a revoked device again. A device that an
+earlier version revoked has `revoked_at` alone, with no second row. It still counts as
+revoked, but a later write from a node that had not heard of that revocation can bring
+it back. Update every node in the cluster to close the first gap. For the second, open
+the **Devices** page after every node is updated, and revoke again any device you had
+revoked that is listed there.
 
 Revocation is not a delete. The record of what was paired and when survives permanently —
 that history is a security feature.
@@ -476,16 +531,16 @@ screen then appears. To use that browser again, open a new pairing code on the n
 enter it there.
 
 **Revoking a node** (`spec/protocol.md §2.3.4`) is the same button on the devices page,
-on a row whose kind is a space. It marks the node's device row revoked and writes a
-`sys_node_revocation` row beside it, both of which replicate; every node that holds them
-refuses that node's channels and never admits its key again. The revoked node itself,
-once the row reaches it, stops syncing, refuses every channel, and tells its owner; to
-use that machine again, stop it, delete its `identity/` folder, start it, and admit it as
-a new space. A phone or a browser that never syncs keeps trusting the revoked node's
-certificate until that certificate expires, at most 180 days. There is one exception: a
-revoked node that has not heard of its revocation, and finds no other active space of its
-cluster in its own records, renews its own certificate (`spec/protocol.md §2.3.1`), so
-that limit does not hold for it. An owner who needs a hard cut rotates the cluster.
+on a row whose kind is a space. It revokes the node's device row as it revokes any
+device's, and writes a `sys_node_revocation` row beside it, all of which replicate; every
+node that holds them refuses that node's channels and never admits its key again. The
+revoked node itself, once the row reaches it, stops syncing, refuses every channel, and
+tells its owner; to use that machine again, stop it, delete its `identity/` folder, start
+it, and admit it as a new space. A phone or a browser that never syncs keeps trusting the
+revoked node's certificate until that certificate expires, at most 180 days. There is one
+exception: a revoked node that has not heard of its revocation, and finds no other space
+of its cluster in its own records, renews its own certificate (`spec/protocol.md §2.3.1`),
+so that limit does not hold for it. An owner who needs a hard cut rotates the cluster.
 
 **Rotating the cluster** (`spec/protocol.md §2.3.5`) is a procedure, not a command. On
 each node you keep, stop it, delete its whole `identity/` folder, and start it again.
@@ -514,6 +569,13 @@ device that has not synced since is not deleted, and it returns when that device
 connects. The old events stay readable in
 `data/<app>/log/` to anyone who can read that folder. The confirmation page says so
 before the owner types the app's name.
+
+**Set aside the incomplete line** is the one action that changes a log file. It moves
+only the bytes after the file's last newline, which a write cut short left there and which
+are not a line of the log, into a file beside it. It runs only when the owner confirms it
+on the settings page of the computer that runs Privatium, with the form's token, and only
+on that computer's own log file (`spec/protocol.md §3.1`, `§4.1`). No whole line moves or
+changes, and the moved bytes are kept.
 
 The supported way to destroy data irrecoverably is to destroy `data/`, including every
 copy your sync tool has made. Say that plainly in the UI. Anyone whose threat model

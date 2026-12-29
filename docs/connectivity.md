@@ -3,7 +3,7 @@ This file is part of Privatium
 docs/connectivity.md
 Author(s): Gabriel Mongefranco
 Created: 2026-08-28
-Last Modified: 2026-09-06
+Last Modified: 2026-12-28
 Summary: Per-deployment matrices for bootstrap and reachability, and the resulting decision on
          peer-to-peer transport.
 Notes: See README file for documentation and full license information.
@@ -50,6 +50,12 @@ PAKE regardless of how the page was served.
 **A browser cannot discover anything.** No browser API exists for mDNS. The owner supplies an
 address, and for a PWA that address is frozen at install time. This capability gap — not
 rendering — is the substantive argument for building native shells.
+
+The address has to be one the node answers to. From another machine, a node answers only
+at its own addresses, at the `.local` name it advertises (its Node ID followed by
+`.local`), and at the names its owner lists under `[node] allowed_hosts` in `config.toml`.
+A VPS node reached by a DNS name therefore needs that name listed (`docs/security.md §2.1`,
+`spec/cli.md §2`).
 
 ---
 

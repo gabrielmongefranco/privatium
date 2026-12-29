@@ -615,6 +615,62 @@ impl Writer {
         self.poisoned = Some(reason.to_owned());
     }
 
+    /// Move the bytes after the last newline of this writer's file into a new file beside
+    /// it, and shorten the file to that newline: the owner's confirmed action of `§3.1`
+    /// and `§4.1`, and the one place the program changes a log file. Returns the new file
+    /// and how many bytes it holds, or `None`, changing nothing, when the file ends on a
+    /// line boundary or does not exist.
+    ///
+    /// The new file is written and flushed before the log is shortened, so a crash
+    /// between the two leaves the bytes in both places and never in neither. Its name,
+    /// `<dev>.jsonl.<UTC time>.incomplete`, is not a segment's (`§3.2`), so no reader
+    /// takes it for part of a log. A file another program replaced is refused, because
+    /// it is not this node's to change. The writer stays closed until the log is
+    /// re-read ([`reconcile`](Self::reconcile)).
+    pub(crate) fn set_aside_tail(
+        &mut self,
+        now: jiff::Timestamp,
+    ) -> Result<Option<(PathBuf, u64)>> {
+        self.check_still_ours()?;
+        let mut file = match fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&self.path)
+        {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(io_at(&self.path)(error)),
+        };
+        let len = file.metadata().map_err(io_at(&self.path))?.len();
+        let ends_a_line = len == 0 || {
+            let mut last = [0_u8; 1];
+            file.seek(SeekFrom::Start(len - 1))
+                .and_then(|_| file.read_exact(&mut last))
+                .map_err(io_at(&self.path))?;
+            last[0] == b'\n'
+        };
+        if ends_a_line {
+            return Ok(None);
+        }
+        let keep = last_line_start(&mut file, len).map_err(io_at(&self.path))?;
+        let bytes = len - keep;
+        file.seek(SeekFrom::Start(keep))
+            .map_err(io_at(&self.path))?;
+
+        let side = write_side_file(&self.path, &mut (&file).take(bytes), bytes, now)?;
+        sync_parent(&side, Durability::Sync)?;
+        file.set_len(keep)
+            .and_then(|()| file.sync_all())
+            .map_err(io_at(&self.path))?;
+        drop(file);
+
+        // The file is shorter than what this writer last saw, and that is this writer's
+        // own doing, not another program's.
+        self.known = Some(Known::read(&self.path)?.unwrap_or_default());
+        self.unread = false;
+        Ok(Some((side, bytes)))
+    }
+
     /// Poison the writer as a failed commit would, for a test of the recovery path.
     #[cfg(test)]
     pub(crate) fn poison_for_test(&mut self, reason: &str) {
@@ -777,6 +833,58 @@ fn sync_parent(path: &Path, durability: Durability) -> Result<()> {
         crate::durable::sync_dir(dir).map_err(io_at(dir))?;
     }
     Ok(())
+}
+
+/// Copy `bytes` bytes from `source` to a new file beside `log`, named
+/// `<log file name>.<UTC time>.incomplete` with a number after the time when that name is
+/// taken, and flush it. Returns its path. Copied in pieces, so a long unfinished line
+/// needs no memory of its size, and a copy that comes up short is an error, because the
+/// log is shortened only after every byte is in the new file.
+fn write_side_file(
+    log: &Path,
+    source: &mut impl Read,
+    bytes: u64,
+    now: jiff::Timestamp,
+) -> Result<PathBuf> {
+    use std::io::Write as _;
+    let name = log
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let stamp = now.strftime("%Y%m%dT%H%M%SZ").to_string();
+    for attempt in 1_u32..=100 {
+        let suffix = if attempt == 1 {
+            String::new()
+        } else {
+            format!("-{attempt}")
+        };
+        let side = log.with_file_name(format!("{name}.{stamp}{suffix}.incomplete"));
+        let mut file = match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&side)
+        {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(io_at(&side)(error)),
+        };
+        let copied = std::io::copy(source, &mut file).map_err(io_at(&side))?;
+        if copied != bytes {
+            return Err(io_at(&side)(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                format!("{copied} of the {bytes} bytes after the last newline were copied"),
+            )));
+        }
+        file.flush()
+            .and_then(|()| file.sync_all())
+            .map_err(io_at(&side))?;
+        return Ok(side);
+    }
+    let taken = log.with_file_name(format!("{name}.{stamp}.incomplete"));
+    Err(io_at(&taken)(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "a file with this name, and the next 99 numbered names, already exist",
+    )))
 }
 
 /// The `seq` after `seq`, or [`Error::SeqExhausted`] at the highest there is: wrapping to

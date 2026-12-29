@@ -178,8 +178,10 @@ fn decimal(value: &Value, scale: u8) -> Result<String, String> {
     Ok(scaled.to_string())
 }
 
-const NOT_A_DECIMAL: &str = "the value is not a decimal; write digits, with a minus sign or a \
-                             decimal point if needed, such as -12.50";
+/// The refusal for text that is not a decimal. It never quotes the value, because a refusal
+/// can reach standard error and the value may be what a person typed.
+pub(crate) const NOT_A_DECIMAL: &str = "the value is not a decimal; write digits, with a \
+                                        minus sign or a decimal point if needed, such as -12.50";
 
 /// `n` and the noun that goes with it: `1 decimal place`, `2 decimal places`.
 fn count(n: usize, one: &str, many: &str) -> String {

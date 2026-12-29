@@ -3085,9 +3085,9 @@ async fn test_animals_history_updates_from_a_synced_event() {
     assert_eq!(header(&direct, &LOCATION), "/a/animals/knowledge");
 }
 
-/// The footer's node label, the app's title and a menu item's label are text, whatever
-/// the manifest or the node's name holds; the footer links to the repository and to
-/// Devices.
+/// The footer's node label, the app's title, a menu item's label and the notice below the
+/// bar are text, whatever the manifest or the node's name holds; the footer links to the
+/// repository and to Devices.
 #[test]
 fn test_footer_node_label_is_escaped() {
     let frame = shell::Frame {
@@ -3104,6 +3104,7 @@ fn test_footer_node_label_is_escaped() {
         static_dir: None,
         chrome: privatium_core::app::manifest::Chrome::Standard,
         navigation: privatium_core::app::manifest::Navigation::Page,
+        held: Some("Cannot save <b>now</b>".into()),
     };
     let page = shell::app_frame(
         &frame,
@@ -3120,5 +3121,7 @@ fn test_footer_node_label_is_escaped() {
     assert!(!page.contains("<script>alert"));
     assert!(page.contains("https://github.com/gabrielmongefranco/privatium"));
     assert!(page.contains("Connect a device"));
+    assert!(page.contains("id=\"pv-held\""));
+    assert!(page.contains("Cannot save &lt;b&gt;now&lt;/b&gt;"));
     assert_clean("footer", &page, Unit::Document);
 }

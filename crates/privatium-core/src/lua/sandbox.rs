@@ -327,7 +327,7 @@ fn ui(lua: &Lua) -> UiSettings {
 fn fmt_date(lua: &Lua, value: Value) -> mlua::Result<String> {
     let text = match &value {
         Value::String(s) => s.to_str()?.to_string(),
-        Value::Nil => return Ok(String::new()),
+        nothing if is_nothing(nothing) => return Ok(String::new()),
         other => return Err(bad_arg("fmt.date", other)),
     };
     let Some(date) = text
@@ -347,7 +347,7 @@ fn fmt_date(lua: &Lua, value: Value) -> mlua::Result<String> {
 /// `1,234.50` for an English locale, `1.234,50` otherwise. Not a decimal: unchanged.
 fn fmt_money(lua: &Lua, value: Value) -> mlua::Result<String> {
     let decimal = match &value {
-        Value::Nil => return Ok(String::new()),
+        nothing if is_nothing(nothing) => return Ok(String::new()),
         Value::UserData(ud) if ud.is::<crate::lua::dec::Dec>() => {
             ud.borrow::<crate::lua::dec::Dec>()?.0
         }
@@ -389,7 +389,7 @@ fn fmt_money(lua: &Lua, value: Value) -> mlua::Result<String> {
 fn fmt_rel(_: &Lua, value: Value) -> mlua::Result<String> {
     let text = match &value {
         Value::String(s) => s.to_str()?.to_string(),
-        Value::Nil => return Ok(String::new()),
+        nothing if is_nothing(nothing) => return Ok(String::new()),
         other => return Err(bad_arg("fmt.rel", other)),
     };
     let then = match text.parse::<jiff::Timestamp>() {
@@ -402,24 +402,13 @@ fn fmt_rel(_: &Lua, value: Value) -> mlua::Result<String> {
             Err(_) => return Ok(text),
         },
     };
-    let seconds = jiff::Timestamp::now().duration_since(then).as_secs();
-    let (past, magnitude) = (seconds >= 0, seconds.unsigned_abs());
-    let phrase = |n: u64, unit: &str| {
-        let plural = if n == 1 { "" } else { "s" };
-        if past {
-            format!("{n} {unit}{plural} ago")
-        } else {
-            format!("in {n} {unit}{plural}")
-        }
-    };
-    Ok(match magnitude {
-        0..=44 => "just now".to_owned(),
-        45..=3_599 => phrase(magnitude.div_ceil(60).max(1), "minute"),
-        3_600..=86_399 => phrase(magnitude / 3_600, "hour"),
-        86_400..=2_591_999 => phrase(magnitude / 86_400, "day"),
-        2_592_000..=31_535_999 => phrase(magnitude / 2_592_000, "month"),
-        _ => phrase(magnitude / 31_536_000, "year"),
-    })
+    Ok(crate::log::relative(then, jiff::Timestamp::now()))
+}
+
+/// Whether a `fmt` argument is `nil` or `pv.null`, a JSON `null` read from inside an
+/// array; either formats as an empty string, as a template prints both as nothing.
+fn is_nothing(value: &Value) -> bool {
+    value.is_nil() || value.is_null()
 }
 
 fn bad_arg(function: &str, value: &Value) -> mlua::Error {

@@ -30,7 +30,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::store::events::{self, Event};
 use crate::store::snapshot::{self, Manifest, SnapshotId};
-use crate::store::{Store, StoreError, csv, materialize};
+use crate::store::{LogRead, Store, StoreError, csv, materialize};
 
 /// One of `§5.3`'s three tiers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -217,6 +217,22 @@ struct Candidate {
     manifest: Manifest,
 }
 
+impl Candidate {
+    /// How its CSV files are read. A format this build does not know is never guessed at,
+    /// since reading it as another format would load cells that differ from the log.
+    fn csv_format(&self) -> Result<csv::Format, SkipReason> {
+        csv::Format::from_number(self.manifest.csv_format).ok_or_else(|| {
+            SkipReason::ManifestUnreadable {
+                problem: format!(
+                    "csv_format {} is not a CSV format this version of Privatium can read, so \
+                     the CSV files were not used. A newer version of Privatium may read them.",
+                    self.manifest.csv_format
+                ),
+            }
+        })
+    }
+}
+
 /// What one pass over the tiers found, before any table is rebuilt from the replay.
 struct Attempt {
     /// The tier that loaded every table, if one did.
@@ -238,9 +254,13 @@ impl Store {
     ///
     /// The log is read once, here, and every tier and check works from that reading.
     pub fn restore(&mut self, cutoff: &str) -> Result<Restored, StoreError> {
-        // Stat before reading, as `materialize` does.
-        let inputs = self.take_inputs()?;
-        let (events, deferred) = self.read_log_deferring(cutoff)?;
+        // The watermark is the lengths this reading took, as `materialize` records them.
+        let LogRead {
+            events,
+            deferred,
+            segments,
+            left_out,
+        } = self.read_log_deferring(cutoff)?;
         let attempt = self.attempt(&events, true)?;
         let restored = match attempt.loaded {
             Some(tier) => {
@@ -264,8 +284,9 @@ impl Store {
             }
         };
         self.record_restore(&restored);
-        self.watermark.segments = inputs.segments;
+        self.watermark.segments = segments;
         self.set_deferred(deferred);
+        self.note_left_out(left_out);
         Ok(restored)
     }
 
@@ -434,6 +455,9 @@ impl Store {
         events: &[Event],
         load: bool,
     ) -> Result<(), SkipReason> {
+        if tier == Tier::Csv {
+            candidate.csv_format()?;
+        }
         let mut files = Vec::with_capacity(self.schema().tables.len());
         for table in &self.schema().tables {
             // A name that is not one path component would be read from outside the
@@ -523,7 +547,7 @@ impl Store {
         for (index, (table, path)) in files.iter().enumerate() {
             let loaded = match tier {
                 Tier::Sqlite => copy_attached(&tx, table, &attached[index]),
-                Tier::Csv | Tier::Replay => load_csv(&tx, table, path),
+                Tier::Csv | Tier::Replay => load_csv(&tx, table, path, candidate.csv_format()?),
             };
             loaded.map_err(|problem| unreadable(&table.name, problem))?;
         }
@@ -568,20 +592,36 @@ fn attach(conn: &Connection, alias: &str, path: &std::path::Path) -> Result<(), 
     .map_err(|e| crate::store::schema::first_line(&e.to_string()))
 }
 
-/// A file path as the path part of an SQLite `file:` address.
+/// A file path as the part of an SQLite `file:` address after `file:`.
+fn uri_path(path: &std::path::Path) -> String {
+    uri_path_for(&path.display().to_string())
+}
+
+/// A file path, as text, as the part of an SQLite `file:` address after `file:`.
 ///
 /// SQLite reads `?` as the start of the options, `#` as the end of the file name and `%`
 /// as the start of an escape, so each of them is written as its escape, and so is a
 /// control character. Left as they are, a `#` in a folder name would drop `mode=ro` and
-/// make SQLite create an empty file named by the text before it. A backslash becomes a
-/// slash, which is how such an address spells a Windows path.
-fn uri_path(path: &std::path::Path) -> String {
+/// make SQLite create an empty file named by the text before it.
+///
+/// SQLite refuses an address whose `//` is followed by anything but `/` or `localhost`,
+/// so a path that starts with a slash is written after an empty authority
+/// (`file:///home/...`), and one with two leading slashes keeps them
+/// (`file:////server/share/...`).
+///
+/// Every other character is kept as it is. SQLite gives a backslash no meaning in an
+/// address, and Windows needs one in a long-path form such as `\\?\C:\` or
+/// `\\?\UNC\server\share\`, which `fs::canonicalize` gives and which lets Windows open
+/// a file whose path is longer than 260 characters. A backslash is an ordinary character
+/// in a Unix file name.
+fn uri_path_for(path: &str) -> String {
     use std::fmt::Write as _;
-    let text = path.display().to_string();
-    let mut out = String::with_capacity(text.len());
-    for character in text.chars() {
+    let mut out = String::with_capacity(path.len() + 2);
+    if path.starts_with('/') {
+        out.push_str("//");
+    }
+    for character in path.chars() {
         match character {
-            '\\' => out.push('/'),
             '%' | '#' | '?' => {
                 let _ = write!(out, "%{:02X}", u32::from(character));
             }
@@ -622,13 +662,14 @@ fn copy_attached(
     .map_err(|e| crate::store::schema::first_line(&e.to_string()))
 }
 
-/// Tier 2: read one table's CSV, typed from `schema.sql` and never inferred.
+/// Tier 2: read one table's CSV in `format`, typed from `schema.sql` and never inferred.
 fn load_csv(
     conn: &Connection,
     table: &crate::store::schema::Table,
     path: &std::path::Path,
+    format: csv::Format,
 ) -> Result<(), String> {
-    let file = csv::read(path)?;
+    let file = csv::read(path, format, &csv::guarded_columns(table))?;
     let mut expected = vec![crate::store::schema::ID_COLUMN.to_owned()];
     expected.extend(table.columns.iter().map(|c| c.name.clone()));
     if file.header != expected {
@@ -733,6 +774,101 @@ mod tests {
             ..broken
         };
         assert!(!rescued.unexpected());
+    }
+
+    /// A Windows path becomes an address SQLite opens with its backslashes kept: a drive
+    /// path, a network share, and a long-path (`\\?\`) form, whose `?` is escaped so the
+    /// prefix reaches Windows whole. A path spelled with forward slashes is written after an
+    /// empty authority, since SQLite refuses any host name in that place.
+    #[test]
+    fn a_windows_path_becomes_an_address_sqlite_accepts() {
+        for (path, address) in [
+            (r"C:\Users\a\t.sqlite", r"C:\Users\a\t.sqlite"),
+            (
+                r"\\server\share\data\t.sqlite",
+                r"\\server\share\data\t.sqlite",
+            ),
+            (r"\\?\C:\data\t.sqlite", r"\\%3F\C:\data\t.sqlite"),
+            (
+                r"\\?\UNC\server\share\t.sqlite",
+                r"\\%3F\UNC\server\share\t.sqlite",
+            ),
+            (r"\\.\D:\t.sqlite", r"\\.\D:\t.sqlite"),
+            ("//server/share/t.sqlite", "////server/share/t.sqlite"),
+            ("C:/data/t.sqlite", "C:/data/t.sqlite"),
+            (r"C:\My #1 ?%\t.sqlite", r"C:\My %231 %3F%25\t.sqlite"),
+        ] {
+            assert_eq!(uri_path_for(path), address, "{path}");
+        }
+    }
+
+    /// A Unix path is written after an empty authority, so one that starts with two
+    /// slashes is not read as a host name, and a backslash, which is an ordinary
+    /// character in a Unix file name, is kept.
+    #[test]
+    fn a_unix_path_becomes_an_address_sqlite_accepts() {
+        for (path, address) in [
+            ("/home/a/t.sqlite", "///home/a/t.sqlite"),
+            ("//srv/data/t.sqlite", "////srv/data/t.sqlite"),
+            (r"/home/a\b/t.sqlite", r"///home/a\b/t.sqlite"),
+            ("/home/a #1?/%t.sqlite", "///home/a %231%3F/%25t.sqlite"),
+            ("/home/a\nb/t.sqlite", "///home/a%0Ab/t.sqlite"),
+            ("relative/t.sqlite", "relative/t.sqlite"),
+        ] {
+            assert_eq!(uri_path_for(path), address, "{path}");
+        }
+    }
+
+    /// A small table file for the attach tests, made at `path`.
+    fn table_file(path: &std::path::Path) {
+        Connection::open(path)
+            .unwrap()
+            .execute_batch("CREATE TABLE t (id TEXT); INSERT INTO t VALUES ('a');")
+            .unwrap();
+    }
+
+    /// The one row of the table file attached from `path`.
+    fn attached_row(path: &std::path::Path) -> String {
+        let conn = Connection::open_in_memory().unwrap();
+        attach(&conn, "snap", path).unwrap();
+        conn.query_row("SELECT id FROM snap.t", [], |row| row.get(0))
+            .unwrap()
+    }
+
+    /// SQLite opens the address made for a path that starts with two slashes, which the
+    /// operating system reads as the same file as the path with one, so the empty
+    /// authority in front of it is what SQLite expects.
+    #[cfg(unix)]
+    #[test]
+    fn sqlite_attaches_a_file_named_by_a_path_with_two_leading_slashes() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("t.sqlite");
+        table_file(&file);
+        let doubled = std::path::PathBuf::from(format!("/{}", file.display()));
+        assert_eq!(attached_row(&doubled), "a");
+    }
+
+    /// SQLite opens a table file named by a long-path (`\\?\`) form, the form
+    /// `fs::canonicalize` gives on Windows, including one longer than the 260 characters
+    /// an ordinary Windows path may have.
+    #[cfg(windows)]
+    #[test]
+    fn sqlite_attaches_a_file_named_by_a_long_windows_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("t.sqlite");
+        table_file(&file);
+        let verbatim = std::fs::canonicalize(&file).unwrap();
+        assert!(verbatim.display().to_string().starts_with(r"\\?\"));
+        assert_eq!(attached_row(&verbatim), "a");
+
+        let mut deep = std::fs::canonicalize(dir.path()).unwrap();
+        while deep.as_os_str().len() < 300 {
+            deep.push("a-folder-name-of-forty-characters-or-so");
+        }
+        std::fs::create_dir_all(&deep).unwrap();
+        let long = deep.join("t.sqlite");
+        std::fs::rename(&verbatim, &long).unwrap();
+        assert_eq!(attached_row(&long), "a");
     }
 
     /// The audit detail is JSON a person can read: the reason is tagged, not numbered.

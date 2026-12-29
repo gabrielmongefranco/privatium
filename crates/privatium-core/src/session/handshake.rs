@@ -76,7 +76,8 @@ pub struct Confirm {
 pub struct DevicePins {
     /// Stored X25519 key, standard padded base64; absence refuses access.
     pub x25519: Option<String>,
-    /// True whenever the registry's revoked_at is set.
+    /// True when the device is revoked: its row carries `revoked_at`, or a revocation
+    /// table names it (`spec/data-dictionary.md §3.2b`).
     pub revoked: bool,
     /// The device's Ed25519 key when its row declares signed sessions: the confirm must
     /// carry a signature this key verifies. `None` asks for no signature.

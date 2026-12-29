@@ -289,6 +289,12 @@ name in a snapshot (`spec/protocol.md §5.1`), so a name that holds a path separ
 `..` would otherwise point outside the app's own data. A table, view or index name that
 starts with `pv_` is the framework's and is refused too (`spec/data-dictionary.md §5`).
 
+A table name MUST NOT be a name Windows reserves for a device: `CON`, `PRN`, `AUX`, `NUL`,
+`COM1` to `COM9` or `LPT1` to `LPT9`, in any letter case. Windows opens the device instead
+of a file for a name such as `con.csv`, so the table's snapshot files could not be written.
+Such a name is refused at load on every platform, so an app that loads on one computer
+loads on every other. A column or a view never becomes a file and may use such a name.
+
 Changing `schema.sql` rematerializes from the logs. Safe at any time, loses nothing; new
 columns are NULL for old events. A table, view or index that the file no longer declares
 is removed from the cache by that rebuild, and its events stay in the log, so declaring it
@@ -564,7 +570,7 @@ express: a serial port, a scheduled job, a filesystem watcher, a non-HTTP protoc
 | `append` / `append_batch` | One event, or a batch that lands whole or not at all, with `seq`/`lam`/`ts`/`dev` stamped by the node |
 | `query` / `subscribe` | Sandboxed SQLite reads with bound parameters, rows typed as `spec/data-api.md §1` types them; the app's event stream |
 | `serve_discovery` / `pair` | mDNS and UDP, started together (`spec/protocol.md §6.5`); `pair(ttl)` opens a pairing window for devices and `pair_node(ttl)` one for a node, each handing back the code in both renderings, the URL and the expiry (`§7`) — the device registry is what a completed pairing writes; `peers()` lists the cluster's other nodes discovery has seen and `strangers()` the rest (`§6.1`) |
-| `join(url, code)` | Join the cluster of the node at `url`, whose owner opened a window for a node and read out `code` (`spec/protocol.md §2.3.1`, `§7.4.2`): the node dials `<url>/ws/pair`, both sides prove their keys, and whichever side the exchange admits adopts the other's cluster — this node discards the cluster it founded only while it is disposable (`§2.3`), or is re-admitted to its own after its certificate expired. Answers which side joined, the cluster and the peer, or the refusal by name; refused while sync would be unsafe, and never over a session |
+| `join(url, code)` | Join the cluster of the node at `url`, whose owner opened a window for a node and read out `code` (`spec/protocol.md §2.3.1`, `§7.4.2`): the node dials `<url>/ws/pair`, both sides prove their keys, and whichever side the exchange admits adopts the other's cluster — this node discards the cluster it founded only while it is disposable (`§2.3`), or is re-admitted to its own after its certificate expired. Answers which side joined, the cluster and the peer, or the refusal by name; refused while sync would be unsafe or while the node runs another pairing operation (`spec/protocol.md §7.5`), and never over a session |
 | `start_sync` / `sync_now` | LAN peers over the encrypted channel; `start_sync` starts an idempotent background engine, and blocking `sync_now` returns `SyncReport` with peer ID, URL, completion, durable pulled/pushed line counts, and refusals |
 | `auth_layer` | Tower middleware enforcing session and grants. `core::handle` applies it itself, so every adapter gets it without doing anything (`docs/decisions/0003`); an embedder wraps their own router with it, as §2.3 shows, and the layer reads the peer from axum's `ConnectInfo`. A request whose peer it cannot see is refused, naming the missing call, so a router served without `into_make_service_with_connect_info` admits nobody rather than everybody; a call an embedder makes in-process inserts the `Peer` extension the framework's own adapter inserts |
 | `snapshot` / `restore` | Manual snapshot and three-tier restore |

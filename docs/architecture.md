@@ -3,7 +3,7 @@ This file is part of Privatium
 docs/architecture.md
 Author(s): Gabriel Mongefranco
 Created: 2026-08-28
-Last Modified: 2026-12-22
+Last Modified: 2026-12-28
 Summary: Explanatory architecture overview. Non-normative; see spec/ for the contract.
 Notes: See README file for documentation and full license information.
 
@@ -247,7 +247,9 @@ software does. So:
 - **Browser clients that need a real certificate** get one from an HTTPS proxy, such as
   Tailscale Serve, or a real domain with a DNS-01 issued certificate (DuckDNS). Both are
   optional. The proxy has to run on a different machine from the node, because the node
-  refuses a proxy on its own machine (`docs/security.md §2.3`).
+  refuses a proxy on its own machine, and its name has to be listed under
+  `[node] allowed_hosts`, because the node refuses a name it does not answer to
+  (`docs/security.md §2.3`).
 
 A full-page transition opens a fresh bootstrap document with the destination app's
 permissions. An already-produced form response can wait briefly as a bounded stream

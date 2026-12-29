@@ -2,7 +2,7 @@
 // crates/privatium-core/tests/apps.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-02
-// Last Modified: 2026-12-19
+// Last Modified: 2026-12-28
 // Summary: The app loader against spec/app-contract.md §3, §3.1, §5.4, §8 and §9, spec/protocol.md §1.1
 //          and §12, and spec/data-dictionary.md §3.4 — refusal per app and loud, the index as
 //          events, the sandboxed cache, the store the node-level snapshot and restore reopen,
@@ -1164,6 +1164,197 @@ fn test_spec_4_1_a_lost_own_log_never_reuses_a_recorded_seq() {
         .unwrap();
     assert_eq!(next.seq, 5);
     assert_eq!(profile_rows(&node), 2);
+}
+
+/// `spec/protocol.md §4.1` — a node that lost `local/state.jsonl` cannot be sure its own
+/// heads are everything it wrote, but when its registry holds no other active member of
+/// its cluster there is no peer to learn its lines from, so it does not wait: its logs
+/// take writes at once and continue after the lines in its own files.
+#[test]
+fn test_spec_4_1_a_node_with_no_other_active_member_does_not_wait_for_a_pass() {
+    let root = tempfile::tempdir().unwrap();
+    let node = node_with_profiles(&root, 3);
+    let sys_head = node.sys_log().seq();
+    drop(node);
+    fs::remove_dir_all(root.path().join("local")).unwrap();
+
+    let mut node = open(&root);
+    node.open_app(APP, HELLO_DDL).unwrap();
+    assert_eq!(node.own_log_hold("_sys"), None);
+    assert_eq!(node.own_log_hold(APP), None);
+    assert!(node.sys_log().seq() >= sys_head);
+    let next = node
+        .append(
+            APP,
+            Event::put(
+                "profile",
+                "n1",
+                serde_json::json!({ "display_name": "New" }),
+            ),
+        )
+        .unwrap();
+    assert_eq!(next.seq, 4);
+    assert_eq!(profile_rows(&node), 4);
+}
+
+/// `spec/protocol.md §4.1` — a node that lost `local/state.jsonl` still waits for a pass
+/// when its registry records another node of its cluster whose recorded certificate has
+/// expired: that expiry stopped changing while this node's data was away, so the other
+/// node may still be running and hold this node's later lines.
+#[test]
+fn test_spec_4_1_a_member_with_an_expired_recorded_certificate_still_makes_a_restored_node_wait() {
+    let root = tempfile::tempdir().unwrap();
+    let mut node = node_with_profiles(&root, 3);
+    let cluster = node.identity().cluster_id().as_str().to_owned();
+    node.sys_log_mut()
+        .put(
+            privatium_core::sys::NODE,
+            "q7rr8t5w",
+            &serde_json::json!({
+                "cluster_id": cluster,
+                "cert_expires_at": "2026-01-01T00:00:00.000Z",
+            }),
+        )
+        .unwrap();
+    node.refresh().unwrap();
+    drop(node);
+    fs::remove_dir_all(root.path().join("local")).unwrap();
+
+    let mut node = open(&root);
+    node.open_app(APP, HELLO_DDL).unwrap();
+    assert!(
+        node.own_log_hold(APP).is_some(),
+        "the app's own log waits for a pass"
+    );
+    assert!(
+        node.append(
+            APP,
+            Event::put(
+                "profile",
+                "n1",
+                serde_json::json!({ "display_name": "New" })
+            ),
+        )
+        .is_err(),
+        "no write is taken while the log waits"
+    );
+}
+
+/// Record another node of this node's cluster in its registry, so that a log whose own
+/// head is in doubt waits for a pass with it. Its certificate has expired, which still
+/// counts as a member to wait for.
+fn record_another_member(node: &mut Node) {
+    let cluster = node.identity().cluster_id().as_str().to_owned();
+    node.sys_log_mut()
+        .put(
+            privatium_core::sys::NODE,
+            "q7rr8t5w",
+            &serde_json::json!({
+                "cluster_id": cluster,
+                "cert_expires_at": "2026-01-01T00:00:00.000Z",
+            }),
+        )
+        .unwrap();
+    node.refresh().unwrap();
+}
+
+/// Whether a write of this node's to the app's own log is refused.
+fn app_write_refused(node: &mut Node) -> bool {
+    node.append(
+        APP,
+        Event::put(
+            "profile",
+            "held",
+            serde_json::json!({ "display_name": "Held" }),
+        ),
+    )
+    .is_err()
+}
+
+/// `spec/protocol.md §4.1` — a node that started without `local/state.jsonl` and was
+/// stopped before any pass still waits for one at its next start, for `_sys` and for an
+/// app alike, although the state file it wrote meanwhile records heads that match its
+/// files. Only a completed pass confirms its own heads.
+#[test]
+fn test_spec_4_1_a_node_restarted_before_any_pass_still_holds_its_own_logs() {
+    let root = tempfile::tempdir().unwrap();
+    let mut node = node_with_profiles(&root, 3);
+    record_another_member(&mut node);
+    drop(node);
+    fs::remove_dir_all(root.path().join("local")).unwrap();
+
+    let mut node = open(&root);
+    node.open_app(APP, HELLO_DDL).unwrap();
+    assert!(node.own_log_hold("_sys").is_some());
+    assert!(node.own_log_hold(APP).is_some());
+    node.flush().unwrap();
+    drop(node);
+    assert!(
+        root.path().join("local/state.jsonl").exists(),
+        "the first start wrote a state file"
+    );
+
+    let mut node = open(&root);
+    node.open_app(APP, HELLO_DDL).unwrap();
+    assert_eq!(
+        node.own_log_hold("_sys"),
+        Some(privatium_core::log::Hold::Unconfirmed),
+        "_sys still waits for a pass"
+    );
+    assert_eq!(
+        node.own_log_hold(APP),
+        Some(privatium_core::log::Hold::Unconfirmed),
+        "the app's own log still waits for a pass"
+    );
+    assert!(
+        app_write_refused(&mut node),
+        "no write is taken while it waits"
+    );
+}
+
+/// `spec/protocol.md §4.1` — an app whose own log waits for a pass still waits after it
+/// is opened again in the same run, and after a restart, although the first opening
+/// recorded heads that no longer put its own head in doubt.
+#[test]
+fn test_spec_4_1_a_held_app_log_stays_held_when_the_app_is_opened_again() {
+    let root = tempfile::tempdir().unwrap();
+    let mut node = node_with_profiles(&root, 3);
+    record_another_member(&mut node);
+    let own = node.id().as_str().to_owned();
+    node.flush().unwrap();
+    drop(node);
+    // A recorded head above the Lamport counter is a number no writer could issue, which
+    // puts the head in doubt once; the heads written back hold the file's own head.
+    let path = root.path().join("local/state.jsonl");
+    let mut state = State::load(&path).unwrap();
+    let record = state.get(APP).unwrap().clone();
+    let mut heads = record.heads;
+    heads.insert(own, 1_000_000);
+    state.set(APP, record.lam, heads);
+    state.flush().unwrap();
+
+    let mut node = open(&root);
+    node.open_app(APP, HELLO_DDL).unwrap();
+    assert!(node.own_log_hold(APP).is_some(), "the first opening holds");
+
+    node.open_app(APP, HELLO_DDL).unwrap();
+    assert_eq!(
+        node.own_log_hold(APP),
+        Some(privatium_core::log::Hold::Unconfirmed),
+        "opened again, the app's own log still waits for a pass"
+    );
+    assert!(app_write_refused(&mut node));
+
+    node.flush().unwrap();
+    drop(node);
+    let mut node = open(&root);
+    node.open_app(APP, HELLO_DDL).unwrap();
+    assert_eq!(
+        node.own_log_hold(APP),
+        Some(privatium_core::log::Hold::Unconfirmed),
+        "after a restart, the app's own log still waits for a pass"
+    );
+    assert!(app_write_refused(&mut node));
 }
 
 /// `spec/app-contract.md §9` — the seed loads into an app that holds no records and never

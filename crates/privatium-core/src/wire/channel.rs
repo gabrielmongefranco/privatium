@@ -249,6 +249,23 @@ mod tests {
         assert!(frame.request(peer, host, session(), 0).is_err());
     }
 
+    /// A node that stops a pairing exchange because it has expired or was revoked closes
+    /// with 4403 and a reason short enough for `close` to send whole, whatever longer
+    /// advice the owner reads for the same error.
+    #[test]
+    fn an_expired_or_revoked_node_refuses_pairing_with_a_reason_that_fits() {
+        for error in [
+            crate::Error::CertificateExpired { alone: true },
+            crate::Error::CertificateExpired { alone: false },
+            crate::Error::NodeRevoked,
+        ] {
+            let (code, reason) = refusal(&error);
+            assert_eq!(code, 4403, "{error}");
+            assert!(reason.len() <= 120, "{} bytes: {reason}", reason.len());
+        }
+        assert!(PAIRING_UNFINISHED.len() <= 120);
+    }
+
     use crate::pair::handshake::Client;
 
     /// The longest a test waits for something that should happen at once.
@@ -628,6 +645,76 @@ mod tests {
         assert_eq!(audited(&handler, &paired.device), (0, true));
     }
 
+    /// `spec/protocol.md §7.5` — a node runs one pairing operation at a time. While one
+    /// runs, here an outgoing join that holds the node's turn, a device's start is refused
+    /// with 4429 before it is counted: no `pair.failed` row and no device row. An accepted
+    /// start holds the turn until its exchange ends, and the same device then pairs.
+    #[tokio::test(start_paused = true)]
+    async fn test_spec_7_5_a_second_pairing_operation_is_refused_while_one_runs() {
+        let root = tempfile::tempdir().unwrap();
+        let (handler, peer, client, start) = pairing(&root);
+        let joining = handler.pairing.take().unwrap();
+        assert!(handler.pairing.take().is_none());
+        let (socket, mut far) = pipe();
+        let serving = tokio::spawn(pair(handler.clone(), peer, socket));
+        assert!(matches!(far.next().await, Message::Text(_)));
+        far.send(Message::Text(start.clone().into()));
+        assert_eq!(
+            far.closed().await,
+            (4429, crate::pair::PairError::Busy.to_string())
+        );
+        serving.await.unwrap();
+        assert_eq!(audited(&handler, client.device()), (0, false));
+        drop(joining);
+
+        let (socket, mut far) = pipe();
+        let serving = tokio::spawn(pair(handler.clone(), peer, socket));
+        let (paired, client_sealed) = far.pair_up_to_the_sealed_message(client, start).await;
+        assert!(
+            handler.pairing.take().is_none(),
+            "the exchange holds the turn"
+        );
+        far.send(Message::Binary(client_sealed.into()));
+        assert_eq!(far.closed().await, (1000, "paired".to_owned()));
+        serving.await.unwrap();
+        assert_eq!(audited(&handler, &paired.device), (0, true));
+        assert!(handler.pairing.take().is_some(), "the turn is given back");
+    }
+
+    /// `spec/protocol.md §7.5` — the owner's join is refused while another pairing
+    /// operation runs, before anything is dialed, and says so.
+    #[tokio::test]
+    async fn test_spec_7_5_a_join_is_refused_while_another_pairing_runs() {
+        let root = tempfile::tempdir().unwrap();
+        let (handler, ..) = pairing(&root);
+        let code = handler.lock().pairing().unwrap().code();
+        let incoming = handler.pairing.take().unwrap();
+        // Nothing listens at port 1, so a join that dialed would fail another way.
+        let refused = handler
+            .run_join("http://127.0.0.1:1", code)
+            .await
+            .unwrap_err();
+        assert!(refused.to_string().contains("busy"), "{refused}");
+        drop(incoming);
+        assert!(handler.pairing.take().is_some());
+    }
+
+    /// `spec/protocol.md §7.5` — an embedder's `Node::join` on a node that a handler serves
+    /// takes the same turn, so it is refused while an exchange runs there, before anything
+    /// is dialed.
+    #[test]
+    fn test_spec_7_5_an_embedded_join_is_refused_while_another_pairing_runs() {
+        let root = tempfile::tempdir().unwrap();
+        let (handler, ..) = pairing(&root);
+        let code = handler.lock().pairing().unwrap().code();
+        let incoming = handler.pairing.take().unwrap();
+        // Nothing listens at port 1, so a join that dialed would fail another way.
+        let refused = handler.lock().join("http://127.0.0.1:1", code).unwrap_err();
+        assert!(refused.to_string().contains("busy"), "{refused}");
+        drop(incoming);
+        assert!(handler.pairing.take().is_some());
+    }
+
     /// A channel listens for revocations from before the last check its handshake makes
     /// of the device, so a revocation written after that check still closes it. The
     /// notice here is sent bare, with no revocation behind it, while the node waits for
@@ -865,6 +952,35 @@ mod tests {
         serving.await.unwrap();
         assert_eq!(handler.handshakes.unfinished(), 0);
     }
+
+    /// `spec/protocol.md §8.3`, `spec/data-dictionary.md §3.2b`: a node peer known only by
+    /// the hint remembered at admission, with no `sys_device` row yet, is refused once a
+    /// `sys_device_revocation` row names it.
+    #[test]
+    fn test_spec_8_3_a_device_revocation_row_overrides_a_remembered_peer_hint() {
+        use base64::Engine as _;
+        const PEER: &str = "cccccccc";
+        let root = tempfile::tempdir().unwrap();
+        let mut node = Node::open(root.path()).unwrap();
+        node.state.remember_peer(crate::local::PeerHint {
+            id: PEER.into(),
+            x25519_pub: base64::engine::general_purpose::STANDARD.encode([1u8; 32]),
+            url: None,
+        });
+        assert!(
+            !pins(&node, PEER).unwrap().revoked,
+            "the hint admits the peer"
+        );
+        node.sys
+            .put(
+                crate::sys::DEVICE_REVOCATION,
+                PEER,
+                &serde_json::json!({ "revoked_at": "2026-09-07T00:00:00.000Z" }),
+            )
+            .unwrap();
+        node.refresh().unwrap();
+        assert!(pins(&node, PEER).unwrap().revoked);
+    }
 }
 
 /// Direction-specific message kinds of spec/protocol.md §8.3.
@@ -1101,7 +1217,9 @@ async fn still_active(handler: &Handler, session: &Session) -> bool {
     handler.peek(move |node| active(node, &session)).await
 }
 
-/// Registry rows supersede bootstrap hints even when their keys or kind are invalid.
+/// Registry rows supersede bootstrap hints even when their keys or kind are invalid. The
+/// pins are revoked when the row carries `revoked_at` or either revocation table names the
+/// device (`spec/data-dictionary.md §3.2b`), whichever put won the row.
 pub(crate) fn peer_pins(
     node: &Node,
     dev: &str,
@@ -1136,7 +1254,7 @@ pub(crate) fn peer_pins(
             NodeId::from_peer(dev)?,
             DevicePins {
                 x25519: Some(hint.x25519_pub),
-                revoked: node.node_revoked(dev).unwrap_or(true),
+                revoked: node.device_revoked(dev).unwrap_or(true),
                 signed_by: None,
             },
             SessionKind::Node,
@@ -1158,7 +1276,7 @@ pub(crate) fn peer_pins(
         id,
         DevicePins {
             x25519,
-            revoked: revoked || node.node_revoked(dev).unwrap_or(true),
+            revoked: revoked || node.device_revoked(dev).unwrap_or(true),
             // A node's row never carries the declaration (`spec/data-dictionary.md
             // §3.2`), and a node peer does not sign, so only a device is asked.
             signed_by: (signed_sessions && kind == SessionKind::Device).then_some(key),
@@ -1837,6 +1955,11 @@ async fn pair(handler: Handler, peer: Peer, mut socket: impl Wire) {
         let Message::Text(start) = receive_by(&mut socket, deadline).await? else {
             return Err(crate::pair::PairError::Format.into());
         };
+        // Taken before the start is accepted, so a refusal counts no attempt (§7.5), and
+        // held until the exchange ends, with every step it runs.
+        let Some(_turn) = handler.pairing.take() else {
+            return Err(crate::pair::PairError::Busy.into());
+        };
         let (exchange, reply) = attempt
             .step(move |node, device| {
                 let begun = node.pairing_begin(source, jiff::Timestamp::now(), &start)?;
@@ -1925,14 +2048,28 @@ async fn pair(handler: Handler, peer: Peer, mut socket: impl Wire) {
     }
     let (code, reason) = match result {
         Ok(outcome) => (1000, outcome.to_owned()),
-        Err(Stopped::Refused(crate::Error::Pair(e))) => (e.close_code(), e.to_string()),
-        Err(Stopped::Refused(
-            error @ (crate::Error::CertificateExpired | crate::Error::NodeRevoked),
-        )) => (4403, error.to_string()),
-        Err(Stopped::Refused(_) | Stopped::Late) => (
-            4400,
-            "pairing could not finish; open pairing on the node and try again".to_owned(),
-        ),
+        Err(Stopped::Refused(error)) => refusal(&error),
+        Err(Stopped::Late) => (4400, PAIRING_UNFINISHED.to_owned()),
     };
     close(&mut socket, code, &reason).await;
+}
+
+/// The reason a `/ws/pair` peer reads when the exchange ended without an outcome the node
+/// can name.
+const PAIRING_UNFINISHED: &str = "pairing could not finish; open pairing on the node and try again";
+
+/// The reason a `/ws/pair` peer reads when this node's certificate has expired. The
+/// owner's advice in `Error::CertificateExpired` is longer than a close reason may be.
+const PAIRING_EXPIRED: &str =
+    "that space's certificate has expired; it can pair again once it is renewed or re-admitted";
+
+/// The close code and reason for a pairing exchange the node refused (`spec/protocol.md
+/// §7.4.2`). Every reason fits the 120 bytes `close` sends whole.
+fn refusal(error: &crate::Error) -> (u16, String) {
+    match error {
+        crate::Error::Pair(e) => (e.close_code(), e.to_string()),
+        crate::Error::CertificateExpired { .. } => (4403, PAIRING_EXPIRED.to_owned()),
+        crate::Error::NodeRevoked => (4403, error.to_string()),
+        _ => (4400, PAIRING_UNFINISHED.to_owned()),
+    }
 }

@@ -71,6 +71,7 @@ pub const SURFACE: &[(&str, &str)] = &[
     ("append", "3.3"),
     ("delete", "3.3"),
     ("batch", "3.3"),
+    ("null", "3.3"),
     ("ulid", "3.4"),
     ("now", "3.4"),
     ("device", "3.4"),
@@ -125,6 +126,9 @@ pub(crate) fn install(lua: &Lua) -> mlua::Result<Table> {
     pv.raw_set("append", lua.create_function(append)?)?;
     pv.raw_set("delete", lua.create_function(delete)?)?;
     pv.raw_set("batch", lua.create_function(batch)?)?;
+    // A light userdata with a null pointer: equal only to itself, and the value mlua's
+    // own JSON conversion uses for `null`.
+    pv.raw_set("null", Value::NULL)?;
     // §3.4
     pv.raw_set("ulid", lua.create_function(|_, ()| Ok(crate::new_ulid()))?)?;
     pv.raw_set("now", lua.create_function(|_, ()| Ok(crate::log::now()))?)?;

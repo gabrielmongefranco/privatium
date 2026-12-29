@@ -754,12 +754,61 @@ fn test_spec_4_1_line_naming_another_device_than_its_file_moves_no_head() {
     assert_eq!(saved.get(foreign_dev), Some(&1));
 }
 
-/// A log file of another device that this node cannot read stops the scan with an error
-/// that says whose file it is and what the owner can do, and the scan succeeds again
-/// once the file can be read.
+/// `spec/protocol.md §4.1` — a number recorded in `local/state.jsonl` that no correct
+/// writer could have issued, such as the highest `seq` there is, does not become the
+/// number this node continues from. Every line a writer issues takes a `lam` at least as
+/// high as its `seq`, so a recorded head above the app's Lamport counter is ignored, the
+/// scan says so, and the next event takes the number after the node's own file.
+#[test]
+fn test_spec_4_1_a_recorded_head_above_the_lamport_counter_is_ignored() {
+    let root = tempfile::tempdir().unwrap();
+
+    let mut session = Session::open(root.path());
+    let dev = session.dev();
+    for n in 0..2 {
+        session
+            .log
+            .put("note", &format!("mine-{n}"), &serde_json::json!({"n": n}))
+            .unwrap();
+    }
+    session.close();
+
+    // An earlier build recorded an impossible head for this node's own log.
+    let state_path = root.path().join("local").join("state.jsonl");
+    let edited: String = fs::read_to_string(&state_path)
+        .unwrap()
+        .lines()
+        .map(|line| {
+            let mut record: Value = serde_json::from_str(line).unwrap();
+            if record["app"] == APP {
+                record["heads"][&dev] = Value::from(u64::MAX);
+            }
+            format!("{record}\n")
+        })
+        .collect();
+    fs::write(&state_path, edited).unwrap();
+
+    let mut session = Session::open(root.path());
+    assert_eq!(session.recovered.ignored_head, Some(u64::MAX));
+    assert_eq!(session.recovered.own_missing_after, None);
+    assert_eq!(session.log.seq(), 2);
+    let seq = session
+        .log
+        .put("note", "mine-2", &serde_json::json!({"n": 2}))
+        .unwrap();
+    assert_eq!(seq, 3);
+    session.close();
+
+    let state = State::load(&state_path).unwrap();
+    assert_eq!(state.get(APP).unwrap().heads.get(&dev), Some(&3));
+}
+
+/// A log file of another device that this node cannot read is left out of an app's log
+/// and named, with its device and what the operating system said, so the owner can be
+/// told (`spec/protocol.md §10.5`). The next scan reads it once it can be read.
 #[cfg(unix)]
 #[test]
-fn test_an_unreadable_log_of_another_device_says_what_to_do() {
+fn test_an_unreadable_app_log_of_another_device_is_left_out_and_named() {
     use std::os::unix::fs::PermissionsExt as _;
 
     let root = tempfile::tempdir().unwrap();
@@ -781,20 +830,18 @@ fn test_an_unreadable_log_of_another_device_says_what_to_do() {
         return;
     }
 
-    let error = Session::try_open(root.path()).unwrap_err();
+    let session = Session::open(root.path());
     fs::set_permissions(&peer, fs::Permissions::from_mode(0o600)).unwrap();
-
-    assert!(
-        matches!(error, Error::ForeignUnreadable { .. }),
-        "{error:?}"
-    );
-    let message = error.to_string();
-    assert!(message.contains("k7m2q9xf.jsonl"), "{message}");
-    assert!(message.contains("another device"), "{message}");
-    assert!(message.contains("file sync program"), "{message}");
-    assert!(message.contains("Then try again"), "{message}");
+    let left_out = &session.recovered.unreadable;
+    assert_eq!(left_out.len(), 1, "{left_out:?}");
+    assert_eq!(left_out[0].segment, peer);
+    assert_eq!(left_out[0].dev, "k7m2q9xf");
+    assert!(!left_out[0].problem.is_empty());
+    assert_eq!(session.recovered.heads.get("k7m2q9xf"), None);
+    session.close();
 
     let session = Session::open(root.path());
+    assert!(session.recovered.unreadable.is_empty());
     assert_eq!(session.recovered.heads.get("k7m2q9xf"), Some(&1));
 }
 
@@ -1165,7 +1212,20 @@ fn test_batch_is_atomic_under_kill() {
         .set_len(truncated_len)
         .unwrap();
 
-    let error = Session::try_open(root.path()).unwrap_err();
+    // The log opens over the damage (`spec/protocol.md §4.1`): it continues from the whole
+    // lines, names where the incomplete one starts, and refuses every append after it.
+    let mut session = Session::open(root.path());
+    let unfinished = session.recovered.unfinished.clone().unwrap();
+    assert_eq!(
+        unfinished.offset, last_line_starts,
+        "the wrong byte offset was named"
+    );
+    assert_eq!(unfinished.segment, path);
+    assert_eq!(session.log.unfinished_line(), Some(last_line_starts));
+    let error = session
+        .log
+        .put("note", "d", &serde_json::json!({}))
+        .unwrap_err();
     match error {
         Error::PartialLine {
             path: named,
@@ -1176,6 +1236,7 @@ fn test_batch_is_atomic_under_kill() {
         }
         other => panic!("expected a partial line, got {other}"),
     }
+    drop(session);
 
     // Nothing was repaired, and nothing was truncated further: §3.1 forbids modifying a log
     // file, and that includes tidying away the damage.

@@ -36,6 +36,11 @@ jiff           = { workspace = true }
 # (spec/cli.md §8). Already in the graph beneath the core; promoted from the test-only
 # table for that one reader.
 serde_json     = { workspace = true }
+# `privatium restore --from <file>.zip` (src/data.rs) unpacks the zip file into a new
+# folder in the system's temporary folder, which only the owner's account can open and
+# which is removed when the restore ends (spec/cli.md §7). Already in the graph; promoted
+# from the test-only table so that folder's name is random and its removal certain.
+tempfile       = { workspace = true }
 
 # The adapter. hyper's HTTP/1 server with upgrades serves each connection, and
 # hyper-util's `tokio` feature gives it tokio's sockets and timer, which the time limit on
@@ -52,9 +57,10 @@ tokio = { workspace = true, features = ["rt-multi-thread", "net", "macros", "io-
 rustix = { workspace = true, features = ["std", "process"] }
 
 # On Windows only: whether the program has a console window of its own, so a startup error
-# stays on screen until the owner presses Enter (src/console.rs).
+# stays on screen until the owner presses Enter (src/console.rs). The console API is the one
+# feature it needs.
 [target.'cfg(windows)'.dependencies]
-windows-sys = { workspace = true }
+windows-sys = { workspace = true, features = ["Win32_System_Console"] }
 
 # The Windows VS_VERSION_INFO resource (build.rs), so the Details tab of the file
 # properties dialog carries the product name, the author, the copyright and the licence.
@@ -75,7 +81,6 @@ futures-util = { workspace = true }
 base64 = { workspace = true }
 x25519-dalek = { workspace = true }
 ed25519-dalek = { workspace = true }
-tempfile   = { workspace = true }
 
 [lints.rust]
 unsafe_code = "deny"

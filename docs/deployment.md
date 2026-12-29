@@ -22,6 +22,12 @@ Current build: one node serves paired browser clients over its encrypted LAN cha
 It listens on `0.0.0.0` and, where available, `[::]`, using `[node] port` (8420 by
 default). Startup prints a LAN URL and a separate loopback URL for the owner; `--open`
 uses loopback. `--verbose` lists other interface addresses. No bind flag is needed.
+`--port` picks another port for one run. While the node runs, it keeps the port it uses
+in `local/port` inside the data folder, so `privatium pair` finds it on that port too.
+
+A device on another machine reaches the node at one of its addresses, at the `.local`
+name it advertises, or at a name listed under `[node] allowed_hosts`, such as a proxy's
+or a DNS name (`spec/cli.md §2`). The node refuses any other name.
 
 The node advertises itself on the local network over mDNS and answers UDP probes on port
 52525 (`spec/protocol.md §6`); `--no-discovery` turns both off for one run, and the
@@ -143,6 +149,14 @@ a **Revoke** button that removes it from the cluster on every node that hears of
 (`docs/security.md §8`). Each node holds every device's log after synchronization;
 one pairing lets a phone use either node once their system logs have crossed.
 
+The devices page also says, under each of your other nodes, when the last copy with it
+finished, such as "Last copied with Desktop 3 days ago." When the latest copy did not
+finish, the page says why and what to do, such as checking that the other computer is
+turned on and on the same network. A node whose copy did not finish tries again after
+5 seconds, then after 30 seconds, then every minute, even when nothing else happens.
+Privatium keeps this only while it runs, so right after a restart the page says that no
+copy has finished yet.
+
 Joining keeps every node's data, and sync is a union. Admission replaces three identity
 files and nothing under `data/`. After the first pass both nodes hold both devices'
 logs. What you see depends on the app: Sketch has one shared canvas, so drawings started
@@ -209,6 +223,8 @@ answers. Queued writes replay idempotently because they carry ULIDs.
 then at a public name is on two different origins, with two service workers and two storage
 buckets — the app does not degrade, it becomes a different installation. Native clients
 sidestep this entirely. For browsers, one resolvable name across every path is the answer.
+List that name under `[node] allowed_hosts`, because the node refuses a name it does not
+answer to (`spec/cli.md §2`).
 
 ## 6. Packaging
 

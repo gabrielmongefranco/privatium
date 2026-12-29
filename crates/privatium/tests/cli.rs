@@ -9,7 +9,8 @@
 //          naming the app (§3); new for each tier and from hello (§4); skill list and export
 //          (§6); snapshot, --verify, and restore from a backup with its tier reported, a
 //          diverged log refused, only whole lines copied, and an app that did not load
-//          named (§7); `pair` against a running node and without one (§8);
+//          named (§7); `pair` against a running node and without one, and finding a node
+//          started with --port through local/port, stale or removed on exit (§8, §2);
 //          `--open`'s QR code and the first-run window (§2); firewall parsing and refusing
 //          (§9); the commands §10 keeps absent.
 // Notes: See README file for documentation and full license information.
@@ -165,6 +166,27 @@ impl Running {
         let (head, body) = raw.split_once("\r\n\r\n").unwrap();
         let status: u16 = head.split(' ').nth(1).unwrap().parse().unwrap();
         (status, body.to_owned())
+    }
+
+    /// [`get`](Self::get) for a body that is not text: status, the head as text, and
+    /// the body's bytes as they arrived.
+    fn get_bytes(&self, path: &str) -> (u16, String, Vec<u8>) {
+        let mut stream = TcpStream::connect(("127.0.0.1", self.port)).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        write!(
+            stream,
+            "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n",
+            self.port
+        )
+        .unwrap();
+        let mut raw = Vec::new();
+        stream.read_to_end(&mut raw).unwrap();
+        let split = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        let head = String::from_utf8_lossy(&raw[..split]).into_owned();
+        let status: u16 = head.split(' ').nth(1).unwrap().parse().unwrap();
+        (status, head, raw[split + 4..].to_vec())
     }
 }
 
@@ -922,6 +944,51 @@ tier = "web"
     }
 }
 
+/// `§4.1` — an archive with an entry name that Windows reserves for a device, as a file
+/// or as a folder above one, in any letter case and with any extension, is refused whole
+/// on every platform, and nothing is written. Windows would open the device instead of
+/// writing the file into the app's folder.
+#[test]
+fn test_spec_cli_4_1_install_refuses_a_name_windows_reserves_for_a_device() {
+    let manifest = r#"[app]
+slug = "cool-app"
+title = "Cool App"
+version = "0.1.0"
+api = 1
+tier = "web"
+"#;
+    for bad in ["web/Nul.txt", "web/com1/notes.txt"] {
+        let root = tempfile::tempdir().unwrap();
+        let dir = data_dir(&root);
+        let zip_bytes = privatium_core::zip::stored(&[
+            ("app.toml".to_owned(), manifest.as_bytes()),
+            ("web/index.html".to_owned(), b"<h1>Cool</h1>".as_slice()),
+            (bad.to_owned(), b"synthetic".as_slice()),
+        ])
+        .unwrap();
+        let zip_path = root.path().join("cool-app.zip");
+        fs::write(&zip_path, zip_bytes).unwrap();
+        let before = walk(root.path());
+
+        let (code, out, err) = privatium(
+            root.path(),
+            &[
+                "--data-dir",
+                &dir,
+                "install",
+                zip_path.to_str().unwrap(),
+                "--yes",
+            ],
+        );
+        assert_ne!(code, 0, "{bad:?}: {out}{err}");
+        assert!(out.is_empty(), "{bad:?}: {out}");
+        assert!(err.contains("name of a device"), "{bad:?}: {err}");
+        assert!(err.contains(bad), "{bad:?}: {err}");
+        assert!(err.contains("Nothing was written"), "{bad:?}: {err}");
+        assert_eq!(walk(root.path()), before, "{bad:?}: a file was written");
+    }
+}
+
 /// `§4.1` — the title the command displays comes from the archive. Control characters
 /// and characters that reorder a line reach the terminal as escapes, so the title cannot
 /// erase or rearrange the file list and the warnings printed around it.
@@ -968,11 +1035,47 @@ tier = "web"
     assert!(Path::new(&dir).join("apps/cool-app/app.toml").is_file());
 }
 
-/// `§4.1` — a compressed zip file, which is what most tools make, cannot be read. The
-/// command writes nothing and tells the owner the other way to install the app: unzip the
-/// file and move the app's folder into the `apps` folder, which the message names.
+/// `§4.1` — the command reads a zip file whose files are compressed, which is what most
+/// tools make. The fixture is the `hello` example as `git archive --format=zip` writes it,
+/// with deflated files, folder entries and extra fields. Every file arrives byte for byte.
 #[test]
-fn test_spec_cli_4_1_install_tells_the_owner_what_to_do_with_a_compressed_zip() {
+fn test_spec_cli_4_1_install_reads_a_compressed_zip() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = data_dir(&root);
+    let zip_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("fixtures")
+        .join("hello-git-archive.zip");
+
+    let (code, out, err) = privatium(
+        root.path(),
+        &[
+            "--data-dir",
+            &dir,
+            "install",
+            zip_path.to_str().unwrap(),
+            "--yes",
+        ],
+    );
+    assert_eq!(code, 0, "{out}{err}");
+    let installed = Path::new(&dir).join("apps").join("hello");
+    for file in ["app.toml", "app.lua", "views/index.lsp", "static/hello.css"] {
+        assert!(out.contains(&format!("hello/{file}")), "{file}: {out}");
+        assert_eq!(
+            fs::read(installed.join(file)).unwrap(),
+            fs::read(repo().join("apps").join("hello").join(file)).unwrap(),
+            "{file} differs from apps/hello; if that file changed, remake the zip file as \
+             tests/fixtures/README.md says"
+        );
+    }
+}
+
+/// `§4.1` — a zip file whose files would unpack to more than the command reads is
+/// refused before anything is written, however small the zip file is.
+#[test]
+fn test_spec_cli_4_1_install_refuses_a_zip_that_unpacks_to_too_much() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = data_dir(&root);
     let manifest = r#"[app]
 slug = "cool-app"
 title = "Cool App"
@@ -980,18 +1083,20 @@ version = "0.1.0"
 api = 1
 tier = "web"
 "#;
-    let root = tempfile::tempdir().unwrap();
-    let dir = data_dir(&root);
     let mut zip_bytes = privatium_core::zip::stored(&[
-        ("cool-app/app.toml".to_owned(), manifest.as_bytes()),
-        (
-            "cool-app/web/index.html".to_owned(),
-            b"<h1>Cool</h1>".as_slice(),
-        ),
+        ("app.toml".to_owned(), manifest.as_bytes()),
+        ("web/index.html".to_owned(), b"<h1>Cool</h1>".as_slice()),
     ])
     .unwrap();
-    // The method field of the first local file header: 8 is deflate.
-    zip_bytes[8] = 8;
+    // Claim 600 MiB, packed and unpacked, for the second file in its central directory
+    // entry, which gives the sizes a reader checks before it unpacks anything.
+    let central = zip_bytes
+        .windows(4)
+        .rposition(|w| w == [0x50, 0x4b, 0x01, 0x02])
+        .unwrap();
+    for field in [central + 20, central + 24] {
+        zip_bytes[field..field + 4].copy_from_slice(&(600u32 << 20).to_le_bytes());
+    }
     let zip_path = root.path().join("cool-app.zip");
     fs::write(&zip_path, zip_bytes).unwrap();
     let before = walk(root.path());
@@ -1008,12 +1113,9 @@ tier = "web"
     );
     assert_ne!(code, 0, "{out}{err}");
     assert!(out.is_empty(), "{out}");
-    assert!(err.contains("is compressed"), "{err}");
-    assert!(err.contains("Nothing was installed"), "{err}");
-    assert!(err.contains("unzip the file"), "{err}");
-    let apps = Path::new(&dir).join("apps");
-    assert!(err.contains(&apps.display().to_string()), "{err}");
-    assert!(!err.contains("method"), "{err}");
+    assert!(err.contains("web/index.html"), "{err}");
+    assert!(err.contains("512 MB"), "{err}");
+    assert!(err.contains("Nothing was written"), "{err}");
     assert_eq!(walk(root.path()), before, "a file was written");
 }
 
@@ -1864,16 +1966,11 @@ fn test_spec_cli_7_restore_names_an_app_that_did_not_load() {
     drop(node);
     let backup = root.path().join("backup");
     copy_dir(&Path::new(&dir).join("data"), &backup);
-    // This node's own hello log ends in the middle of a line, so the app does not load.
-    let log = fs::read_dir(Path::new(&dir).join("data").join("hello").join("log"))
-        .unwrap()
-        .next()
-        .unwrap()
-        .unwrap()
-        .path();
-    let mut file = fs::OpenOptions::new().append(true).open(&log).unwrap();
-    std::io::Write::write_all(&mut file, b"{\"seq\":").unwrap();
-    drop(file);
+    // An app folder of the owner's own named hello, whose app.toml does not parse, is
+    // read first, so no app with hello's data loads.
+    let folder = Path::new(&dir).join("apps").join("hello");
+    fs::create_dir_all(&folder).unwrap();
+    fs::write(folder.join("app.toml"), "this is not toml").unwrap();
 
     let (code, out, err) = privatium(
         root.path(),
@@ -1891,9 +1988,227 @@ fn test_spec_cli_7_restore_names_an_app_that_did_not_load() {
         out.contains("hello: data in place, but the app did not load, so its cache is not built:"),
         "{out}"
     );
-    assert!(out.contains("incomplete line"), "{out}");
+    assert!(out.contains("app.toml"), "{out}");
     assert!(!out.contains("no app folder loaded"), "{out}");
     assert!(err.contains("1 app did not load"), "{err}");
+}
+
+/// `§7` — `restore --from` reads the zip file that **Backup data** downloads. The test
+/// downloads it from a running node, as a browser would, and restores it into a new data
+/// folder, where the app shows the record again.
+#[test]
+fn test_spec_cli_7_restore_reads_a_backup_data_zip_file() {
+    let root = tempfile::tempdir().unwrap();
+    let a = root.path().join("a").to_string_lossy().into_owned();
+    let b = root.path().join("b").to_string_lossy().into_owned();
+    drop(Running::start(&["--data-dir", &a, "--port", "0"]));
+    let a_log = fs::read_dir(Path::new(&a).join("data").join("hello").join("log"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let dev = a_log.file_stem().unwrap().to_string_lossy().into_owned();
+    fs::write(
+        &a_log,
+        format!(
+            "{{\"seq\":1,\"lam\":1,\"ts\":\"2026-09-04T00:00:00.000Z\",\"dev\":\"{dev}\",\"app\":\"hello\",\"op\":\"put\",\"tbl\":\"profile\",\"id\":\"01K4B0000000000000000000AB\",\"d\":{{\"display_name\":\"From The Zip\"}}}}\n"
+        ),
+    )
+    .unwrap();
+
+    let node = Running::start(&["--data-dir", &a, "--port", "0"]);
+    let (status, head, zip_bytes) = node.get_bytes("/settings/apps/hello/backup.zip");
+    drop(node);
+    assert_eq!(status, 200, "{head}");
+    assert!(
+        head.to_ascii_lowercase()
+            .contains(&format!("content-length: {}", zip_bytes.len())),
+        "{head}"
+    );
+    let zip_path = root.path().join("hello-backup.zip");
+    fs::write(&zip_path, &zip_bytes).unwrap();
+
+    let (code, out, err) = privatium(
+        root.path(),
+        &[
+            "--data-dir",
+            &b,
+            "restore",
+            "--from",
+            zip_path.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(code, 0, "{out}\n{err}");
+    assert!(
+        out.contains(&format!("restore from {}", zip_path.display())),
+        "{out}"
+    );
+    assert!(
+        out.contains(&format!("copy  hello/log/{dev}.jsonl (absent here)")),
+        "{out}"
+    );
+    assert_eq!(
+        fs::read(
+            Path::new(&b)
+                .join("data")
+                .join("hello")
+                .join("log")
+                .join(format!("{dev}.jsonl"))
+        )
+        .unwrap(),
+        fs::read(&a_log).unwrap()
+    );
+    let node = Running::start(&["--data-dir", &b, "--port", "0"]);
+    let (status, body) = node.get("/a/hello/");
+    assert_eq!(status, 200);
+    assert!(body.contains("From The Zip"), "{body}");
+}
+
+/// `§7` — every folder directly inside a backup must be named after an app. A backup
+/// that holds any other folder, as a folder or as a zip file, is refused before anything
+/// is created, and the message names that folder. A zip file with a name that would
+/// leave the folder it is unpacked into is refused the same way.
+#[test]
+fn test_spec_cli_7_restore_refuses_a_backup_folder_that_is_not_an_app() {
+    let line = "{\"seq\":1}\n";
+    let root = tempfile::tempdir().unwrap();
+    let dir = data_dir(&root);
+
+    let folder = root.path().join("Downloads");
+    for app in ["hello", "My Notes"] {
+        fs::create_dir_all(folder.join(app).join("log")).unwrap();
+        fs::write(folder.join(app).join("log").join("dev1.jsonl"), line).unwrap();
+    }
+    let not_an_app = privatium_core::zip::stored(&[
+        ("hello/log/dev1.jsonl".to_owned(), line.as_bytes()),
+        ("Hello Backup/log/dev1.jsonl".to_owned(), line.as_bytes()),
+    ])
+    .unwrap();
+    let leaves = privatium_core::zip::stored(&[
+        ("hello/log/dev1.jsonl".to_owned(), line.as_bytes()),
+        ("hello/../../outside.jsonl".to_owned(), line.as_bytes()),
+    ])
+    .unwrap();
+    let not_an_app_zip = root.path().join("not-an-app.zip");
+    let leaves_zip = root.path().join("leaves.zip");
+    fs::write(&not_an_app_zip, not_an_app).unwrap();
+    fs::write(&leaves_zip, leaves).unwrap();
+
+    for (from, named) in [
+        (&folder, "\"My Notes\""),
+        (&not_an_app_zip, "\"Hello Backup\""),
+        (&leaves_zip, "hello/../../outside.jsonl"),
+    ] {
+        let (code, out, err) = privatium(
+            root.path(),
+            &[
+                "--data-dir",
+                &dir,
+                "restore",
+                "--from",
+                from.to_str().unwrap(),
+            ],
+        );
+        assert_eq!(code, 1, "{from:?}: {out}\n{err}");
+        assert!(err.contains(named), "{from:?}: {err}");
+        assert!(err.contains("Nothing was"), "{from:?}: {err}");
+        assert!(
+            !Path::new(&dir).exists(),
+            "{from:?}: the data folder was created"
+        );
+        assert!(!root.path().join("outside.jsonl").exists());
+    }
+}
+
+/// `§7` — an app the backup holds that is not installed here is named: its data is
+/// copied, and the line says that the app's records appear once the app is installed.
+#[test]
+fn test_spec_cli_7_restore_names_an_app_that_is_not_installed() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = data_dir(&root);
+    let zip_bytes = privatium_core::zip::stored(&[(
+        "notes-app/log/dev1.jsonl".to_owned(),
+        b"{\"seq\":1}\n".as_slice(),
+    )])
+    .unwrap();
+    let zip_path = root.path().join("notes-app-backup.zip");
+    fs::write(&zip_path, zip_bytes).unwrap();
+
+    let (code, out, err) = privatium(
+        root.path(),
+        &[
+            "--data-dir",
+            &dir,
+            "restore",
+            "--from",
+            zip_path.to_str().unwrap(),
+            "--dry-run",
+        ],
+    );
+    assert_eq!(code, 0, "{out}\n{err}");
+    assert!(
+        out.contains("notes-app: no app named notes-app is installed here"),
+        "{out}"
+    );
+
+    let (code, out, err) = privatium(
+        root.path(),
+        &[
+            "--data-dir",
+            &dir,
+            "restore",
+            "--from",
+            zip_path.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(code, 0, "{out}\n{err}");
+    assert!(
+        out.contains("notes-app: no app named notes-app is installed here"),
+        "{out}"
+    );
+    assert!(
+        Path::new(&dir)
+            .join("data")
+            .join("notes-app")
+            .join("log")
+            .join("dev1.jsonl")
+            .is_file()
+    );
+}
+
+/// `§7` — a zip file that unpacks to no app folder, such as one made from the folder
+/// that holds the app folders rather than from the app folders themselves, is refused
+/// naming the zip file and what to do. The temporary folder it was unpacked into, which
+/// is gone by then, is never named.
+#[test]
+fn test_spec_cli_7_restore_names_the_zip_file_that_holds_no_app_folder() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = data_dir(&root);
+    let zip_bytes = privatium_core::zip::stored(&[(
+        "backup/hello/log/dev1.jsonl".to_owned(),
+        b"{\"seq\":1}\n".as_slice(),
+    )])
+    .unwrap();
+    let zip_path = root.path().join("backup.zip");
+    fs::write(&zip_path, zip_bytes).unwrap();
+
+    let (code, out, err) = privatium(
+        root.path(),
+        &[
+            "--data-dir",
+            &dir,
+            "restore",
+            "--from",
+            zip_path.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(code, 1, "{out}\n{err}");
+    assert!(err.contains(&zip_path.display().to_string()), "{err}");
+    assert!(!err.contains("privatium-restore-"), "{err}");
+    assert!(err.contains("Nothing was copied"), "{err}");
+    assert!(err.contains("unzip"), "{err}");
+    assert!(!Path::new(&dir).exists(), "the data folder was created");
 }
 
 fn copy_dir(from: &Path, to: &Path) {
@@ -2746,6 +3061,179 @@ fn test_cli_pair_refuses_the_node_of_another_data_folder() {
     assert_eq!(code, 1, "{err}");
     assert!(err.contains("port under [node]"), "{err}");
     assert!(!err.contains("Type the code"), "{err}");
+}
+
+/// The port `local/port` names, once the node that writes it has started.
+fn recorded_port(dir: &str) -> String {
+    fs::read_to_string(Path::new(dir).join("local").join("port")).unwrap()
+}
+
+/// `§8` — a node started with `--port` records the port it bound in `local/port`, and
+/// `pair` finds it there although `config.toml` names another port.
+#[test]
+fn test_cli_pair_finds_a_node_started_with_port_through_local_port() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = data_dir_on(&root, free_port());
+    let node = Captured::start(
+        &["--data-dir", &dir, "--port", "0", "--no-discovery"],
+        &[],
+        Duration::ZERO,
+    );
+    assert_eq!(recorded_port(&dir), format!("{}\n", node.port));
+
+    let mut pair = Command::new(BIN)
+        .args(["--data-dir", &dir, "pair", "--timeout", "60"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let started = Instant::now();
+    let opened = loop {
+        let (status, body) = http(node.port, "GET", "/api/v1/pair", "");
+        assert_eq!(status, 200);
+        if body.trim() != "null" {
+            break true;
+        }
+        if pair.try_wait().unwrap().is_some() || started.elapsed() > Duration::from_secs(20) {
+            break false;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let _ = pair.kill();
+    let _ = pair.wait();
+    assert!(opened, "pair opened no window on the node it recorded");
+}
+
+/// `§8` — a `local/port` left behind by a run that did not stop names a port where this
+/// folder's space does not answer. Whether another space or nothing listens there, `pair`
+/// says this folder's space does not seem to be running and how to start it, and opens
+/// no window on the other space.
+#[test]
+fn test_cli_pair_with_a_stale_local_port_says_the_space_is_not_running() {
+    let root_a = tempfile::tempdir().unwrap();
+    let a = data_dir_on(&root_a, free_port());
+    let other = Captured::start(
+        &["--data-dir", &a, "--port", "0", "--no-discovery"],
+        &[],
+        Duration::ZERO,
+    );
+    let root_b = tempfile::tempdir().unwrap();
+    let configured = free_port();
+    let b = data_dir_on(&root_b, configured);
+    let (code, _, err) = privatium(
+        root_b.path(),
+        &["--data-dir", &b, "snapshot", "--app", "_sys"],
+    );
+    assert_eq!(code, 0, "{err}");
+    let port_file = Path::new(&b).join("local").join("port");
+
+    for stale in [other.port, free_port()] {
+        fs::write(&port_file, format!("{stale}\n")).unwrap();
+        let (code, out, err) =
+            privatium(root_b.path(), &["--data-dir", &b, "pair", "--timeout", "3"]);
+        assert_eq!(code, 1, "{out}\n{err}");
+        assert!(err.contains("does not seem to be running"), "{err}");
+        assert!(err.contains(&format!("port {stale}")), "{err}");
+        assert!(err.contains("privatium --data-dir"), "{err}");
+        assert!(!out.contains("four emoji"), "{out}");
+    }
+
+    // The start command keeps the flags this command was given, and `--join` is told to
+    // run itself again rather than `pair`, which would open a window. The port the file
+    // names now is the other space's, which answers at once.
+    fs::write(&port_file, format!("{}\n", other.port)).unwrap();
+    let config = Path::new(&b).join("config.toml");
+    let config = config.to_str().unwrap();
+    let (code, _, err) = privatium(
+        root_b.path(),
+        &[
+            "--data-dir",
+            &b,
+            "--config",
+            config,
+            "pair",
+            "--join",
+            "http://127.0.0.1:9",
+        ],
+    );
+    assert_eq!(code, 1, "{err}");
+    assert!(err.contains("does not seem to be running"), "{err}");
+    assert!(err.contains("--config"), "{err}");
+    assert!(!err.contains("run `privatium pair` again"), "{err}");
+    assert!(!err.contains("Type the code"), "{err}");
+    let (status, body) = http(other.port, "GET", "/api/v1/pair", "");
+    assert_eq!(status, 200);
+    assert_eq!(
+        body.trim(),
+        "null",
+        "a window opened on the other space: {body}"
+    );
+}
+
+/// `§8` — a `local/port` that does not hold a port number a node could have bound is
+/// untrusted input: it is reported and not used, and `pair` tries the configured port.
+/// Which contents count as a port is checked in `src/pair.rs`; one run is enough here,
+/// since each one waits for a refused connection, which can take two seconds on Windows.
+#[test]
+fn test_cli_pair_ignores_a_local_port_that_holds_no_port_number() {
+    let root_b = tempfile::tempdir().unwrap();
+    let configured = free_port();
+    let b = data_dir_on(&root_b, configured);
+    let port_file = Path::new(&b).join("local").join("port");
+    fs::create_dir_all(port_file.parent().unwrap()).unwrap();
+    fs::write(&port_file, "8420; rm -rf ~\n").unwrap();
+    let (code, _, err) = privatium(root_b.path(), &["--data-dir", &b, "pair"]);
+    assert_eq!(code, 1, "{err}");
+    assert!(
+        err.contains(&format!("no node is running on 127.0.0.1:{configured}")),
+        "{err}"
+    );
+    assert!(err.contains("does not hold a port number"), "{err}");
+}
+
+/// `§2` — a node that stops on Ctrl-C removes `local/port`, so the next `pair` does not
+/// look for it on a port it no longer holds. Ctrl-C is a signal on Unix, and Windows has
+/// no equivalent a test can send to another process.
+#[cfg(unix)]
+#[test]
+fn test_cli_local_port_is_removed_when_the_node_stops() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = data_dir(&root);
+    let mut node = Captured::start(
+        &["--data-dir", &dir, "--port", "0", "--no-discovery"],
+        &[],
+        Duration::ZERO,
+    );
+    assert_eq!(recorded_port(&dir), format!("{}\n", node.port));
+    // The node listens for Ctrl-C from the moment it starts serving, and a request it
+    // answers shows that moment has passed. An earlier signal would stop it outright.
+    let (status, _) = http(node.port, "GET", "/api/v1/manifest", "");
+    assert_eq!(status, 200);
+
+    rustix::process::kill_process(
+        rustix::process::Pid::from_child(&node.child),
+        rustix::process::Signal::INT,
+    )
+    .unwrap();
+    let started = Instant::now();
+    let status = loop {
+        if let Some(status) = node.child.try_wait().unwrap() {
+            break status;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(60),
+            "the node did not stop on Ctrl-C; stderr: {}",
+            node.err()
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert!(status.success(), "{status}; stderr: {}", node.err());
+    assert!(
+        !Path::new(&dir).join("local").join("port").exists(),
+        "local/port is left behind"
+    );
+    assert!(!Path::new(&dir).join("local").join("port.tmp").exists());
 }
 
 /// `§8` — with no node running, `pair` is a runtime error that says to start one, and

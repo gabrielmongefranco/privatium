@@ -22,10 +22,11 @@
 // You should have received a copy of the GNU General Public License along
 // with this program. If not, see <https://www.gnu.org/licenses/>.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
+use serde_json::value::RawValue;
 
 use crate::config::Paths;
 use crate::identity::NodeId;
@@ -43,8 +44,57 @@ mod writer;
 
 pub use envelope::Op;
 pub use lamport::Lamport;
-pub use reader::{Incomplete, Line, Lines, Malformed, Reader, Recovered, Rejected, Segment, Skew};
+pub use reader::{
+    Incomplete, Line, Lines, Malformed, Reader, Recovered, Rejected, Segment, Skew, Unfinished,
+    Unreadable,
+};
 pub use writer::{Batch, Durability, Writer};
+
+/// Why this node's own log for an app takes no write of this node's for now
+/// (`spec/protocol.md §4.1`, `§10.2`). Reads are not affected.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Hold {
+    /// The node cannot be sure that every line it wrote here is on this disk, and
+    /// writes nothing until it has completed a sync pass with another active node of
+    /// its cluster, which brings back any of its own lines that node holds.
+    Unconfirmed,
+    /// A peer holds lines under this node's numbers that are not this node's own file's,
+    /// so a new line could only add to the difference. The owner resolves it.
+    Diverged,
+}
+
+/// One row kept while the log is held, to be written once it opens: a `put` of `d`, or
+/// a tombstone when `d` is `None`. `d` is kept as the JSON text it serialized to.
+#[derive(Debug, Clone)]
+pub(crate) struct Kept {
+    tbl: String,
+    id: String,
+    d: Option<Box<RawValue>>,
+}
+
+impl Kept {
+    /// A `put` of `d` into `tbl` under `id`.
+    pub(crate) fn put<D: Serialize>(tbl: &str, id: &str, d: &D) -> Result<Self> {
+        Ok(Self {
+            tbl: tbl.to_owned(),
+            id: id.to_owned(),
+            d: Some(serde_json::value::to_raw_value(d)?),
+        })
+    }
+
+    /// A tombstone for `id` in `tbl`.
+    pub(crate) fn del(tbl: &str, id: &str) -> Self {
+        Self {
+            tbl: tbl.to_owned(),
+            id: id.to_owned(),
+            d: None,
+        }
+    }
+}
+
+/// The most groups of rows a held log keeps in memory. Rows past it are dropped, so a
+/// log that stays held for a long time cannot grow without bound.
+const KEPT_LIMIT: usize = 1024;
 
 /// RFC 3339 UTC with millisecond precision and a literal `Z` (`spec/protocol.md §4.1`).
 ///
@@ -66,6 +116,79 @@ pub fn now() -> String {
 #[must_use]
 pub fn format_ts(at: jiff::Timestamp) -> String {
     TIMESTAMP.timestamp_to_string(&at)
+}
+
+/// `then` in words relative to `now`, as a person reads it: `just now`, `5 minutes ago`,
+/// `in 3 days`. Shared by Lua's `fmt.rel` and the framework's own pages.
+#[must_use]
+pub(crate) fn relative(then: jiff::Timestamp, now: jiff::Timestamp) -> String {
+    let seconds = now.duration_since(then).as_secs();
+    let (past, magnitude) = (seconds >= 0, seconds.unsigned_abs());
+    let phrase = |n: u64, unit: &str| {
+        let plural = if n == 1 { "" } else { "s" };
+        if past {
+            format!("{n} {unit}{plural} ago")
+        } else {
+            format!("in {n} {unit}{plural}")
+        }
+    };
+    match magnitude {
+        0..=44 => "just now".to_owned(),
+        45..=3_599 => phrase(magnitude.div_ceil(60).max(1), "minute"),
+        3_600..=86_399 => phrase(magnitude / 3_600, "hour"),
+        86_400..=2_591_999 => phrase(magnitude / 86_400, "day"),
+        2_592_000..=31_535_999 => phrase(magnitude / 2_592_000, "month"),
+        _ => phrase(magnitude / 31_536_000, "year"),
+    }
+}
+
+/// Tell the owner on the error stream what [`recover`] found about this node's own head
+/// for `slug`, and what follows from it: `held` says whether the log now waits for a
+/// sync pass (`spec/protocol.md §4.1`). Says nothing when there is nothing to say.
+pub(crate) fn report_own_head(slug: &str, recovered: &Recovered, held: bool) {
+    if let Some(on_disk) = recovered.own_missing_after {
+        let what_follows = if held {
+            "The node saves nothing new in this app until it has synced with another node \
+             of its cluster, and copies back any of the missing events that node holds \
+             (spec/protocol.md §4.1)."
+                .to_owned()
+        } else {
+            format!(
+                "No other node of its cluster can supply them, so new events continue after \
+                 number {} (spec/protocol.md §4.1). If a newer backup of the data folder holds \
+                 the missing events, stop Privatium and run `privatium restore --from \
+                 <backup> --app {slug}`. That works only while this node has saved nothing \
+                 new here since it started; otherwise the restore stops without writing.",
+                recovered.own_seq
+            )
+        };
+        eprintln!(
+            "privatium: {slug}: this node's own log ends at event number {on_disk}, but the \
+             node has recorded that it used numbers up to {}, so some of its events are not \
+             on this disk. {what_follows}",
+            recovered.own_seq
+        );
+    }
+    if let Some(ignored) = recovered.ignored_head {
+        let what_follows = if held {
+            "The node saves nothing new in this app until it has synced with another node \
+             of its cluster (spec/protocol.md §4.1)."
+                .to_owned()
+        } else {
+            format!(
+                "New events continue after number {}, the last one in this node's own log \
+                 (spec/protocol.md §4.1).",
+                recovered.own_seq
+            )
+        };
+        eprintln!(
+            "privatium: {slug}: local/state.jsonl says this node used event numbers up to \
+             {ignored}, which is more than it can have used, so the node ignores that number. \
+             {what_follows} Nothing else needs to be done: the node saves the right number in \
+             that file. If this message comes back at the next start, stop Privatium and \
+             delete local/state.jsonl, which the node rebuilds from the data folder."
+        );
+    }
 }
 
 /// One app's event log: every segment on disk, the one this node writes, and the app's
@@ -95,6 +218,61 @@ pub struct AppLog {
     misfiled: bool,
     /// Whether the owner has been told that the file was replaced.
     replaced_reported: bool,
+    /// Where the unfinished line starts, while this node's own file ends in the middle of
+    /// a line (`§4.1`), as the last scan found it. Appends are refused meanwhile.
+    unfinished: Option<u64>,
+    /// The unfinished line the owner was last told about, so each is reported once.
+    unfinished_reported: Option<u64>,
+    /// Other devices' files the last scan left out because they could not be read
+    /// (`spec/protocol.md §10.5`), so each is reported once while it stays unreadable.
+    unreadable_reported: BTreeSet<PathBuf>,
+    /// Why this node writes nothing to this log for now, if it does not.
+    hold: Option<Hold>,
+    /// Whether this node's own head here waits for a pass to confirm it. Kept apart from
+    /// `hold` because a log that diverges while it waits has still not been confirmed,
+    /// and recorded in `local/state.jsonl` so the next start holds the log again.
+    unconfirmed: bool,
+    /// Rows the node itself wrote while the log was held, each group one batch, written
+    /// when it opens.
+    kept: Vec<Vec<Kept>>,
+}
+
+/// What [`AppLog::set_aside_unfinished_line`] moved.
+#[derive(Debug, Clone)]
+pub struct SetAside {
+    /// The file beside the log that now holds the bytes. Its name is not a segment's
+    /// (`spec/protocol.md §3.2`), so no reader takes it for part of the log.
+    pub file: PathBuf,
+    /// How many bytes it holds.
+    pub bytes: u64,
+    /// What the scan after the move found, for the owner to hear about as at open.
+    pub recovered: Recovered,
+}
+
+/// Whether a scan of `slug`'s log leaves out another device's file it cannot read
+/// (`spec/protocol.md §10.5`). Every app's does. `_sys`'s does not, because its files
+/// hold the revocations that decide who may connect (`§2.3.4`), and building it without
+/// one could let a removed device connect again.
+fn skips_unreadable(slug: &str) -> bool {
+    slug != crate::sys::SLUG
+}
+
+/// Say on standard error which of another device's files a scan of `slug` left out,
+/// whose they are, and what the owner can do. The caller writes the audit row.
+fn report_unreadable(slug: &str, left_out: &[Unreadable]) {
+    for file in left_out {
+        eprintln!(
+            "privatium: {slug}: {}: this log file from another device ({}) cannot be read \
+             ({}). Privatium shows this app without that device's records until it can read \
+             the file. If a file sync program keeps this folder, let it download the file, \
+             for example by keeping the folder on this computer. Otherwise check that your \
+             user account may read the file. Privatium reads the file when it next starts, \
+             or when this app's files next change.",
+            file.segment.display(),
+            file.dev,
+            file.problem
+        );
+    }
 }
 
 impl AppLog {
@@ -120,17 +298,23 @@ impl AppLog {
         let known_heads = known.map_or(&empty, |record| &record.heads);
 
         let reader = Reader::open(&log_dir)?;
-        let recovered =
-            reader::recover(&reader, dev, known_lam, known_heads, jiff::Timestamp::now())?;
+        let recovered = reader::recover(
+            &reader,
+            dev,
+            known_lam,
+            known_heads,
+            jiff::Timestamp::now(),
+            skips_unreadable(slug),
+        )?;
+        report_unreadable(slug, &recovered.unreadable);
 
-        if let Some(on_disk) = recovered.own_missing_after {
+        if let Some(unfinished) = &recovered.unfinished {
             eprintln!(
-                "privatium: {slug}: this node's own log holds events up to number {on_disk}, \
-                 but the node recorded writing up to number {}. The missing events are not \
-                 on this disk. New events continue after number {} \
-                 (spec/protocol.md §4.1). Restore the data folder from a backup to get the \
-                 missing events back.",
-                recovered.own_seq, recovered.own_seq
+                "privatium: {slug}: {}",
+                crate::Error::PartialLine {
+                    path: unfinished.segment.clone(),
+                    offset: unfinished.offset,
+                }
             );
         }
 
@@ -147,7 +331,8 @@ impl AppLog {
             Writer::create(path, slug, dev, durability)?
         };
 
-        let log = Self {
+        let unfinished = recovered.unfinished.as_ref().map(|found| found.offset);
+        let mut log = Self {
             slug: slug.to_owned(),
             dev: dev.clone(),
             log_dir,
@@ -156,12 +341,138 @@ impl AppLog {
             heads: recovered.heads.clone(),
             misfiled: recovered.misfiled > 0,
             replaced_reported: false,
+            unfinished,
+            // Reported by the caller from what comes back here.
+            unfinished_reported: unfinished,
+            unreadable_reported: recovered
+                .unreadable
+                .iter()
+                .map(|left_out| left_out.segment.clone())
+                .collect(),
+            hold: None,
+            unconfirmed: false,
+            kept: Vec::new(),
         };
+        // The whole lines before the unfinished one are read and served; nothing is
+        // appended after it until it is finished or set aside (`§4.1`).
+        if unfinished.is_some() {
+            log.close_over_unfinished_line();
+        }
         Ok((log, recovered))
+    }
+
+    /// Why this node writes nothing to this log for now, if it does not.
+    #[must_use]
+    pub fn hold(&self) -> Option<Hold> {
+        self.hold
+    }
+
+    /// Take no write of this node's until [`confirm`](Self::confirm), because the node
+    /// cannot be sure every line it wrote here is on this disk (`spec/protocol.md
+    /// §4.1`). A log already held stays as it is.
+    pub(crate) fn hold_until_confirmed(&mut self) {
+        self.hold.get_or_insert(Hold::Unconfirmed);
+        self.unconfirmed = true;
+    }
+
+    /// Take no write of this node's while it runs, because a peer holds other lines under
+    /// this node's numbers, up to `peer_head` (`spec/protocol.md §10.2`). Those numbers
+    /// are recorded as used, so the next start holds the log again rather than issue one
+    /// of them; the Lamport counter is raised as far, since each of those lines took a
+    /// `lam` at least as high as its `seq` (`§4.3`). The rows kept for later are dropped,
+    /// since the log will not open.
+    pub(crate) fn diverge(&mut self, peer_head: u64) {
+        self.hold = Some(Hold::Diverged);
+        self.kept.clear();
+        self.writer.resume(peer_head);
+        self.lamport.observe(peer_head);
+        self.note_own_head(self.writer.seq());
+    }
+
+    /// Open a log held until confirmed, and write the rows kept while it was held.
+    /// Returns whether the log was held this way. A log held because it diverged stays
+    /// held.
+    pub(crate) fn confirm(&mut self) -> Result<bool> {
+        if !self.open_confirmed() {
+            return Ok(false);
+        }
+        self.write_kept_rows()?;
+        Ok(true)
+    }
+
+    /// [`confirm`](Self::confirm) without writing the kept rows, for a caller that writes
+    /// rows of its own first and then calls [`write_kept_rows`](Self::write_kept_rows).
+    pub(crate) fn open_confirmed(&mut self) -> bool {
+        if self.hold != Some(Hold::Unconfirmed) {
+            return false;
+        }
+        self.hold = None;
+        self.unconfirmed = false;
+        true
+    }
+
+    /// Write the rows kept while the log was held, in the order they were kept. While the
+    /// log is still held, or this node's own file still ends in the middle of a line
+    /// (`§4.1`), they stay kept: the caller that opens the log or sets the line aside
+    /// writes them then.
+    pub(crate) fn write_kept_rows(&mut self) -> Result<()> {
+        if self.hold.is_some() || self.unfinished.is_some() {
+            return Ok(());
+        }
+        for group in std::mem::take(&mut self.kept) {
+            self.write_kept(&group)?;
+        }
+        Ok(())
+    }
+
+    /// Append `rows` as one batch now, or keep them until the log opens when it is held.
+    /// For rows the node writes about itself, such as audit rows, which must not stop
+    /// what the node is doing while its own log waits (`spec/protocol.md §4.1`).
+    pub(crate) fn write_when_open(&mut self, rows: Vec<Kept>) -> Result<()> {
+        if self.hold.is_none() {
+            return self.write_kept(&rows);
+        }
+        if self.kept.len() < KEPT_LIMIT {
+            self.kept.push(rows);
+        }
+        Ok(())
+    }
+
+    /// [`write_when_open`](Self::write_when_open) for one `put`.
+    pub(crate) fn put_when_open<D: Serialize>(&mut self, tbl: &str, id: &str, d: &D) -> Result<()> {
+        self.write_when_open(vec![Kept::put(tbl, id, d)?])
+    }
+
+    fn write_kept(&mut self, rows: &[Kept]) -> Result<()> {
+        if rows.is_empty() {
+            return Ok(());
+        }
+        self.batch(|batch| {
+            for row in rows {
+                match &row.d {
+                    Some(d) => batch.put(&row.tbl, &row.id, d)?,
+                    None => batch.del(&row.tbl, &row.id)?,
+                }
+            }
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    /// Refuse a write of this node's while the log is held.
+    fn refuse_while_held(&self) -> Result<()> {
+        match self.hold {
+            Some(hold) => Err(crate::Error::OwnLogHeld {
+                app: self.slug.clone(),
+                hold,
+            }),
+            None => Ok(()),
+        }
     }
 
     /// Append one `put`, returning its `seq`.
     pub fn put<D: Serialize>(&mut self, tbl: &str, id: &str, d: &D) -> Result<u64> {
+        self.refuse_while_held()?;
         self.reconcile_if_poisoned()?;
         let seq = self.writer.put(&mut self.lamport, tbl, id, d)?;
         self.note_own_head(seq);
@@ -170,6 +481,7 @@ impl AppLog {
 
     /// Append one tombstone (`§4.6`), returning its `seq`.
     pub fn del(&mut self, tbl: &str, id: &str) -> Result<u64> {
+        self.refuse_while_held()?;
         self.reconcile_if_poisoned()?;
         let seq = self.writer.del(&mut self.lamport, tbl, id)?;
         self.note_own_head(seq);
@@ -191,6 +503,7 @@ impl AppLog {
     where
         F: FnOnce(&mut Batch<'_>) -> Result<()>,
     {
+        self.refuse_while_held()?;
         self.reconcile_if_poisoned()?;
         let lines = self.writer.batch(&mut self.lamport, build)?;
         let seq = self.writer.seq();
@@ -262,6 +575,46 @@ impl AppLog {
             .close_until_reread("the file ends in the middle of a line");
     }
 
+    /// Where the unfinished line at the end of this node's own file starts, while the
+    /// file ends in the middle of a line (`§4.1`), as the last scan found it. Every
+    /// append is refused with [`Error::PartialLine`](crate::Error::PartialLine) until the
+    /// line is finished or [set aside](Self::set_aside_unfinished_line).
+    #[must_use]
+    pub fn unfinished_line(&self) -> Option<u64> {
+        self.unfinished
+    }
+
+    /// [`unfinished_line`](Self::unfinished_line), the first time it is asked after a scan
+    /// found that line, and `None` every other time, so the owner is told once.
+    pub(crate) fn newly_unfinished(&mut self) -> Option<u64> {
+        let found = self.unfinished?;
+        if self.unfinished_reported == Some(found) {
+            return None;
+        }
+        self.unfinished_reported = Some(found);
+        Some(found)
+    }
+
+    /// Move the bytes after the last newline of this node's own file into a file beside
+    /// it, then read the log again and take appends: the owner's confirmed action of
+    /// `spec/protocol.md §3.1` and `§4.1`. Nothing before the last newline changes.
+    ///
+    /// Returns `None`, changing nothing, when the file ends on a line boundary. A file
+    /// another program replaced is refused with
+    /// [`Error::LogReplaced`](crate::Error::LogReplaced), because it is not this node's
+    /// to change.
+    pub fn set_aside_unfinished_line(&mut self) -> Result<Option<SetAside>> {
+        let Some((file, bytes)) = self.writer.set_aside_tail(jiff::Timestamp::now())? else {
+            return Ok(None);
+        };
+        let recovered = self.scan()?;
+        Ok(Some(SetAside {
+            file,
+            bytes,
+            recovered,
+        }))
+    }
+
     /// A fresh view of every segment on disk.
     ///
     /// Rebuilt on each call rather than cached: another process, a restore, or a hand-run
@@ -291,25 +644,57 @@ impl AppLog {
     }
 
     /// [`rescan`](Self::rescan), leaving a replaced file unreported.
+    ///
+    /// A file of this node's own that ends in the middle of a line is
+    /// [`Error::PartialLine`](crate::Error::PartialLine), and the log takes no append
+    /// until a later scan reads the file to its end on a line boundary (`§4.1`).
     fn scan(&mut self) -> Result<Recovered> {
         let reader = Reader::open(&self.log_dir)?;
-        let recovered = reader::recover(
+        let mut recovered = reader::recover(
             &reader,
             &self.dev,
             self.lamport.get(),
             &self.heads,
             jiff::Timestamp::now(),
+            skips_unreadable(&self.slug),
         )?;
+        // Every whole line was read, so the counters follow them even while the writer
+        // stays closed over an unfinished line.
         self.lamport = recovered.lam;
         self.heads = recovered.heads.clone();
         self.misfiled = recovered.misfiled > 0;
+        if let Some(unfinished) = recovered.unfinished {
+            self.unfinished = Some(unfinished.offset);
+            self.close_over_unfinished_line();
+            return Err(crate::Error::PartialLine {
+                path: unfinished.segment,
+                offset: unfinished.offset,
+            });
+        }
+        self.unfinished = None;
         self.writer.reconcile(recovered.own_seq)?;
+        // Only a file newly left out is reported; one that reads again is forgotten, so
+        // it is reported again if it stops reading later.
+        let previous = std::mem::replace(
+            &mut self.unreadable_reported,
+            recovered
+                .unreadable
+                .iter()
+                .map(|left_out| left_out.segment.clone())
+                .collect(),
+        );
+        recovered
+            .unreadable
+            .retain(|left_out| !previous.contains(&left_out.segment));
+        report_unreadable(&self.slug, &recovered.unreadable);
         Ok(recovered)
     }
 
-    /// Record what this log now knows into `local/state.jsonl`.
+    /// Record what this log now knows into `local/state.jsonl`, including whether its own
+    /// head still waits for a pass to confirm it.
     pub fn save_to(&self, state: &mut State) {
         state.set(&self.slug, self.lamport.get(), self.heads.clone());
+        state.set_unconfirmed(&self.slug, self.unconfirmed);
     }
 
     /// The app slug.
@@ -507,6 +892,55 @@ mod tests {
             log.del("note", "a").unwrap_err(),
             crate::Error::PartialLine { .. }
         ));
+    }
+
+    /// `§4.1`: a log can be closed both because its own head waits for a pass and because
+    /// its own file ends in the middle of a line. Opening it after the pass leaves it closed
+    /// over the line, and the rows kept meanwhile are neither lost nor written after the
+    /// line; they are written once the owner sets the line aside.
+    #[test]
+    fn rows_kept_while_held_wait_for_an_unfinished_line_to_be_set_aside() {
+        let root = tempfile::tempdir().unwrap();
+        let path = {
+            let mut log = a_log(root.path());
+            log.put("note", "a", &serde_json::json!({})).unwrap();
+            log.path().to_path_buf()
+        };
+        {
+            use std::io::Write as _;
+            let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
+            file.write_all(br#"{"seq":2,"lam":2,"ts":"2026-09-05T00:0"#)
+                .unwrap();
+        }
+        let mut log = a_log(root.path());
+        assert!(log.unfinished_line().is_some());
+        log.hold_until_confirmed();
+
+        log.put_when_open("note", "kept", &serde_json::json!({}))
+            .unwrap();
+        assert!(matches!(
+            log.put("note", "b", &serde_json::json!({})).unwrap_err(),
+            crate::Error::OwnLogHeld { .. }
+        ));
+        let before = fs::read(&path).unwrap();
+
+        assert!(log.confirm().unwrap(), "the hold is lifted");
+        assert_eq!(log.hold(), None);
+        assert_eq!(fs::read(&path).unwrap(), before, "nothing after the tear");
+        assert!(matches!(
+            log.put("note", "b", &serde_json::json!({})).unwrap_err(),
+            crate::Error::PartialLine { .. }
+        ));
+
+        assert!(log.set_aside_unfinished_line().unwrap().is_some());
+        log.write_kept_rows().unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert_eq!(text.lines().count(), 2, "{text}");
+        assert!(
+            text.lines().nth(1).unwrap().contains(r#""id":"kept""#),
+            "{text}"
+        );
+        assert_eq!(log.put("note", "b", &serde_json::json!({})).unwrap(), 3);
     }
 
     /// `§3.1`: a writer closed by a failed append whose file is then replaced by one it

@@ -1326,6 +1326,42 @@ fn test_spec_app_contract_4_5_a_name_that_is_not_a_plain_identifier_is_refused_a
     assert_eq!(plain.tables[0].columns[1].name, "order");
 }
 
+/// `spec/app-contract.md §4.5` — a table may not be named for a Windows device, in any
+/// letter case, on any platform, and the refusal names the table.
+///
+/// A table name becomes a file name in a snapshot (`spec/protocol.md §5.1`), and Windows
+/// opens the device instead of a file for `con.csv` or `nul.sqlite`. Refusing the name
+/// everywhere means an app that loads on one computer loads on every other. A column or
+/// a view never becomes a file, so either may still use such a name.
+#[test]
+fn test_spec_app_contract_4_5_a_table_named_for_a_windows_device_is_refused_at_load() {
+    for name in [
+        "con", "CON", "Prn", "aux", "nul", "NUL", "com1", "COM5", "com9", "lpt1", "Lpt7", "LPT9",
+    ] {
+        let schema = format!("CREATE TABLE {name} (id VARCHAR PRIMARY KEY, v VARCHAR);");
+        let error = Schema::parse(&schema).unwrap_err().to_string();
+        assert!(
+            error.contains(&format!("table name `{name}`")),
+            "{schema}: {error}"
+        );
+        assert!(error.contains("device"), "{schema}: {error}");
+        assert!(error.contains("Rename it"), "{schema}: {error}");
+    }
+
+    let plain = Schema::parse(
+        "CREATE TABLE console (id VARCHAR PRIMARY KEY, con VARCHAR, nul BIGINT);
+         CREATE TABLE com10 (id VARCHAR PRIMARY KEY);
+         CREATE TABLE lpt (id VARCHAR PRIMARY KEY);
+         CREATE TABLE aux_notes (id VARCHAR PRIMARY KEY);
+         CREATE VIEW prn AS SELECT id FROM console;",
+    )
+    .unwrap();
+    let tables: Vec<&str> = plain.tables.iter().map(|t| t.name.as_str()).collect();
+    assert_eq!(tables, ["aux_notes", "com10", "console", "lpt"]);
+    assert_eq!(plain.tables[2].columns[0].name, "con");
+    assert_eq!(plain.views[0].name, "prn");
+}
+
 /// `spec/data-dictionary.md §5` — a name that starts with `pv_`, in any letter case, is
 /// the framework's: a table, view or index an app declares with one is refused when the
 /// schema is read, and the refusal names it.
@@ -1888,7 +1924,7 @@ fn test_sys_materializes_the_bootstrap_rows() {
             |row| row.get(0),
         )
         .unwrap();
-    assert_eq!(tables, 9);
+    assert_eq!(tables, 10);
 
     // §4's views resolve, `v_health` included: a first run is the replay, with no snapshot.
     let devices: i64 = node

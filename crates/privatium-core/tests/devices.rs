@@ -61,8 +61,13 @@ fn device_row(label: &str, user_agent: &str) -> Value {
     })
 }
 
+/// The address a device on the network uses for the node in these tests: a documentation
+/// address, so the test lists it the way an owner lists a name under `allowed_hosts`.
+const NODE_ADDRESS: &str = "192.0.2.1";
+
 fn handler(root: &tempfile::TempDir) -> Handler {
     let mut node = Node::open(root.path()).unwrap();
+    node.config_mut().node.allowed_hosts = vec![NODE_ADDRESS.into()];
     let report = node
         .load_apps(&[AppRoot::bundled(common::repo_apps_dir())])
         .unwrap();
@@ -116,7 +121,7 @@ fn lan(method: Method, path: &str) -> Request {
     let mut request = axum::http::Request::builder()
         .method(method)
         .uri(path)
-        .header("host", "192.0.2.1:8420")
+        .header("host", format!("{NODE_ADDRESS}:8420"))
         .header("accept", "application/json")
         .body(Body::empty())
         .unwrap();
@@ -801,6 +806,62 @@ fn test_spec_3_2_last_seen_at_is_written_at_most_hourly() {
     ));
 }
 
+/// `spec/data-dictionary.md §3.2b` — revoking a device writes one `sys_device_revocation`
+/// row beside the `revoked_at` put, naming this node as the one that revoked and keeping
+/// the reason; revoking again writes nothing. A row revoked by `revoked_at` alone, as
+/// earlier builds revoked one, gains its record when the owner revokes it again, and its
+/// `sys_device` row is not written a second time.
+#[test]
+fn test_spec_3_2b_revoking_a_device_writes_one_revocation_row() {
+    const LEGACY: &str = "c4pp9v3r";
+    let root = tempfile::tempdir().unwrap();
+    let mut node = Node::open(root.path()).unwrap();
+    let mut legacy = device_row("Old tablet", "synthetic agent");
+    legacy["revoked_at"] = json!("2026-09-05T12:00:00.000Z");
+    node.sys_log_mut()
+        .put(
+            sys::DEVICE,
+            DEVICE,
+            &device_row("Pixel 9", "synthetic agent"),
+        )
+        .unwrap();
+    node.sys_log_mut()
+        .put(sys::DEVICE, LEGACY, &legacy)
+        .unwrap();
+    node.refresh().unwrap();
+    let lines = |node: &Node, tbl: &str, id: &str| -> Vec<Value> {
+        std::fs::read_to_string(node.paths().app_log(sys::SLUG, node.id()))
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .filter(|event| event["tbl"] == tbl && event["id"] == id)
+            .collect()
+    };
+    let t0 = at("2026-09-06T12:00:00.000Z");
+    node.revoke_device(DEVICE, Some("Lost on a train"), t0)
+        .unwrap();
+    let records = lines(&node, "sys_device_revocation", DEVICE);
+    assert_eq!(records.len(), 1, "one revocation row");
+    assert_eq!(records[0]["op"], "put");
+    let record = &records[0]["d"];
+    assert_eq!(record["revoked_at"], "2026-09-06T12:00:00.000Z");
+    assert_eq!(record["revoked_by"], node.id().as_str());
+    assert_eq!(record["reason"], "Lost on a train");
+    assert_eq!(lines(&node, sys::DEVICE, DEVICE).len(), 2);
+    node.revoke_device(DEVICE, None, t0).unwrap();
+    assert_eq!(lines(&node, "sys_device_revocation", DEVICE).len(), 1);
+    assert_eq!(lines(&node, sys::DEVICE, DEVICE).len(), 2);
+
+    assert!(lines(&node, "sys_device_revocation", LEGACY).is_empty());
+    node.revoke_device(LEGACY, None, t0).unwrap();
+    assert_eq!(lines(&node, "sys_device_revocation", LEGACY).len(), 1);
+    assert_eq!(
+        lines(&node, sys::DEVICE, LEGACY).len(),
+        1,
+        "the row already said revoked"
+    );
+}
+
 // ---------------------------------------------------------------------------------------
 // §6.1 — the display name
 // ---------------------------------------------------------------------------------------
@@ -1478,15 +1539,33 @@ async fn test_spec_9_2_the_pairing_card_reports_an_admission_only_once_it_ends()
 }
 
 /// `spec/protocol.md §2.3.1` — the Space settings page names the way back an expired
-/// space has: re-admission while another space of its cluster is active, and its own
-/// renewal at the next start or daily check once it is the only active space.
+/// space has: re-admission while another space of its cluster is recorded, whatever
+/// expiry its row records, or revoking that space on the devices page if it is gone for
+/// good; and its own renewal at the next start or daily check once no other space is
+/// left. The revoke button works while the space serves its owner alone.
 #[tokio::test]
 async fn test_spec_2_3_1_the_space_page_names_the_way_back_for_an_expired_space() {
     let root = tempfile::tempdir().unwrap();
     {
         let mut node = Node::open(root.path()).unwrap();
         let cluster = node.identity().cluster_id().as_str().to_owned();
-        let until = jiff::Timestamp::now() + jiff::SignedDuration::from_hours(24 * 100);
+        // The other space's row was last refreshed long ago, so its recorded expiry has
+        // passed too.
+        let until = jiff::Timestamp::now() - jiff::SignedDuration::from_hours(24 * 30);
+        node.sys_log_mut()
+            .put(
+                sys::DEVICE,
+                "c4mm9t3r",
+                &json!({
+                    "kind": "node",
+                    "replica": true,
+                    "ed25519_pub": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+                    "x25519_pub": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+                    "paired_at": "2026-09-06T10:00:00.000Z",
+                    "paired_via": "lan",
+                }),
+            )
+            .unwrap();
         node.sys_log_mut()
             .put(
                 sys::NODE,
@@ -1513,27 +1592,28 @@ async fn test_spec_2_3_1_the_space_page_names_the_way_back_for_an_expired_space(
     let h = handler(&root);
     let page = body_of(h.handle(owner(Method::GET, "/settings")).await).await;
     assert!(page.contains("until it is re-admitted"), "{page}");
-    assert!(!page.contains("only active space"), "{page}");
-    // The other space is revoked, so this one is the only active space of its cluster.
-    {
-        let mut node = h.node().lock().unwrap();
-        node.sys_log_mut()
-            .put(
-                sys::REVOCATION,
-                "c4mm9t3r",
-                &json!({ "revoked_at": "2026-09-07T00:00:00.000Z", "revoked_by": "as3nn9tm" }),
-            )
-            .unwrap();
-        node.refresh().unwrap();
-    }
+    assert!(page.contains("gone for good"), "{page}");
+    assert!(page.contains("href=\"/settings/devices\""), "{page}");
+    assert!(!page.contains("No other space of its cluster"), "{page}");
+    assert_clean("/settings for an expired space with another space", &page);
+
+    // The owner revokes the other space from the devices page.
+    let devices = body_of(h.handle(owner(Method::GET, "/settings/devices")).await).await;
+    assert!(
+        devices.contains("action=\"/settings/devices/c4mm9t3r/revoke\""),
+        "{devices}"
+    );
+    let revoked = h
+        .handle(form(&h, "/settings/devices/c4mm9t3r/revoke", ""))
+        .await;
+    assert_eq!(revoked.status(), StatusCode::SEE_OTHER);
+    assert!(h.node().lock().unwrap().node_revoked("c4mm9t3r").unwrap());
+
     let page = body_of(h.handle(owner(Method::GET, "/settings")).await).await;
-    assert!(page.contains("only active space in its cluster"), "{page}");
+    assert!(page.contains("No other space of its cluster"), "{page}");
     assert!(page.contains("restart Privatium"), "{page}");
     assert!(!page.contains("until it is re-admitted"), "{page}");
-    assert_clean(
-        "/settings for an expired space with no other active space",
-        &page,
-    );
+    assert_clean("/settings for an expired space with no other space", &page);
 }
 
 /// `spec/cli.md §5.1` PV401–PV407, over the join form, the *Admit a space* button and
@@ -1692,4 +1772,45 @@ async fn test_settings_join_form_keeps_the_address_and_ties_the_error_to_its_fie
     assert_eq!(join_field(&page, "join-url"), (false, false, None));
     assert_eq!(join_field(&page, "join-code"), (false, false, None));
     assert!(h.node().lock().unwrap().is_disposable().unwrap());
+}
+
+/// A space that refuses the address it was reached at answers the pairing socket with
+/// 403 (`spec/protocol.md §8.4`). The join form then says that the name is the problem
+/// and how the other space's owner can allow it, rather than that the address is not
+/// Privatium.
+#[tokio::test]
+async fn test_settings_join_form_says_how_to_allow_an_address_the_other_space_refuses() {
+    use std::io::{Read as _, Write as _};
+    let root = tempfile::tempdir().unwrap();
+    let h = handler(&root);
+    let refusing = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = refusing.local_addr().unwrap().port();
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = refusing.accept().unwrap();
+        let mut request = Vec::new();
+        let mut buffer = [0_u8; 1024];
+        while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+            let read = stream.read(&mut buffer).unwrap();
+            if read == 0 {
+                break;
+            }
+            request.extend_from_slice(&buffer[..read]);
+        }
+        stream
+            .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .unwrap();
+    });
+    let typed = format!("127.0.0.1:{port}");
+    let (status, page) = post_join(&h, &typed, "abyss acid").await;
+    server.join().unwrap();
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (invalid, focused, error) = join_field(&page, "join-url");
+    assert!(invalid && focused, "{page}");
+    let error = error.unwrap_or_default();
+    assert!(
+        error.contains("allowed_hosts") && error.contains("config.toml"),
+        "{error}"
+    );
+    assert!(!error.contains("not as Privatium"), "{error}");
+    assert_clean("node page after a refused address", &page);
 }

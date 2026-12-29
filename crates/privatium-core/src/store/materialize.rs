@@ -471,9 +471,7 @@ pub(crate) fn typed(column: &Column, raw: Option<&str>) -> Value {
                 Scalar::Number(n) => n.to_owned(),
                 _ => return Value::Null,
             };
-            Decimal::parse(&text).map_or(Value::Null, |d| {
-                Value::Text(d.with_scale(scale).to_string())
-            })
+            decimal_text(&text, scale)
         }
         Kind::Boolean => match scalar {
             Scalar::Bool(b) => Value::Integer(i64::from(b)),
@@ -504,15 +502,21 @@ pub(crate) fn typed_text(column: &Column, text: Option<&str>) -> Value {
             .trim()
             .parse::<i64>()
             .map_or(Value::Null, Value::Integer),
-        Kind::Decimal { scale } => Decimal::parse(text).map_or(Value::Null, |d| {
-            Value::Text(d.with_scale(scale).to_string())
-        }),
+        Kind::Decimal { scale } => decimal_text(text, scale),
         Kind::Boolean => match text.trim().to_ascii_lowercase().as_str() {
             "true" | "1" => Value::Integer(1),
             "false" | "0" => Value::Integer(0),
             _ => Value::Null,
         },
     }
+}
+
+/// A decimal padded or rounded to the column's scale, or NULL when it is not a decimal or
+/// would no longer fit the digit limit at that scale, as the write path refuses it.
+fn decimal_text(text: &str, scale: u8) -> Value {
+    Decimal::parse(text)
+        .and_then(|d| d.checked_with_scale(scale))
+        .map_or(Value::Null, |d| Value::Text(d.to_string()))
 }
 
 /// What a raw JSON value is, by its first character — which is all `§2.1` needs.
@@ -632,6 +636,25 @@ mod tests {
             Value::Text("[]".into())
         );
         assert_eq!(typed_text(&t.columns[0], None), Value::Null);
+    }
+
+    /// A decimal that would pass the digit limit once padded to the declared scale is NULL,
+    /// the same as any other value that is not its type, rather than a saturated number.
+    #[test]
+    fn a_decimal_too_long_for_its_scale_is_null() {
+        let amount = column("amount", "DECIMAL(18,4)");
+        let fits = "9".repeat(crate::store::decimal::MAX_DIGITS - 4);
+        let padded = format!("{fits}.0000");
+        assert_eq!(
+            typed(&amount, Some(&format!("\"{fits}\""))),
+            Value::Text(padded.clone())
+        );
+        assert_eq!(typed_text(&amount, Some(&fits)), Value::Text(padded));
+        for long in [format!("9{fits}"), "9".repeat(35)] {
+            assert_eq!(typed(&amount, Some(&format!("\"{long}\""))), Value::Null);
+            assert_eq!(typed(&amount, Some(&long)), Value::Null, "as a JSON number");
+            assert_eq!(typed_text(&amount, Some(&long)), Value::Null);
+        }
     }
 
     /// The table a tier loads into has `id` first, storage types, the declared type as a

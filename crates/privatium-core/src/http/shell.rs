@@ -130,6 +130,9 @@ pub struct Frame {
     /// `ui.navigation`: whether the frame's main region swaps the app's next page in
     /// place (`spec/lua-api.md §4.1`, `spec/protocol.md §8.3.1`).
     pub navigation: crate::app::manifest::Navigation,
+    /// Why this node saves nothing of its own in the app for now, in the owner's words,
+    /// shown below the bar while it lasts (`spec/protocol.md §4.1`, `§10.2`).
+    pub held: Option<String>,
 }
 
 /// The three pieces the node inserts into a document an app owns (`spec/app-contract.md
@@ -201,6 +204,7 @@ impl Frame {
             static_dir: dir.map(std::path::Path::to_path_buf),
             chrome: manifest.ui.chrome,
             navigation: manifest.ui.navigation,
+            held: None,
         }
     }
 
@@ -455,6 +459,21 @@ fn write_header(out: &mut String, spec: &PageSpec<'_>) {
         let _ = write!(out, "<li><a href=\"{href}\">{label}</a></li>");
     }
     out.push_str("</ul></nav></details>\n</nav>\n</header>\n");
+    if let Some(text) = spec.app.and_then(|(frame, _)| frame.held.as_deref()) {
+        write_held(out, text);
+    }
+}
+
+/// The notice below the bar of an app this node saves nothing of its own in for now:
+/// what happened and what to do, with its tone as an icon as well as a color.
+fn write_held(out: &mut String, text: &str) {
+    let _ = writeln!(
+        out,
+        "<div id=\"pv-held\" class=\"pv-notice {} pv-held\" role=\"status\">{}<div>{}</div></div>",
+        NoticeKind::Warn.class(),
+        NoticeKind::Warn.icon(),
+        escape(text)
+    );
 }
 
 /// The footer of `spec/lua-api.md §4.1`: the project link, the status slot `chrome.js`
@@ -542,6 +561,9 @@ pub fn launcher(cx: &Context<'_>, notice: Option<&Notice>) -> Result<String> {
     let mut body = String::new();
     if let Some(notice) = notice {
         write_notice(&mut body, notice);
+    }
+    if let Some(text) = cx.node.own_records_notice() {
+        write_held(&mut body, &text);
     }
     let welcome = cx.owner && cx.node.welcome_asked();
     if welcome {
@@ -817,6 +839,12 @@ fn node_page(
     let (display_name, pubkey, created_at, protocol, build) =
         row.into_iter().next().unwrap_or_default();
 
+    // `_sys`'s own alert cannot be written while its file takes no append, so the page
+    // says it from what the node knows (`spec/protocol.md §4.1`).
+    if node.sys_log().unfinished_line().is_some() {
+        body.push_str(&unfinished_notice(cx, sys::SLUG, "Privatium"));
+    }
+
     body.push_str("<div class=\"pv-card\"><h3>");
     body.push_str(&icon("info-circle"));
     body.push_str(" This space</h3>\n<dl>\n");
@@ -1012,6 +1040,24 @@ fn apps_page(cx: &Context<'_>, body: &mut String) -> Result<()> {
             dl(body, "Events (this space)", &app.log().seq().to_string());
         }
         body.push_str("</dl>\n");
+        if let Some(app) = loaded
+            && app.log().unfinished_line().is_some()
+        {
+            body.push_str(&unfinished_notice(
+                cx,
+                &row.slug,
+                row.title.as_deref().unwrap_or(&row.slug),
+            ));
+        }
+        if let Some(app) = loaded {
+            let left_out: Vec<&str> = app.store().left_out().collect();
+            if !left_out.is_empty() {
+                body.push_str(&unreadable_notice(
+                    row.title.as_deref().unwrap_or(&row.slug),
+                    &left_out,
+                ));
+            }
+        }
 
         // Both actions are the owner's alone, so a session is shown neither. Backup data
         // copies files, so it is offered for an app that did not load as long as the app
@@ -1242,6 +1288,169 @@ pub fn clear_page(cx: &Context<'_>, slug: &str, error: Option<&str>) -> Result<S
         back = SettingsPage::Apps.path()
     );
     settings_frame(cx, SettingsPage::Apps, "Clear data", None, &body)
+}
+
+/// Where the owner confirms setting aside the unfinished line at the end of this node's
+/// own log file for `slug`: on the Space page for `_sys`, and under the app otherwise.
+pub(crate) fn set_aside_path(slug: &str) -> String {
+    if slug == sys::SLUG {
+        "/settings/incomplete-line".to_owned()
+    } else {
+        format!("/settings/apps/{slug}/incomplete-line")
+    }
+}
+
+/// The alert a settings page shows while this node's own log file for `slug` ends in an
+/// incomplete line (`spec/protocol.md §4.1`), with a link to the page that sets it aside
+/// for the owner. `title` names the app, or Privatium for `_sys`. Shown as an alert, with
+/// its icon and its words, so it does not depend on color.
+fn unfinished_notice(cx: &Context<'_>, slug: &str, title: &str) -> String {
+    let title = escape(title);
+    let what = if slug == sys::SLUG {
+        "Privatium's own history file on this computer ends in an incomplete line. You can \
+         still see your settings, devices and apps, but Privatium saves no changes to them \
+         until the line is set aside."
+            .to_owned()
+    } else {
+        format!(
+            "The history file of {title} on this computer ends in an incomplete line. You can \
+             still read its records, but {title} saves nothing new until the line is set aside."
+        )
+    };
+    let next = if cx.owner {
+        format!(
+            "<p><a href=\"{}\" class=\"pv-btn\">{} Set aside the incomplete line\
+             <span class=\"pv-visually-hidden\"> for {title}</span></a></p>",
+            escape(&set_aside_path(slug)),
+            icon("file-earmark-x")
+        )
+    } else {
+        "<p>The owner can set it aside in Settings on this space's own computer.</p>".to_owned()
+    };
+    format!(
+        "<div class=\"pv-notice pv-notice-alert\">{}<div><p>{what} A power cut, a crash or a \
+         full disk during a write leaves one behind.</p>{next}</div></div>\n",
+        icon("shield-exclamation")
+    )
+}
+
+/// The warning an app's card shows while the app is served without another device's log
+/// files that could not be read (`spec/protocol.md §10.5`): which files, and what the
+/// owner can do. `title` names the app. Shown with its icon and its words, so it does
+/// not depend on color.
+fn unreadable_notice(title: &str, files: &[&str]) -> String {
+    let title = escape(title);
+    let names = files
+        .iter()
+        .map(|file| format!("<code>{}</code>", escape(file)))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let (some, which, changes) = if files.len() == 1 {
+        ("a history file", "it", "it next changes")
+    } else {
+        ("history files", "them", "they next change")
+    };
+    format!(
+        "<div class=\"pv-notice pv-notice-warn\">{}<div><p>Some records of {title} from \
+         other devices are not shown, because Privatium cannot read {some} on this \
+         computer: {names}.</p><p>If a file sync program keeps this folder, let it download \
+         {which}, for example by keeping the folder on this computer. Otherwise check that \
+         your user account may read {which}. Privatium reads {which} when it next starts, or \
+         when {changes}.</p></div></div>\n",
+        icon("exclamation-triangle")
+    )
+}
+
+/// The page that confirms setting aside the incomplete line at the end of this node's own
+/// log file for `slug`: `GET /settings/apps/<slug>/incomplete-line`, or
+/// `/settings/incomplete-line` for `_sys` (`spec/protocol.md §3.1`, `§4.1`).
+///
+/// A page of its own instead of a browser confirm box, so it works without scripts and
+/// says, before the owner agrees, which bytes move, where they go, and that every whole
+/// line stays. It also names the other way out, a backup that holds the line whole. When
+/// the file ends on a line boundary, the page says there is nothing to set aside and
+/// offers no form.
+pub fn set_aside_page(cx: &Context<'_>, slug: &str) -> Result<String> {
+    let (log, title, page) = if slug == sys::SLUG {
+        (
+            cx.node.sys_log(),
+            "Privatium's own records".to_owned(),
+            SettingsPage::Node,
+        )
+    } else {
+        let app = cx
+            .node
+            .app(slug)
+            .ok_or_else(|| crate::Error::AppNotLoaded {
+                slug: slug.to_owned(),
+            })?;
+        (
+            app.log(),
+            app.manifest().app.title.clone(),
+            SettingsPage::Apps,
+        )
+    };
+    let safe_title = escape(&title);
+    let back = if slug == sys::SLUG {
+        page.path().to_owned()
+    } else {
+        format!("{}#app-{}", page.path(), escape(slug))
+    };
+    let mut body = String::new();
+    let _ = writeln!(
+        body,
+        "<section class=\"pv-card\" aria-labelledby=\"set-aside-heading\">\
+         <h3 id=\"set-aside-heading\">{} Set aside the incomplete line in {safe_title}</h3>",
+        icon("file-earmark-x")
+    );
+    let Some(offset) = log.unfinished_line() else {
+        let _ = writeln!(
+            body,
+            "<p>The history file of {safe_title} on this computer ends with a whole line, so \
+             there is nothing to set aside.</p>\
+             <div class=\"pv-actions\"><a href=\"{back}\" class=\"pv-btn\">Back</a></div></section>"
+        );
+        return settings_frame(cx, page, "Set aside the incomplete line", None, &body);
+    };
+    let file = log
+        .path()
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let bytes = std::fs::metadata(log.path())
+        .map(|meta| meta.len().saturating_sub(offset))
+        .unwrap_or(0);
+    let action = set_aside_path(slug);
+    let _ = writeln!(
+        body,
+        "<p>The history file <code>{file}</code> of {safe_title} on this computer ends with \
+         {} that do not make a whole line. A power cut, a crash or a full disk during a \
+         write leaves this behind. Until the line is set aside, Privatium saves nothing new \
+         there.</p>\
+         <p>Setting it aside moves only those bytes into a new file in the same folder. Its \
+         name is the history file's name followed by the date and time and \
+         <code>.incomplete</code>. Every whole line stays as it is, and nothing is deleted. \
+         Privatium never reads the new file, so you can open it, or delete it once you are \
+         sure you do not need it.</p>\
+         <p>If a backup holds this line whole, you can restore the file from the backup \
+         instead. <a href=\"{PROJECT_URL}/blob/main/docs/backup-and-restore.md#an-incomplete-line-at-the-end-of-a-log-file\">How \
+         to fix an incomplete line</a>.</p>\
+         <form method=\"post\" action=\"{action}\">{token}\
+         <div class=\"pv-actions\">\
+         <button type=\"submit\" class=\"pv-btn pv-btn-danger\">{icon} Set aside the \
+         incomplete line</button>\
+         <a href=\"{back}\" class=\"pv-btn\">Cancel</a></div></form></section>",
+        if bytes == 1 {
+            "1 byte".to_owned()
+        } else {
+            format!("{bytes} bytes")
+        },
+        file = escape(&file),
+        action = escape(&action),
+        token = cx.csrf.field(&action),
+        icon = icon("file-earmark-x"),
+    );
+    settings_frame(cx, page, "Set aside the incomplete line", None, &body)
 }
 
 /// Rows in one of an app's tables, through the sandboxed connection the data API also

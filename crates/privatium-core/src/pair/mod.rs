@@ -24,6 +24,8 @@
 
 use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use curve25519_dalek::scalar::Scalar;
@@ -40,6 +42,33 @@ pub mod spake2;
 pub use code::{Code, CodeError, GLYPHS, Glyph, WORDS};
 pub use join::{JoinClient, JoinNode, JoinOutcome};
 pub use node::{Admission, AdmitPending, PairOutcome};
+
+/// The node's one pairing operation at a time (`spec/protocol.md §7.5`): an outgoing
+/// join, or an incoming exchange from its accepted start to its end. Two that overlapped
+/// would each act on what the node was when it began, such as its cluster or whether it
+/// may still join another. The node and the handler that serves it share one slot, so
+/// `Node::join` takes the same turn as the handler's joins and exchanges.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct PairingSlot(Arc<AtomicBool>);
+
+/// The turn of the operation that holds the [`PairingSlot`], given back when dropped.
+pub(crate) struct PairingTurn(Arc<AtomicBool>);
+
+impl PairingSlot {
+    /// The turn, or `None` while another operation holds it.
+    pub(crate) fn take(&self) -> Option<PairingTurn> {
+        self.0
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok()
+            .map(|_| PairingTurn(Arc::clone(&self.0)))
+    }
+}
+
+impl Drop for PairingTurn {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
 
 /// The outcome of a join (`spec/protocol.md §2.3.1`, `spec/app-contract.md §6`): the
 /// cluster this node now belongs to, the node on the other side, whether this node was
@@ -160,6 +189,10 @@ pub enum PairError {
         "cannot finish: a space paired, joined, admitted or revoked something meanwhile; open a new window and try again"
     )]
     Changed,
+    /// The node is already running a pairing operation: an outgoing join, or another
+    /// device's or node's exchange (`§7.5`). Refused before the attempt is counted.
+    #[error("the space is busy with another pairing; wait a moment and try again")]
+    Busy,
 }
 
 impl PairError {
@@ -168,7 +201,7 @@ impl PairError {
     pub fn close_code(&self) -> u16 {
         match self {
             Self::Closed => 4404,
-            Self::RateLimited | Self::Exhausted => 4429,
+            Self::RateLimited | Self::Exhausted | Self::Busy => 4429,
             Self::WrongCode => 4401,
             Self::Format | Self::Ttl | Self::Admit => 4400,
             Self::WindowKind { .. }
@@ -639,6 +672,7 @@ mod tests {
             PairError::DeviceKnown,
             PairError::Ttl,
             PairError::Changed,
+            PairError::Busy,
         ];
         for refusal in refusals {
             let text = refusal.to_string();

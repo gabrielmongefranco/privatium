@@ -248,7 +248,9 @@ async fn test_spec_9_2_unauthenticated_leaks_nothing() {
         assert!(!text.contains(forbidden), "{forbidden} in {text}");
     }
 
-    // Outside the bootstrap set, an unauthenticated peer sees a pairing refusal (§8.4).
+    // Outside the bootstrap set, an unauthenticated peer that names the node by its mDNS
+    // name sees a pairing refusal (§8.4).
+    let mdns_name = format!("{id}.local:8420");
     for (path, _) in HOST_ROUTES {
         if path.starts_with("/static/")
             || matches!(
@@ -263,7 +265,10 @@ async fn test_spec_9_2_unauthenticated_leaks_nothing() {
             continue;
         }
         let response = handler
-            .handle(with_peer(get(path), "192.168.1.5:40000"))
+            .handle(with_host(
+                with_peer(get(path), "192.168.1.5:40000"),
+                &mdns_name,
+            ))
             .await;
         assert_eq!(response.status(), StatusCode::FORBIDDEN, "{path}");
         let text = body_of(response).await;
@@ -1372,6 +1377,199 @@ async fn test_settings_clear_data_refuses_a_missing_csrf_token() {
 }
 
 // ---------------------------------------------------------------------------------------
+// An incomplete line at the end of a log file (spec/protocol.md §3.1, §4.1)
+// ---------------------------------------------------------------------------------------
+
+/// The page that confirms setting aside the incomplete line for `cleared`.
+const SET_ASIDE: &str = "/settings/apps/cleared/incomplete-line";
+
+/// The same page for Privatium's own records.
+const SET_ASIDE_SYS: &str = "/settings/incomplete-line";
+
+/// What a write cut short leaves at the end of a file.
+const TORN: &str = r#"{"seq":3,"lam":3,"ts":"2026-12-"#;
+
+/// `write_cleared`'s handler again after the app's log was cut in the middle of a third
+/// line and the node restarted, with that log's path.
+fn torn_cleared(root: &tempfile::TempDir) -> (Handler, std::path::PathBuf) {
+    let (handler, log) = write_cleared(root);
+    drop(handler);
+    hand_append(&log, TORN, "");
+    (self::handler(root), log)
+}
+
+/// The apps page tells everyone that the app saves nothing new, and offers the owner a
+/// page that says what setting the line aside does before anything moves. The post
+/// moves only the bytes after the last newline, says where they went, and the app takes
+/// writes again.
+#[tokio::test]
+async fn test_settings_set_aside_moves_the_incomplete_line_of_an_app() {
+    let root = tempfile::tempdir().unwrap();
+    let (handler, log) = torn_cleared(&root);
+    let before = fs::read(&log).unwrap();
+    let whole = before.iter().rposition(|b| *b == b'\n').unwrap() + 1;
+
+    let apps = body_of(handler.handle(get("/settings/apps")).await).await;
+    assert!(apps.contains("ends in an incomplete line"), "{apps}");
+    assert!(apps.contains(&format!("href=\"{SET_ASIDE}\"")), "{apps}");
+    assert!(a11y::check(&apps, Unit::Document).is_empty());
+
+    let response = handler.handle(get(SET_ASIDE)).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let page = body_of(response).await;
+    let findings = a11y::check(&page, Unit::Document);
+    assert!(findings.is_empty(), "{findings:#?}");
+    assert!(page.contains(&format!("{} bytes", TORN.len())), "{page}");
+    assert!(page.contains("Every whole line stays as it is"), "{page}");
+    assert!(page.contains(&format!("action=\"{SET_ASIDE}\"")), "{page}");
+    assert!(page.contains("name=\"_csrf\""), "{page}");
+    assert_eq!(
+        fs::read(&log).unwrap(),
+        before,
+        "reading the page moves nothing"
+    );
+
+    let token = handler.csrf().token(SET_ASIDE);
+    let done = handler
+        .handle(post_form(SET_ASIDE, format!("_csrf={token}")))
+        .await;
+    assert_eq!(done.status(), StatusCode::OK);
+    let text = body_of(done).await;
+    assert!(text.contains("moved the incomplete line"), "{text}");
+    assert!(!text.contains("ends in an incomplete line"), "{text}");
+    assert!(a11y::check(&text, Unit::Document).is_empty());
+    assert_eq!(fs::read(&log).unwrap(), before[..whole]);
+
+    let mut node = handler.node().lock().unwrap();
+    let appended = node
+        .append(
+            "cleared",
+            privatium_core::Event::put(
+                "profile",
+                "c",
+                serde_json::json!({ "display_name": "Example" }),
+            ),
+        )
+        .unwrap();
+    assert_eq!(appended.seq, 3);
+}
+
+/// The post is the owner's act behind `csrf()`: without the token, or with a token
+/// issued for another form, nothing moves.
+#[tokio::test]
+async fn test_settings_set_aside_refuses_a_missing_csrf_token() {
+    let root = tempfile::tempdir().unwrap();
+    let (handler, log) = torn_cleared(&root);
+    let before = fs::read(&log).unwrap();
+    let other = handler.csrf().token("/settings/apps/cleared/clear");
+
+    for body in [
+        String::new(),
+        "_csrf=nope".to_owned(),
+        format!("_csrf={other}"),
+    ] {
+        let refused = handler.handle(post_form(SET_ASIDE, body)).await;
+        assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+        assert_eq!(fs::read(&log).unwrap(), before);
+    }
+    let sys_token = handler.csrf().token(SET_ASIDE_SYS);
+    let refused = handler
+        .handle(post_form(SET_ASIDE, format!("_csrf={sys_token}")))
+        .await;
+    assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+    assert_eq!(fs::read(&log).unwrap(), before);
+    assert_eq!(
+        handler
+            .handle(request(Method::DELETE, SET_ASIDE))
+            .await
+            .status(),
+        StatusCode::METHOD_NOT_ALLOWED
+    );
+}
+
+/// Privatium's own records: the Space page shows the alert, which cannot be written to
+/// the audit table while its log takes no append, and the same act sets the line aside.
+#[tokio::test]
+async fn test_settings_set_aside_moves_the_incomplete_line_of_the_space() {
+    let root = tempfile::tempdir().unwrap();
+    let sys_log = {
+        let node = Node::open(root.path()).unwrap();
+        node.paths().app_log("_sys", node.id())
+    };
+    hand_append(&sys_log, TORN, "");
+    let before = fs::read(&sys_log).unwrap();
+    let whole = before.iter().rposition(|b| *b == b'\n').unwrap() + 1;
+    let handler = handler(&root);
+
+    let space = body_of(handler.handle(get("/settings")).await).await;
+    assert!(
+        space.contains("Privatium's own history file on this computer ends in an incomplete line"),
+        "{space}"
+    );
+    assert!(
+        space.contains(&format!("href=\"{SET_ASIDE_SYS}\"")),
+        "{space}"
+    );
+    assert!(a11y::check(&space, Unit::Document).is_empty());
+    let page = body_of(handler.handle(get(SET_ASIDE_SYS)).await).await;
+    assert!(a11y::check(&page, Unit::Document).is_empty(), "{page}");
+    assert!(
+        page.contains(&format!("action=\"{SET_ASIDE_SYS}\"")),
+        "{page}"
+    );
+
+    let token = handler.csrf().token(SET_ASIDE_SYS);
+    let done = handler
+        .handle(post_form(SET_ASIDE_SYS, format!("_csrf={token}")))
+        .await;
+    assert_eq!(done.status(), StatusCode::OK);
+    let text = body_of(done).await;
+    assert!(text.contains("moved the incomplete line"), "{text}");
+    assert!(!text.contains("ends in an incomplete line"), "{text}");
+    assert_eq!(fs::read(&sys_log).unwrap(), before[..whole]);
+}
+
+/// An app served without another device's log file that cannot be read says so on its
+/// card, names the file and what to do, and the warning goes once the file reads again
+/// (`spec/protocol.md §10.5`). File modes are how the test makes the file unreadable.
+#[cfg(unix)]
+#[tokio::test]
+async fn test_settings_apps_names_a_log_file_of_another_device_that_cannot_be_read() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let root = tempfile::tempdir().unwrap();
+    let (handler, log) = write_cleared(&root);
+    drop(handler);
+    let peer = log.with_file_name("k7m2q9xf.jsonl");
+    hand_append(
+        &peer,
+        r#"{"seq":1,"lam":1,"ts":"2026-01-01T00:00:00.000Z","dev":"k7m2q9xf","app":"cleared","op":"put","tbl":"profile","id":"p","d":{"display_name":"Example"}}"#,
+        "\n",
+    );
+    fs::set_permissions(&peer, fs::Permissions::from_mode(0o000)).unwrap();
+    // An administrator account reads a file whatever its mode says, and then there is
+    // nothing here to check.
+    if fs::File::open(&peer).is_ok() {
+        return;
+    }
+    let handler = self::handler(&root);
+    let apps = body_of(handler.handle(get("/settings/apps")).await).await;
+    fs::set_permissions(&peer, fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(apps.contains("Some records of"), "{apps}");
+    assert!(apps.contains("<code>k7m2q9xf.jsonl</code>"), "{apps}");
+    assert!(apps.contains("file sync program"), "{apps}");
+    assert!(a11y::check(&apps, Unit::Document).is_empty());
+
+    hand_append(
+        &peer,
+        r#"{"seq":2,"lam":2,"ts":"2026-01-01T00:00:01.000Z","dev":"k7m2q9xf","app":"cleared","op":"put","tbl":"profile","id":"q","d":{"display_name":"Example"}}"#,
+        "\n",
+    );
+    let apps = body_of(handler.handle(get("/settings/apps")).await).await;
+    assert!(!apps.contains("Some records of"), "{apps}");
+}
+
+// ---------------------------------------------------------------------------------------
 // Backup data
 // ---------------------------------------------------------------------------------------
 
@@ -1427,7 +1625,8 @@ async fn assert_no_backup_was_made(handler: &Handler, path: &std::path::Path) {
 }
 
 /// **Backup data** downloads a zip that holds every file under the app's folder in
-/// `data/`, byte for byte, at the path it has there.
+/// `data/`, byte for byte, below a folder named after the app, so the zip file unzips to
+/// `<slug>/log/...`, the layout `privatium restore` reads.
 #[tokio::test]
 async fn test_backup_data_holds_every_file_of_the_app() {
     let root = tempfile::tempdir().unwrap();
@@ -1444,18 +1643,71 @@ async fn test_backup_data_holds_every_file_of_the_app() {
         "attachment; filename=\"cleared-backup.zip\""
     );
     let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
-    let zipped: std::collections::BTreeMap<String, Vec<u8>> = privatium_core::zip::entries(&bytes)
-        .unwrap()
+    let zipped: std::collections::BTreeMap<String, Vec<u8>> =
+        privatium_core::zip::entries(&bytes, privatium_core::zip::Limits::BACKUP)
+            .unwrap()
+            .into_iter()
+            .collect();
+    let on_disk: std::collections::BTreeMap<String, Vec<u8>> = files_below(&app_data)
         .into_iter()
+        .map(|(name, data)| (format!("cleared/{name}"), data))
         .collect();
-    let on_disk = files_below(&app_data);
     assert!(
-        on_disk.contains_key("snap/deep/extra.txt"),
+        on_disk.contains_key("cleared/snap/deep/extra.txt"),
         "{:?}",
         on_disk.keys()
     );
-    assert!(on_disk.keys().any(|name| name.starts_with("log/")));
+    assert!(on_disk.keys().any(|name| name.starts_with("cleared/log/")));
     assert_eq!(zipped, on_disk);
+}
+
+/// The zip file is sent as a stream, in pieces, with its whole length declared first, so
+/// the node never holds it in memory and a browser can tell a download that was cut
+/// short from a whole one. A `HEAD` request declares the same length and sends nothing.
+#[tokio::test]
+async fn test_backup_data_is_sent_in_pieces_with_its_length_declared() {
+    let root = tempfile::tempdir().unwrap();
+    let (handler, log) = write_cleared(&root);
+    let app_data = log.parent().unwrap().parent().unwrap().to_path_buf();
+    fs::create_dir_all(app_data.join("snap")).unwrap();
+    let large = b"Synthetic snapshot row.\n".repeat(20_000);
+    fs::write(app_data.join("snap").join("large.csv"), &large).unwrap();
+
+    let response = handler.handle(get(BACKUP)).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let declared: usize = header(&response, &axum::http::header::CONTENT_LENGTH)
+        .parse()
+        .unwrap();
+    let mut body = response.into_body();
+    let mut pieces = 0usize;
+    let mut bytes = Vec::new();
+    while let Some(frame) = std::future::poll_fn(|cx| Pin::new(&mut body).poll_frame(cx)).await {
+        if let Ok(data) = frame.unwrap().into_data() {
+            pieces += 1;
+            bytes.extend_from_slice(&data);
+        }
+    }
+    assert_eq!(bytes.len(), declared);
+    assert!(pieces > 1, "the zip file came in one piece");
+    let zipped = privatium_core::zip::entries(&bytes, privatium_core::zip::Limits::BACKUP).unwrap();
+    assert!(
+        zipped
+            .iter()
+            .any(|(name, data)| name == "cleared/snap/large.csv" && *data == large)
+    );
+
+    let head = handler.handle(request(Method::HEAD, BACKUP)).await;
+    assert_eq!(head.status(), StatusCode::OK);
+    assert_eq!(
+        header(&head, &axum::http::header::CONTENT_LENGTH),
+        declared.to_string()
+    );
+    assert!(
+        to_bytes(head.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .is_empty()
+    );
 }
 
 /// A file that cannot be read is not left out of the zip in silence: no file downloads,
@@ -1484,11 +1736,11 @@ async fn test_backup_data_makes_no_file_when_a_file_cannot_be_read() {
     let response = handler.handle(get(BACKUP)).await;
     assert_eq!(response.status(), StatusCode::OK);
     let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
-    let zipped = privatium_core::zip::entries(&bytes).unwrap();
+    let zipped = privatium_core::zip::entries(&bytes, privatium_core::zip::Limits::BACKUP).unwrap();
     assert!(
         zipped
             .iter()
-            .any(|(name, data)| name == "snap/keep-me.txt" && data == b"kept"),
+            .any(|(name, data)| name == "cleared/snap/keep-me.txt" && data == b"kept"),
         "{:?}",
         zipped.iter().map(|(name, _)| name).collect::<Vec<_>>()
     );
@@ -1769,10 +2021,14 @@ async fn test_spec_8_4_a_request_from_this_machines_own_address_is_the_owner() {
             "{ip}: loopback names are this machine"
         );
     }
-    // A peer that is not this machine — TEST-NET-1 — gets the bootstrap, whatever it
-    // sends as Host.
+    // A peer that is not this machine — TEST-NET-1 — gets the bootstrap when its Host
+    // names the node, here by the node's mDNS name.
+    let id = handler.node().lock().unwrap().id().as_str().to_owned();
     let stranger = handler
-        .handle(page("192.0.2.10".parse().unwrap(), "192.0.2.1:8420"))
+        .handle(page(
+            "192.0.2.10".parse().unwrap(),
+            &format!("{id}.local:8420"),
+        ))
         .await;
     let body = String::from_utf8(
         to_bytes(stranger.into_body(), usize::MAX)
@@ -1845,7 +2101,11 @@ async fn test_spec_8_4_a_request_through_a_proxy_on_this_machine_is_refused() {
     assert_eq!(direct.status(), StatusCode::OK);
     assert!(body_of(direct).await.contains("<h2>Settings</h2>"));
 
-    let mut stranger = with_peer(get("/settings"), "192.0.2.10:40000");
+    let id = handler.node().lock().unwrap().id().as_str().to_owned();
+    let mut stranger = with_host(
+        with_peer(get("/settings"), "192.0.2.10:40000"),
+        &format!("{id}.local:8420"),
+    );
     stranger
         .headers_mut()
         .insert("accept", "text/html".parse().unwrap());

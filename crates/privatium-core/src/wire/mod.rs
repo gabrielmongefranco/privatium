@@ -126,6 +126,8 @@ pub struct Handler {
     timeouts: channel::ChannelTimeouts,
     /// The `/ws` sockets that have not finished the handshake, which are bounded.
     handshakes: channel::Handshakes,
+    /// The one pairing operation this node runs at a time (`spec/protocol.md §7.5`).
+    pairing: crate::pair::PairingSlot,
 }
 
 impl std::fmt::Debug for Handler {
@@ -147,6 +149,7 @@ impl Handler {
         let auth = AuthLayer::for_adapter(node.id().clone());
         let mode = node.config().node.mode;
         let default_origin = format!("http://{}:{}", Ipv4Addr::LOCALHOST, node.config().node.port);
+        let pairing = node.pairing_slot.clone();
         Self {
             node: Arc::new(Mutex::new(node)),
             report: Arc::new(report),
@@ -159,6 +162,7 @@ impl Handler {
             revoked: tokio::sync::broadcast::channel(64).0,
             timeouts: channel::ChannelTimeouts::default(),
             handshakes: channel::Handshakes::default(),
+            pairing,
         }
     }
 
@@ -315,6 +319,7 @@ impl Handler {
         use http::auth::{Public, Session};
         request.extensions_mut().remove::<Public>();
         request.extensions_mut().remove::<http::auth::Bootstrap>();
+        request.extensions_mut().remove::<http::auth::UnknownHost>();
         let mode = self.mode;
         let path = request.uri().path().to_owned();
         if let Some(session) = request.extensions().get::<Session>().cloned() {
@@ -354,6 +359,33 @@ impl Handler {
         // its own keyboard — is the owner's (spec/protocol.md §8.4); the layer holds it
         // to the Host rule below.
         if peer.is_none_or(|p| http::auth::is_this_machine(p.ip())) {
+            return true;
+        }
+        // Another machine reaches the node only by a name the node answers to, so a page
+        // whose own name an attacker pointed here (DNS rebinding) gets nothing, not even
+        // the bootstrap set (`spec/protocol.md §8.4`). A request with no `Host` is refused.
+        let host = request
+            .headers()
+            .get(HOST)
+            .and_then(|host| host.to_str().ok())
+            .map(str::to_owned);
+        let named = match host {
+            Some(host) => {
+                // Copied out so the interface list is read without the node lock held.
+                let (id, allowed) = self
+                    .peek(|node| {
+                        (
+                            node.id().as_str().to_owned(),
+                            node.config().node.allowed_hosts.clone(),
+                        )
+                    })
+                    .await;
+                http::auth::host_names_this_node(&host, &id, &allowed)
+            }
+            None => false,
+        };
+        if !named {
+            request.extensions_mut().insert(http::auth::UnknownHost);
             return true;
         }
         if request.method() != Method::GET && request.method() != Method::HEAD {
@@ -530,6 +562,9 @@ impl Handler {
             }
             Route::AppClear { slug } => {
                 return self.app_clear(&slug, &path, request).await;
+            }
+            Route::SetAside { slug } => {
+                return self.set_aside(&slug, &path, request).await;
             }
             Route::AppBackup { slug } => {
                 return self.app_backup(&slug, request).await;
@@ -815,7 +850,8 @@ impl Handler {
                 let chrome = match app.manifest().ui.chrome {
                     Chrome::None => None,
                     Chrome::Standard => {
-                        let frame = shell::Frame::for_app(app.manifest(), mount, None);
+                        let mut frame = shell::Frame::for_app(app.manifest(), mount, None);
+                        frame.held = node.own_log_notice(slug);
                         let label = match api::display_name(&node) {
                             Ok(name) => name.unwrap_or_else(|| node.id().as_str().to_owned()),
                             Err(error) => return Err(Box::new(self.failure(&error))),
@@ -845,11 +881,14 @@ impl Handler {
                     };
                     Plan::Lua(Box::new(LuaPlan {
                         host: Arc::clone(host),
-                        frame: shell::Frame::for_app(
-                            app.manifest(),
-                            mount,
-                            app.dir().map(|dir| dir.join("static")).as_deref(),
-                        ),
+                        frame: shell::Frame {
+                            held: node.own_log_notice(slug),
+                            ..shell::Frame::for_app(
+                                app.manifest(),
+                                mount,
+                                app.dir().map(|dir| dir.join("static")).as_deref(),
+                            )
+                        },
                         node_label: match api::display_name(&node) {
                             Ok(name) => name.unwrap_or_else(|| node.id().as_str().to_owned()),
                             Err(error) => return Err(Box::new(self.failure(&error))),
@@ -1529,7 +1568,7 @@ fn ui_settings(node: &Node) -> UiSettings {
 
 /// `host[:port]` and nothing else: letters, digits, `.`, `-`, `:`, and brackets for IPv6.
 /// What may follow `http://` in a CSP `host-source`.
-fn is_authority(host: &str) -> bool {
+pub(crate) fn is_authority(host: &str) -> bool {
     !host.is_empty()
         && host.len() <= 255
         && host
@@ -1911,6 +1950,102 @@ mod tests {
             let allowed = handler.dispatch(ask(LINK, false)).await;
             assert_eq!(allowed.status(), StatusCode::OK);
         });
+    }
+
+    /// Setting aside the incomplete line at the end of a log is the owner's act: a paired
+    /// device is told the app saves nothing new but gets no button, and its request for
+    /// the page or with a valid token is refused, for an app and for the space, and
+    /// nothing moves.
+    #[test]
+    fn a_paired_device_cannot_set_aside_an_incomplete_line() {
+        use crate::app::AppRoot;
+        use crate::http::auth::{Session, SessionKind};
+        const PAGE: &str = "/settings/apps/notes/incomplete-line";
+        const SPACE: &str = "/settings/incomplete-line";
+        let root = tempfile::tempdir().unwrap();
+        let (apps, logs) = {
+            let mut node = Node::open(root.path()).unwrap();
+            let apps = node.paths().apps_dir();
+            std::fs::create_dir_all(apps.join("notes")).unwrap();
+            std::fs::write(
+                apps.join("notes").join("app.toml"),
+                "[app]\nslug = \"notes\"\ntitle = \"Notes\"\nversion = \"1.0.0\"\napi = 1\ntier = \"lua\"\n",
+            )
+            .unwrap();
+            std::fs::write(apps.join("notes").join("app.lua"), "").unwrap();
+            node.load_apps(&[AppRoot::local(apps.clone())]).unwrap();
+            node.append(
+                "notes",
+                crate::Event::put("note", "a", serde_json::json!({ "body": "Example" })),
+            )
+            .unwrap();
+            let logs = [
+                node.paths().app_log("notes", node.id()),
+                node.paths().app_log(crate::sys::SLUG, node.id()),
+            ];
+            (apps, logs)
+        };
+        let torn = |path: &std::path::Path| {
+            use std::io::Write as _;
+            let mut file = std::fs::OpenOptions::new().append(true).open(path).unwrap();
+            file.write_all(br#"{"seq":9,"lam":"#).unwrap();
+        };
+        for log in &logs {
+            torn(log);
+        }
+        let before: Vec<Vec<u8>> = logs.iter().map(|log| std::fs::read(log).unwrap()).collect();
+        let mut node = Node::open(root.path()).unwrap();
+        let report = node.load_apps(&[AppRoot::local(apps)]).unwrap();
+        assert!(node.app("notes").is_some(), "the app loaded");
+        let id = node.id().clone();
+        let handler = Handler::new(node, report);
+
+        let ask = |method: Method, path: &str, body: String| {
+            let mut request = axum::http::Request::builder()
+                .method(method)
+                .uri(path)
+                .header(
+                    axum::http::header::CONTENT_TYPE,
+                    "application/x-www-form-urlencoded",
+                )
+                .body(Body::from(body))
+                .unwrap();
+            request.extensions_mut().insert(Session {
+                device: id.clone(),
+                node: id.clone(),
+                x25519: String::new(),
+                kind: SessionKind::Device,
+            });
+            request
+        };
+        current_thread().block_on(async {
+            let apps_page = handler
+                .dispatch(ask(Method::GET, "/settings/apps", String::new()))
+                .await;
+            assert_eq!(apps_page.status(), StatusCode::OK);
+            let bytes = to_bytes(apps_page.into_body(), usize::MAX).await.unwrap();
+            let apps_page = String::from_utf8_lossy(&bytes).into_owned();
+            assert!(
+                apps_page.contains("ends in an incomplete line"),
+                "{apps_page}"
+            );
+            assert!(!apps_page.contains(PAGE), "{apps_page}");
+
+            for path in [PAGE, SPACE] {
+                let token = handler.csrf().token(path);
+                let page = handler
+                    .dispatch(ask(Method::GET, path, String::new()))
+                    .await;
+                assert_eq!(page.status(), StatusCode::FORBIDDEN, "{path}");
+                let post = handler
+                    .dispatch(ask(Method::POST, path, format!("_csrf={token}")))
+                    .await;
+                assert_eq!(post.status(), StatusCode::FORBIDDEN, "{path}");
+            }
+        });
+        for (log, before) in logs.iter().zip(before) {
+            assert_eq!(std::fs::read(log).unwrap(), before, "nothing moved");
+        }
     }
 
     /// A new space in the portable folder, on a computer whose platform folder holds

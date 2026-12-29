@@ -722,6 +722,40 @@ async fn test_spec_8_4_websocket_refuses_a_cross_origin_upgrade() {
     }
 }
 
+/// `spec/protocol.md §8.4` — after DNS rebinding, a page at `attacker.example` opens a
+/// WebSocket whose `Host` and `Origin` both name that domain, from another machine. Both
+/// WebSocket routes refuse it before the upgrade, with the message that says how the
+/// owner adds a name, while the same device naming this node still upgrades.
+#[tokio::test]
+async fn test_spec_8_4_websocket_refuses_a_host_that_does_not_name_this_node() {
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
+    let f = Fixture::new().await;
+    for path in ["/ws", "/ws/pair"] {
+        let upgrade = |host: String| {
+            let mut request = format!("ws://127.0.0.1:{}{path}", f.port)
+                .into_client_request()
+                .unwrap();
+            let headers = request.headers_mut();
+            headers.insert("host", host.parse().unwrap());
+            headers.insert("origin", format!("http://{host}").parse().unwrap());
+            tokio_tungstenite::connect_async(request)
+        };
+        match upgrade(format!("attacker.example:{}", f.port)).await {
+            Err(tokio_tungstenite::tungstenite::Error::Http(response)) => {
+                assert_eq!(response.status(), 403, "{path}");
+                let body = String::from_utf8_lossy(response.body().as_deref().unwrap_or_default())
+                    .into_owned();
+                assert!(body.contains("allowed_hosts"), "{path}: {body}");
+            }
+            other => panic!("{path} upgraded a rebound host: {:?}", other.map(|_| ())),
+        }
+        assert!(
+            upgrade(format!("127.0.0.1:{}", f.port)).await.is_ok(),
+            "{path} refused this node's own address"
+        );
+    }
+}
+
 /// `spec/protocol.md §8.4` — a page served through a proxy that holds a certificate has
 /// an `https` origin with the node's own host, and both WebSocket routes accept it. Any
 /// other host or port, and any other scheme, is still refused.
@@ -1007,6 +1041,142 @@ async fn test_spec_3_2_revoking_a_device_closes_its_open_channel_at_once() {
         .await
         .unwrap();
     assert!(matches!(next(&mut socket).await, Message::Close(Some(c)) if c.code == 4403.into()));
+}
+
+/// The device's row as this node's own `_sys` log last wrote it, and the highest `lam`
+/// that log holds.
+fn device_row_and_lam(f: &Fixture, device: &str) -> (serde_json::Value, u64) {
+    let node = f.handler.node().lock().unwrap();
+    let log = std::fs::read_to_string(node.paths().app_log("_sys", node.id())).unwrap();
+    let mut row = None;
+    let mut lam = 0;
+    for line in log.lines() {
+        let event: serde_json::Value = serde_json::from_str(line).unwrap();
+        lam = lam.max(event["lam"].as_u64().unwrap_or(0));
+        if event["tbl"] == "sys_device" && event["id"] == device {
+            row = Some(event["d"].clone());
+        }
+    }
+    (row.unwrap(), lam)
+}
+
+/// Another node's put of `row` for `device` at `lam`, taken in as sync takes it in.
+fn receive_device_put(f: &Fixture, device: &str, row: &serde_json::Value, lam: u64) {
+    const OTHER: &str = "c4pp9v3r";
+    let line = serde_json::json!({
+        "seq": 1,
+        "lam": lam,
+        "ts": privatium_core::log::now(),
+        "dev": OTHER,
+        "app": "_sys",
+        "op": "put",
+        "tbl": "sys_device",
+        "id": device,
+        "d": row,
+    });
+    let mut node = f.handler.node().lock().unwrap();
+    node.receive("_sys", OTHER, format!("{line}\n").as_bytes())
+        .unwrap();
+    node.refresh().unwrap();
+}
+
+/// Whether the node lists `device` as active, and the `revoked_at` its row holds.
+fn device_state(f: &Fixture, device: &str) -> (bool, Option<String>) {
+    let node = f.handler.node().lock().unwrap();
+    let conn = node.store().conn();
+    let active: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM v_device_active WHERE id = ?",
+            [device],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let revoked_at = conn
+        .query_row(
+            "SELECT revoked_at FROM sys_device WHERE id = ?",
+            [device],
+            |row| row.get(0),
+        )
+        .unwrap();
+    (active > 0, revoked_at)
+}
+
+/// Send a request on an open channel and assert the node closes the channel instead of
+/// answering it.
+async fn assert_request_refused(open: &mut Connection) {
+    open.request("GET", "/api/v1/health", "").await;
+    let message = next(&mut open.socket).await;
+    assert!(
+        matches!(message, Message::Close(_)),
+        "the request was answered: {message:?}"
+    );
+}
+
+/// Assert a new handshake from `paired` is closed with 4403.
+async fn assert_handshake_refused(f: &Fixture, paired: &ClientPaired) {
+    let mut socket = f.socket("/ws").await;
+    socket
+        .send(Message::Text(start(paired).1.into()))
+        .await
+        .unwrap();
+    assert!(matches!(next(&mut socket).await, Message::Close(Some(c)) if c.code == 4403.into()));
+}
+
+/// `spec/data-dictionary.md §3.2b`, `spec/protocol.md §8.3` — a revocation outlasts a
+/// later write to the device's row from a node that had not heard of it. That node's put
+/// carries a far higher `lam`, a newer `last_seen_at` and no `revoked_at`, so it wins the
+/// row (`spec/protocol.md §4.5`); the revocation row still refuses the device's open
+/// channel at its next request and its next handshake, and the devices list leaves it
+/// out.
+#[tokio::test]
+async fn test_spec_8_3_a_later_write_from_another_node_leaves_a_revoked_device_refused() {
+    let f = Fixture::new().await;
+    let paired = f.pair().await;
+    let mut open = f.connect(&paired).await;
+    let id = open.request("GET", "/api/v1/health", "").await;
+    assert_eq!(open.response(id).await.0, 200);
+    let (mut row, lam) = device_row_and_lam(&f, &paired.device);
+    f.handler
+        .node()
+        .lock()
+        .unwrap()
+        .revoke_device(&paired.device, None, jiff::Timestamp::now())
+        .unwrap();
+    row["last_seen_at"] = serde_json::json!(privatium_core::log::now());
+    receive_device_put(&f, &paired.device, &row, lam + 1000);
+    assert_eq!(
+        device_state(&f, &paired.device),
+        (false, None),
+        "the other node's put won the row and the device is still not active"
+    );
+    assert_request_refused(&mut open).await;
+    assert_handshake_refused(&f, &paired).await;
+}
+
+/// `spec/data-dictionary.md §3.2` — a row revoked as earlier builds revoked one, with
+/// `revoked_at` on its `sys_device` row and no revocation row, still counts as revoked:
+/// the devices list leaves it out, its open channel is refused at the next request and
+/// its next handshake is refused.
+#[tokio::test]
+async fn test_spec_3_2_a_row_revoked_by_revoked_at_alone_is_still_refused() {
+    let f = Fixture::new().await;
+    let paired = f.pair().await;
+    let mut open = f.connect(&paired).await;
+    let (mut row, _) = device_row_and_lam(&f, &paired.device);
+    row["revoked_at"] = serde_json::json!("2026-09-05T12:00:00.000Z");
+    {
+        let mut node = f.handler.node().lock().unwrap();
+        node.sys_log_mut()
+            .put("sys_device", &paired.device, &row)
+            .unwrap();
+        node.refresh().unwrap();
+    }
+    assert_eq!(
+        device_state(&f, &paired.device),
+        (false, Some("2026-09-05T12:00:00.000Z".to_owned()))
+    );
+    assert_request_refused(&mut open).await;
+    assert_handshake_refused(&f, &paired).await;
 }
 
 /// `spec/protocol.md §8.1`, `§2.3.2` — a node whose `identity/` was replaced (a new node

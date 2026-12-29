@@ -102,6 +102,7 @@ futures-util = { workspace = true }
 hmac        = { workspace = true }
 hkdf        = { workspace = true }
 include_dir = { workspace = true }
+flate2      = { workspace = true }
 mdns-sd = { version = "0.21.1", default-features = false }
 qrcode = { version = "0.14.1", default-features = false }
 # The client side of `/ws/pair` when a node joins a cluster (spec/protocol.md §2.3.1):
@@ -113,6 +114,23 @@ tokio-tungstenite = { workspace = true }
 # address from the node's own keyboard. The interface list is read here; the binary
 # already lists it for `--verbose`, so the graph gains no package.
 if-addrs = { workspace = true }
+
+# On Windows only: the access list that keeps identity/ and the private keys in it for the
+# owner's account and SYSTEM alone, and the check at start for files other accounts can open
+# (src/owner_only.rs). Windows has no file modes, and a portable folder or a folder on a
+# second drive often lets every account read what is made in it. Microsoft's own bindings,
+# MIT or Apache-2.0, already in the graph at this version (0.61.2) beneath tokio, mio and
+# socket2, and named by no RustSec advisory. The features are the security calls, the
+# folder call, the process token, and the constants of the access list format.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_SystemServices",
+    "Win32_System_Threading",
+] }
 
 [dev-dependencies]
 tempfile = { workspace = true }

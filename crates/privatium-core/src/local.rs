@@ -5,7 +5,8 @@
 // Last Modified: 2026-12-28
 // Summary: local/state.jsonl — the node-local state of spec/protocol.md §3. Never synced, never backed
 //          up, and never required for restore. It holds one record per app — the Lamport
-//          counter and the highest `seq` seen per device — the peer hints of
+//          counter, the highest `seq` seen per device, and whether the node's own head still
+//          waits for a pass to confirm it — the peer hints of
 //          spec/data-dictionary.md §3.7, and whether the first-start question of
 //          spec/app-contract.md §9 still waits for the owner's answer.
 // Notes: See README file for documentation and full license information.
@@ -74,6 +75,16 @@ pub struct Record {
     /// `#[serde(default)]` so a `state.jsonl` written without this field still loads.
     #[serde(default)]
     pub materialized: crate::store::Materialized,
+    /// Whether this node's own head in the log still waits for a completed sync pass with
+    /// another member of its cluster to confirm it (`spec/protocol.md §4.1`).
+    ///
+    /// The one fact in a record that the logs cannot give back: once the recovered heads
+    /// are written beside it, a later start finds them matching the files and has no
+    /// other way to know the head was never confirmed. Set while the log is held for
+    /// confirmation and cleared by the pass that confirms it. Written only while set, and
+    /// `#[serde(default)]` so a record without it reads as confirmed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unconfirmed: bool,
     /// When the record was written. For a human reading the file; nothing parses it.
     pub at: String,
 }
@@ -249,6 +260,11 @@ impl State {
             record.lam = lam;
             record.heads = heads;
         });
+    }
+
+    /// Record whether one app's own head still waits for a pass to confirm it.
+    pub fn set_unconfirmed(&mut self, app: &str, unconfirmed: bool) {
+        self.update(app, |record| record.unconfirmed = unconfirmed);
     }
 
     /// Record what one app's `cache/<slug>.sqlite` was built from.
@@ -491,6 +507,28 @@ mod tests {
         let path = dir.path().join("state.jsonl");
         fs::write(&path, "{\"welcome\":\"answered\",\"at\":\"x\"}\n").unwrap();
         assert!(!State::load(&path).unwrap().welcome_pending());
+    }
+
+    /// The pending confirmation survives a reload, is left alone by a change of heads,
+    /// and leaves the line as an older build wrote it once cleared.
+    #[test]
+    fn the_unconfirmed_flag_round_trips_and_defaults_to_false() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.jsonl");
+        fs::write(&path, "{\"app\":\"_sys\",\"lam\":2,\"at\":\"x\"}\n").unwrap();
+        let mut state = State::load(&path).unwrap();
+        assert!(!state.get("_sys").unwrap().unconfirmed);
+
+        state.set_unconfirmed("_sys", true);
+        state.set("_sys", 5, BTreeMap::new());
+        state.flush().unwrap();
+        let mut reloaded = State::load(&path).unwrap();
+        assert!(reloaded.get("_sys").unwrap().unconfirmed);
+
+        reloaded.set_unconfirmed("_sys", false);
+        reloaded.flush().unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("unconfirmed"), "{text}");
     }
 
     #[test]

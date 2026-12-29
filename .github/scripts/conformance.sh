@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Project:  Privatium™  |  File: .github/scripts/conformance.sh
 # Authors:  Gabriel Mongefranco (@gabrielmongefranco)
-# Created:  2026-09-05  |  Modified: 2026-12-28
+# Created:  2026-09-05  |  Modified: 2026-12-29
 # Summary:  The conformance checklist of spec/protocol.md §13, asserted by test name: every
 #           item this build can satisfy, plus the two docs/roadmap.md bullets that are easy
 #           to lose (every route through core::handle; bodies stream both ways). The test
@@ -322,7 +322,7 @@ run privatium-core sync \
   test_spec_lua_3_4_an_app_that_did_not_reload_does_not_hold_back_other_apps_callbacks \
   test_spec_4_3_a_range_received_after_a_hand_appended_line_keeps_the_counters_past_it
 run privatium cluster \
-  test_spec_10_2_a_peer_ahead_on_this_nodes_own_log_does_not_stop_the_other_logs
+  test_spec_10_2_a_peer_ahead_on_this_nodes_own_log_gives_its_lines_back
 # Lua limits: an append loop fails its request, and rawset on the environment lasts one
 # request (Lua API §5).
 run privatium-core lua \
@@ -334,5 +334,71 @@ run privatium cli \
   test_spec_cli_4_1_install_that_fails_partway_leaves_nothing_behind \
   test_spec_cli_7_restore_copies_only_the_whole_lines_of_a_log \
   test_spec_cli_7_restore_names_an_app_that_did_not_load
+
+# Follow-ups to the December 2026 review. A node that cannot be sure of its own head
+# waits for a pass and takes its own lines back, and refuses a log another node holds
+# differently (§4.1, §10.2); its own unfinished last line is set aside only by the owner
+# (§3.1, §4.1).
+run privatium cluster \
+  test_spec_4_1_a_restored_node_pulls_its_own_later_lines_before_it_writes \
+  test_spec_4_1_a_log_a_pass_confirmed_is_not_held_again_after_a_restart \
+  test_spec_10_2_a_peer_holding_another_line_under_this_nodes_seq_keeps_the_log_closed \
+  test_spec_4_1_an_own_log_with_a_seq_gap_matches_an_identical_peer_copy \
+  test_spec_4_1_a_held_own_log_with_a_seq_gap_confirms_against_an_identical_copy \
+  test_spec_10_2_a_peer_copy_that_differs_after_a_seq_gap_is_refused
+run privatium-core apps \
+  test_spec_4_1_a_node_with_no_other_active_member_does_not_wait_for_a_pass \
+  test_spec_4_1_a_member_with_an_expired_recorded_certificate_still_makes_a_restored_node_wait \
+  test_spec_4_1_a_node_restarted_before_any_pass_still_holds_its_own_logs \
+  test_spec_4_1_a_held_app_log_stays_held_when_the_app_is_opened_again
+run privatium-core log \
+  test_spec_4_1_a_recorded_head_above_the_lamport_counter_is_ignored
+run privatium-core torn_tail \
+  test_spec_3_1_setting_aside_moves_only_the_bytes_after_the_last_newline \
+  test_spec_3_1_setting_aside_the_sys_line_takes_writes_again \
+  test_spec_4_1_a_node_whose_own_sys_log_ends_mid_line_starts_and_refuses_writes \
+  test_spec_4_1_an_app_whose_own_log_ends_mid_line_loads_and_refuses_writes
+# A file that cannot be read can only be made on Linux and macOS, so these run there.
+case "$(uname -s)" in
+  MINGW* | MSYS* | CYGWIN*) ;;
+  *)
+    run privatium-core unreadable_log \
+      test_spec_10_5_an_unreadable_app_log_is_read_at_the_next_start \
+      test_spec_10_5_an_unreadable_app_log_of_another_device_is_left_out_until_it_reads \
+      test_spec_10_5_an_unreadable_sys_log_of_another_device_stops_the_start
+    ;;
+esac
+run privatium-core lib \
+  sync::tests::test_spec_10_2_a_diverged_foreign_tail_is_reported_to_the_owner_once \
+  store::events::tests::test_spec_10_5_a_replay_reports_the_segments_and_lengths_it_read \
+  wire::channel::tests::test_spec_7_5_a_join_is_refused_while_another_pairing_runs \
+  wire::channel::tests::test_spec_7_5_a_second_pairing_operation_is_refused_while_one_runs
+# Renewal counts every unrevoked member (§2.3.1); the Host rule (§8.4); Windows device
+# names (app contract §4.5); spreadsheet-safe CSV (§5.1, §5.3); null in arrays (Lua §3.3).
+run privatium-core admission \
+  test_spec_2_3_1_an_expired_node_whose_peer_rows_record_past_expiries_still_waits
+run privatium-core channel \
+  test_spec_8_4_a_host_that_does_not_name_this_node_is_refused \
+  test_spec_8_4_a_host_that_names_this_node_gets_the_bootstrap_set \
+  test_spec_8_4_the_host_rule_for_other_machines_leaves_this_machine_alone
+run privatium channel \
+  test_spec_8_4_websocket_refuses_a_host_that_does_not_name_this_node
+run privatium-core store \
+  test_spec_app_contract_4_5_a_table_named_for_a_windows_device_is_refused_at_load
+run privatium-core snapshot \
+  test_spec_5_1_csv_guards_formula_cells_and_starts_with_a_byte_order_mark \
+  test_spec_5_3_an_unknown_csv_format_is_not_read \
+  test_spec_5_3_tier2_reads_a_snapshot_without_csv_format_unchanged \
+  test_spec_5_3_tier2_removes_the_formula_guard_and_the_byte_order_mark
+run privatium-core lua \
+  test_spec_lua_3_3_a_null_inside_an_array_survives_a_read_modify_write
+# Install reads compressed zips within limits, and restore reads a Backup data zip and
+# checks the app folders it holds (cli §4.1, §7).
+run privatium cli \
+  test_spec_cli_4_1_install_reads_a_compressed_zip \
+  test_spec_cli_4_1_install_refuses_a_zip_that_unpacks_to_too_much \
+  test_spec_cli_7_restore_names_an_app_that_is_not_installed \
+  test_spec_cli_7_restore_reads_a_backup_data_zip_file \
+  test_spec_cli_7_restore_refuses_a_backup_folder_that_is_not_an_app
 
 echo "conformance: storage, identity, pairing, channel, discovery, admission and LAN sync items hold by name"

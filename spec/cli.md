@@ -112,10 +112,39 @@ interface under `--verbose`. The node binds every interface on `[node] port`, an
 is no flag to choose one; a loopback request stays the owner's own, with no pairing
 (`spec/protocol.md §8.4`). A port below 1024 is refused (`spec/protocol.md §6.6`): on
 `--port` it is a usage error, and in `config.toml` it stops the start and names the file.
-Port 0 asks the operating system for a free port. `--open` opens a browser on the node
-and prints a QR code of the LAN URL beside the URL in text; on a node with no paired
-device it also opens one pairing window as the node starts and prints the code beneath
-the QR code (`spec/protocol.md §7.1`), and once any device is paired it does that no more.
+Port 0 asks the operating system for a free port.
+
+`[node] allowed_hosts` lists more names that a device on another machine may use to
+reach the node, such as an HTTPS proxy's name, a DNS or dynamic DNS name, or the
+computer's own `.local` name:
+
+```toml
+[node]
+allowed_hosts = ["notes.example.org", "203.0.113.5:8443"]
+```
+
+Each entry is a host name or an address, with an optional port, and an IPv6 address goes
+in brackets, such as `[2001:db8::5]:8443`. An entry without a port matches every port. The node always answers to its own interface addresses, loopback
+names and the `.local` name it advertises (`spec/protocol.md §6.1`), so those need no
+entry. From another machine, a request that names any other host is refused, the
+pairing page and the WebSocket routes included, and the refusal says to add the name
+here (`spec/protocol.md §8.4`). An entry that is not a host name, such as one that
+starts with `https://` or ends with a path, stops the start and names the file. The node
+reads the list when it starts.
+
+`--open` opens a browser on the node and prints a QR code of the LAN URL beside the URL in
+text; on a node with no paired device it also opens one pairing window as the node starts
+and prints the code beneath the QR code (`spec/protocol.md §7.1`), and once any device is
+paired it does that no more.
+
+**The port in use.** `--port` holds for one run and is never written to `config.toml`, so
+the node records the port it actually bound in `local/port` (`spec/data-dictionary.md
+§1`), where `privatium pair` finds it (`§8`). The file holds the port in decimal digits
+followed by a line feed, such as `8421`. The node writes it after the listener binds and
+before it prints the LAN URL, under a temporary name that it then renames, so a reader
+never sees part of a number. It removes the file when it stops cleanly, on Ctrl-C or
+after an error. A node that crashes or is killed leaves the file behind, and the next
+start replaces it.
 
 The node bounds the connections it holds open: a number for its own machine, a number for
 every other address together and a smaller one for each address, so a flood from the
@@ -242,9 +271,24 @@ mode (`spec/app-contract.md §5.4`), is installed. Before asking for confirmatio
 command says that the app opens only in solo mode and gives the `privatium --solo <slug>`
 command that opens it.
 
-The command reads only a zip file whose files are stored without compression. Most tools
-compress the zip files they make. For a compressed zip file the command writes nothing and
-tells the owner to unzip the file and move the app's folder into `<data-dir>/apps/`.
+The command reads a zip file whose files are stored as they are (method 0) or compressed
+with deflate (method 8), which is what most zip tools and `git archive --format=zip` make.
+It takes each file's sizes and CRC-32 from the central directory, so a file written with a
+data descriptor is read like any other. It refuses a file compressed with any other method,
+an encrypted file, a zip file with Zip64 records, and a zip file split into parts; for
+each it writes nothing and tells the owner to unzip the file with their computer's own
+tool and move the app's folder into `<data-dir>/apps/`.
+
+The command holds the app's files in memory while the owner reads what it will write, so
+it refuses a zip file whose files would unpack to more than 512 MiB, one file or all of
+them together. The check uses the sizes the central directory gives, before anything is
+unpacked, and unpacking stops with an error as soon as a file grows past the size given
+for it, so a small zip file that would unpack to far more fills neither memory nor a
+disk. A file whose data does not unpack to exactly that size, or whose CRC-32 does not
+match, is refused as damaged.
+
+`privatium restore` reads a backup zip file with the same reader, which refuses the same
+names, methods and sizes, with the limits of §7.
 
 Before unpacking anything:
 - Refuses the archive when the name of any entry is not a plain relative path. Each part
@@ -252,6 +296,12 @@ Before unpacking anything:
   or `\`, and must not end with a dot or a space. A name with a drive letter or a
   network share, which Windows would write outside the app's folder, is refused by this
   rule on every platform.
+- Refuses the archive when any part of the name of an entry is a name Windows reserves
+  for a device: `CON`, `PRN`, `AUX`, `NUL`, `COM1` to `COM9`, `LPT1` to `LPT9`, or `COM`
+  or `LPT` followed by a superscript 1, 2 or 3. The name counts in any letter case, alone
+  or followed by spaces or by a dot and an extension, such as `nul.txt` or `web/Con.html`.
+  Windows would open the device instead of writing a file, so such a name is refused on
+  every platform.
 - Refuses the archive when the name of any entry holds a control character (U+0000 to
   U+001F, or U+007F to U+009F). A terminal obeys some of these, so such a name could hide
   a line of the list below.
@@ -476,8 +526,33 @@ of every existing snapshot of those apps against its `MANIFEST.json`, records a 
 `sys_snapshot.verified_at`, and exits non-zero on any mismatch.
 
 `restore --from <path>` takes a backup — a `data/` folder as `spec/protocol.md §3` lays it
-out, or a data root containing one (`docs/backup-and-restore.md §1`) — and brings it into
-this node's data root, for `--app` or for every app the backup holds, before rebuilding.
+out, a data root containing one (`docs/backup-and-restore.md §1`), or a zip file that
+holds such a `data/` folder's contents — and brings it into this node's data root, for
+`--app` or for every app the backup holds, before rebuilding.
+
+The **Backup data** file that the Apps page downloads is such a zip file. It holds every
+file of the app's folder in `data/` at `<slug>/<path below that folder>`, stored without
+compression, so it unzips to a folder named after the app. It is sent as a stream with its
+length declared, and it is refused with a plain message, and not sent, when it would need
+Zip64 records: more than 65,534 files, or a file or the whole zip file of about 4 GiB or
+more.
+When `--from` names a file, `restore` reads it with the zip reader of §4.1. The reader
+refuses a name that is not a plain relative path or that holds a control character, a
+method other than stored or deflate, encryption, Zip64 records and a split zip file, and
+it stops unpacking a file that grows past its given size. One file, or all of them
+together, may unpack to at most 0xFFFF_FFFE bytes, the most a zip file without Zip64
+records holds. `restore` unpacks the zip file into a new folder in the system's temporary
+folder, which only the owner's account can open, before anything in the data root is
+created or locked, and removes that folder when the restore ends, or names it and asks the
+owner to delete it when it cannot be removed; `--dry-run` reads a zip file the same way. A refused zip file is named with what is wrong with it and what the
+owner can do.
+
+Every folder directly inside the backup's `data/`, and every folder at the top of a zip
+file, must be named after an app: `_sys`, or a valid slug that is not reserved
+(`spec/protocol.md §1`). A backup that holds any other folder, such as a Downloads folder
+given as `--from`, is refused with exit code 1, naming that folder, before anything is
+created or locked. A hidden folder, whose name starts with `.`, such as a file sync
+program's `.stfolder`, is left out, and so is a file at the top of a zip file.
 An `--app` that names no folder in the backup is refused with exit code 1, naming the apps
 the backup holds, before anything is created or locked.
 A log file is copied when this node has none of that name, or when this node's copy is a
@@ -496,8 +571,9 @@ says how many files were copied; the root's lock (`§1`, `spec/protocol.md §3.1
 from before the plan is read until the rebuild is done, so a node that is running is
 refused rather than raced. Then each app's cache is rebuilt by `§5.3`'s three tiers, and
 `restore` reports which tier it used per app and exits non-zero if it fell through to tier
-3 unexpectedly. An app the backup holds but this node has no folder for keeps its data and
-is not rebuilt. An app whose folder is here but that does not load keeps its data too;
+3 unexpectedly. An app the backup holds but this node has no folder for in `apps/` keeps
+its data and is not rebuilt; `restore` names it as not installed here, and its records
+appear once the app is installed. An app whose folder is here but that does not load keeps its data too;
 `restore` names it with the reason and exits non-zero. `--dry-run` prints what would be
 copied and, for each app, the tier the rebuild would use *as the node stands* — a
 prediction over the logs and snapshots already present, since nothing is copied. It
@@ -530,10 +606,16 @@ The command reports a success only from the window's `outcome`, never from
 `consumed_by` alone: while the outcome is `pending` it keeps following the window, and
 when it is `failed` it says what did not finish, why, and that running the command
 again opens a new window, and exits 1.
+It looks for the node on the port in the data directory's `local/port` (`§2`), and on
+`[node] port` from `config.toml` when that file is missing. A file that does not hold a
+port number from 1024 to 65535 is reported in one line and treated as missing.
 Before it asks anything, it compares the Node ID in the answer of `GET /api/v1/manifest`
 with the one derived from the data directory's `identity/node.pub`, and when they differ
-it exits 1 without asking: the node on that port belongs to another data directory, and
-the message says to set `port` under `[node]` to the port this directory's node uses.
+it exits 1 without asking. On the port from `local/port`, a different answer or none
+means the file was left by a run that did not stop cleanly: the message says this data
+directory's node does not seem to be running and gives the command that starts it. On
+the configured port, the node there belongs to another data directory, and the message
+says to set `port` under `[node]` to the port this directory's node uses.
 `--join` makes the same check. `--open` opens the devices page in a browser.
 
 `--node` opens the window **for a node** instead of for devices (`spec/protocol.md

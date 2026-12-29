@@ -29,7 +29,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, Write as _};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result, bail};
 use privatium_core::app::manifest::{Manifest, Tier};
@@ -49,20 +49,9 @@ use crate::node;
 pub fn install(global: &Global, zip_path: &Path, yes: bool) -> Result<u8> {
     // ### Read the zip ###
     let bytes = fs::read(zip_path).with_context(|| format!("reading {}", zip_path.display()))?;
-    let all = match zip::entries(&bytes) {
+    let all = match zip::entries(&bytes, zip::Limits::APP) {
         Ok(all) => all,
-        // Most tools compress the zip files they make, so this is the refusal an owner
-        // is most likely to meet. The message gives the way that works for any zip file:
-        // an app is a folder inside `apps/`.
-        Err(zip::ZipError::Compressed { .. }) => bail!(
-            "install: {} is compressed, and this command can only read a zip file that is \
-             not compressed. Nothing was installed. To install the app, unzip the file with \
-             your computer's own tool, and move the app's folder, the one that holds \
-             `app.toml`, into {}. Then start Privatium again.",
-            zip_path.display(),
-            node::paths(global)?.apps_dir().display()
-        ),
-        Err(e) => return Err(anyhow::anyhow!("{e}")),
+        Err(error) => return Err(refused(global, &error)),
     };
 
     // ### Locate app.toml and determine strip prefix ###
@@ -100,7 +89,8 @@ pub fn install(global: &Global, zip_path: &Path, yes: bool) -> Result<u8> {
     let mut files: Vec<(&str, PathBuf, &[u8])> = Vec::new();
     for (name, data) in &all {
         if let Some(rel) = strip_prefix(name, strip) {
-            files.push((rel, destination(&target, rel)?, data.as_slice()));
+            let on_disk = zip::destination(&target, rel).map_err(|e| refused(global, &e))?;
+            files.push((rel, on_disk, data.as_slice()));
         }
     }
 
@@ -241,7 +231,7 @@ pub fn install(global: &Global, zip_path: &Path, yes: bool) -> Result<u8> {
     }
     let write_all = || -> Result<()> {
         for (rel, _, data) in &files {
-            let on_disk = destination(&staging, rel)?;
+            let on_disk = zip::destination(&staging, rel)?;
             if let Some(parent) = on_disk.parent() {
                 create_private_dir_all(parent)
                     .with_context(|| format!("creating {}", parent.display()))?;
@@ -347,33 +337,36 @@ fn strip_prefix(name: &str, strip: usize) -> Option<&str> {
     if rest.is_empty() { None } else { Some(rest) }
 }
 
-/// Where the archive path `rel` is written under `target`.
-///
-/// Each `/`-separated part is added by itself, and only when this platform reads it as
-/// one ordinary name. A part the platform reads as a drive, a root, the current folder
-/// or the parent folder is refused whatever the zip reader accepted, because joining it
-/// would replace or leave `target`. The result is confirmed to be inside `target`.
-fn destination(target: &Path, rel: &str) -> Result<PathBuf> {
-    let refused = || {
-        anyhow::anyhow!(
-            "{}",
-            zip::ZipError::PathTraversal {
-                name: rel.to_owned()
-            }
-        )
-    };
-    let mut on_disk = target.to_path_buf();
-    for part in rel.split('/') {
-        let mut components = Path::new(part).components();
-        match (components.next(), components.next()) {
-            (Some(Component::Normal(name)), None) if name == part => on_disk.push(name),
-            _ => return Err(refused()),
+/// The error for a zip file the reader refused: what is wrong with it, then what the
+/// owner can do about it, which for a file the computer's own zip tool can open is the
+/// other way to install an app, as a folder inside `apps/`.
+fn refused(global: &Global, error: &zip::ZipError) -> anyhow::Error {
+    let next = match error.remedy() {
+        zip::Remedy::GetAgain => {
+            "The file may be damaged or not fully downloaded. Download it again, and then run \
+             the command again."
+                .to_owned()
         }
-    }
-    if !on_disk.starts_with(target) {
-        return Err(refused());
-    }
-    Ok(on_disk)
+        zip::Remedy::UnzipElsewhere => match node::paths(global) {
+            Ok(paths) => format!(
+                "To install the app another way, unzip the file with your computer's own \
+                 tool, and move the app's folder, the one that holds `app.toml`, into {}. \
+                 Then start Privatium again.",
+                paths.apps_dir().display()
+            ),
+            Err(_) => "To install the app another way, unzip the file with your computer's \
+                       own tool, and move the app's folder, the one that holds `app.toml`, \
+                       into the `apps` folder beside `data`. Then start Privatium again."
+                .to_owned(),
+        },
+        zip::Remedy::AskForAnother => "Ask the app's author for a corrected zip file.".to_owned(),
+        zip::Remedy::CheckFile => {
+            "Check that the file is there and that you can open it, and then run the command \
+             again."
+                .to_owned()
+        }
+    };
+    anyhow::anyhow!("install: {error} {next}")
 }
 
 /// How long to wait before each new try to rename the folder the files were written
@@ -538,31 +531,6 @@ tier = "{tier}"
             ("folder2/index.html".to_string(), b"hello".to_vec()),
         ];
         assert!(locate_manifest(&entries).is_err());
-    }
-
-    /// An ordinary path lands inside the app's folder. A part that is not one ordinary
-    /// name is refused, so no joined path replaces or leaves the folder.
-    #[test]
-    fn destination_stays_inside_the_app_folder() {
-        let target = Path::new("apps").join("sample");
-        assert_eq!(
-            destination(&target, "web/index.html").unwrap(),
-            target.join("web").join("index.html")
-        );
-        for rel in ["..", "web/../../x", "", "web//x", ".", "web/./x", "/x"] {
-            assert!(destination(&target, rel).is_err(), "{rel:?} was accepted");
-        }
-    }
-
-    /// On Windows a drive letter or a network share in a part replaces the folder it is
-    /// joined onto, and a backslash separates two names.
-    #[cfg(windows)]
-    #[test]
-    fn destination_refuses_a_drive_a_share_and_a_backslash_on_windows() {
-        let target = Path::new("apps").join("sample");
-        for rel in ["C:x", "C:/x", "C:\\x", "\\\\server\\share\\x", "web\\x"] {
-            assert!(destination(&target, rel).is_err(), "{rel:?} was accepted");
-        }
     }
 
     #[test]
@@ -805,6 +773,45 @@ tier = "{tier}"
         );
         assert_eq!(result.unwrap_err().kind(), io::ErrorKind::NotFound);
         assert_eq!(tries, 1);
+    }
+
+    /// A zip file compressed in a way the reader does not unpack is refused, and the
+    /// message gives the way that works for any zip file: unzip it and move the app's
+    /// folder into `apps/`, which it names.
+    #[test]
+    fn install_says_how_to_install_a_zip_it_cannot_unpack() {
+        let dir = TempDir::new().unwrap();
+        let global = Global {
+            data_dir: Some(dir.path().to_path_buf()),
+            config: None,
+            verbose: false,
+        };
+        let manifest = sample_manifest("myweb", "web");
+        let mut zip_bytes = zip::stored(&[
+            ("app.toml".to_string(), manifest.as_bytes()),
+            ("web/index.html".to_string(), b"<h1>Test</h1>".as_slice()),
+        ])
+        .unwrap();
+        // bzip2 for every entry, in the local headers and the central directory.
+        let mut at = 0;
+        while let Some(found) = zip_bytes[at..]
+            .windows(4)
+            .position(|w| w == b"PK\x03\x04" || w == b"PK\x01\x02")
+        {
+            let header = at + found;
+            let method = if zip_bytes[header + 2] == 3 { 8 } else { 10 };
+            zip_bytes[header + method] = 12;
+            at = header + 4;
+        }
+        let zip_path = dir.path().join("myweb.zip");
+        fs::write(&zip_path, zip_bytes).unwrap();
+
+        let error = install(&global, &zip_path, true).unwrap_err().to_string();
+        assert!(error.contains("cannot unpack"), "{error}");
+        assert!(error.contains("unzip the file"), "{error}");
+        let apps = dir.path().join("apps");
+        assert!(error.contains(&apps.display().to_string()), "{error}");
+        assert!(!apps.join("myweb").exists());
     }
 
     #[test]

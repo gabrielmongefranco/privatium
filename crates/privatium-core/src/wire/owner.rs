@@ -6,7 +6,9 @@
 // Summary: What only the owner may do (spec/protocol.md §9.2, §7.1, §2.3.1): open and close a pairing
 //          window — for devices or for a node — over /api/v1/pair and from the devices page,
 //          join another node's cluster over /api/v1/join and from the node page, name the
-//          node, label and revoke a device or a node. The owner is the node's own standing — a
+//          node, label and revoke a device or a node, clear an app's data, and set aside the
+//          incomplete line at the end of this node's own log file (spec/protocol.md §4.1).
+//          The owner is the node's own standing — a
 //          request from this machine or an in-process call — and a channel session is refused
 //          whatever its device: physical presence is the authorization. Every form carries
 //          csrf(); every answer to a refusal names the problem and nothing else.
@@ -31,7 +33,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::Duration;
 
-use axum::body::to_bytes;
+use axum::body::{Bytes, to_bytes};
 use axum::http::header::{CONTENT_LENGTH, CONTENT_TYPE};
 use axum::http::{Method, StatusCode};
 use serde::Deserialize;
@@ -198,7 +200,7 @@ impl Handler {
                     .await;
                 match opened {
                     Ok(window) => headers::json(StatusCode::OK, &serde_json::json!(window)),
-                    Err(error @ (Error::CertificateExpired | Error::NodeRevoked)) => {
+                    Err(error @ (Error::CertificateExpired { .. } | Error::NodeRevoked)) => {
                         headers::text(StatusCode::CONFLICT, format!("409 Conflict: {error}\n"))
                     }
                     Err(error) => self.failure(&error),
@@ -284,6 +286,14 @@ impl Handler {
     /// disagree about whether the join happened.
     pub async fn run_join(&self, url: &str, code: Code) -> crate::Result<Joined> {
         let target = join::join_target(url)?;
+        // One pairing operation at a time (`spec/protocol.md §7.5`); the exchange's task
+        // holds the turn, so it is given back only when the exchange has ended.
+        let Some(turn) = self.pairing.take() else {
+            return Err(Error::Join {
+                url: url.to_owned(),
+                problem: join::JOIN_BUSY.to_owned(),
+            });
+        };
         let stage = Arc::new(AtomicU8::new(JOIN_OPEN));
         let mut node = Joining {
             handler: self.clone(),
@@ -292,6 +302,7 @@ impl Handler {
         };
         let address = url.to_owned();
         let exchange = tokio::spawn(async move {
+            let _turn = turn;
             join::join_over_socket(&target, &address, code, &mut node).await
         });
         let _caller = JoinCaller {
@@ -469,9 +480,9 @@ impl Handler {
                 // written cannot leave the device's channel open.
                 let outcome = self
                     .blocking(move |handler| {
-                        // A node is revoked as a node (`spec/protocol.md §2.3.4`): its
-                        // device row and a `sys_node_revocation` row; any other kind as a
-                        // device.
+                        // A node is revoked as a node (`spec/protocol.md §2.3.4`), which
+                        // revokes it as a device and adds a `sys_node_revocation` row; any
+                        // other kind is revoked as a device.
                         let outcome = {
                             let mut node = handler.lock();
                             if node.device_is_node(&id).unwrap_or(false) {
@@ -610,6 +621,80 @@ impl Handler {
         .await
     }
 
+    /// `GET` and `POST /settings/apps/<slug>/incomplete-line`, and
+    /// `/settings/incomplete-line` for `_sys`: the page that confirms setting aside the
+    /// incomplete line at the end of this node's own log file, and the act itself
+    /// (`spec/protocol.md §3.1`, `§4.1`).
+    ///
+    /// The owner alone, as every act here, and the post carries `csrf()`. The act moves
+    /// only the bytes after the file's last newline into a file beside it, and the answer
+    /// says where they went.
+    pub(super) async fn set_aside(&self, slug: &str, path: &str, request: Request) -> Response {
+        if !Self::is_owner(&request) {
+            return headers::text(StatusCode::FORBIDDEN, OWNER_ONLY);
+        }
+        let method = request.method().clone();
+        let slug = slug.to_owned();
+        let page = if slug == crate::sys::SLUG {
+            SettingsPage::Node
+        } else {
+            SettingsPage::Apps
+        };
+        if method == Method::GET || method == Method::HEAD {
+            let response = self
+                .blocking(move |handler| {
+                    if slug != crate::sys::SLUG {
+                        let _ = handler.lock().refresh_app(&slug);
+                    }
+                    handler.render(true, |cx| shell::set_aside_page(cx, &slug))
+                })
+                .await;
+            return if method == Method::HEAD {
+                headers::strip_body(response)
+            } else {
+                response
+            };
+        }
+        if method != Method::POST {
+            return headers::method_not_allowed("GET, HEAD, POST");
+        }
+        if let Err(refusal) = self.form_with_token(path, request).await {
+            return refusal;
+        }
+        self.blocking(move |handler| {
+            let outcome = handler.lock().set_aside_unfinished_line(&slug);
+            match outcome {
+                Ok(Some(done)) => {
+                    let file = done
+                        .file
+                        .file_name()
+                        .map(|name| name.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    let text = format!(
+                        "Privatium moved the incomplete line, {}, into the file {file} in the \
+                         same folder as the history file. It saves new changes again.",
+                        if done.bytes == 1 {
+                            "1 byte".to_owned()
+                        } else {
+                            format!("{} bytes", done.bytes)
+                        }
+                    );
+                    handler.settings_notice(page, StatusCode::OK, NoticeKind::Ok, text)
+                }
+                Ok(None) => handler.settings_notice(
+                    page,
+                    StatusCode::OK,
+                    NoticeKind::Ok,
+                    "Nothing was moved, because the history file already ends with a whole \
+                     line."
+                        .to_owned(),
+                ),
+                Err(error) => handler.failure(&error),
+            }
+        })
+        .await
+    }
+
     /// Read a form body of at most `http::FORM_LIMIT` bytes and verify the token
     /// `csrf()` put in it for `path`; either refusal is the response to send back.
     pub(super) async fn form_with_token(
@@ -664,11 +749,15 @@ impl Handler {
 
     /// The zip of an app's data as a download, or, when the zip could not be made whole,
     /// the Apps page with a warning that says why and what to do. A partial zip is never
-    /// sent, because the owner could not tell it from a whole one. Reads the app's files
-    /// and takes the node lock, so it runs on a blocking thread.
+    /// sent knowingly, because the owner could not tell it from a whole one.
+    ///
+    /// The files are listed under the node lock, so every log is listed between two
+    /// appends. Each file is then read once without the lock for its CRC-32, and the zip
+    /// is sent as a stream with its length declared (`zip_body`). Runs on a blocking
+    /// thread.
     fn backup_download(&self, slug: &str) -> Response {
         // The lock is released at the end of this statement; the notice takes it again.
-        let made = {
+        let listed = {
             let node = self.lock();
             if !node.can_back_up(slug) {
                 // Said in the page's own words: the error for a missing store is about the
@@ -681,11 +770,16 @@ impl Handler {
                 let page = shell::error(StatusCode::NOT_FOUND, &detail, self.solo());
                 return headers::html(StatusCode::NOT_FOUND, page);
             }
-            node.backup_app_zip(slug)
+            node.backup_app_files(slug)
         };
-        match made {
-            Ok(bytes) => {
-                let mut response = headers::with_body(StatusCode::OK, headers::ZIP, bytes);
+        match listed.and_then(crate::app::BackupFiles::into_zip) {
+            Ok(archive) => {
+                let length = archive.len();
+                let mut response =
+                    headers::with_body(StatusCode::OK, headers::ZIP, zip_body(slug, archive));
+                response
+                    .headers_mut()
+                    .insert(CONTENT_LENGTH, axum::http::HeaderValue::from(length));
                 if let Ok(value) = axum::http::HeaderValue::from_str(&format!(
                     "attachment; filename=\"{slug}-backup.zip\""
                 )) {
@@ -757,13 +851,96 @@ impl Handler {
     }
 }
 
+/// How many bytes of a zip file are sent as one piece of the response.
+const ZIP_PIECE: usize = 64 * 1024;
+
+/// The body of a **Backup data** download: `archive` written on a blocking thread and
+/// sent in pieces of [`ZIP_PIECE`] bytes through a short channel, so at most a few
+/// pieces are in memory at once. A file that changed since it was planned ends the body
+/// with an error, so the connection closes before the declared length and the browser
+/// reports the download as failed. A download that is cancelled, or a `HEAD` request
+/// whose body is dropped, closes the channel, and the writing stops there.
+fn zip_body(slug: &str, archive: crate::zip::FileArchive) -> axum::body::Body {
+    let (sender, receiver) = tokio::sync::mpsc::channel::<std::io::Result<Bytes>>(4);
+    let slug = slug.to_owned();
+    tokio::task::spawn_blocking(move || {
+        let mut pieces = Pieces {
+            sender: &sender,
+            buffer: Vec::with_capacity(ZIP_PIECE),
+        };
+        let written = archive
+            .write_to(&mut pieces)
+            .and_then(|()| std::io::Write::flush(&mut pieces));
+        if let Err(error) = written
+            && !sender.is_closed()
+        {
+            eprintln!("privatium: {slug}: the Backup data download stopped: {error}");
+            let _ = sender.blocking_send(Err(error));
+        }
+    });
+    axum::body::Body::from_stream(ZipPieces(receiver))
+}
+
+/// A writer that sends what it is given down a channel in pieces of [`ZIP_PIECE`] bytes.
+struct Pieces<'a> {
+    sender: &'a tokio::sync::mpsc::Sender<std::io::Result<Bytes>>,
+    buffer: Vec<u8>,
+}
+
+impl Pieces<'_> {
+    /// Send the buffered bytes as one piece. A closed channel means nobody reads the
+    /// body any more, which stops the writer.
+    fn send(&mut self) -> std::io::Result<()> {
+        if self.buffer.is_empty() {
+            return Ok(());
+        }
+        let piece = Bytes::from(std::mem::replace(
+            &mut self.buffer,
+            Vec::with_capacity(ZIP_PIECE),
+        ));
+        self.sender.blocking_send(Ok(piece)).map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::BrokenPipe, "the download was cancelled")
+        })
+    }
+}
+
+impl std::io::Write for Pieces<'_> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let room = ZIP_PIECE - self.buffer.len();
+        let taken = bytes.len().min(room);
+        self.buffer.extend_from_slice(&bytes[..taken]);
+        if self.buffer.len() == ZIP_PIECE {
+            self.send()?;
+        }
+        Ok(taken)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.send()
+    }
+}
+
+/// The receiving end of [`zip_body`]'s channel as a stream of body pieces.
+struct ZipPieces(tokio::sync::mpsc::Receiver<std::io::Result<Bytes>>);
+
+impl futures_core::Stream for ZipPieces {
+    type Item = std::io::Result<Bytes>;
+
+    fn poll_next(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        self.0.poll_recv(cx)
+    }
+}
+
 /// The status a refused owner form post answers with.
 fn failure_status(error: &Error) -> StatusCode {
     match error {
         Error::InvalidText { .. } | Error::OwnDevice => StatusCode::BAD_REQUEST,
         Error::DeviceUnknown { .. } => StatusCode::NOT_FOUND,
         Error::Pair(_) | Error::Join { .. } => StatusCode::BAD_REQUEST,
-        Error::CertificateExpired | Error::NodeRevoked => StatusCode::CONFLICT,
+        Error::CertificateExpired { .. } | Error::NodeRevoked => StatusCode::CONFLICT,
         _ => StatusCode::INTERNAL_SERVER_ERROR,
     }
 }

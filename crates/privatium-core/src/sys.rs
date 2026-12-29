@@ -2,7 +2,7 @@
 // crates/privatium-core/src/sys.rs
 // Author(s): Gabriel Mongefranco
 // Created: 2026-09-01
-// Last Modified: 2026-12-23
+// Last Modified: 2026-12-28
 // Summary: Public node and cluster records, device and app registries, snapshot facts, and audit kinds,
 //          written through the same event log apps use (spec/data-dictionary.md §3).
 // Notes: See README file for documentation and full license information.
@@ -42,6 +42,10 @@ pub const CLUSTER: &str = "sys_cluster";
 /// `sys_node_revocation`, one row per revoked node (`spec/data-dictionary.md §3.1c`).
 pub const REVOCATION: &str = "sys_node_revocation";
 
+/// `sys_device_revocation`, one row per revoked device of any kind, nodes included
+/// (`spec/data-dictionary.md §3.2b`).
+pub const DEVICE_REVOCATION: &str = "sys_device_revocation";
+
 /// A node founded a cluster (`spec/data-dictionary.md §3.10`).
 pub const KIND_CLUSTER_CREATED: &str = "cluster.created";
 
@@ -65,8 +69,9 @@ pub const KIND_NODE_ADMITTED: &str = "node.admitted";
 /// A node was revoked (`spec/protocol.md §2.3.4`), or found itself revoked. Alert.
 pub const KIND_NODE_REVOKED: &str = "node.revoked";
 
-/// The `d` of a `sys_node_revocation` row (`spec/data-dictionary.md §3.1c`); `id` is the
-/// envelope's and is the revoked node's ID.
+/// The `d` of a `sys_node_revocation` or `sys_device_revocation` row
+/// (`spec/data-dictionary.md §3.1c`, `§3.2b`), which share their columns; `id` is the
+/// envelope's and is the revoked node's or device's ID.
 #[derive(Debug, Serialize)]
 pub(crate) struct RevocationRow<'a> {
     pub revoked_at: &'a str,
@@ -143,6 +148,20 @@ pub const KIND_CLOCK_SKEW: &str = "clock.skew";
 /// stopped writing to it. An `alert`.
 pub const KIND_LOG_REPLACED: &str = "log.replaced";
 
+/// This node's own log file for an app ends in the middle of a line
+/// (`spec/protocol.md §4.1`): the node serves the whole lines before it and writes nothing
+/// to that log until the owner sets the line aside. An `alert`.
+pub const KIND_LOG_UNFINISHED: &str = "log.unfinished";
+
+/// Another device's log file of an app could not be opened or read, so the node serves
+/// the app without it until it can (`spec/protocol.md §10.5`). A `warn`.
+pub const KIND_LOG_UNREADABLE: &str = "log.unreadable";
+
+/// A peer holds lines under this node's own numbers in an app's log that are not this
+/// node's own file's (`spec/protocol.md §10.2`); the node stopped writing to that log.
+/// A `warn`.
+pub const KIND_LOG_DIVERGED: &str = "log.diverged";
+
 /// A batch in a log file has fewer lines than its first line announced
 /// (`spec/protocol.md §4.1`): a crash between the write and the disk. Its lines are
 /// skipped by every reader and stay in the file; this row is written once.
@@ -161,6 +180,15 @@ pub const KIND_RESTORE_TIER2: &str = "restore.tier2";
 /// `alert` that MUST surface in the UI.
 pub const KIND_RESTORE_TIER3: &str = "restore.tier3";
 
+/// Passes with a peer stopped completing (`spec/protocol.md §10.4`). A `warn`, written
+/// once until a pass with that peer completes again.
+pub const KIND_SYNC_INCOMPLETE: &str = "sync.incomplete";
+
+/// A foreign log's torn tail differed from the line its origin sent, so nothing was
+/// written (`spec/protocol.md §10.2`). A `warn`, written once until that log receives
+/// a range again.
+pub const KIND_SYNC_DIVERGED: &str = "sync.diverged";
+
 /// A Tier 1 request exceeded one of the `[lua]` limits (`spec/lua-api.md §5`). The request
 /// failed; the node did not.
 pub const KIND_LUA_LIMIT_EXCEEDED: &str = "lua.limit_exceeded";
@@ -170,8 +198,8 @@ pub const KIND_LUA_LIMIT_EXCEEDED: &str = "lua.limit_exceeded";
 const ACTOR_SYSTEM: &str = "system";
 
 /// `§3.10`'s three severities. Only `key.mismatch`, `node.admitted`, `node.revoked`,
-/// `cluster.rotated`, and `restore.tier3` MUST be `alert`; inflating anything else would
-/// train the owner to ignore alerts.
+/// `cluster.rotated`, `restore.tier3`, `log.replaced` and `log.unfinished` MUST be
+/// `alert`; inflating anything else would train the owner to ignore alerts.
 const SEVERITY_INFO: &str = "info";
 const SEVERITY_WARN: &str = "warn";
 const SEVERITY_ALERT: &str = "alert";
@@ -550,6 +578,7 @@ mod tests {
                 hi_lam: 8830,
                 hi_seq: Default::default(),
                 engine: "sqlite 3.53.2".into(),
+                csv_format: 2,
                 tables: Vec::new(),
             },
             bytes: 4096,

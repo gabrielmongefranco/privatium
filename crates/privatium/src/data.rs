@@ -6,7 +6,8 @@
 // Summary: `privatium snapshot` and `privatium restore` (spec/cli.md §7). Snapshot writes the SQLite +
 //          CSV + schema.sql set of spec/protocol.md §5 for one app or all of them, or with
 //          --verify recomputes every existing snapshot's checksums and writes nothing. Restore
-//          brings a backed-up data/ folder in (core::backup), then rebuilds each app's cache
+//          brings a backed-up data/ folder or a Backup data zip file in (core::backup),
+//          unpacking a zip file into a temporary folder first, then rebuilds each app's cache
 //          by the three tiers and says which one it used; --dry-run prints the plan and the
 //          prediction instead, read without opening a node, so it changes nothing.
 // Notes: See README file for documentation and full license information.
@@ -28,10 +29,10 @@
 use std::path::Path;
 
 use anyhow::{Context as _, Result, bail};
-use privatium_core::app::{Prediction, predict_restore};
+use privatium_core::app::{Prediction, examples, predict_restore};
 use privatium_core::backup::{self, Plan};
 use privatium_core::store::snapshot;
-use privatium_core::{DataLock, Node, Paths, Restored, Tier, sys};
+use privatium_core::{DataLock, Node, Paths, Restored, Tier, sys, zip};
 
 use crate::cli::Global;
 use crate::node;
@@ -112,30 +113,130 @@ pub fn snapshot(global: &Global, app: Option<&str>, verify: bool) -> Result<u8> 
     Ok(0)
 }
 
-pub fn restore(global: &Global, from: &Path, app: Option<&str>, dry_run: bool) -> Result<u8> {
-    let paths = node::paths(global)?;
-    // A name the backup holds no folder for is refused before anything is created or
-    // locked, so a mistyped name never reads as a restore that worked.
-    if let Some(slug) = app {
-        let held = backup::apps_in(from).with_context(|| format!("reading {}", from.display()))?;
-        if !held.iter().any(|name| name == slug) {
-            bail!(
-                "--app {slug}: the backup at {} holds no app named {slug}. It holds {}. Check \
-                 the name, or leave out --app to restore every app in the backup",
-                from.display(),
-                names_in_prose(&held)
-            );
+/// A backup as `restore` reads it: the folder given, or a zip file unpacked into a new
+/// folder in the system's temporary folder, which is removed when this is dropped, with
+/// a warning naming it when it cannot be.
+struct Backup {
+    /// What `--from` named, for the report.
+    given: std::path::PathBuf,
+    /// The folder the plan reads.
+    folder: std::path::PathBuf,
+    /// The folder a zip file was unpacked into, kept until the restore ends.
+    unpacked: Option<tempfile::TempDir>,
+}
+
+impl Backup {
+    /// Open `from`: a file is read as a zip file and unpacked, a folder is read in place.
+    fn open(from: &Path) -> Result<Self> {
+        if !from.is_file() {
+            return Ok(Self {
+                given: from.to_path_buf(),
+                folder: from.to_path_buf(),
+                unpacked: None,
+            });
+        }
+        let unpacked = tempfile::Builder::new()
+            .prefix("privatium-restore-")
+            .tempdir()
+            .context("making a temporary folder to unpack the zip file into")?;
+        if let Err(error) = backup::unpack(from, unpacked.path()) {
+            warn_if_left(unpacked);
+            return Err(refused(&error));
+        }
+        Ok(Self {
+            given: from.to_path_buf(),
+            folder: unpacked.path().to_path_buf(),
+            unpacked: Some(unpacked),
+        })
+    }
+
+    /// Whether `--from` named a zip file.
+    fn is_zip(&self) -> bool {
+        self.unpacked.is_some()
+    }
+}
+
+impl Drop for Backup {
+    fn drop(&mut self) {
+        if let Some(unpacked) = self.unpacked.take() {
+            warn_if_left(unpacked);
         }
     }
+}
+
+/// Delete the folder a zip file was unpacked into. When that fails, the message names
+/// the folder and says to delete it, because it holds a copy of the owner's records.
+fn remove_unpacked(unpacked: tempfile::TempDir) -> std::result::Result<(), String> {
+    let path = unpacked.path().to_path_buf();
+    unpacked.close().map_err(|error| {
+        format!(
+            "privatium restore: the temporary folder {} could not be deleted ({error}). It \
+             holds a copy of the records in the zip file. Delete that folder yourself.",
+            path.display()
+        )
+    })
+}
+
+/// [`remove_unpacked`], with a failure written to standard error.
+fn warn_if_left(unpacked: tempfile::TempDir) {
+    if let Err(message) = remove_unpacked(unpacked) {
+        eprintln!("{message}");
+    }
+}
+
+/// The error for a backup zip file that was refused: what is wrong with it, then what
+/// the owner can do about it.
+fn refused(error: &backup::BackupError) -> anyhow::Error {
+    let backup::BackupError::Zip { source, .. } = error else {
+        return anyhow::anyhow!("{error}");
+    };
+    let next = match source.remedy() {
+        zip::Remedy::GetAgain => {
+            "The file may be damaged or not fully downloaded. Use another copy, or choose \
+             Backup data again, and then run the command again."
+        }
+        zip::Remedy::UnzipElsewhere => {
+            "Unzip the file with your computer's own tool, and then run the command again \
+             with --from naming the unzipped folder."
+        }
+        zip::Remedy::AskForAnother => {
+            "Use a zip file that Backup data made, or a copy of your data folder."
+        }
+        zip::Remedy::CheckFile => {
+            "Check that the file is there and that you can open it, and then run the command \
+             again."
+        }
+    };
+    anyhow::anyhow!("{error} {next}")
+}
+
+pub fn restore(global: &Global, from: &Path, app: Option<&str>, dry_run: bool) -> Result<u8> {
+    let paths = node::paths(global)?;
+    // The backup is read, and every folder in it checked, before anything is created or
+    // locked, so a backup that is refused leaves no data folder behind.
+    let source = Backup::open(from)?;
+    let held = backup::apps_in(&source.folder).map_err(|error| not_read(&source, error))?;
+    // A name the backup holds no folder for is refused before anything is created or
+    // locked, so a mistyped name never reads as a restore that worked.
+    if let Some(slug) = app
+        && !held.iter().any(|name| name == slug)
+    {
+        bail!(
+            "--app {slug}: the backup at {} holds no app named {slug}. It holds {}. Check the \
+             name, or leave out --app to restore every app in the backup",
+            from.display(),
+            names_in_prose(&held)
+        );
+    }
     if dry_run {
-        return predict(&paths, from, app);
+        return predict(&paths, &source, app);
     }
     // The root's lock, from before the plan reads a log until the rebuild is done — a
     // node that is running would otherwise append to a file this is about to grow
     // (`spec/protocol.md §3.1`, `spec/cli.md §7`).
     paths.create_tree().context("creating the data directory")?;
     let lock = DataLock::acquire(paths.clone()).context("locking the data directory")?;
-    let plan = read_plan(from, &paths, app)?;
+    let plan = read_plan(&source, &paths, app)?;
     plan.apply().context("copying the backup in")?;
 
     // The rebuild. The node opens after the copy, so the logs it scans are the merged
@@ -162,9 +263,7 @@ pub fn restore(global: &Global, from: &Path, app: Option<&str>, dry_run: bool) -
                     );
                     not_loaded += 1;
                 }
-                None => println!(
-                    "{slug}: data in place; no app folder loaded, so its cache is not built"
-                ),
+                None => println!("{slug}: {}", not_installed(&paths, slug, false)),
             }
             continue;
         }
@@ -201,7 +300,7 @@ pub fn restore(global: &Global, from: &Path, app: Option<&str>, dry_run: bool) -
 /// `restore --dry-run`: the plan, then the tier each app's rebuild would use as the data
 /// root stands, all read without opening a node. Nothing in the root is created or
 /// written, not even the root itself (`spec/cli.md §7`).
-fn predict(paths: &Paths, from: &Path, app: Option<&str>) -> Result<u8> {
+fn predict(paths: &Paths, source: &Backup, app: Option<&str>) -> Result<u8> {
     // The lock only when the root already has its file, so a running node refuses a dry
     // run as it refuses a restore, and a root that has none is not created to hold one.
     let _lock = if paths.local_lock().is_file() {
@@ -209,7 +308,7 @@ fn predict(paths: &Paths, from: &Path, app: Option<&str>) -> Result<u8> {
     } else {
         None
     };
-    let plan = read_plan(from, paths, app)?;
+    let plan = read_plan(source, paths, app)?;
     println!("dry run: nothing copied. The tiers as the node stands now:");
     let roots = node::roots_of(paths);
     let mut unexpected = false;
@@ -219,9 +318,7 @@ fn predict(paths: &Paths, from: &Path, app: Option<&str>) -> Result<u8> {
                 report_tier(slug, &restored, true);
                 unexpected |= restored.unexpected();
             }
-            Prediction::NoFolder => {
-                println!("{slug}: data in place; no app folder, so its cache would not be built")
-            }
+            Prediction::NoFolder => println!("{slug}: {}", not_installed(paths, slug, true)),
             Prediction::Refused(reason) => println!(
                 "{slug}: data in place; its app folder would not load ({reason}), so its \
                  cache would not be built"
@@ -239,11 +336,58 @@ fn predict(paths: &Paths, from: &Path, app: Option<&str>) -> Result<u8> {
     Ok(0)
 }
 
+/// The line for an app the backup holds that has no folder in `apps/` here, so it is not
+/// installed: its data is copied anyway, and its records appear once it is installed. An
+/// example app is written into an `apps/` that holds no app when the node next starts
+/// (`spec/cli.md §2`), so the line says that instead of asking for the app.
+fn not_installed(paths: &Paths, slug: &str, predicted: bool) -> String {
+    let copied = if predicted {
+        "Its data would be copied"
+    } else {
+        "Its data is in place"
+    };
+    if examples::SLUGS.contains(&slug) && node::apps_dir_is_empty(paths) {
+        return format!(
+            "no app named {slug} is installed here yet. {copied}, and Privatium adds {slug} \
+             with the other example apps when it starts"
+        );
+    }
+    format!(
+        "no app named {slug} is installed here. {copied}, and its records appear once the app \
+         is installed in the apps folder"
+    )
+}
+
+/// The context of an error reading `source`: the zip file or the folder `--from` named.
+fn reading(source: &Backup) -> String {
+    format!("reading {}", source.given.display())
+}
+
+/// The error for a backup that could not be read. A zip file that unpacked to no app
+/// folder is named itself, since the temporary folder it was unpacked into is removed.
+fn not_read(source: &Backup, error: backup::BackupError) -> anyhow::Error {
+    if source.is_zip() && matches!(error, backup::BackupError::NotABackup { .. }) {
+        return anyhow::anyhow!(
+            "{}: this zip file holds no folder named after an app with a log or snap folder \
+             in it, such as hello/log. Nothing was copied. A zip file that Backup data made \
+             holds such a folder. If you zipped a folder yourself, unzip the file, and then \
+             run the command again with --from naming the folder that holds the app folders.",
+            source.given.display()
+        );
+    }
+    anyhow::Error::new(error).context(reading(source))
+}
+
 /// Read the backup against `paths`, print the plan, and refuse it when a log has diverged.
-fn read_plan(from: &Path, paths: &Paths, app: Option<&str>) -> Result<Plan> {
-    let plan =
-        Plan::build(from, paths, app).with_context(|| format!("reading {}", from.display()))?;
-    println!("restore from {}:", plan.from.display());
+fn read_plan(source: &Backup, paths: &Paths, app: Option<&str>) -> Result<Plan> {
+    let plan = Plan::build(&source.folder, paths, app).with_context(|| reading(source))?;
+    // A zip file is named as given, since the folder it was unpacked into is temporary.
+    let shown = if source.is_zip() {
+        &source.given
+    } else {
+        &plan.from
+    };
+    println!("restore from {}:", shown.display());
     for copy in &plan.copies {
         let unfinished = if copy.unfinished {
             "; the backup's last line is unfinished and is left out"
@@ -307,6 +451,32 @@ fn report_tier(slug: &str, restored: &Restored, predicted: bool) {
 #[cfg(test)]
 mod tests {
     use super::names_in_prose;
+
+    /// A temporary folder that cannot be deleted is not left in silence: the message
+    /// names it and says to delete it, because it holds a copy of the owner's records.
+    #[cfg(unix)]
+    #[test]
+    fn a_temporary_folder_that_cannot_be_deleted_is_named() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let unpacked = tempfile::tempdir().unwrap();
+        let path = unpacked.path().to_path_buf();
+        let locked = path.join("hello");
+        std::fs::create_dir(&locked).unwrap();
+        std::fs::write(locked.join("log.jsonl"), "1\n").unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let left = super::remove_unpacked(unpacked);
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let removed_anyway = !path.exists();
+        let _ = std::fs::remove_dir_all(&path);
+        if removed_anyway {
+            // Running with permission to delete anything, so no failure can be made here.
+            return;
+        }
+        let message = left.unwrap_err();
+        assert!(message.contains(&path.display().to_string()), "{message}");
+        assert!(message.contains("Delete that folder"), "{message}");
+    }
 
     /// One name, two and three each read as a sentence would list them.
     #[test]

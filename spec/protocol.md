@@ -170,7 +170,7 @@ audits either refusal as one failure and closes with 4403 (§7.4.2).
 `expires_at` MUST be `issued_at + 180 days`. A running node renews its own certificate at
 start, once a day and after every completed sync (below), so a node in use never expires,
 whether or not it has another node to sync with. A node offline longer than 180 days MUST
-be re-admitted, unless no other active member of its cluster exists (below).
+be re-admitted, unless no other member of its cluster exists (below).
 
 The signed message is the JSON object `{"node_id","node_pub","cluster_id","issued_at",
 "expires_at"}` with the keys in that order, no whitespace, UTF-8 — `node_pub` in base64,
@@ -184,11 +184,14 @@ accepted. A refusal is not a completion: a 409 means the peer's head moved, so t
 stops and the next trigger starts from fresh heads (§10.2). A pass that stopped early
 renews nothing. At or after `expires_at`, it MUST refuse self-renewal and require
 re-admission instead, with one exception. A node whose `sys_node` table holds no other
-**active** member of its cluster MUST renew its own expired certificate, at start and at
-the daily check, because no member exists that could re-admit it. Another node's row is
-an active member while its `cluster_id` is this node's cluster, its `cert_expires_at` is
-later than now, its `sys_device` row is not revoked and `sys_node_revocation` does not
-name it. A node whose own ID is in `sys_node_revocation` never renews this way (§2.3.4).
+member of its cluster MUST renew its own expired certificate, at start and at the daily
+check, because no member exists that could re-admit it. Another node's row is a member
+while its `cluster_id` is this node's cluster, it is not revoked as a device
+(`spec/data-dictionary.md §3.2b`) and `sys_node_revocation` does not name it, whatever
+its `cert_expires_at` says. That expiry stopped changing while this node was offline, so
+it says nothing about whether the other node still runs: a node MUST NOT count another
+node's row out because of it. A node whose own ID is in `sys_node_revocation` never
+renews this way (§2.3.4).
 Deleting `node.cert` renews nothing either: a node that finds it missing beside a cluster
 key it did not create at this start MUST put back the certificate its own `sys_node` row
 records for its current cluster, expired or not, and issues a new one only when there is
@@ -199,20 +202,23 @@ owner alone: it answers loopback and in-process callers as the owner (§8.4), pr
 certificate on `/ws` — every non-loopback handshake is refused with close code 4403 —
 opens no channel to a peer, opens no pairing window for devices, advertises with
 `pair = 0`, records `cert.expired` once (`spec/data-dictionary.md §3.10`) and says so on
-its settings page. For a node with another active member, re-admission is the only way
-out: the node is joined to its own cluster again, from either side as reachability
-allows, and keeps its key, its row and its cluster. A node with no other active member
-renews its own certificate instead, as above, and its settings page says so.
+its settings page. For a node with another member, the way out is re-admission: the
+node is joined to its own cluster again, from either side as reachability allows, and
+keeps its key, its row and its cluster. When the other members are gone for good, the
+owner revokes them (§2.3.4), which an expired node MUST allow, and the node then has no
+other member and renews its own certificate at its next daily check or start. Its
+settings page says both. A node with no other member renews its own certificate, as
+above, and its settings page says so.
 
 **Re-admission.** An admitter that finds the joiner's key already in `sys_device`,
 active, with `kind = 'node'`, its `sys_node.cluster_id` the admitter's own cluster and
 its `sys_node.cert_expires_at` at or before now, re-admits it: no disposability check
 and no new row — the reply carries a fresh certificate and the cluster key the node
 already holds, `node.admitted` says so, and the joiner replaces `node.cert` alone. A
-registered key whose certificate has not expired, whose row is revoked, or whose ID is
-in `sys_node_revocation`, is refused with 4403 as §7.4.2 says, and the refusal tells
-the owner to give the joining node a new key; a node that wants another cluster
-re-founds with a new key first (§2.3.5).
+registered key whose certificate has not expired, whose device is revoked
+(`spec/data-dictionary.md §3.2b`), or whose ID is in `sys_node_revocation`, is refused
+with 4403 as §7.4.2 says, and the refusal tells the owner to give the joining node a new
+key; a node that wants another cluster re-founds with a new key first (§2.3.5).
 
 An expired joiner whose key the admitter's registry does not hold belongs to another
 cluster. The admitter MUST refuse it with 4403 and one audited failure, on whichever
@@ -258,7 +264,8 @@ tablets, and browsers receive the public key only.
 #### 2.3.4 Revoking a node
 
 Revocation writes a `sys_node_revocation` event, which replicates, beside the revoked
-node's `sys_device` row marked revoked (`spec/data-dictionary.md §3.1c`, `§3.2`). A
+node's `sys_device` row marked revoked and its `sys_device_revocation` row, as for any
+device (`spec/data-dictionary.md §3.1c`, `§3.2`, `§3.2b`). A
 replica — a node, or a native client holding the logs — that has synced since the
 revocation refuses that node: it opens no channel to it, admits none from it, and
 refuses its certificate however fresh. A browser holds the cluster public key alone and
@@ -271,7 +278,7 @@ key is refused at pairing (§7.4.2) — and it is re-initialized instead (§2.4)
 
 There is no CRL and no online check. The gap is bounded by the 180-day certificate lifetime:
 a revoked node stays trusted by a device that never syncs, for at most that long. One case
-has no bound: a revoked node that has not heard of its revocation and finds no other active
+has no bound: a revoked node that has not heard of its revocation and finds no other
 member in its own `sys_node` table renews its own certificate (§2.3.1). An owner who needs
 a hard cut MUST rotate the cluster (§2.3.5).
 
@@ -329,6 +336,7 @@ write beside its executable except into such a folder the owner made.
 │       └── snap/<snapshot-id>/
 ├── local/                       node-local state, NEVER synced, NOT required for restore
 │   ├── lock                     held exclusively by the process that has this root open (§3.1)
+│   ├── port                     the port the running node bound (spec/cli.md §2), while it runs
 │   └── state.jsonl              per-app counters, the peer hints of spec/data-dictionary.md §3.7,
 │                                and the first-start question of spec/app-contract.md §9
 └── cache/                       fully disposable
@@ -345,7 +353,11 @@ write beside its executable except into such a folder the owner made.
   goes through the node — and is released when its holder exits, so a crash leaves nothing
   stale behind.
 - A node MUST NOT modify, truncate, reorder, or delete any line of any log file, including
-  its own.
+  its own. There is one exception, and nothing else is one: on the owner's confirmed
+  request, a node MAY move the bytes after the last newline of its own log file, which
+  are an unfinished line and not a line of the log, into a side file beside it (§4.1). A
+  node MUST NOT do this on its own, and MUST NOT move or change any byte before that
+  newline.
 - A node that finds its own log file replaced by one it did not write — shorter than what
   it wrote, gone, or holding other bytes where its last lines were — MUST NOT append to that
   file again until it next opens the app's log, and MUST tell the owner with a `log.replaced` audit row
@@ -401,13 +413,50 @@ has issued for each app outside `data/`, in `local/state.jsonl` (§3), and when 
 log file holds less than that record — the file was deleted, or an older copy was
 restored over it — it continues after the recorded number and says so on its error
 stream. The gap this leaves in its own file is the gap the paragraph above tells a reader
-to accept.
+to accept. Every line a writer issues takes a `lam` at least as high as its `seq` (§4.3),
+so a recorded number above the app's Lamport counter was never issued. A node MUST NOT
+continue after such a number: it continues after its own file, says so on its error
+stream, and records the number it now holds in place of the impossible one.
 
-This protects the numbering, not the lost lines. A peer that already holds them keeps
-them. A peer that never received them cannot get them from this node, and refuses the
-node's later lines until another peer supplies the missing range. A node that has lost
-both its own log file and `local/state.jsonl` has no record to continue from; restoring
-`data/` from a backup (`docs/backup-and-restore.md`) is the way back.
+**A head this node cannot be sure of.** A node cannot be sure that its own head in a log
+is the highest `seq` it has issued there when `local/state.jsonl` holds no record of the
+log, when the record is higher than its own file, or when the record is a number no
+writer could issue (above). The usual cause is a restore: `data/` copied back from a
+backup, with or without `identity/`, and `local/` not copied (§3.1). A node in that state
+MUST NOT append to the log until it has completed a pass (§2.3.1, §10.1) with at least
+one other node that is an active member of its cluster. In that pass a peer that
+holds more of this node's own log serves the missing lines, and this node receives them
+into its own file under §10.2's prefix rule. The node then continues after the highest
+`seq` and `lam` it holds. Whether to wait is decided by §2.3.1's count of members,
+whatever another node's recorded `cert_expires_at` says, since those values stopped
+changing while this node's data was away; an owner whose other nodes are gone for good
+revokes them, and the node stops waiting at its next start. A node whose `sys_node` table holds no
+other member of its cluster has no peer to learn its lines from, and MUST NOT wait. It
+continues as the
+paragraph above says, which is safe only when its `data/` is the newest copy
+(`docs/backup-and-restore.md`). A node key generated at this start has issued nothing,
+so a node with a new identity never waits.
+
+A node that waits MUST record in `local/state.jsonl` that the log waits, before it records
+any heads its scan recovered, and MUST clear that record only when a completed pass
+confirms the log. Otherwise a node stopped before its first pass finds recorded heads
+that match its files at its next start, and appends under numbers a peer may already
+hold. At every start, and whenever an app is loaded again, a log whose record says it
+waits waits again, whatever its recorded heads say, unless the node has no other member
+to ask, in which case it does not wait and the record is cleared.
+
+While a log waits, every read of it works as usual, and every write of this node's to it
+MUST be refused with a message that says why and what to do; the data API answers 503
+(`spec/data-api.md §2`), and the app's page says so too. Rows a node writes about itself,
+such as audit rows, MAY be kept in memory and appended when the log opens.
+
+This protects the numbering, not the lost lines. A peer that already holds them gives
+them back as above. A peer that never received them cannot get them from this node, and
+refuses the node's later lines until another peer supplies the missing range. A node
+that has lost both its own log file and `local/state.jsonl` gets its lines back from a
+peer of its cluster, or from the newest copy of `data/`. An older copy continues the
+numbering safely only when a peer holds the rest, or under a new identity
+(`docs/backup-and-restore.md`).
 
 **On `id`.** A ULID is the default, and is what the framework mints when a caller supplies
 no key. It is not the only legal value. `sys_node` and `sys_device` are keyed by Node ID
@@ -448,6 +497,24 @@ stores less in one row.
 has re-read its own file: the failed line may be on disk in whole or in part, and the
 next `seq` is whatever the file now ends with. A file that then ends mid-line stays
 closed to writes until the owner resolves it — §3.1 forbids the writer to truncate.
+
+**Its own file ending mid-line.** A node that opens an app's log, `_sys` included, and
+finds its own file ending in the middle of a line, as a power cut, a crash or a full disk
+during an append leaves it, MUST still open the log. It recovers `seq` and `lam` from the
+whole lines, materializes and serves them, and MUST NOT append to that file while the
+line is unfinished. It MUST tell the owner what happened and what to do: with a
+`log.unfinished` alert (`spec/data-dictionary.md §3.10`) for an app, and, for `_sys`,
+whose file takes no row, on its error stream and on its settings page. A refused write
+says the same. While `_sys` is closed this way, the node writes none of the rows it would
+record about itself, such as audit rows, until it is resolved.
+
+The owner resolves it in one of two ways. They can finish the line, for example by
+restoring the file from a backup that holds it whole (`spec/cli.md §7`). Or they can
+confirm, on the settings page, that the node moves the bytes after the last newline into
+a side file beside the log, named `<device-id>.jsonl.<UTC time>.incomplete`. That name is
+not a segment's (§3.2), so no reader takes the side file for part of a log. This move is
+the one exception to §3.1, and the confirmation needs the owner's standing and the form's
+token, as every owner act does. The node then reads the log again and takes appends.
 
 ### 4.2 Forward compatibility
 
@@ -577,6 +644,26 @@ or read a file for a table name that is not a single path component, whether the
 comes from a schema or from a `MANIFEST.json`: it refuses to write the snapshot, and it
 treats a snapshot whose manifest holds such a name as unreadable.
 
+`<table>.csv` is RFC 4180. Its header row names `id` and then the declared columns in
+order, and each record ends with LF. A NULL is an empty field with no quotes, and an empty
+string is `""`. Owners open these files in a spreadsheet, so two more rules apply, and
+`csv_format` 2 in `MANIFEST.json` (§5.2) names them:
+
+1. Each CSV file MUST start with the UTF-8 byte order mark, the bytes `EF BB BF`. Without
+   it, Excel on Windows reads the file in the system code page and shows non-ASCII text
+   wrongly.
+2. A cell of a text or JSON column whose value starts with `=`, `+`, `-`, `@`, a tab, a
+   carriage return or a single quote (`'`) MUST be written with one single quote in front.
+   A spreadsheet runs a cell that starts with one of the first six as a formula, and the
+   quote makes it read the cell as text. A value that already starts with a single quote
+   gets one too, so that removing exactly one quote on reading gives back the value. The
+   text and JSON columns are `id` and every declared column that is not a `DECIMAL` (or
+   `NUMERIC`), an integer type or `BOOLEAN`. That covers every type that
+   `spec/data-dictionary.md §2` stores as `TEXT` apart from `DECIMAL`, and any type it does
+   not list, since such a column is stored as text that nothing checks. A `DECIMAL`,
+   integer or `BOOLEAN` cell MUST NOT get the quote, because a negative number starts with
+   `-` and must stay a number.
+
 ### 5.2 MANIFEST.json
 
 ```json
@@ -588,6 +675,7 @@ treats a snapshot whose manifest holds such a name as unreadable.
   "hi_lam": 8830,
   "hi_seq": {"k7m2q9xf": 1041, "b3nn8t2q": 87},
   "engine": "sqlite 3.53.2",
+  "csv_format": 2,
   "tables": [
     {"name":"profile","rows":1,
      "sqlite_sha256":"...","csv_sha256":"..."}
@@ -598,6 +686,10 @@ treats a snapshot whose manifest holds such a name as unreadable.
 `engine` is the string `sqlite ` followed by the engine's own reported version. The value
 above is illustrative: it names whichever engine wrote the `.sqlite` files, and a reader
 MUST NOT expect a particular version.
+
+`csv_format` says how the CSV files are written. A writer MUST write `2`, the format §5.1
+describes. Format `1` is RFC 4180 with no byte order mark and no added quotes. A manifest
+without `csv_format` was written before the key existed, and a reader MUST treat it as `1`.
 
 `hi_lam` is the highest `lam` among the events the snapshot's files hold, and `hi_seq` is the
 highest `seq` per device among those same events. The marks MUST NOT cover an event the
@@ -619,6 +711,13 @@ An implementation MUST attempt, in order, and MUST record which tier succeeded:
 Tier 2 MUST create tables from `schema.sql` before loading CSV. Implementations MUST NOT
 use CSV type inference: every value is typed from the declared column
 (`spec/data-dictionary.md §2.1`).
+
+Tier 2 reads the CSV files by the manifest's `csv_format` (§5.2). For `2`, it MUST skip
+the byte order mark at the start of each file and MUST remove exactly one leading single
+quote from each cell of a text or JSON column (§5.1) that has one, so that every loaded
+value is byte for byte the value that was written. For `1`, or a manifest without the key,
+it MUST load every cell exactly as stored. For any other value it MUST NOT read the CSV
+files, and it treats tier 2 as unreadable.
 
 **The log tail.** For a snapshot with high-water marks `hi_lam` and `hi_seq`, the log tail is
 every event that survives §4.4 and has `lam > hi_lam`. A snapshot **applies** to a log only
@@ -660,6 +759,9 @@ Per-app subtype: `_<slug>._sub._privatium._tcp.local.`
 A node MUST advertise the parent type and SHOULD advertise one subtype per enabled app
 whose slug is ≤ 15 characters. Slugs longer than 15 characters MUST NOT be advertised as
 subtypes (DNS label constraint) and this MUST be surfaced as a warning at app load.
+
+**Host name:** the Node ID followed by `.local.`, such as `k7m2q9xf.local.`. A device on
+another machine may use it as `Host` (§8.4).
 
 **Instance name:** the owner-set display name — `sys_node.display_name`, set on the node's
 settings page, the Node ID while none is set (§9.2) — ≤ 63 bytes UTF-8. Collision handling
@@ -1021,11 +1123,12 @@ client → sealed {"x25519":"<base64>","label":"Pixel 9","ua":"<user agent, or a
   `cA` has still spent a guess. A code whose five attempts are spent is replaced before
   the refusal, so 4429 names a code that no longer exists. When that code was the last
   the window may issue (§7.5), the window closes instead: that refusal is still 4429,
-  and every later connection is refused with 4404. A connection refused before
-  its `pA` is accepted — pairing closed, the two-second rule, a malformed message — is
-  not an attempt and writes no `sys_audit` row, which keeps a stranger's connections out
-  of a replicated table; a client that goes away after `pA` without a `cA` is a failed
-  attempt, and the transport reports it as one.
+  and every later connection is refused with 4404. A connection refused before its `pA`
+  is accepted — pairing closed, the two-second rule, a malformed message, another
+  pairing operation running (§7.5) — is not an attempt and writes no `sys_audit` row,
+  which keeps a stranger's connections out of a replicated table; a client that goes
+  away after `pA` without a `cA` is a failed attempt, and the transport reports it as
+  one.
 - An accepted `pA` is an attempt against that code and that window and no other. A `cA`
   that arrives after five failures replaced the code is refused with 4429, and one that
   arrives after another device consumed the window, after the window expired, after the
@@ -1111,6 +1214,15 @@ peer that has proven its key and passed the registry check (§2.3.3).
   `GET /api/v1/pair` (§9.2) with `"closed": "attempts"` until the window's own expiry.
 - Every pairing attempt, success or failure, MUST produce a `sys_audit` event. An
   attempt is a `pA` the node accepted (§7.4.2).
+- A node MUST run at most one pairing operation at a time: a join it dials (§2.3.1), or
+  an exchange on `/ws/pair` from the moment it would accept the `pA` until the exchange
+  ends, whatever the window's kind. Two that overlapped would each act on what the node
+  was when it began, such as its cluster or whether it may still join another. While one
+  runs, a `pA` on any other connection is refused with close code 4429 before it is
+  accepted, so it is not an attempt and writes no `sys_audit` row, and a join the owner
+  asks for is refused before anything is dialed. Both refusals say that the node is busy
+  with another pairing. A peer cannot keep the node busy without spending attempts,
+  because the operation begins only with a `pA` the node accepts.
 
 ### 7.6 Persistence and re-pairing
 
@@ -1258,10 +1370,16 @@ The static keys are the X25519 keys exchanged at pairing (§7.4); both sides der
 keys above. The node MUST close with code 4403 on a `dev` that is not an active,
 unrevoked `sys_device` row with an X25519 key — its own row included, since a node never
 pairs with itself — and on a confirm that does not open, before it answers a hello in
-the first case. The exception is a node peer remembered at admission: while no
-`sys_device` row for its ID exists, its pinned X25519 key in the local peer hint MAY
-admit a node session. Any existing row supersedes the hint, including a malformed,
-non-node, or revoked row; `sys_node_revocation` MUST override both sources.
+the first case. A device is revoked when its row carries `revoked_at`, or when
+`sys_device_revocation` or `sys_node_revocation` names it
+(`spec/data-dictionary.md §3.2b`). A later put of the row that lacks `revoked_at`, from a
+node that had not heard of the revocation, does not make it unrevoked. The node MUST
+apply the same test again before it answers each request on an open channel, so a
+revocation that reaches it by sync refuses the device's next request. The exception is
+a node peer remembered at admission: while no `sys_device` row for its ID exists, its
+pinned X25519 key in the local peer hint MAY admit a node session. Any existing row
+supersedes the hint, including a malformed, non-node, or revoked row;
+`sys_node_revocation` and `sys_device_revocation` MUST override both sources.
 A node SHOULD bound the time the handshake may take and close a peer
 that falls silent; the reference node allows ten seconds. A node SHOULD also bound how
 many sockets may be in the handshake at one time, in total and from one source address,
@@ -1415,13 +1533,32 @@ attacker's domain. A transport §8.2 exempts serves as it did before the channel
 A node in the expired or revoked state (§2.3.1, §2.3.4) answers its owner this way and
 nobody else.
 
+A peer that is not this machine and holds no session gets even the bootstrap set only
+when its `Host` names this node. A node MUST answer 403 to such a request, before any
+upgrade of `/ws` or `/ws/pair`, unless its `Host` is one of these, each with or without
+a port:
+
+- a loopback name or address, as for the owner above;
+- one of the node's own interface addresses;
+- the host name of the node's mDNS record, its Node ID followed by `.local` (§6.1);
+- a name the owner lists under `[node] allowed_hosts` in `config.toml`
+  (`spec/cli.md §2`). An entry without a port matches every port.
+
+Letter case and a final dot do not count, and a request with no `Host` is refused. The
+refusal MUST say that the address is not one this node answers to, and that the owner
+can add the name to `allowed_hosts`. This rule is what defeats DNS rebinding from
+another machine. A web page whose own name an attacker pointed at the node sends that
+name as `Host`, and its `Origin` names the same host, so the `Origin` rule below lets it
+through.
+
 A browser names the page that opens a WebSocket in the `Origin` header. A node MUST
 answer 403 to an upgrade of `/ws/pair` or `/ws` whose `Origin`, when present, is anything
 other than `http://` or `https://` followed by exactly the request's `Host`. A page sends
 the `https` form when a proxy that holds a certificate serves the node under that host.
-Such a proxy has to run on another machine and pass `Host` through unchanged, because
-the paragraph above refuses a request that connects from this machine and names another
-host.
+Such a proxy has to run on another machine, pass `Host` through unchanged, and have its
+name listed under `[node] allowed_hosts`. The paragraphs above refuse a request that
+connects from this machine and names another host, and one from another machine that
+names a host this node does not answer to.
 
 A proxy, tunnel or port forward on the node's own machine connects from loopback for
 whoever reached it, so its requests would otherwise pass for the owner's. A request from
@@ -1585,6 +1722,13 @@ including `_sys`. A filtered unknown app answers `{}`; unseen devices are omitte
 A pass exchanges the union of both app lists, `_sys` first. Requests and responses
 travel inside the encrypted channel of §8.3, using its existing frames.
 
+For A's own device the pass differs. Where B holds more of A's own log than A does, or
+where A's writer for that log waits for a pass (§4.1), A pulls B's copy from `after=0`
+and compares it with its own file before anything else in that log (§10.2). Otherwise,
+the first time A's running node meets B's copy of A's own log in an app, A pulls B's
+last line of it and compares it with the same line of its own file, writing nothing.
+When the two differ, A pushes nothing of that log to B.
+
 ### 10.2 Requirements
 
 - A receiver MUST validate the whole range before writing any of it. On envelope lines,
@@ -1597,12 +1741,29 @@ travel inside the encrypted channel of §8.3, using its existing frames.
   the unchanged durable head, nothing written. The next pass requests the missing range
   from fresh heads. A 409 does not complete a pass.
 - The sync receiver is the ONLY component that appends another device's lines to
-  `data/<app>/log/<origin-dev>.jsonl`. It MUST refuse its own device's file. Only the
-  origin produces those lines; the receiver produces none of its own. A new slug
-  creates its log directory without mounting an app. A peer that holds more of this
-  node's own log than this node does, as after an older `data/` was restored, is
-  refused for that log alone: the pass MUST carry on with the remaining apps and
-  devices, and MUST NOT complete.
+  `data/<app>/log/<origin-dev>.jsonl`. It MUST refuse its own device's file, with one
+  exception. While this node's writer for a log is closed, it MAY receive its own lines
+  that a peer holds, from a page it pulled itself, and only when its own file is a byte
+  prefix of the peer's copy from the first line on. It writes only the part past its
+  file's end, validated as any origin's range is. Only the origin produces those lines;
+  the receiver produces none of its own. A new slug creates its log directory without
+  mounting an app. A push of this node's own file is always refused (403, below).
+- A pass that finds a peer holding more of this node's own log than this node does,
+  as after an older `data/` was restored, closes this node's writer for that log first
+  and then compares the two as above. When the peer's copy differs from this node's own
+  file, because it holds another line under one of this node's `(dev, seq)` or because
+  the file is not a prefix of the copy, the node MUST NOT append to that log for as long
+  as it runs. It MUST NOT change its own file (§3.1). It records the peer's head as a
+  number it has issued (§4.1). A later start finds the same difference: it waits for a
+  pass when that head is above its own file, and otherwise its first pass with the peer
+  compares the peer's last line of the log (§10.1) before it pushes anything of that
+  log. It MUST tell the owner what happened and what to do, which is to restore the
+  newest backup or to start with a new identity and join: on its error stream, on the
+  app's page, and once with a `log.diverged` audit row
+  (`spec/data-dictionary.md §3.10`). For `_sys`'s own log the row cannot be written. The
+  pass with that peer MUST carry on with the remaining apps and devices, and MUST NOT
+  complete. A pass with another peer MUST still compare that peer's copy the same way,
+  and refuses the log only when that copy differs too.
 - A receiver MUST NOT re-serialize, normalize, or remove anything. It copies the segment
   as the origin holds it, short batches included (§4.1). Each short-batch line has a
   `seq` and counts in heads. Every reader skips the batch by §4.1. The receiver audits
@@ -1613,7 +1774,9 @@ travel inside the encrypted channel of §8.3, using its existing frames.
 - A foreign file ending mid-line MUST be completed only when its bytes are a strict
   prefix of the full line received from the origin. Append only the missing suffix.
   Otherwise refuse without writing and report the segment and offset to the owner;
-  never truncate or expose an internal path to a channel client.
+  never truncate or expose an internal path to a channel client. The reference node
+  records `sync.diverged` (`spec/data-dictionary.md §3.10`) the first time a log is
+  refused this way, and again only after a range for that log has landed.
 - A range starts with the lines without a `seq` that follow the receiver's head
   envelope. A write that stopped part-way can leave some of them whole in the copy.
   The receiver writes only the part of the range it does not already hold byte for
@@ -1655,8 +1818,9 @@ travel inside the encrypted channel of §8.3, using its existing frames.
 - Received ranges MUST update caches from replay order (§4.5), fold accepted Lamport
   counters (§4.3), and publish each accepted event to app subscribers. Short batches
   and rejected future events produce no app callbacks or append frames.
-- Peer heads, endpoint attempts and where served pages ended are node-local, in memory
-  in the reference node, rebuilt at start. They MUST NOT be events or sync. A page that
+- Peer heads, endpoint attempts, where served pages ended, and when a pass with each
+  peer last completed and why the latest did not (§10.4) are node-local, in memory in
+  the reference node, rebuilt at start. They MUST NOT be events or sync. A page that
   follows another starts where that one ended, after checking that the line there is
   still the envelope it ended with, so a catch-up does not read the log from its start
   for every page. The receive inbox holds at most 64 items (received pages, control
@@ -1706,7 +1870,11 @@ Requirements:
 - A node re-attempts on discovery, explicit `sync_now`, and a sixty-second timer after
   a peer has answered. Automatic sync also runs at startup and one second after local
   appends settle, or five seconds after the first of them when they do not settle;
-  discovery is checked every five seconds. Network-change and foreground
+  discovery is checked every five seconds. A peer whose pass did not complete is tried
+  again after five seconds, then after thirty seconds, then every sixty seconds until a
+  pass with it completes, whether or not any peer has answered yet. A node whose first
+  pass failed at startup, as when the network was not yet up, therefore still syncs
+  while idle, with no discovery and no local appends. Network-change and foreground
   triggers are a native client's responsibility (Phase 4).
   A client MUST NOT rely on a background timer alone.
 - After exhausting candidates, enter offline mode (§10.6) rather than blocking the UI.
@@ -1715,6 +1883,13 @@ Requirements:
 Only known peers in this node's cluster are dialed. A successful alternate after failure
 records `endpoint.failover` with the endpoint kinds, without URLs. The first authenticated
 contact per peer per process records `sync.peer_seen` once.
+
+The reference node keeps, for each peer, when a pass with it last completed and the fixed
+reason the latest pass did not, and shows both to the owner next to the peer on the
+devices page. When three passes in a row with a peer do not complete, which takes at
+least the first two retries above, it records `sync.incomplete` once, naming the
+operation that was refused and never a line's contents. It records it again only after a
+pass with that peer has completed.
 
 **Browser clients are restricted to their own origin.** An HTTPS page cannot fetch an
 `http://` LAN endpoint — mixed content forbids it — so a browser client MUST hold exactly
@@ -1753,8 +1928,15 @@ and re-materialize, before it next answers a request that reads that app. Compar
 size of each segment with what the tables were built from, at each request and at each
 stream keepalive, is enough; no filesystem watcher is required. A segment copied while
 its last line was still being written is read to its last whole line, as any torn tail is
-(§4.1). A folder is kept in step by file sync or by network sync (§10.2), never both,
-because the two would be two writers of one device's file.
+(§4.1). A segment of another device that the node cannot open or read, such as a file a
+sync program keeps online only, MAY be left out of an app's log until it can be read. A
+node that leaves one out MUST NOT count it as read, so it reads the segment at its next
+start or once the segment changes, and MUST tell the owner once with a `log.unreadable`
+warning (`spec/data-dictionary.md §3.10`) that names the device. A node MUST NOT leave out
+a segment of `_sys`, because that segment may hold the revocations that decide who may
+connect (§2.3.4). It stops instead, with a message that says why. A folder is kept in
+step by file sync or by network sync (§10.2), never both, because the two would be two
+writers of one device's file.
 
 **An always-on machine is the RECOMMENDED answer to remote access**, and it can serve up to
 four independent functions. Each is separately enableable; none is a protocol-level role.
@@ -1866,8 +2048,9 @@ Two mitigations, and an implementation SHOULD support both:
    transitions are invisible.
 2. **One resolvable name for every path** — a DNS name answering with the LAN address at home
    and a reachable address away — gives a single origin, LAN latency at home, and a working
-   PWA on cellular. Note that some routers' DNS-rebind protection strips private addresses
-   from responses; document this rather than working around it.
+   PWA on cellular. The node answers that name only once the owner lists it under
+   `[node] allowed_hosts` (§8.4). Note that some routers' DNS-rebind protection strips
+   private addresses from responses; document this rather than working around it.
 
 Implementations MUST NOT attempt to work around mixed-content restrictions, and MUST NOT
 present a browser client with an endpoint list it cannot legally use.
@@ -1937,6 +2120,7 @@ An implementation claiming `pv/1` conformance MUST satisfy all of:
 - [ ] Pinned key mismatch has no override path (§8.1)
 - [ ] Session layer never skipped on plain HTTP (§8.2)
 - [ ] Plain HTTP from a non-loopback peer serves only the bootstrap set (§8.4)
+- [ ] A peer on another machine whose `Host` does not name this node is refused, the bootstrap set included (§8.4)
 - [ ] A request from this machine that carries a proxy's forwarding header is refused, whatever its `Host` (§8.4)
 - [ ] Framework-named scripts and stylesheets carry integrity through the channel (§8.3)
 - [ ] Unauthenticated endpoints leak no app data (§9.2)

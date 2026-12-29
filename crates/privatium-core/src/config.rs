@@ -197,6 +197,12 @@ impl Paths {
         self.identity_dir().join("node.key")
     }
 
+    /// `identity/cluster.key`, mode `0600` (`spec/protocol.md §2.3`).
+    #[must_use]
+    pub fn cluster_key(&self) -> PathBuf {
+        self.identity_dir().join("cluster.key")
+    }
+
     /// `identity/node.pub`.
     #[must_use]
     pub fn node_pub(&self) -> PathBuf {
@@ -255,6 +261,14 @@ impl Paths {
         self.local_dir().join(crate::lock::LOCK_FILE)
     }
 
+    /// `local/port` — the port the running node bound, so `privatium pair` finds a node
+    /// started with `--port` (`spec/cli.md §2`, `§8`). Present only while a node runs, or
+    /// after one that did not stop cleanly.
+    #[must_use]
+    pub fn local_port(&self) -> PathBuf {
+        self.local_dir().join("port")
+    }
+
     /// `cache/` — fully disposable. Deleting it must lose zero data.
     #[must_use]
     pub fn cache_dir(&self) -> PathBuf {
@@ -279,13 +293,17 @@ impl Paths {
     /// exception, because the framework's own log must exist before any app is read
     /// (`docs/plans/phase-1.md §2.6`).
     ///
-    /// Every folder it adds is the owner's alone ([`create_private_dir_all`]); one that
-    /// already exists keeps its mode, and [`open_to_others`](Self::open_to_others) is how a
-    /// start finds out that other accounts can open it.
+    /// Every folder it adds is the owner's alone on Unix ([`create_private_dir_all`]). On
+    /// Windows, which has no modes, `identity/` gets an access list for the owner's account
+    /// and SYSTEM alone that inherits nothing from the root, and the other folders take the
+    /// access of the folder above them. A folder that already exists keeps the
+    /// permissions it has, and [`open_to_others`](Self::open_to_others) is how a start
+    /// finds out that other accounts can open it.
     pub fn create_tree(&self) -> Result<()> {
+        create_private_dir_all(&self.root).map_err(io_at(&self.root))?;
+        let identity = self.identity_dir();
+        crate::owner_only::create_dir(&identity).map_err(io_at(&identity))?;
         for dir in [
-            self.root.clone(),
-            self.identity_dir(),
             self.apps_dir(),
             self.data_dir(),
             self.app_log_dir(crate::sys::SLUG),
@@ -298,26 +316,29 @@ impl Paths {
         Ok(())
     }
 
-    /// The data root and `identity/`, whichever of the two other accounts on this
-    /// computer can open: any permission for the group or for others. Unix only, since
-    /// Windows folders carry access lists instead; a folder that does not exist is not
-    /// listed.
+    /// Whether the drive that holds `identity/` can keep files from other accounts. Always
+    /// on Unix; on Windows a drive formatted as FAT32 or exFAT cannot, and every account can
+    /// open every file on it (`owner_only::keeps_access_lists`).
+    #[must_use]
+    pub fn keeps_files_private(&self) -> bool {
+        crate::owner_only::keeps_access_lists(&self.identity_dir())
+    }
+
+    /// The data root, `identity/`, `node.key` and `cluster.key`, in that order, whichever
+    /// of them other accounts on this computer can open: on Unix any permission for the
+    /// group or for others, and on Windows an entry in the access list for another account
+    /// (`owner_only::open_to_others`). A path that does not exist is not listed.
+    ///
+    /// On Windows the data root is not checked. The node leaves it with the access its
+    /// parent folder gives, as [`create_tree`](Self::create_tree) says, so a warning about
+    /// it would follow every start from a portable folder that Privatium made itself.
     #[must_use]
     pub fn open_to_others(&self) -> Vec<PathBuf> {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            [self.root.clone(), self.identity_dir()]
-                .into_iter()
-                .filter(|dir| {
-                    fs::metadata(dir).is_ok_and(|meta| meta.permissions().mode() & 0o077 != 0)
-                })
-                .collect()
-        }
-        #[cfg(not(unix))]
-        {
-            Vec::new()
-        }
+        let root = (!cfg!(windows)).then(|| self.root.clone());
+        root.into_iter()
+            .chain([self.identity_dir(), self.node_key(), self.cluster_key()])
+            .filter(|path| crate::owner_only::open_to_others(path))
+            .collect()
     }
 }
 
@@ -395,8 +416,8 @@ impl Config {
     }
 
     /// What this file can get wrong on its own: solo mode with no app named, an HTTP
-    /// port below the lowest one allowed (`spec/protocol.md §6.6`), and a `[lua]` limit
-    /// outside its range.
+    /// port below the lowest one allowed (`spec/protocol.md §6.6`), an `allowed_hosts`
+    /// entry that is not a host name, and a `[lua]` limit outside its range.
     ///
     /// Whether the named app exists, whether its slug is well formed, and whether it is a
     /// reserved slug (`spec/protocol.md §1.1`) are all questions for the app loader, which
@@ -412,6 +433,19 @@ impl Config {
                      as {DEFAULT_PORT}.",
                 self.node.port,
                 u16::MAX
+            )));
+        }
+        if let Some(entry) = self
+            .node
+            .allowed_hosts
+            .iter()
+            .find(|entry| !is_allowed_host_entry(entry))
+        {
+            return Err(invalid(format!(
+                "[node] allowed_hosts has {entry:?}, which is not a host name. Write the name \
+                 alone, with an optional port, such as \"proxy.example.org\" or \
+                 \"proxy.example.org:8443\". Put an IPv6 address in brackets, such as \
+                 \"[2001:db8::5]\"."
             )));
         }
         if self.node.mode == Mode::Solo && self.node.app.is_none() {
@@ -435,6 +469,10 @@ pub struct NodeConfig {
     /// HTTP port. `spec/cli.md §2` defaults it to 8420; `--port` overrides for one run.
     /// 1024 or higher (`spec/protocol.md §6.6`), or 0 for a port the system chooses.
     pub port: u16,
+    /// More names a device on another machine may use in `Host` to reach this node, such
+    /// as a proxy's name or a DNS name, each with an optional port (`spec/protocol.md
+    /// §8.4`). Empty by default: the node's own addresses and mDNS name need no entry.
+    pub allowed_hosts: Vec<String>,
 }
 
 impl Default for NodeConfig {
@@ -443,8 +481,34 @@ impl Default for NodeConfig {
             mode: Mode::Host,
             app: None,
             port: DEFAULT_PORT,
+            allowed_hosts: Vec::new(),
         }
     }
+}
+
+/// Whether an `[node] allowed_hosts` entry is a host name or address with an optional
+/// port, and nothing else: no scheme, path, user name or wildcard. An IPv6 address is
+/// written in brackets, as a browser sends it in `Host`, so an entry that could never
+/// match a request does not load.
+fn is_allowed_host_entry(entry: &str) -> bool {
+    if !crate::wire::is_authority(entry) || entry.starts_with(['.', ':']) {
+        return false;
+    }
+    let (name_ok, port) = match entry.strip_prefix('[') {
+        Some(rest) => match rest.split_once(']') {
+            Some((address, port)) => (address.parse::<std::net::Ipv6Addr>().is_ok(), port),
+            None => return false,
+        },
+        None => {
+            let (name, port) = entry.split_at(entry.find(':').unwrap_or(entry.len()));
+            (!name.contains(['[', ']']), port)
+        }
+    };
+    name_ok
+        && (port.is_empty()
+            || port
+                .strip_prefix(':')
+                .is_some_and(|port| port.parse::<u16>().is_ok()))
 }
 
 /// `[node] mode` (`spec/app-contract.md §2.1`, `§2.2`).
@@ -727,6 +791,64 @@ mod tests {
         assert!(paths.open_to_others().is_empty());
     }
 
+    /// On Windows the keys and `identity/` are the owner's alone even under a data root
+    /// that lets every account read, and that root is not reported, since the node gives
+    /// it the access of its parent folder by design.
+    #[cfg(windows)]
+    #[test]
+    fn on_windows_the_keys_are_for_the_owner_alone_under_an_open_root() {
+        let parent = tempfile::tempdir().unwrap();
+        let root = parent.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        // Everyone (S-1-1-0) may read the root and what is made inside it.
+        let status = std::process::Command::new("icacls")
+            .arg(&root)
+            .args(["/grant", "*S-1-1-0:(OI)(CI)R"])
+            .stdout(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success(), "icacls failed");
+        let paths = Paths::rooted(&root);
+        paths.create_tree().unwrap();
+        crate::Identity::load_or_create(&paths.identity_dir()).unwrap();
+        assert!(paths.node_key().is_file() && paths.cluster_key().is_file());
+
+        assert!(crate::owner_only::open_to_others(&root));
+        assert!(crate::owner_only::open_to_others(&paths.data_dir()));
+        assert!(
+            paths.open_to_others().is_empty(),
+            "{:?}",
+            paths.open_to_others()
+        );
+    }
+
+    /// A private key other accounts can open is reported beside the folders, and one
+    /// that is the owner's alone, or missing, is not.
+    #[cfg(unix)]
+    #[test]
+    fn a_key_file_others_can_open_is_reported() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let parent = tempfile::tempdir().unwrap();
+        let paths = Paths::rooted(parent.path().join("root"));
+        paths.create_tree().unwrap();
+        for key in [paths.node_key(), paths.cluster_key()] {
+            std::fs::write(&key, b"synthetic").unwrap();
+            std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        assert!(paths.open_to_others().is_empty());
+
+        std::fs::set_permissions(paths.cluster_key(), std::fs::Permissions::from_mode(0o644))
+            .unwrap();
+        assert_eq!(paths.open_to_others(), vec![paths.cluster_key()]);
+        std::fs::set_permissions(paths.node_key(), std::fs::Permissions::from_mode(0o640)).unwrap();
+        assert_eq!(
+            paths.open_to_others(),
+            vec![paths.node_key(), paths.cluster_key()]
+        );
+        std::fs::remove_file(paths.node_key()).unwrap();
+        assert_eq!(paths.open_to_others(), vec![paths.cluster_key()]);
+    }
+
     #[test]
     fn paths_follow_the_section_3_layout() {
         let paths = Paths::rooted("/tmp/root");
@@ -812,5 +934,53 @@ mod tests {
         assert!(!is_allowed_port(1023));
         assert!(is_allowed_port(MIN_PORT));
         assert!(is_allowed_port(0));
+    }
+
+    /// `[node] allowed_hosts` takes host names and addresses, each with an optional port.
+    /// An entry with a scheme, a path or a wildcard does not load, and the error names the
+    /// file, the key and the entry, and shows what to write instead.
+    #[test]
+    fn allowed_hosts_takes_names_and_refuses_anything_else() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(
+            &path,
+            "[node]\nallowed_hosts = [\"proxy.example.test\", \"203.0.113.5:8443\", \"[2001:db8::5]\"]\n",
+        )
+        .unwrap();
+        assert_eq!(
+            Config::load(&path).unwrap().node.allowed_hosts,
+            ["proxy.example.test", "203.0.113.5:8443", "[2001:db8::5]"]
+        );
+        for bad in [
+            "https://proxy.example.test",
+            "proxy.example.test/",
+            "*.example.test",
+            "user@proxy.example.test",
+            "",
+            ":8443",
+            "proxy example",
+            "2001:db8::5",
+            "proxy.example.test:",
+            "proxy.example.test:https",
+            "proxy.example.test:99999",
+            "[2001:db8::5",
+            "[2001:db8::5]x",
+            "[proxy.example.test]",
+            "proxy[1].example.test",
+        ] {
+            std::fs::write(&path, format!("[node]\nallowed_hosts = [{bad:?}]\n")).unwrap();
+            let error = Config::load(&path).unwrap_err();
+            assert!(
+                matches!(error, Error::ConfigInvalid { .. }),
+                "{bad}: {error:?}"
+            );
+            let text = error.to_string();
+            assert!(text.contains("config.toml"), "{text}");
+            assert!(text.contains("allowed_hosts"), "{text}");
+            assert!(text.contains(&format!("{bad:?}")), "{text}");
+            assert!(text.contains("proxy.example.org"), "{text}");
+        }
+        assert!(Config::default().node.allowed_hosts.is_empty());
     }
 }

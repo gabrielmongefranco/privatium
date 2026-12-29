@@ -28,7 +28,8 @@ the type system apps are written against.
 | Store | Path | Synced | In backup | Contents |
 |---|---|---|---|---|
 | **Replicated** | `data/_sys/log/<dev>.jsonl` | ✔ | ✔ | Device registry, app index, settings, grants, audit |
-| **Local** | `local/state.jsonl` | ✘ | ✘ | Pairing codes, sync cursors, the highest `seq` this node has issued per app (`spec/protocol.md §4.1`), peer addresses, cache watermarks, whether the first-start question of `spec/app-contract.md §9` waits for an answer |
+| **Local** | `local/state.jsonl` | ✘ | ✘ | Pairing codes, sync cursors, the highest `seq` this node has issued per app (`spec/protocol.md §4.1`), peer addresses, cache watermarks, whether each log still waits for a completed pass to confirm this node's own head there (`unconfirmed`, `spec/protocol.md §4.1`), whether the first-start question of `spec/app-contract.md §9` waits for an answer |
+| **Local** | `local/port` | ✘ | ✘ | The port the running node bound, in decimal digits and a line feed, which `privatium pair` reads (`spec/cli.md §2`, `§8`). Present only while a node runs, or after one that did not stop cleanly |
 
 Anything an owner would expect to see on all their devices is replicated. Anything that
 would be actively wrong to copy to another machine is local. Getting this split wrong is
@@ -203,7 +204,7 @@ Every paired device, including browsers and other nodes.
 | `paired_via` | `VARCHAR` | `lan` \| `iroh` \| `onion` \| `tunnel` |
 | `last_seen_at` | `TIMESTAMPTZ` | Written at the channel handshake (`spec/protocol.md §8.3`) when the row holds none or one more than an hour old, and by the first request an hour or more after the last write — at most hourly, never per request, and never per page navigation, each of which opens a channel of its own |
 | `user_agent` | `VARCHAR` | Nullable; browsers only |
-| `revoked_at` | `TIMESTAMPTZ` | Nullable. Set = access denied immediately. |
+| `revoked_at` | `TIMESTAMPTZ` | Nullable. Set = access denied immediately. A device is revoked as well when `sys_device_revocation` (§3.2b) or `sys_node_revocation` (§3.1c) names it, whatever this column holds. |
 | `revoked_reason` | `VARCHAR` | Nullable |
 | `signed_sessions` | `BOOLEAN` | Nullable; absent means `false`. `true` when the device declared at pairing that it signs every session handshake; the node then refuses a session from it without a valid signature (`spec/protocol.md §8.3`). Written once, at pairing. Never `true` on a `kind = 'node'` row. |
 
@@ -221,8 +222,33 @@ writes its own after folding the admitter's counter, so that row outranks its bo
 row. `paired_via` is `lan` for a URL the owner typed beyond the LAN too. Every later
 amendment by either side carries every field forward (`§4.2`).
 
-Revocation is a `put` with `revoked_at` set, never a `del`. The historical record of what
-was paired MUST survive.
+Revocation is a `put` with `revoked_at` set, never a `del`, written together with a
+`sys_device_revocation` row (§3.2b). The historical record of what was paired MUST
+survive.
+
+### 3.2b `sys_device_revocation`
+
+One row per revoked device, of any kind, nodes included; `id` is the device's Node ID.
+
+| Column | Type | Notes |
+|---|---|---|
+| `id` | `VARCHAR` | Revoked device's Node ID |
+| `revoked_at` | `TIMESTAMPTZ` | |
+| `revoked_by` | `VARCHAR` | Node ID that issued the revocation |
+| `reason` | `VARCHAR` | Nullable |
+
+Replicated. This table exists because rows merge whole (`spec/protocol.md §4.5`). A
+`sys_device` row has many writers: any node marks `last_seen_at`, and the owner can
+relabel a device on any node. A node that has not yet heard of a revocation writes the
+row without `revoked_at`, and its put can outrank the revocation and win the row. The
+revocation row has no such writer, so a later put of the `sys_device` row cannot undo it.
+
+Every revocation writes this row and the `revoked_at` put of §3.2. A node MUST treat a
+device as revoked when any one of three things holds: this table names it,
+`sys_node_revocation` names it, or its `sys_device` row carries `revoked_at`. It MUST NOT
+let a later `sys_device` put that lacks `revoked_at` make the device active again. Rows
+revoked before this table existed carry `revoked_at` alone and still count as revoked. A
+node MUST NOT write a `del` for a row of this table.
 
 ### 3.3 `sys_pairing` — **in memory only**
 
@@ -240,8 +266,8 @@ was paired MUST survive.
 | `closed` | `VARCHAR` | Nullable — `attempts` once the window's last code was exhausted and the window closed (`spec/protocol.md §7.5`) |
 | `node` | `BOOLEAN` | Whether the window was opened for a node (`spec/protocol.md §7.1`); `false` is a window for devices |
 
-Never written — neither to `data/` nor to `local/`, which keeps its two files
-(`spec/protocol.md §3`). The node holds the one open window in memory: the code, which
+Never written — neither to `data/` nor to `local/`, which holds only the files
+`spec/protocol.md §3` lists. The node holds the one open window in memory: the code, which
 `GET /api/v1/pair` and the settings page show again on request (`spec/protocol.md
 §9.2`), and the PAKE secret `w` derived from it (`§7.4.1`). A hash of a sixteen-bit code
 kept next to the secret that answers the handshake would protect nothing, so there is
@@ -444,7 +470,8 @@ Security-relevant events. Replicated, so a pairing on the laptop is visible from
 `device.revoked`, `key.mismatch`, `app.installed`, `app.enabled`, `app.disabled`,
 `app.load_failed`, `lua.limit_exceeded`, `snapshot.created`, `snapshot.pruned`,
 `restore.tier2`, `restore.tier3`, `clock.skew`, `event.rejected`, `batch.incomplete`,
-`log.replaced`, `sync.peer_seen`, `config.changed`.
+`log.replaced`, `log.unfinished`, `log.unreadable`, `log.diverged`, `sync.peer_seen`,
+`sync.incomplete`, `sync.diverged`, `config.changed`.
 
 `lua.limit_exceeded` (`spec/lua-api.md §5`) is `warn`, its `subject` the app, and its
 `detail` names the route, which limit (`instructions` | `memory` | `seconds`), and what
@@ -460,8 +487,38 @@ opens that app's log. Its `subject` is the app, and its `detail` names the app a
 found, such as a file shorter than what the node wrote. When the file replaced is
 `_sys`'s own, the row cannot be written, and the node reports it on standard error only.
 
-`key.mismatch`, `node.admitted`, `node.revoked`, `cluster.rotated`, `restore.tier3` and
-`log.replaced` MUST be `alert` and MUST surface in the UI, not only in the log.
+`sync.incomplete` (`spec/protocol.md §10.4`) is `warn`, its `subject` the peer, and its
+`detail` names the fixed reason the latest pass did not complete and, when the refusal
+concerned one app's log, that app. A node writes it once when passes with that peer stop
+completing, and again only after one has completed. `sync.diverged` (`§10.2`) is `warn`,
+its `subject` the device whose log was refused, and its `detail` names the app, the
+segment's file name and the byte offset. A node writes it once per log until a range for
+that log lands. Neither holds a line's contents.
+
+`log.unfinished` (`spec/protocol.md §4.1`) is written by a node that found its own log
+file for an app ending in the middle of a line, and so serves the whole lines and writes
+nothing more to that log until the owner resolves it, once each time it opens that app's
+log and once when a running node finds it. Its `subject` is the app, and its `detail`
+names the app, the segment and the byte offset where the unfinished line starts. When the
+file is `_sys`'s own, the row cannot be written, and the node reports it on standard error
+and on its settings page instead.
+
+`log.unreadable` (`spec/protocol.md §10.5`) is `warn`, written by a node that could not
+open or read another device's log file of an app and serves the app without it until it
+can, once each time it opens that app's log and once when a running node finds it. Its
+`subject` is the app, and its `detail` names the app, the segment and the device. A
+`_sys` file that cannot be read stops the node instead, so it has no row.
+
+`log.diverged` (`spec/protocol.md §10.2`) is `warn`, written once per app while the node
+runs by a node that found that a peer holds lines under its own numbers in that app's log
+that are not the ones in its own file, and stopped writing to that log. Its `subject` is
+the app, and its `detail` names the app, the peer and the peer's head for this node.
+When the log is `_sys`'s own, the row cannot be written, and the node reports it on
+standard error only.
+
+`key.mismatch`, `node.admitted`, `node.revoked`, `cluster.rotated`, `restore.tier3`,
+`log.replaced` and `log.unfinished` MUST be `alert` and MUST surface in the UI, not only
+in the log.
 
 `node.admitted` (`spec/protocol.md §2.3.1`) is written by the admitting node once the
 joiner has answered `joined`; its `subject` is the joiner and its `detail` says whether
@@ -516,7 +573,7 @@ cannot: the attachment is read-only, as `main` is, and cannot be detached.
 | View | Returns |
 |---|---|
 | `sys.v_app_nav` | Enabled apps, ordered, with icon and title — powers the launcher |
-| `sys.v_device_active` | Devices where `revoked_at IS NULL` |
+| `sys.v_device_active` | Devices that are not revoked: `revoked_at IS NULL`, and neither `sys_device_revocation` nor `sys_node_revocation` names the device (§3.2b) |
 | `sys.v_health` | Restore tier in use, last snapshot age, log sizes, `unsynced_peers`: active node peers other than this node that have not completed a pass since this process started; NULL before `start_sync` |
 | `sys.v_audit_recent` | Last 200 audit rows, newest first |
 

@@ -154,6 +154,8 @@ pub struct Identity {
     certificate: Certificate,
     renewed: bool,
     founded: bool,
+    /// Whether this start generated `node.key`, so no line anywhere can carry this ID yet.
+    generated: bool,
     /// Whether `node.cert` was missing beside a cluster key this start did not create.
     /// [`settle_certificate`](Self::settle_certificate) writes the one held meanwhile.
     certificate_missing: bool,
@@ -289,6 +291,7 @@ impl Identity {
             certificate,
             renewed,
             founded,
+            generated,
             certificate_missing,
         })
     }
@@ -328,6 +331,13 @@ impl Identity {
         self.certificate_missing
     }
 
+    /// Whether this start generated the node key: a node ID no log can hold a line of
+    /// yet, on this disk or on any peer (`spec/protocol.md §4.1`).
+    #[must_use]
+    pub fn generated(&self) -> bool {
+        self.generated
+    }
+
     /// Whether this start generated the cluster key — the one case a node founds a
     /// cluster and writes its `sys_cluster` row (`spec/data-dictionary.md §3.1b`).
     #[must_use]
@@ -348,7 +358,7 @@ impl Identity {
     /// (`spec/protocol.md §2.3.1`), writing `node.cert` as startup does. `Ok(false)` when
     /// it is not due; refused with [`CertificateError::Expired`] at or after expiry, since
     /// possession of the cluster key does not permit self-renewal then. The one exception,
-    /// a node with no other active member, is `Node::renew_certificate_if_due`'s to judge.
+    /// a node with no other member, is `Node::renew_certificate_if_due`'s to judge.
     pub fn renew(&mut self, dir: &Path, now: jiff::Timestamp) -> Result<bool> {
         if self.is_expired(now) {
             return Err(CertificateError::Expired.into());
@@ -363,7 +373,7 @@ impl Identity {
     /// Issue and write this node's certificate at `now`, whatever its expiry.
     /// [`renew`](Self::renew) calls it when the certificate is due, and
     /// `Node::renew_certificate_if_due` calls it for an expired certificate only after
-    /// checking that no other active member of the cluster could re-admit this node
+    /// checking that no other member of the cluster could re-admit this node
     /// (`spec/protocol.md §2.3.1`).
     pub(crate) fn renew_alone(&mut self, dir: &Path, now: jiff::Timestamp) -> Result<()> {
         let certificate = Certificate::issue(&self.cluster, &self.signing.verifying_key(), now)?;
@@ -896,13 +906,12 @@ fn load_signing_key(path: &Path) -> Result<SigningKey> {
 /// that every later start would refuse. A temporary file an earlier write left behind is
 /// removed first; it never held a key that was used.
 ///
-/// The mode is set in the `open` call rather than by a `set_permissions` afterwards: the
-/// two-step version leaves a window in which the key exists and is world-readable.
-/// `create_new` refuses to open through a link planted at the temporary name.
-///
-/// Windows has no mode. The file inherits the ACL of its parent, which under
-/// `%LOCALAPPDATA%` is already restricted to the owning user; there is no cross-platform
-/// equivalent to set, and inventing one would be worse than relying on that.
+/// The file is for the owner's account alone before any byte is written to it
+/// ([`owner_only::new_file_options`](crate::owner_only::new_file_options)): mode `0600`
+/// on Unix, and on Windows, which has no modes, an access list for the owner's account
+/// and SYSTEM that inherits nothing from the folder, which in a portable folder or on a
+/// second drive may let every account read. `create_new` refuses to open through a link
+/// planted at the temporary name.
 fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
     let mut name = path.file_name().unwrap_or_default().to_os_string();
     name.push(".tmp");
@@ -913,16 +922,10 @@ fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
         Err(error) => return Err(io_at(&temp)(error)),
     }
 
-    let mut options = fs::OpenOptions::new();
-    options.write(true).create_new(true);
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        options.mode(0o600);
-    }
-
-    let mut file = options.open(&temp).map_err(io_at(&temp))?;
+    let mut file = crate::owner_only::new_file_options()
+        .open(&temp)
+        .map_err(io_at(&temp))?;
+    crate::owner_only::restrict(&file).map_err(io_at(&temp))?;
     file.write_all(bytes).map_err(io_at(&temp))?;
     file.sync_all().map_err(io_at(&temp))?;
     // Windows cannot rename a file that is still open.

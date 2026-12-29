@@ -342,7 +342,8 @@ pub struct Skew {
 #[derive(Debug, Clone, Default)]
 pub struct Recovered {
     /// The highest `seq` this node has issued: the highest in its own segments, or the
-    /// head `local/state.jsonl` recorded for it when that is higher. The next event it
+    /// head `local/state.jsonl` recorded for it when that is higher and not above the
+    /// Lamport counter. The next event it
     /// writes is this plus one, which keeps the writer gapless (`§4.1`) over a log that
     /// was appended to by hand, and keeps it from issuing a `seq` twice when its own file
     /// was lost or replaced by an older copy.
@@ -351,6 +352,10 @@ pub struct Recovered {
     /// highest `seq` the files do hold, 0 for none. The lines between that and
     /// [`own_seq`](Self::own_seq) are missing from this disk.
     pub own_missing_after: Option<u64>,
+    /// Set when `local/state.jsonl` recorded a head for this node that no correct writer
+    /// could have issued, because it is above the Lamport counter: that number. It was
+    /// not continued from (`§4.1`).
+    pub ignored_head: Option<u64>,
     /// The Lamport counter, folded over every event **accepted** (`§4.3`).
     pub lam: Lamport,
     /// The highest `seq` seen per device, accepted or not, counted only from lines in
@@ -372,6 +377,35 @@ pub struct Recovered {
     /// program replaced this node's own file (`§3.1`): why. The log refuses appends from
     /// then on.
     pub replaced: Option<String>,
+    /// Set when this node's own file ends in the middle of a line (`§4.1`): where that
+    /// unfinished line starts. Every whole line before it was read.
+    pub unfinished: Option<Unfinished>,
+    /// Another device's files that could not be opened or read and were left out of this
+    /// scan, when the caller asked for that (`§10.5`). Their devices keep the heads
+    /// recorded before.
+    pub unreadable: Vec<Unreadable>,
+}
+
+/// Another device's log file that could not be opened or read, such as one a file sync
+/// program keeps online only, and was left out of a scan (`§10.5`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unreadable {
+    /// The segment.
+    pub segment: PathBuf,
+    /// The device it belongs to.
+    pub dev: String,
+    /// What the operating system said.
+    pub problem: String,
+}
+
+/// This node's own file ends in the middle of a line (`§4.1`): what a power cut, a crash
+/// or a full disk during an append leaves behind.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unfinished {
+    /// The segment.
+    pub segment: PathBuf,
+    /// Where the unfinished line starts, which is just after the file's last newline.
+    pub offset: u64,
 }
 
 /// One envelope of a segment, as recovery reads it: owned, so a whole segment can be
@@ -407,12 +441,22 @@ struct Parsed {
 /// file must not decide the `seq` this node continues from, and a line in this node's
 /// file must not decide how much of a peer's log this node believes it holds. Its `lam`
 /// is still folded, because the materializer reads the line.
+///
+/// **On this node's own torn tail.** The scan reads every whole line before it and records
+/// where it starts in [`Recovered::unfinished`]; what to do about it is the caller's
+/// decision (`§4.1`).
+///
+/// **On another device's file that cannot be read.** With `skip_unreadable`, which an
+/// app's log passes, the whole file is left out and named in [`Recovered::unreadable`]
+/// (`§10.5`). Without it, as for `_sys`, whose files decide who may connect, the scan
+/// stops with [`Error::ForeignUnreadable`]. This node's own file is never left out.
 pub(crate) fn recover(
     reader: &Reader,
     own: &NodeId,
     known_lam: u64,
     known_heads: &BTreeMap<String, u64>,
     now: jiff::Timestamp,
+    skip_unreadable: bool,
 ) -> Result<Recovered> {
     let mut out = Recovered {
         lam: Lamport::new(known_lam),
@@ -433,12 +477,44 @@ pub(crate) fn recover(
             Error::Io { path, source } if foreign => Error::ForeignUnreadable { path, source },
             other => other,
         };
-        for line in segment.lines().map_err(named)? {
+        // Left out whole, as the tables leave it out (`store::events`), so the counters
+        // and the tables agree on what was read.
+        let skip = |out: &mut Recovered, source: &std::io::Error| {
+            out.unreadable.push(Unreadable {
+                segment: segment.path().to_path_buf(),
+                dev: segment.dev().to_owned(),
+                problem: source.to_string(),
+            });
+        };
+        let lines = match segment.lines() {
+            Ok(lines) => lines,
+            Err(Error::Io { source, .. })
+                if foreign && skip_unreadable && source.kind() != std::io::ErrorKind::NotFound =>
+            {
+                skip(&mut out, &source);
+                continue;
+            }
+            Err(error) => return Err(named(error)),
+        };
+        let mut readable = true;
+        for line in lines {
             // Another device's torn tail is a line its origin has not finished; the
             // receiver completes it when the rest arrives (`§10.2`), so the scan stops
             // there. This node's own torn tail is its own failed append (`§4.1`).
             let line = match line {
                 Err(Error::PartialLine { .. }) if foreign => break,
+                Err(Error::PartialLine { path, offset }) => {
+                    out.unfinished = Some(Unfinished {
+                        segment: path,
+                        offset,
+                    });
+                    break;
+                }
+                Err(Error::Io { source, .. }) if foreign && skip_unreadable => {
+                    skip(&mut out, &source);
+                    readable = false;
+                    break;
+                }
                 other => other.map_err(named)?,
             };
             let meta: Meta<'_> = match serde_json::from_slice(line.raw()) {
@@ -469,7 +545,9 @@ pub(crate) fn recover(
                 offset: line.offset(),
             });
         }
-        segments.push((segment, parsed));
+        if readable {
+            segments.push((segment, parsed));
+        }
     }
     let mut on_disk: BTreeMap<&str, u64> = BTreeMap::new();
     for (segment, parsed) in &segments {
@@ -566,15 +644,30 @@ pub(crate) fn recover(
         }
     }
 
+    // A device whose file was left out keeps the head recorded before, so what it
+    // wrote is not reported again once the file reads.
+    for left_out in &out.unreadable {
+        if let Some(&known) = known_heads.get(&left_out.dev) {
+            let head = out.heads.entry(left_out.dev.clone()).or_default();
+            *head = (*head).max(known);
+        }
+    }
+
     // §4.1: a `seq` this node recorded is never issued again. A peer may already hold
     // the lines this disk lost, and a second line under one of their numbers would be
-    // refused by that peer for as long as both exist (`§10.2`).
+    // refused by that peer for as long as both exist (`§10.2`). Every line a writer
+    // issues takes a `lam` at least as high as its `seq`, so a recorded head above the
+    // counter was never issued and is not continued from.
     if let Some(recorded) = known_heads.get(own.as_str()).copied()
         && recorded > out.own_seq
     {
-        out.own_missing_after = Some(out.own_seq);
-        out.own_seq = recorded;
-        out.heads.insert(own.as_str().to_owned(), recorded);
+        if recorded > out.lam.get() {
+            out.ignored_head = Some(recorded);
+        } else {
+            out.own_missing_after = Some(out.own_seq);
+            out.own_seq = recorded;
+            out.heads.insert(own.as_str().to_owned(), recorded);
+        }
     }
 
     out.skew = own_tail_ts.and_then(|tail_ts| {

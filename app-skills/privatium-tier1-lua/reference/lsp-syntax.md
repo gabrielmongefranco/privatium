@@ -88,7 +88,8 @@ there is no options table and no `size` option — an icon is `1em` and scales w
 `font-size`. `fmt.date` follows `ui.date_format` (`iso` | `us` | `eu`); `fmt.money`
 renders two places, grouped, with the point and the group separator `ui.locale` implies
 (`spec/data-dictionary.md §3.6`); `fmt.rel` is a relative time (`just now`, `3 days ago`,
-`in 2 hours`). Each returns a value it cannot parse unchanged. `t(key)` returns `key`
+`in 2 hours`). Each returns a value it cannot parse unchanged, and an empty string for
+`nil` or `pv.null` (§3.3). `t(key)` returns `key`
 unchanged while no `locales/` format exists, which is all of `pv/1`.
 
 `csrf()` emits a hidden `_csrf` field whose token is bound to the app's mount for the life

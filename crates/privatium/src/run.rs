@@ -10,7 +10,8 @@
 //          next request (§3, spec/lua-api.md §7), so there is nothing for this file to watch.
 //          The weekly snapshots of spec/protocol.md §5 are written by a daily pass here, since
 //          a node with no request loop of its own had nobody to write them, and the same pass
-//          renews the node certificate when it is due (§2.3.1).
+//          renews the node certificate when it is due (§2.3.1). While it serves, the bound port
+//          is in local/port, so `privatium pair` finds a node started with --port (§2, §8).
 // Notes: See README file for documentation and full license information.
 //
 // Copyright © 2026 Gabriel Mongefranco
@@ -27,7 +28,7 @@
 // You should have received a copy of the GNU General Public License along
 // with this program. If not, see <https://www.gnu.org/licenses/>.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -97,6 +98,7 @@ pub fn run(global: &Global, options: Options) -> Result<u8> {
     }
 
     let port = node.config().node.port;
+    let port_file = node.paths().local_port();
     let slugs: Vec<String> = report.loaded.clone();
     let handler = Arc::new(Handler::new(node, report));
 
@@ -112,6 +114,8 @@ pub fn run(global: &Global, options: Options) -> Result<u8> {
                 anyhow::Error::new(error).context(said)
             })?;
             let addr = listener.local_addr()?;
+            // Before the announce line, so whoever reads that line finds the file too.
+            let _recorded = PortFile::write(port_file, addr.port());
             print!("{}", adapter::announce(addr));
             // Where the data is and which rule of spec/cli.md §1 put it there, every
             // start: the platform directory is hidden on Windows, and a portable folder
@@ -126,9 +130,9 @@ pub fn run(global: &Global, options: Options) -> Result<u8> {
                     node.paths().root().display(),
                     node.paths().source().describe()
                 );
-                // The node creates its folders for the owner alone and never changes the
-                // mode of one that already exists, so a folder others can open is said
-                // here, with the command that closes it.
+                // The node creates its folders and keys for the owner alone and never
+                // changes the permissions of ones that already exist, so a folder or key
+                // others can open is said here, with how to close it.
                 if let Some(warning) = open_folder_warning(node.paths()) {
                     eprintln!("{warning}");
                 }
@@ -147,12 +151,12 @@ pub fn run(global: &Global, options: Options) -> Result<u8> {
                 }
                 // An expired or revoked node serves its owner alone (spec/protocol.md
                 // §2.3.1, §2.3.4); said here as well as on the settings page.
-                // A space with no other active space in its cluster renewed its own expired
+                // A space with no other space of its cluster left renewed its own expired
                 // certificate at start, so only one with other members is told to wait.
                 if node.renewed_alone() {
                     eprintln!(
-                        "privatium: this space's certificate had expired; it is the only active \
-                         space in its cluster, so it renewed the certificate itself and paired \
+                        "privatium: this space's certificate had expired; no other space of its \
+                         cluster is left, so it renewed the certificate itself and paired \
                          devices can connect again (spec/protocol.md §2.3.1)"
                     );
                 }
@@ -161,7 +165,9 @@ pub fn run(global: &Global, options: Options) -> Result<u8> {
                         "privatium: this space's certificate has expired; it serves this computer \
                          alone until another space of its cluster re-admits it: run \
                          `privatium pair --node` on one of the two and `privatium pair --join` \
-                         on the other (spec/protocol.md §2.3.1)"
+                         on the other. If the other spaces are gone for good, revoke them on the \
+                         Devices settings page, and this space renews its certificate at its \
+                         next daily check or start (spec/protocol.md §2.3.1)"
                     ),
                     Ok(privatium_core::Standing::Revoked) => eprintln!(
                         "privatium: this space was revoked from its cluster; it serves this computer \
@@ -213,13 +219,16 @@ pub fn run(global: &Global, options: Options) -> Result<u8> {
                 global.verbose || options.dev,
             ));
 
+            // `biased` polls the Ctrl-C branch first, which is when its handler is installed,
+            // so Ctrl-C is caught, and local/port removed, from before the first request.
             let served = tokio::select! {
-                result = adapter::serve(listener, Arc::clone(&handler)) => result.map_err(anyhow::Error::from),
+                biased;
                 signal = tokio::signal::ctrl_c() => {
                     signal.context("waiting for Ctrl-C")?;
                     eprintln!("privatium: stopping");
                     Ok(())
                 }
+                result = adapter::serve(listener, Arc::clone(&handler)) => result.map_err(anyhow::Error::from),
             };
             maintenance.abort();
             drain.abort();
@@ -302,14 +311,45 @@ fn write_examples_on_first_run(global: &Global) -> Result<()> {
     Ok(())
 }
 
-/// One warning when other accounts on this computer can open the data root or its
-/// `identity/` folder, naming them and the command that lets only the owner in, or `None`.
+/// One warning when other accounts on this computer can open the data root, its
+/// `identity/` folder or the private keys in it, naming them and how to let only the
+/// owner in, or `None`.
 fn open_folder_warning(paths: &Paths) -> Option<String> {
     let open = paths.open_to_others();
-    let root_open = open.iter().any(|dir| dir == paths.root());
-    let identity_open = open.iter().any(|dir| *dir == paths.identity_dir());
-    let what = match (root_open, identity_open) {
-        (false, false) => return None,
+    if !open.is_empty() && !paths.keeps_files_private() {
+        return Some(drive_warning(paths));
+    }
+    open_warning(paths, &open, cfg!(windows))
+}
+
+/// The warning for a data folder on a drive that cannot keep files from other accounts,
+/// such as a USB drive formatted as FAT32 or exFAT on Windows. Such a drive has no access
+/// list to change, so the warning says to move the folder instead.
+fn drive_warning(paths: &Paths) -> String {
+    format!(
+        "privatium: the drive that holds {} cannot limit which accounts open its files, so \
+         every account on this computer can open this space's keys in {}. Drives formatted \
+         as FAT32 or exFAT, as many USB drives are, work this way. To keep the keys private, \
+         stop Privatium and move its data folder to a drive formatted as NTFS, such as the \
+         computer's own drive.",
+        paths.root().display(),
+        paths.identity_dir().display()
+    )
+}
+
+/// The warning for `open`, the paths [`Paths::open_to_others`] listed, or `None` when it is
+/// empty. `windows` says how the owner closes them: there are no modes on Windows, so the
+/// warning says where its access list is changed instead of giving a `chmod` command.
+fn open_warning(paths: &Paths, open: &[PathBuf], windows: bool) -> Option<String> {
+    let root_open = open.iter().any(|path| path == paths.root());
+    let identity_open = open.iter().any(|path| *path == paths.identity_dir());
+    let folders: Vec<&PathBuf> = open
+        .iter()
+        .filter(|path| *path == paths.root() || **path == paths.identity_dir())
+        .collect();
+    let keys: Vec<&PathBuf> = open.iter().filter(|path| !folders.contains(path)).collect();
+    let mut what = match (root_open, identity_open) {
+        (false, false) => String::new(),
         (true, false) => format!("the data folder {}", paths.root().display()),
         (false, true) => format!(
             "the folder {}, which holds this space's keys",
@@ -320,25 +360,78 @@ fn open_folder_warning(paths: &Paths) -> Option<String> {
             paths.root().display()
         ),
     };
-    let command: Vec<String> = open.iter().map(|dir| shell_quoted(dir)).collect();
+    if !keys.is_empty() {
+        let named: Vec<String> = keys.iter().map(|key| key.display().to_string()).collect();
+        let files = match named.as_slice() {
+            [one] => format!("the key file {one}"),
+            [first @ .., last] => format!("the key files {} and {last}", first.join(", ")),
+            [] => String::new(),
+        };
+        what = if what.is_empty() {
+            files
+        } else {
+            format!("{what}, and {files}")
+        };
+    }
+    if what.is_empty() {
+        return None;
+    }
+    let one = open.len() == 1;
+    let it = if one { "it" } else { "them" };
+    if windows {
+        let each = if one {
+            "its Properties"
+        } else {
+            "the Properties of each one"
+        };
+        return Some(format!(
+            "privatium: other accounts on this computer can open {what}. To let only your \
+             account open {it}, stop Privatium. Then open {each} in File Explorer, choose \
+             Advanced on the Security tab, choose Disable inheritance and then Convert \
+             inherited permissions into explicit permissions on this object, and remove \
+             every entry except your account, SYSTEM and Administrators."
+        ));
+    }
+    let quoted = |list: &[&PathBuf]| -> String {
+        list.iter()
+            .map(|path| shell_quoted(path))
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let mut commands = Vec::new();
+    if !folders.is_empty() {
+        commands.push(format!("chmod 700 {}", quoted(&folders)));
+    }
+    if !keys.is_empty() {
+        commands.push(format!("chmod 600 {}", quoted(&keys)));
+    }
     Some(format!(
         "privatium: other accounts on this computer can open {what}. To let only your \
-         account open {it}, stop Privatium and run: chmod 700 {}",
-        command.join(" "),
-        it = if open.len() == 1 { "it" } else { "them" }
+         account open {it}, stop Privatium and run: {}",
+        commands.join(" && ")
     ))
 }
 
-/// A path as a shell reads it: as it is when it holds only characters a shell leaves
-/// alone, otherwise in single quotes, with each single quote inside written as `'\''`.
-fn shell_quoted(path: &Path) -> String {
-    let text = path.display().to_string();
+/// A path as this computer's shell reads it, for a command the owner is told to type.
+pub(crate) fn shell_quoted(path: &Path) -> String {
+    quoted_for(&path.display().to_string(), cfg!(windows))
+}
+
+/// `text` as it is when it holds only characters a shell leaves alone. Otherwise, on
+/// Windows, in double quotes, which cmd.exe and PowerShell both read as one argument and
+/// which a Windows path cannot contain; elsewhere in single quotes, with each single quote
+/// inside written as `'\''`.
+fn quoted_for(text: &str, windows: bool) -> String {
+    // PowerShell reads `,` and `@` as operators, so on Windows they are quoted too.
+    let plain_marks = if windows { "\\/._-:" } else { "/._-+,:@%=" };
     let plain = !text.is_empty()
         && text
             .chars()
-            .all(|c| c.is_ascii_alphanumeric() || "/._-+,:@%=".contains(c));
+            .all(|c| c.is_ascii_alphanumeric() || plain_marks.contains(c));
     if plain {
-        text
+        text.to_owned()
+    } else if windows {
+        format!("\"{text}\"")
     } else {
         format!("'{}'", text.replace('\'', "'\\''"))
     }
@@ -359,6 +452,53 @@ fn bind_failure(port: u16, kind: std::io::ErrorKind) -> String {
              program that refused it"
         ),
         _ => format!("Privatium could not listen on port {port}"),
+    }
+}
+
+/// `local/port` while the node serves (`spec/cli.md §2`): written once the listener is
+/// bound and removed when this value is dropped, which every way out of `run` after the
+/// bind does. A crash leaves the file behind, and `privatium pair` checks the Node ID of
+/// whatever answers on the port it names, so a stale file is never trusted.
+struct PortFile {
+    path: PathBuf,
+}
+
+impl PortFile {
+    /// Write `port` under a temporary name and rename it into place, so a reader never
+    /// sees half a number. A failure is reported, and the node serves anyway.
+    fn write(path: PathBuf, port: u16) -> Option<Self> {
+        let temp = path.with_extension("tmp");
+        let written =
+            std::fs::write(&temp, format!("{port}\n")).and_then(|()| std::fs::rename(&temp, &path));
+        match written {
+            Ok(()) => Some(Self { path }),
+            Err(error) => {
+                eprintln!(
+                    "privatium: could not write {}, so `privatium pair` looks for this space \
+                     on the port in config.toml instead: {error}",
+                    path.display()
+                );
+                // Best effort: a file an earlier run left would name a port this run does
+                // not hold, and the write that just failed may well fail to remove it too.
+                let _ = std::fs::remove_file(&temp);
+                let _ = std::fs::remove_file(&path);
+                None
+            }
+        }
+    }
+}
+
+impl Drop for PortFile {
+    fn drop(&mut self) {
+        match std::fs::remove_file(&self.path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => eprintln!(
+                "privatium: could not remove {}: {error}. `privatium pair` checks which space \
+                 answers on the port it names, so you can leave the file or delete it",
+                self.path.display()
+            ),
+        }
     }
 }
 
@@ -503,8 +643,8 @@ fn maintain_once(handler: &Arc<Handler>, slugs: &[String], verbose: bool) {
     };
     let now = jiff::Timestamp::now();
     // Daily as well as at start and after a completed sync, so a space with no other space
-    // to sync with renews too (spec/protocol.md §2.3.1). An expired space with other active
-    // members waits for re-admission, which its start message explained.
+    // to sync with renews too (spec/protocol.md §2.3.1). An expired space with other members
+    // waits for re-admission, or for the owner to revoke them, as its start message explained.
     match lock().renew_certificate_if_due(now) {
         Ok(true) => eprintln!("privatium: node certificate renewed (spec/protocol.md §2.3.1)"),
         Ok(false) => {}
@@ -577,7 +717,7 @@ mod tests {
 
     #[cfg(unix)]
     use super::open_folder_warning;
-    use super::{bind_failure, shell_quoted};
+    use super::{bind_failure, drive_warning, open_warning, quoted_for, shell_quoted};
 
     /// A port the system would not give this program is not blamed on another program,
     /// and a port another program holds is. Both say what the owner can do.
@@ -604,13 +744,125 @@ mod tests {
     #[test]
     fn a_path_is_quoted_only_when_a_shell_needs_it() {
         use std::path::Path;
+        // A plain path needs no quotes on any platform; the rest is the Linux and macOS
+        // form, which a test below checks for Windows.
         assert_eq!(shell_quoted(Path::new("/srv/privatium")), "/srv/privatium");
+        assert_eq!(quoted_for("/home/x/My Data", false), "'/home/x/My Data'");
+        assert_eq!(quoted_for("/tmp/it's", false), "'/tmp/it'\\''s'");
+        assert_eq!(quoted_for("/tmp/$HOME", false), "'/tmp/$HOME'");
+    }
+
+    /// On Windows a path is quoted the way both cmd.exe and PowerShell read it as one
+    /// argument: in double quotes, since single quotes reach the program in cmd.exe.
+    #[test]
+    fn a_windows_path_is_quoted_in_double_quotes() {
         assert_eq!(
-            shell_quoted(Path::new("/home/x/My Data")),
-            "'/home/x/My Data'"
+            quoted_for(r"C:\Users\x\privatium-data", true),
+            r"C:\Users\x\privatium-data"
         );
-        assert_eq!(shell_quoted(Path::new("/tmp/it's")), "'/tmp/it'\\''s'");
-        assert_eq!(shell_quoted(Path::new("/tmp/$HOME")), "'/tmp/$HOME'");
+        assert_eq!(
+            quoted_for(r"C:\Users\Ana Example\privatium-data", true),
+            r#""C:\Users\Ana Example\privatium-data""#
+        );
+        assert_eq!(quoted_for(r"D:\it's", true), r#""D:\it's""#);
+        assert_eq!(quoted_for(r"D:\100%", true), r#""D:\100%""#);
+        assert_eq!(quoted_for(r"D:\a,b", true), r#""D:\a,b""#);
+    }
+
+    /// A key file others can open is named after the folders, with `chmod 600`, and the
+    /// warning reads as a sentence for one path and for several.
+    #[test]
+    fn a_key_file_others_can_open_is_named_with_its_fix() {
+        let paths = privatium_core::Paths::rooted("/srv/privatium");
+        let (root, identity) = (paths.root().to_path_buf(), paths.identity_dir());
+        let (node_key, cluster_key) = (paths.node_key(), paths.cluster_key());
+        assert_eq!(open_warning(&paths, &[], false), None);
+
+        let one = open_warning(&paths, std::slice::from_ref(&node_key), false).unwrap();
+        assert_eq!(
+            one,
+            format!(
+                "privatium: other accounts on this computer can open the key file {key}. To \
+                 let only your account open it, stop Privatium and run: chmod 600 {key}",
+                key = node_key.display()
+            )
+        );
+
+        let all = [
+            root.clone(),
+            identity.clone(),
+            node_key.clone(),
+            cluster_key.clone(),
+        ];
+        let every = open_warning(&paths, &all, false).unwrap();
+        let named = format!(
+            "can open the data folder {} and the keys in its identity folder, and the key \
+             files {} and {}. To let only your account open them,",
+            root.display(),
+            node_key.display(),
+            cluster_key.display()
+        );
+        assert!(every.contains(&named), "{every}");
+        let fix = format!(
+            "run: chmod 700 {} {} && chmod 600 {} {}",
+            root.display(),
+            identity.display(),
+            node_key.display(),
+            cluster_key.display()
+        );
+        assert!(every.ends_with(&fix), "{every}");
+    }
+
+    /// On Windows the warning says where to change the access list, since there is no
+    /// `chmod`, and names each path as Windows writes it, without quotes.
+    #[test]
+    fn on_windows_the_warning_says_how_to_change_the_access_list() {
+        let paths = privatium_core::Paths::rooted("/srv/My Data");
+        let one = open_warning(&paths, &[paths.identity_dir()], true).unwrap();
+        let start = format!(
+            "privatium: other accounts on this computer can open the folder {}, which holds \
+             this space's keys. To let only your account open it, stop Privatium. Then open \
+             its Properties in File Explorer,",
+            paths.identity_dir().display()
+        );
+        assert!(one.starts_with(&start), "{one}");
+        assert!(one.contains("Security tab"), "{one}");
+        assert!(one.contains("Disable inheritance"), "{one}");
+        assert!(
+            one.ends_with("remove every entry except your account, SYSTEM and Administrators."),
+            "{one}"
+        );
+        assert!(!one.contains("chmod"), "{one}");
+        let quoted = format!("'{}", paths.identity_dir().display());
+        assert!(!one.contains(&quoted), "{one}");
+
+        let both = [paths.root().to_path_buf(), paths.identity_dir()];
+        let two = open_warning(&paths, &both, true).unwrap();
+        assert!(
+            two.contains("open them, stop Privatium. Then open the Properties of each one"),
+            "{two}"
+        );
+    }
+
+    /// A data folder on a drive that cannot keep files from other accounts is told to
+    /// move, since no access list there can be changed, and the warning names the folder
+    /// and the keys.
+    #[test]
+    fn a_drive_without_access_lists_is_named_with_its_fix() {
+        let paths = privatium_core::Paths::rooted("/srv/My Data");
+        let warning = drive_warning(&paths);
+        assert_eq!(
+            warning,
+            format!(
+                "privatium: the drive that holds {} cannot limit which accounts open its \
+                 files, so every account on this computer can open this space's keys in {}. \
+                 Drives formatted as FAT32 or exFAT, as many USB drives are, work this way. \
+                 To keep the keys private, stop Privatium and move its data folder to a drive \
+                 formatted as NTFS, such as the computer's own drive.",
+                paths.root().display(),
+                paths.identity_dir().display()
+            )
+        );
     }
 
     /// One warning names whichever folders others can open, with one command for both,

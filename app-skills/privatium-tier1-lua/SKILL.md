@@ -168,9 +168,12 @@ reads the stream through the encrypted channel for you. The knowledge page of
 
 - Bind SQL parameters: `pv.query('... WHERE drug = ?', {name})`
 - Read a row as SQLite holds it: a `BIGINT` and `count(*)` are Lua integers, a `DECIMAL`
-  is a string, a `BOOLEAN` a boolean, a `JSON` column a table. Print or `fmt.money` a
-  `DECIMAL` as it is; for arithmetic wrap it in `pv.dec()` — `+ - * /` are exact, `/`
-  rounds half away from zero at the larger scale, `a:div(b, 4)` names the scale
+  is a string, a `BOOLEAN` a boolean, a `JSON` column a table. A `null` inside a JSON
+  array is `pv.null`, so the array keeps its positions: test it with `v == pv.null`, never
+  `if v then`, since `pv.null` is true in a condition; it is written back as `null` and
+  binds as `NULL` in `pv.query`. Print or `fmt.money` a `DECIMAL` as it is; for
+  arithmetic wrap it in `pv.dec()` — `+ - * /` are exact, `/` rounds half away from zero
+  at the larger scale, `a:div(b, 4)` names the scale
 - Total a `DECIMAL` column with `decimal_sum(col)`, never `SUM(col)`, and add to a `DATE`
   with `date(col, '+30 days')`, never `col + 30` — the linter refuses both (`PV308`)
 - Write dates, times and timestamps in any common spelling — `3/9/2026`, `March 9, 2026`,
@@ -252,7 +255,8 @@ text.
 Leave `DEFAULT` out of a column: the framework never applies one, so set the value in the
 handler that writes the row (`PV112`). A `REFERENCES` clause is accepted and not enforced.
 Names that start with `pv_` belong to the framework, so an app that declares one does not
-load.
+load. A table may not be named for a Windows device, such as `con`, `nul`, `com1` or
+`lpt1`, in any letter case, because its snapshot files are named after it.
 
 Changing `schema.sql` rematerializes from the logs. This is safe at any time and loses
 nothing; new columns are simply NULL for old events.

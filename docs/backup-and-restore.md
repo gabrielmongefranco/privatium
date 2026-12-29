@@ -66,10 +66,13 @@ your backup of `identity/`, then start Privatium again.
 the only node in its cluster, it renews its own certificate as it starts and says so, and
 your phones work again. If the cluster has another node, the expired one serves you alone:
 it serves this computer, answers no phone and no other node, and says so on its Space
-settings page and when it starts. The way back is to re-admit it to its own cluster. Run
-`privatium pair --node` on another node of the cluster and `privatium pair --join` on
-this one, or the other way round. That keeps its identity, its data and its devices and
-issues a fresh certificate.
+settings page and when it starts. It waits even when the other node has been off just as
+long, because it cannot tell whether that node still runs. The way back is to re-admit it
+to its own cluster. Run `privatium pair --node` on another node of the cluster and
+`privatium pair --join` on this one, or the other way round. That keeps its identity, its
+data and its devices and issues a fresh certificate. If the other nodes are gone for good,
+revoke each of them on this node's Devices settings page instead. This node then renews
+its own certificate at its next daily check, or when you restart Privatium.
 
 Restoring `data/` preserves records of the original nodes and clusters. Your keys in
 `identity/` determine which node and cluster this installation uses. Other records can
@@ -90,10 +93,18 @@ log files, so two computers never edit the same file. When a copy arrives, Priva
 it on the next page load. It ignores the temporary files a syncer leaves beside the logs.
 
 With Dropbox, OneDrive or Drive, set the folder to be kept on this computer, not
-online-only. Privatium has to read every log file. If a log file from another computer
-cannot be read, for example because it is online-only and the computer is offline,
-Privatium does not start, or does not load that app. The message names the file and says
-what to do. Nothing is lost, and Privatium works again once the file can be read.
+online-only. Privatium has to read every log file. A log file from another computer may
+not be readable, for example because it is online-only and this computer is offline.
+
+- For an app, Privatium shows the app without that computer's records. It says so once in
+  a message when it starts, and the app's card on the **Apps** settings page names the file
+  until Privatium can read it. Privatium reads the file when it next starts, or when the
+  file next changes.
+- For Privatium's own records, Privatium does not start. Those records include which
+  devices and computers you removed, and without them a removed device could connect
+  again.
+
+Either message names the file and says what to do. Nothing is lost.
 
 Syncthing can also keep two computers in step, each running Privatium, as long as the two
 were never joined into one cluster. That works the same way, and each computer shows the
@@ -129,8 +140,9 @@ because Privatium keeps nothing important in a database file.
 ### The Backup data button
 
 The **Apps** tab of **Space settings** has a **Backup data** button for each app. It
-downloads a file named `<app>-backup.zip`. The file holds that app's folder from `data/`:
-its history files and its snapshots.
+downloads a file named `<app>-backup.zip`. The file holds a folder named after the app,
+such as `hello`, with that app's history files and snapshots from `data/` in it.
+`privatium restore` reads the file as it is, so you do not need to unzip it.
 
 The file is complete, or it is not made. If Privatium cannot read one of the app's files,
 or finds a link where it expects a file, nothing downloads. The **Apps** tab then shows a
@@ -155,19 +167,32 @@ events to the end of this computer's history file for the app. `privatium restor
 only lines that a history file here lacks. The file holds no such lines, so the records
 stay deleted.
 
-To read the records again, open the file in a folder of its own:
+To read the records again, restore the file into a data folder of its own:
 
 1. Make a new, empty folder outside your real Privatium folder. Section 4 calls such a
-   folder `privatium-test`.
-2. Unzip the file into `privatium-test/data/<app>/`, so that
-   `privatium-test/data/<app>/log` exists. `<app>` is the file's name without
-   `-backup.zip`, such as `hello` for `hello-backup.zip`. If the app is not one of the
-   examples, copy your `apps` folder into `privatium-test` as well.
+   folder `privatium-test`. If the app is not one of the examples, copy your `apps`
+   folder into `privatium-test`.
+2. Run this command, with the path to your file in place of `hello-backup.zip`:
+
+   ```sh
+   privatium --data-dir privatium-test restore --from hello-backup.zip
+   ```
+
+   It lists each file it copies, on lines that start with `copy`. If the app is not one
+   of the examples and is not in `privatium-test/apps`, a line says that no app of that
+   name is installed there. Copy your `apps` folder in as step 1 says, and then go on.
 3. Start Privatium on the test folder and open the app. Steps 3 and 4 of section 4 give
    the command and the address to open.
 
-If the page asks whether this is your first Privatium computer, the test is not reading
-the file. Do not choose an answer. Stop the test and check step 2.
+`restore` unpacks the file into a temporary folder that only your account can open, and
+deletes that folder when it finishes. If it cannot delete the folder, it names the folder
+so that you can delete it yourself. Your computer needs enough free space for the
+unpacked files.
+
+You can also unzip the file with your computer's own tool into `privatium-test/data/`,
+so that `privatium-test/data/<app>/log` exists. If the page then asks whether this is
+your first Privatium computer, the test is not reading the file. Do not choose an
+answer. Stop the test and check where the folder went.
 
 Never join the test folder to your real computer, and never sync the two. The delete
 events would reach the test folder, and the records would disappear there as well. When
@@ -191,10 +216,11 @@ that is not a real computer.
    portable zip, the `privatium-data` folder is already there.
 3. Copy your backed-up `data/` folder into the data folder. Copy `apps/` in too if you
    backed it up.
-4. Copy `identity/` in beside `data/` only if your copy of `data/` is the newest one.
-   *`identity/` and an older backup* below says how to tell. Otherwise leave `identity/`
-   out. You then get a new node identity and pair your devices again. **Your
-   information is not in `identity/`.**
+4. Copy `identity/` in beside `data/` if your copy of `data/` is the newest one, or if
+   another computer in your cluster still runs Privatium. *`identity/` and an older
+   backup* below says how to tell and what happens. Otherwise leave `identity/` out.
+   You then get a new node identity and pair your devices again. **Your information is
+   not in `identity/`.**
 5. Start Privatium.
 
 If Privatium has already started on the new computer and you have entered nothing
@@ -214,6 +240,15 @@ history size this takes seconds.
 `privatium restore --from <the backup>` copies the backup's `data/` in for you and
 rebuilds the database from the copied files. It tells you which of the three tiers below
 it read from. It does not start Privatium, so do step 5 yourself when it finishes.
+`<the backup>` can be your copy of `data/`, the folder that holds it, or a file that
+**Backup data** made, such as `hello-backup.zip`.
+
+Every folder directly inside the backup must be named after an app, such as `hello`, or
+`_sys` for Privatium's own records. If `restore` finds another folder, for example
+because you named your Downloads folder, it names that folder and copies nothing. Name
+the folder that holds only the app folders instead. If the backup holds an app that is
+not installed here, `restore` copies its data and says so. The records appear once you
+put the app's folder in `apps/`.
 
 `restore` never copies `identity/`, even when the backup holds one. On a new computer,
 do steps 2 and 4 by hand before you run it. Without your keys in place, it makes new
@@ -239,12 +274,41 @@ not load after the copy, `restore` names the app, gives the reason, and ends wit
 error. The app's data is in place, and Privatium builds the app's cache once the problem
 is fixed and Privatium starts.
 
-If Privatium stops with a message that one of this computer's own log files has an
-incomplete line, the file ends in a line that was never finished. Privatium never shortens
-its own log files. If a backup holds that file with the line finished, run
-`privatium restore --from <the backup> --app <app>`. For `<app>`, use the folder name that
-comes after `data/` in the message, such as `hello`, or `_sys` for Privatium's own records.
-`restore` adds the rest of the line. Then start Privatium.
+### An incomplete line at the end of a log file
+
+A power cut, a crash or a full disk while Privatium writes can leave one of this
+computer's own log files ending in a line that was never finished. Privatium still starts,
+and you can still read everything before that line. But it saves nothing new there until
+you deal with the line, and it says so in three places: a message when it starts, an alert
+in **Settings**, and the message any change you try to save shows.
+
+- For an app, the alert is on the **Space** page, and the app's card on the **Apps** page
+  says it too.
+- For Privatium's own records, such as settings and paired devices, the alert is on the
+  **Space** page.
+
+You can fix it in one of two ways.
+
+**Set the line aside.** This is the usual fix.
+
+1. Open **Settings**. Go to the **Apps** page for an app, or the **Space** page for
+   Privatium's own records.
+2. Choose **Set aside the incomplete line**. The page that opens says how many bytes are
+   unfinished.
+3. Choose **Set aside the incomplete line** again to confirm.
+
+Privatium moves only the unfinished bytes into a new file in the same folder as the log
+file. The new file's name is the log file's name followed by the date and time and
+`.incomplete`, such as `k7m2q9xf.jsonl.20261228T101500Z.incomplete`. Every whole line
+stays as it was, and nothing is deleted. Privatium never reads the new file, so you can
+open it in a text editor, or delete it once you are sure you do not need it. The app then
+saves new changes again.
+
+**Finish the line from a backup.** If a backup holds that log file with the line
+finished, stop Privatium and run `privatium restore --from <the backup> --app <app>`.
+For `<app>`, use the folder name that comes after `data/` in the message, such as
+`hello`, or `_sys` for Privatium's own records. `restore` adds the rest of the line.
+Then start Privatium.
 
 ### `identity/` and an older backup
 
@@ -255,20 +319,48 @@ first, and then make the copy. A copy made last month is most likely not the new
 even if you added nothing since, because Privatium writes lines of its own while it
 runs, such as a record of each weekly snapshot.
 
-Privatium does not check this for you. It numbers the lines this computer writes, in each
-app and in its own records, and on a new computer it continues from the last line in
-your copy. If you put `identity/` back with an older copy, it gives new lines numbers
-that the old computer already gave to other lines. That causes two problems:
+Privatium numbers the lines this computer writes, in each app and in its own records.
+When it starts with `identity/` but without `local/`, it cannot be sure that your copy
+holds every line the old computer wrote. So it checks with the other computers in your
+cluster before it saves anything:
 
-- Another computer in your cluster that holds the old computer's later lines does not
-  finish syncing with this one. Sync can finish again later, once this computer has
-  written more lines than the old one did, in each app and in its own records. That
-  computer then holds different lines under the same numbers, and nothing warns you.
-- A newer backup that you find later cannot be restored after this computer has written
-  anything new. `privatium restore` stops and writes nothing, because the two copies of
-  this computer's history differ.
+- **Another computer in your cluster still runs Privatium.** This computer saves nothing
+  until it has synced with that computer once. You can read everything meanwhile. Each
+  app's page says that this computer cannot save changes there yet, and the **Apps**
+  page says the same about settings and devices. During the sync, this computer copies
+  back the lines of its own that your copy lacks, and then it carries on after them.
+  Keep the other computer on, and where this one can reach it, such as on the same
+  network, until the message goes away.
+- **The other computer holds different lines under this computer's numbers.** This
+  happens when a computer has already run with an older copy and written new lines.
+  This computer then saves nothing more in that app, and the app's page says that its
+  records here do not match the copy on another computer. The **Devices** page on this
+  computer also says, under that computer, that syncing with it does not finish. After
+  a restart, this computer checks again at its first sync with that computer.
+  Privatium never changes the files to make them match. To fix it, stop Privatium and
+  restore your newest copy of `data/`, or start again without `identity/` as the steps
+  below describe.
+- **Your cluster has no other computer.** There is nothing to check with, so Privatium
+  starts at once and continues from the last line in your copy. That is safe only with
+  the newest copy. With an older copy, it gives new lines numbers that the old computer
+  already gave to other lines. A newer backup that you find later then cannot be
+  restored after this computer has written anything new. `privatium restore` stops and
+  writes nothing, because the two copies of this computer's history differ.
 
-If you are not sure that your copy is the newest, leave `identity/` out:
+A log file can be closed to new changes for both reasons at once: an incomplete line at
+its end, as the section above describes, and a sync that has not happened yet. Then
+Privatium saves nothing there until you have set the line aside and the sync has
+finished. Set the line aside first. Until you do, this computer cannot copy back any of
+its own lines that come after that line, so the sync does not finish if the other
+computer holds some.
+
+Lines that the old computer wrote and never sent to another computer are only in your
+backups. If you find a newer backup that holds them, restore it before this computer
+saves anything new.
+
+Leaving `identity/` out always works. Do that when your cluster has no other computer
+and you are not sure that your copy is the newest, or when this computer says that its
+records do not match:
 
 1. Do steps 1 to 3 and step 5 of *On a new machine*, without `identity/`. Privatium
    makes new keys on its first start. Your records are all there, because they are in
@@ -356,7 +448,28 @@ Snapshots are written weekly by default into `data/<app>/snap/`. Each contains:
   Python, R, and anything else that reads SQLite, which is everything
 - `*.csv` — one file per table, opens in Excel or Numbers
 - `schema.sql` — the exact column types, so the CSVs restore correctly
-- `MANIFEST.json` — row counts and checksums
+- `MANIFEST.json` — row counts, checksums, and which CSV format the files use
+
+Privatium writes the CSV files so that they are safe to open in a spreadsheet:
+
+- Each file starts with an invisible marker called the UTF-8 byte order mark. It tells
+  Excel on Windows how to read letters such as é or ñ, so names show correctly.
+- A spreadsheet treats a cell that starts with `=`, `+`, `-` or `@` as a formula and runs
+  it. A record could hold text like that, typed on a paired device or copied from a web
+  page. When a text cell starts with one of those characters, a tab, or a single quote,
+  Privatium puts one single quote (`'`) in front of it. The spreadsheet then treats the
+  cell as text and does not run it. You may see the quote at the start of the cell.
+  Number columns, such as amounts and counts, never get the quote, so `-12.50` stays a
+  number.
+
+When Privatium restores from a CSV file, it removes that one quote again, so you get back
+exactly what was stored. Snapshots made by older versions of Privatium have no marker and
+no added quotes, and Privatium reads them exactly as they are.
+
+To tell the two kinds apart, open the snapshot's `MANIFEST.json`. A snapshot with the
+added quotes has the line `"csv_format": 2`. If you copy a value out of one of its CSV
+files by hand, leave off the first `'` of a cell that starts with one. In a snapshot
+without that line, a `'` at the start of a cell is part of the value, so keep it.
 
 Snapshots are a convenience, not a backup. They speed up startup and give you clean exports
 for analysis. Deleting all of them loses nothing.
@@ -379,7 +492,8 @@ sqlite3 data/hello/snap/<snapshot-id>/profile.sqlite 'SELECT * FROM profile'
 less data/hello/log/*.jsonl
 ```
 
-The CSV files open in Excel by double-clicking.
+The CSV files open in Excel by double-clicking. Section 5 explains the single quote you
+may see at the start of some cells.
 
 ## 7. What backup does not protect against
 

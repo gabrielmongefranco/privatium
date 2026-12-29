@@ -60,11 +60,10 @@ rustix = { version = "1.1.7", default-features = false }
 # MIT, 3.0.11 (2026-07-02), no RustSec advisory; a build dependency only, and a no-op on
 # every non-Windows target.
 embed-resource = "3.0.11"
-# Whether privatium.exe is alone on its console, which means Explorer started it and the
-# window closes when the program exits (crates/privatium/src/console.rs). Microsoft's own
-# bindings, MIT or Apache-2.0, already in the graph at this version beneath tokio, mio and
-# socket2; the one feature added is the console API.
-windows-sys = { version = "0.61.2", features = ["Win32_System_Console"] }
+# Microsoft's own bindings to the Windows API, MIT or Apache-2.0, already in the graph at
+# this version beneath tokio, mio and socket2, and named by no RustSec advisory. Each crate
+# that calls Windows names the features it uses in its own manifest.
+windows-sys = { version = "0.61.2" }
 
 # Lua. lua54 (not LuaJIT, not Luau: AGENTS.md), vendored so no system Lua is needed.
 mlua = "0.12.1"
@@ -127,10 +126,21 @@ full_moon = { version = "2.2.0", default-features = false }
 thiserror = "2.0.20"
 anyhow    = "1.0.104"
 
+# Inflate for the zip reader (crates/privatium-core/src/zip.rs): `privatium install` and
+# `privatium restore` read deflated zip files (method 8), which is what most zip tools
+# make. Default features only, so the backend is miniz_oxide, written in Rust, and no C
+# zlib is built. MIT OR Apache-2.0, maintained under the rust-lang organization. 1.1.11
+# (2026-11-06) with miniz_oxide 0.9.1, crc32fast 1.5.6, adler2 2.0.1 and simd-adler32
+# 0.3.10: checked on 2026-12-28, the RustSec advisory database names none of them.
+# Cargo.lock also lists zlib-rs 0.6.10, an optional backend that is not built; its one
+# advisory, RUSTSEC-2024-0401, was fixed in 0.4.0.
+flate2 = "1.1.11"
+
 # Embedding icons, shell assets, and pv.js into the binary.
 include_dir = "0.7.4"
 
-# Test-only: an isolated data root per test, removed on drop.
+# An isolated data root per test, removed on drop; and the folder `privatium restore`
+# unpacks a zip file into (crates/privatium/src/data.rs).
 tempfile = "3.27.0"
 
 # `panic` stays at its default, unwind, and that is load-bearing: mlua raises a Lua error
@@ -143,6 +153,13 @@ tempfile = "3.27.0"
 lto           = "thin"
 codegen-units = 1
 strip         = "debuginfo"
+
+# Debug and test builds keep file and line numbers, which a panic's backtrace needs, and
+# drop the rest of the debug information. Full debug data more than doubles the size of
+# target/ and of the CI cache, and slows linking of the many test binaries. A debugger
+# session that needs variables can set CARGO_PROFILE_DEV_DEBUG=full for one build.
+[profile.dev]
+debug = "line-tables-only"
 
 # The engine at -O0 is several times slower than at -O3, and the tests replay logs through
 # it thousands of times. This overrides only that package and only in dev; the C compile

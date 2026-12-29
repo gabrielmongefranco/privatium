@@ -1274,7 +1274,8 @@ end)
     assert_eq!(read["rows"][1]["big"], 2);
 }
 
-/// `spec/lua-api.md §3.2` — a `nil` parameter binds `NULL`, wherever it is in the list.
+/// `spec/lua-api.md §3.2` — a `nil` or `pv.null` parameter binds `NULL`, wherever it is in
+/// the list.
 /// A `nil` at the end is counted when the table says how many values it holds, as
 /// `table.pack` does, so the optional-filter idiom works. A list with too many or too few
 /// values, or a key that is not a position, is an error that says so.
@@ -1305,6 +1306,7 @@ local cases = {
   low_n = function() return pv.query('SELECT ?, ?', { 1, 2, n = 1 }) end,
   bad_n = function() return pv.query('SELECT ?', { 1, n = 'one' }) end,
   float_n = function() return pv.query1('SELECT ? AS a, ? IS NULL AS b', { 'x', n = 2.0 }) end,
+  json_null = function() return pv.query1('SELECT ? AS a, ? IS NULL AS b, ? AS c', { 'x', pv.null, 'y' }) end,
 }
 pv.get('/p', function(req)
   local ok, value = pcall(cases[req.query.case])
@@ -1342,6 +1344,14 @@ end)
         float_n["row"],
         serde_json::json!({ "a": "x", "b": 1 }),
         "{float_n}"
+    );
+    // A decoded JSON array passed as the list keeps a `null` as `pv.null`, which binds
+    // `NULL` as a `nil` in the same place would.
+    let json_null = probe("json_null").await;
+    assert_eq!(
+        json_null["row"],
+        serde_json::json!({ "a": "x", "b": 1, "c": "y" }),
+        "{json_null}"
     );
     assert_eq!(probe("filter_off").await["row"]["c"], 2);
     assert_eq!(probe("filter_on").await["row"]["c"], 1);
@@ -1454,7 +1464,7 @@ pv.get('/', function()
     slash_round = tostring(pv.dec('2') / pv.dec('3')),
     slash_zero = err(function() return a / pv.dec('0') end),
     float = err(pv.dec, 0.1),
-    text = err(pv.dec, 'abc'),
+    text = err(pv.dec, 'Synthetic Name 555-0100'),
     zero = err(function() return a:div(pv.dec('0'), 2) end),
     overflow = err(function() local big = pv.dec('1' .. string.rep('0', 35)); return big * big end),
   })
@@ -1501,6 +1511,13 @@ end)
             dec[key]
         );
     }
+    // The refusal reaches standard error when a handler does not catch it, so it names the
+    // problem without repeating the value, which may be a person's form input.
+    assert!(
+        !dec["text"].as_str().unwrap().contains("Synthetic Name"),
+        "{}",
+        dec["text"]
+    );
 }
 
 // ---------------------------------------------------------------------------------------
@@ -1777,6 +1794,100 @@ pv.get('/read', function() return pv.text('read') end)
     assert_eq!(names, ["first", "second"], "{lines:?}");
     assert_eq!(lines[0]["id"], "slot");
     assert_ne!(lines[1]["id"], "slot");
+}
+
+/// `spec/lua-api.md §3.3` — a `null` inside a JSON array reaches Lua as `pv.null`, so the
+/// array keeps its length and its positions, and a handler that reads it, changes it and
+/// writes it back writes the `null` back where it was. A `null` object field stays an
+/// absent key (`spec/data-dictionary.md §2.1`), and a table keyed by `pv.null` is refused
+/// like any other key that is not a string or a position.
+#[tokio::test]
+async fn test_spec_lua_3_3_a_null_inside_an_array_survives_a_read_modify_write() {
+    let root = tempfile::tempdir().unwrap();
+    configure(&root, LUA_CONFIG);
+    app(
+        &root,
+        "nulls",
+        r#"
+local pv = require 'privatium'
+pv.get('/rmw', function()
+  local tags = pv.get_row('thing', 't1').tags
+  local seen = {
+    n = #tags,
+    first = tags[1],
+    second_is_null = tags[2] == pv.null,
+    second_is_true = tags[2] and true or false,
+    second_formatted = fmt.date(tags[2]) .. fmt.money(tags[2]) .. fmt.rel(tags[2]),
+    third = tags[3],
+    inner_null_absent = tags[4].note == nil,
+    inner_kind = tags[4].kind,
+  }
+  tags[#tags + 1] = 'c'
+  pv.append('thing', 't1', { tags = tags })
+  return pv.json({ seen = seen, back = pv.get_row('thing', 't1').tags })
+end)
+pv.get('/keyed', function()
+  local ok, err = pcall(pv.append, 'thing', 't2', { tags = { [pv.null] = 'x' } })
+  return pv.json({ ok = ok, err = tostring(err) })
+end)
+"#,
+        &[(
+            "schema.sql",
+            "CREATE TABLE thing (id VARCHAR PRIMARY KEY, tags VARCHAR[]);",
+        )],
+    );
+    // The row as another device wrote it, delivered into the log folder by a file syncer.
+    let log_dir = privatium_core::Paths::rooted(root.path()).app_log_dir("nulls");
+    fs::create_dir_all(&log_dir).unwrap();
+    fs::write(
+        log_dir.join("zzzzzzzz.jsonl"),
+        concat!(
+            r#"{"seq":1,"lam":1,"ts":"2026-01-01T00:00:00.000Z","dev":"zzzzzzzz","app":"nulls","op":"put","tbl":"thing","id":"t1","d":{"tags":["a",null,"b",{"kind":"k","note":null}]}}"#,
+            "\n"
+        ),
+    )
+    .unwrap();
+    let handler = handler_for(&root);
+    let log = log_path(&handler, "nulls");
+
+    let body = json_of(handler.handle(get("/a/nulls/rmw")).await).await;
+    assert_eq!(body["seen"]["n"], 4, "{body}");
+    assert_eq!(body["seen"]["first"], "a");
+    assert_eq!(body["seen"]["second_is_null"], true);
+    assert_eq!(
+        body["seen"]["second_is_true"], true,
+        "pv.null is true in a condition"
+    );
+    assert_eq!(
+        body["seen"]["second_formatted"], "",
+        "fmt.date, fmt.money and fmt.rel give nothing for pv.null, as for nil"
+    );
+    assert_eq!(body["seen"]["third"], "b");
+    assert_eq!(body["seen"]["inner_null_absent"], true);
+    assert_eq!(body["seen"]["inner_kind"], "k");
+    let expected = serde_json::json!(["a", null, "b", { "kind": "k" }, "c"]);
+    assert_eq!(body["back"], expected, "pv.json writes pv.null as null");
+    let line = log_lines(&log).pop().unwrap();
+    assert_eq!(
+        line["d"]["tags"], expected,
+        "the log holds the null in place"
+    );
+
+    let before = log_lines(&log).len();
+    let keyed = json_of(handler.handle(get("/a/nulls/keyed")).await).await;
+    assert_eq!(keyed["ok"], false, "{keyed}");
+    assert!(
+        keyed["err"]
+            .as_str()
+            .unwrap()
+            .contains("keys are all strings"),
+        "{keyed}"
+    );
+    assert_eq!(
+        log_lines(&log).len(),
+        before,
+        "nothing refused reached the log"
+    );
 }
 
 /// `spec/lua-api.md §3.3`, `spec/data-dictionary.md §2.1` — typed writes: a Lua integer for

@@ -62,10 +62,34 @@ impl Receiver {
         durability: Durability,
         line_limit: usize,
     ) -> Result<Self> {
-        validate_destination(app, dev)?;
         if dev == own.as_str() {
             return Err(invalid("cannot receive this node's own log"));
         }
+        Self::open_stream(paths, app, dev, durability, line_limit)
+    }
+
+    /// Inspect this node's own stream, to receive lines of its own that a peer holds and
+    /// this disk lacks (`spec/protocol.md §10.2`). The caller holds this node's writer
+    /// for the log closed while the receiver is in use, and has checked that the file is
+    /// a byte prefix of the peer's copy; the range is then validated as any origin's is.
+    pub(crate) fn open_own(
+        paths: &Paths,
+        app: &str,
+        own: &NodeId,
+        durability: Durability,
+        line_limit: usize,
+    ) -> Result<Self> {
+        Self::open_stream(paths, app, own.as_str(), durability, line_limit)
+    }
+
+    fn open_stream(
+        paths: &Paths,
+        app: &str,
+        dev: &str,
+        durability: Durability,
+        line_limit: usize,
+    ) -> Result<Self> {
+        validate_destination(app, dev)?;
         if line_limit == 0 {
             return Err(invalid("line bound must be positive"));
         }
@@ -297,9 +321,7 @@ impl Receiver {
 }
 
 pub(crate) fn validate_destination(app: &str, dev: &str) -> Result<()> {
-    if !(app == "_sys"
-        || (crate::app::manifest::is_valid_slug(app) && !crate::app::manifest::is_reserved(app)))
-    {
+    if !crate::app::manifest::is_data_folder(app) {
         return Err(invalid("invalid app slug"));
     }
     if !NodeId::is_valid(dev) {

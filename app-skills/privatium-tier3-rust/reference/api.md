@@ -61,7 +61,7 @@ express: a serial port, a scheduled job, a filesystem watcher, a non-HTTP protoc
 | `append` / `append_batch` | One event, or a batch that lands whole or not at all, with `seq`/`lam`/`ts`/`dev` stamped by the node |
 | `query` / `subscribe` | Sandboxed SQLite reads with bound parameters, rows typed as `spec/data-api.md §1` types them; the app's event stream |
 | `serve_discovery` / `pair` | mDNS and UDP, started together (`spec/protocol.md §6.5`); `pair(ttl)` opens a pairing window for devices and `pair_node(ttl)` one for a node, each handing back the code in both renderings, the URL and the expiry (`§7`) — the device registry is what a completed pairing writes; `peers()` lists the cluster's other nodes discovery has seen and `strangers()` the rest (`§6.1`) |
-| `join(url, code)` | Join the cluster of the node at `url`, whose owner opened a window for a node and read out `code` (`spec/protocol.md §2.3.1`, `§7.4.2`): the node dials `<url>/ws/pair`, both sides prove their keys, and whichever side the exchange admits adopts the other's cluster — this node discards the cluster it founded only while it is disposable (`§2.3`), or is re-admitted to its own after its certificate expired. Answers which side joined, the cluster and the peer, or the refusal by name; refused while sync would be unsafe, and never over a session |
+| `join(url, code)` | Join the cluster of the node at `url`, whose owner opened a window for a node and read out `code` (`spec/protocol.md §2.3.1`, `§7.4.2`): the node dials `<url>/ws/pair`, both sides prove their keys, and whichever side the exchange admits adopts the other's cluster — this node discards the cluster it founded only while it is disposable (`§2.3`), or is re-admitted to its own after its certificate expired. Answers which side joined, the cluster and the peer, or the refusal by name; refused while sync would be unsafe or while the node runs another pairing operation (`spec/protocol.md §7.5`), and never over a session |
 | `start_sync` / `sync_now` | LAN peers over the encrypted channel; `start_sync` starts an idempotent background engine, and blocking `sync_now` returns `SyncReport` with peer ID, URL, completion, durable pulled/pushed line counts, and refusals |
 | `auth_layer` | Tower middleware enforcing session and grants. `core::handle` applies it itself, so every adapter gets it without doing anything (`docs/decisions/0003`); an embedder wraps their own router with it, as §2.3 shows, and the layer reads the peer from axum's `ConnectInfo`. A request whose peer it cannot see is refused, naming the missing call, so a router served without `into_make_service_with_connect_info` admits nobody rather than everybody; a call an embedder makes in-process inserts the `Peer` extension the framework's own adapter inserts |
 | `snapshot` / `restore` | Manual snapshot and three-tier restore |
@@ -103,6 +103,9 @@ pub fn open_holding(lock: DataLock) -> Result<Self>
 pub fn renewed_alone(&self) -> bool
 pub fn standing(&self, now: jiff::Timestamp) -> Result<Standing>
 pub fn node_revoked(&self, node: &str) -> Result<bool>
+pub fn own_log_hold(&self, app: &str) -> Option<log::Hold>
+pub fn own_log_notice(&self, app: &str) -> Option<String>
+pub fn own_records_notice(&self) -> Option<String>
 pub fn flush(&mut self) -> Result<()>
 pub fn refresh(&mut self) -> Result<bool>
 pub fn snapshot(&mut self, app: &str) -> Result<Snapshot>
@@ -161,7 +164,8 @@ pub fn setting_value(&self, key: &str) -> Result<Option<String>>
 pub fn audit_lua_limit(&mut self, slug: &str, detail: &str) -> Result<()>
 pub fn refresh_app(&mut self, slug: &str) -> Result<bool>
 pub fn clear_app(&mut self, slug: &str) -> Result<Cleared>
-pub fn backup_app_zip(&self, slug: &str) -> Result<Vec<u8>>
+pub fn set_aside_unfinished_line(&mut self, slug: &str) -> Result<Option<log::SetAside>>
+pub fn backup_app_files(&self, slug: &str) -> Result<BackupFiles>
 pub fn join(&mut self, url: &str, code: Code) -> Result<Joined>
 pub fn join_start_at( &mut self, url: &str, code: Code, hello: &str, now: jiff::Timestamp, ) -> Result<(JoinClient, String)>
 pub fn join_apply_at(&mut self, outcome: JoinOutcome, now: jiff::Timestamp) -> Result<Joined>
@@ -184,7 +188,7 @@ pub fn pairing_admitted( &mut self, pending: AdmitPending, ciphertext: &[u8], no
 pub fn pairing_adopt( &mut self, admission: Admission, ciphertext: &[u8], now: jiff::Timestamp, ) -> Result<(Joined, Vec<u8>)>
 pub fn is_disposable(&self) -> Result<bool>
 pub fn renew_certificate_if_due(&mut self, now: jiff::Timestamp) -> Result<bool>
-pub fn renews_alone(&self, now: jiff::Timestamp) -> Result<bool>
+pub fn renews_alone(&self) -> Result<bool>
 pub fn revoke_node( &mut self, node: &str, reason: Option<&str>, now: jiff::Timestamp, ) -> Result<()>
 pub fn peer_hints(&self) -> Vec<PeerHint>
 pub fn device_is_node(&self, device: &str) -> Result<bool>

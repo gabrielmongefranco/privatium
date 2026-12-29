@@ -41,8 +41,8 @@ use crate::log::{self, AppLog, Durability};
 use crate::lua::Host;
 use crate::store::{self, Restored, Schema, Store, StoreError};
 use crate::{
-    Error, Node, Result, audit_recovery, audit_replaced, audit_restore, boxed, io_at, new_ulid,
-    note_health, sys,
+    Error, Node, Result, audit_recovery, audit_replaced, audit_restore, audit_unfinished, boxed,
+    io_at, new_ulid, note_health, sys, unless_sys_closed,
 };
 
 pub mod csp;
@@ -374,6 +374,27 @@ pub struct RecordSummary {
 /// the fixed keys, `seq` and `lam` at their widest, `ts`, `dev` and the batch marker.
 /// [`Node::clear_app`] sizes its batches with it.
 const TOMBSTONE_ENVELOPE_BYTES: usize = 256;
+
+/// [`AppLog::rescan`] of the loaded app `slug`, taking this node's own file that ends in
+/// the middle of a line as a scan with nothing new to audit. The store reads the whole
+/// lines before that line, so the tables are rebuilt from them and the app stays readable;
+/// the log takes no append until the owner sets the line aside (`spec/protocol.md §4.1`),
+/// and the owner hears about it once, with a `log.unfinished` alert in `sys_log`.
+pub(crate) fn rescan_over_unfinished(
+    sys_log: &mut AppLog,
+    slug: &str,
+    app_log: &mut AppLog,
+) -> Result<log::Recovered> {
+    match app_log.rescan() {
+        Err(Error::PartialLine { path, offset }) if app_log.replaced().is_none() => {
+            if app_log.newly_unfinished().is_some() {
+                audit_unfinished(sys_log, slug, &path, offset)?;
+            }
+            Ok(log::Recovered::default())
+        }
+        other => other,
+    }
+}
 
 /// The bytes `text` takes as a JSON string in a log line, quotes and escapes included.
 /// A quote or a backslash takes two bytes and a control character six, so the length of
@@ -756,6 +777,38 @@ fn read_schema(dir: &Path) -> std::result::Result<Schema, String> {
         Ok(sql) => Schema::parse(&sql).map_err(|error| error.to_string()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Schema::empty()),
         Err(error) => Err(format!("{SCHEMA_FILE}: {error}")),
+    }
+}
+
+/// The files of one app's folder in `data/`, listed by [`Node::backup_app_files`] for a
+/// **Backup data** zip file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BackupFiles {
+    /// The app's folder in `data/`.
+    folder: PathBuf,
+    /// Every file under it, with its name in the zip file and its listed length.
+    files: Vec<crate::zip::FileEntry>,
+}
+
+impl BackupFiles {
+    /// Read each file once for its CRC-32 and plan the zip file, which
+    /// [`crate::zip::FileArchive::write_to`] then writes as a stream of known length.
+    ///
+    /// Takes no node lock. A log only grows, a snapshot is never changed once written, and
+    /// only the length listed for each file is read. A file that cannot be read now, such
+    /// as a snapshot removed since it was listed, is [`Error::BackupUnreadable`]. A folder
+    /// with more files or more bytes than a zip file without Zip64 records holds is
+    /// [`Error::BackupTooLarge`], so no zip file with wrong sizes in it is ever made.
+    pub fn into_zip(self) -> Result<crate::zip::FileArchive> {
+        crate::zip::FileArchive::plan(self.files).map_err(|error| match error {
+            crate::zip::FileArchiveError::TooLarge(source) => Error::BackupTooLarge {
+                path: self.folder,
+                source,
+            },
+            crate::zip::FileArchiveError::Unreadable { path, source } => {
+                Error::BackupUnreadable { path, source }
+            }
+        })
     }
 }
 
@@ -1405,7 +1458,7 @@ impl Node {
     /// route, the limit and what was measured.
     pub fn audit_lua_limit(&mut self, slug: &str, detail: &str) -> Result<()> {
         let at = log::now();
-        self.sys.put(
+        self.sys.put_when_open(
             sys::AUDIT,
             &new_ulid(),
             &sys::AuditRow::warn(&at, sys::KIND_LUA_LIMIT_EXCEEDED, Some(slug), detail),
@@ -1503,7 +1556,7 @@ impl Node {
         if !app.store.is_stale().map_err(boxed)? {
             return Ok(false);
         }
-        let recovered = match app.log.rescan() {
+        let recovered = match rescan_over_unfinished(&mut self.sys, slug, &mut app.log) {
             Ok(recovered) => recovered,
             Err(error) => {
                 // A replaced file that cannot be read to its end is still reported.
@@ -1711,7 +1764,46 @@ impl Node {
         })
     }
 
-    /// Whether [`Node::backup_app_zip`] has something to zip for `slug`: the app is
+    /// Move the unfinished line at the end of this node's own log file for `slug` into a
+    /// file beside it, and take writes again, on the owner's confirmed say-so
+    /// (`spec/protocol.md §3.1`, `§4.1`). `slug` is a loaded app, or `_sys` for the
+    /// node's own records.
+    ///
+    /// Only the bytes after the file's last newline move, into a file named
+    /// `<device-id>.jsonl.<UTC time>.incomplete` that no reader takes for part of the log
+    /// (`§3.2`). Every whole line stays as it was. The log is then read again, what that
+    /// scan found is audited as at open, and the tables are brought up to date.
+    ///
+    /// Returns `None`, changing nothing, when the file ends on a line boundary.
+    pub fn set_aside_unfinished_line(&mut self, slug: &str) -> Result<Option<log::SetAside>> {
+        let cutoff = store::cutoff_now();
+        if slug == sys::SLUG {
+            let Some(done) = self.sys.set_aside_unfinished_line()? else {
+                return Ok(None);
+            };
+            // Rows the node kept while `_sys` was held and the line was still there.
+            self.sys.write_kept_rows()?;
+            audit_recovery(&mut self.sys, slug, &done.recovered)?;
+            self.refresh_sys(&cutoff)?;
+            return Ok(Some(done));
+        }
+        let app = self.apps.get_mut(slug).ok_or_else(|| Error::AppNotLoaded {
+            slug: slug.to_owned(),
+        })?;
+        let Some(done) = app.log.set_aside_unfinished_line()? else {
+            return Ok(None);
+        };
+        app.log.write_kept_rows()?;
+        audit_recovery(&mut self.sys, slug, &done.recovered)?;
+        // The file is shorter than the tables recorded, so they are rebuilt from it.
+        if self.catch_up_log(slug)? {
+            self.announce_rematerialized(slug)?;
+        }
+        self.flush()?;
+        Ok(Some(done))
+    }
+
+    /// Whether [`Node::backup_app_files`] has something to list for `slug`: the app is
     /// loaded, or it is an app's name and `data/<slug>/` exists. The second case is an
     /// app that failed to load, whose files are all still there.
     pub(crate) fn can_back_up(&self, slug: &str) -> bool {
@@ -1720,32 +1812,35 @@ impl Node {
             && (self.apps.contains_key(slug) || self.paths.data_dir().join(slug).is_dir())
     }
 
-    /// Return a zip file of the app's `data/` folder: every file under it, at its path
-    /// below that folder.
+    /// List the files of the app's `data/` folder for a **Backup data** zip file: every
+    /// file under it, named `<slug>/<path below that folder>`, so the zip file unzips to a
+    /// folder named after the app, the layout `privatium restore` reads
+    /// (`spec/cli.md §7`). Each file is listed with its length now, and only that many
+    /// bytes go into the zip file, so a log that grows afterwards is still read as it was
+    /// here. Nothing is read but the folder listings; [`BackupFiles::into_zip`] reads the
+    /// files and needs no lock.
     ///
-    /// The zip is whole or it is not made. A file or a folder that cannot be read is
-    /// [`Error::BackupUnreadable`], and an entry that is neither, such as a symbolic
-    /// link, is [`Error::BackupNotAFile`]; each names the path. A folder with more files
-    /// or more bytes than a zip file without Zip64 records holds is
-    /// [`Error::BackupTooLarge`]. An app that has no folder in `data/` yet has nothing to
-    /// save, and its zip is empty.
+    /// A folder that cannot be listed is [`Error::BackupUnreadable`], and an entry that is
+    /// neither a file nor a folder, such as a symbolic link, is [`Error::BackupNotAFile`];
+    /// each names the path. An app that has no folder in `data/` yet has nothing to save,
+    /// and its zip file is empty.
     ///
-    /// The zip is built from the files alone, so it is also made for an app that failed
+    /// The list is made from the files alone, so it is also made for an app that failed
     /// to load, which is when a copy matters most. [`Error::AppNotLoaded`] is the answer
     /// for a name that is not an app's, and for an app that is not loaded and has no
     /// `data/` folder.
-    pub fn backup_app_zip(&self, slug: &str) -> Result<Vec<u8>> {
+    pub fn backup_app_files(&self, slug: &str) -> Result<BackupFiles> {
         if !self.can_back_up(slug) {
             return Err(Error::AppNotLoaded {
                 slug: slug.to_owned(),
             });
         }
         let data_dir = self.paths.data_dir().join(slug);
-        let mut entries = Vec::new();
+        let mut files = Vec::new();
         fn collect(
             dir: &std::path::Path,
             prefix: &str,
-            entries: &mut Vec<(String, Vec<u8>)>,
+            files: &mut Vec<crate::zip::FileEntry>,
         ) -> Result<()> {
             let unreadable = |path: &std::path::Path| {
                 let path = path.to_path_buf();
@@ -1754,20 +1849,15 @@ impl Node {
             for entry in std::fs::read_dir(dir).map_err(unreadable(dir))? {
                 let entry = entry.map_err(unreadable(dir))?;
                 let path = entry.path();
-                let name = entry.file_name().to_string_lossy().into_owned();
-                let entry_path = if prefix.is_empty() {
-                    name
-                } else {
-                    format!("{prefix}/{name}")
-                };
+                let name = format!("{prefix}/{}", entry.file_name().to_string_lossy());
                 // The type is the entry's own, so a link is seen as a link and is never
                 // followed out of the app's folder.
                 let kind = entry.file_type().map_err(unreadable(&path))?;
                 if kind.is_file() {
-                    let bytes = std::fs::read(&path).map_err(unreadable(&path))?;
-                    entries.push((entry_path, bytes));
+                    let size = entry.metadata().map_err(unreadable(&path))?.len();
+                    files.push(crate::zip::FileEntry { name, path, size });
                 } else if kind.is_dir() {
-                    collect(&path, &entry_path, entries)?;
+                    collect(&path, &name, files)?;
                 } else {
                     return Err(Error::BackupNotAFile { path });
                 }
@@ -1776,15 +1866,11 @@ impl Node {
         }
         match std::fs::symlink_metadata(&data_dir) {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            _ => collect(&data_dir, "", &mut entries)?,
+            _ => collect(&data_dir, slug, &mut files)?,
         }
-        let refs: Vec<(String, &[u8])> = entries
-            .iter()
-            .map(|(k, v)| (k.clone(), v.as_slice()))
-            .collect();
-        crate::zip::stored(&refs).map_err(|source| Error::BackupTooLarge {
-            path: data_dir,
-            source,
+        Ok(BackupFiles {
+            folder: data_dir,
+            files,
         })
     }
 
@@ -2065,13 +2151,30 @@ impl Node {
             crate::config::create_private_dir_all(&dir).map_err(io_at(&dir))?;
         }
 
-        let (log, recovered) = AppLog::open(
+        let recorded = self.state.get(slug).is_some();
+        let unconfirmed = self
+            .state
+            .get(slug)
+            .is_some_and(|record| record.unconfirmed);
+        let (mut log, recovered) = AppLog::open(
             &self.paths,
             slug,
             self.identity.id(),
             Durability::Sync,
             &self.state,
         )?;
+        // A log a peer showed to differ stays closed however often it is loaded, and one
+        // whose own head is in doubt waits for a pass (`spec/protocol.md §4.1`, `§10.2`).
+        // A diverged log that was waiting for a pass still waits for one at the next start.
+        if self.diverged.contains(slug) {
+            log.diverge(0);
+            if unconfirmed {
+                log.hold_until_confirmed();
+            }
+        } else if self.must_confirm(&recovered, recorded, unconfirmed)? {
+            log.hold_until_confirmed();
+        }
+        crate::log::report_own_head(slug, &recovered, log.hold().is_some());
         audit_recovery(&mut self.sys, slug, &recovered)?;
         log.save_to(&mut self.state);
         let store = self.open_store(slug, schema, cutoff)?;
@@ -2087,6 +2190,7 @@ impl Node {
             .get(slug)
             .and_then(|record| record.materialized.restore.clone());
         let mut store = Store::open_with(&self.paths, slug, schema).map_err(boxed)?;
+        store.leave_out_unreadable_except(self.identity.id().as_str());
         if let Some(record) = self.state.get(slug) {
             store.restore_watermark(record.materialized.clone());
         }
@@ -2119,18 +2223,18 @@ impl Node {
             "tier": row.tier,
             "version": row.version,
         }))?;
-        self.sys.batch(|batch| {
-            batch.put(sys::APP, slug, row)?;
-            if installed {
-                batch.put(
-                    sys::AUDIT,
-                    &new_ulid(),
-                    &sys::AuditRow::info(&at, sys::KIND_APP_INSTALLED, Some(slug), &detail),
-                )?;
-            }
-            Ok(())
-        })?;
-        Ok(true)
+        let mut rows = vec![crate::log::Kept::put(sys::APP, slug, row)?];
+        if installed {
+            rows.push(crate::log::Kept::put(
+                sys::AUDIT,
+                &new_ulid(),
+                &sys::AuditRow::info(&at, sys::KIND_APP_INSTALLED, Some(slug), &detail),
+            )?);
+        }
+        let written = self.sys.write_when_open(rows);
+        // No row while `_sys` takes no append (`spec/protocol.md §4.1`); the next load
+        // after the owner sets the line aside writes it.
+        unless_sys_closed(&self.sys, written.map(|()| true))
     }
 
     /// `app.load_failed`, bounded to transitions like `audit_restore`: written when the
@@ -2157,7 +2261,7 @@ impl Node {
             "reason": failure.reason,
         }))?;
         let at = log::now();
-        self.sys.put(
+        let written = self.sys.put_when_open(
             sys::AUDIT,
             &new_ulid(),
             &sys::AuditRow::warn(
@@ -2166,8 +2270,8 @@ impl Node {
                 Some(&failure.folder),
                 &detail,
             ),
-        )?;
-        Ok(true)
+        );
+        unless_sys_closed(&self.sys, written.map(|_| true))
     }
 
     /// `§3.4`: a folder that is gone leaves its row, with `last_error = "folder missing"`.

@@ -29,18 +29,30 @@ use privatium_core::http::assets;
 use privatium_core::{AppRoot, Body, Handler, Node, Peer, Request};
 
 fn handler(root: &tempfile::TempDir) -> Handler {
-    let mut node = Node::open(root.path()).unwrap();
+    let mut node = open_on_the_lan(root);
     let report = node
         .load_apps(&[AppRoot::bundled(common::repo_apps_dir())])
         .unwrap();
     Handler::new(node, report)
 }
 
+/// The address a device on the network uses for the node in these tests: a documentation
+/// address, so the test lists it the way an owner lists a name under `allowed_hosts`.
+const NODE_ADDRESS: &str = "192.0.2.1";
+
+/// The node at `root`, answering to [`NODE_ADDRESS`] as well as to its own names.
+fn open_on_the_lan(root: &tempfile::TempDir) -> Node {
+    let mut node = Node::open(root.path()).unwrap();
+    node.config_mut().node.allowed_hosts = vec![NODE_ADDRESS.into()];
+    node
+}
+
+/// A request from a device on another machine that names the node as [`NODE_ADDRESS`].
 fn lan(method: &str, path: &str, accept: &str) -> Request {
     let mut request = axum::http::Request::builder()
         .method(method)
         .uri(path)
-        .header("host", "192.0.2.1:8420")
+        .header("host", format!("{NODE_ADDRESS}:8420"))
         .header("accept", accept)
         .body(Body::empty())
         .unwrap();
@@ -62,7 +74,7 @@ async fn test_spec_8_3_1_bootstrap_uses_destination_app_permissions() {
         "<!doctype html><title>Synthetic</title><h1>Synthetic</h1>",
     )
     .unwrap();
-    let mut node = Node::open(root.path()).unwrap();
+    let mut node = open_on_the_lan(&root);
     let report = node.load_apps(&[AppRoot::bundled(apps.path())]).unwrap();
     assert!(node.app("synthetic").is_some(), "{report:?}");
     let h = Handler::new(node, report);
@@ -146,7 +158,7 @@ async fn test_spec_8_4_plain_http_on_the_lan_serves_only_the_bootstrap_set() {
 #[tokio::test]
 async fn test_spec_8_4_a_stranger_is_held_to_the_tier_the_app_is_served_as() {
     let root = tempfile::tempdir().unwrap();
-    let mut node = Node::open(root.path()).unwrap();
+    let mut node = open_on_the_lan(&root);
     let app = node.paths().apps_dir().join("synthetic");
     std::fs::create_dir_all(app.join("web")).unwrap();
     let manifest = |tier: &str| {
@@ -512,4 +524,144 @@ async fn test_spec_data_2_1_a_cross_site_fetch_to_a_page_is_refused() {
     );
     navigation.headers_mut().remove("sec-fetch-dest");
     assert_eq!(h.handle(navigation).await.status(), 403, "no destination");
+}
+
+/// A request from a device on another machine (`192.0.2.10`) that names `host`, with the
+/// `Origin` a page of that host sends. `None` sends no `Host` at all.
+fn from_the_lan(path: &str, accept: &str, host: Option<&str>) -> Request {
+    let mut request = lan("GET", path, accept);
+    request.headers_mut().remove("host");
+    if let Some(host) = host {
+        let headers = request.headers_mut();
+        headers.insert("host", host.parse().unwrap());
+        headers.insert("origin", format!("http://{host}").parse().unwrap());
+    }
+    request
+}
+
+/// A handler whose `config.toml` lists `proxy.example.test` under `[node] allowed_hosts`.
+fn handler_with_a_proxy_name(root: &tempfile::TempDir) -> Handler {
+    let mut node = Node::open(root.path()).unwrap();
+    node.config_mut().node.allowed_hosts = vec!["proxy.example.test".into()];
+    let report = node
+        .load_apps(&[AppRoot::bundled(common::repo_apps_dir())])
+        .unwrap();
+    Handler::new(node, report)
+}
+
+/// `spec/protocol.md §8.4` — a web page whose own name an attacker pointed at this node
+/// (DNS rebinding) sends a `Host` and an `Origin` that both name the attacker's domain.
+/// From another machine, every route of the bootstrap set refuses it before any upgrade,
+/// and so does a request with no `Host`. The refusal says how the owner adds a name.
+#[tokio::test]
+async fn test_spec_8_4_a_host_that_does_not_name_this_node_is_refused() {
+    let root = tempfile::tempdir().unwrap();
+    let h = handler_with_a_proxy_name(&root);
+    for host in [
+        Some("attacker.example:8420"),
+        Some("attacker.example"),
+        Some("proxy.example.test.attacker.example"),
+        Some("local:8420"),
+        None,
+    ] {
+        for (path, accept) in [
+            ("/ws", "*/*"),
+            ("/ws/pair", "*/*"),
+            ("/", "text/html"),
+            ("/a/hello/", "text/html"),
+            ("/api/v1/manifest", "application/json"),
+            ("/api/v1/health", "application/json"),
+            ("/static/shell.css", "*/*"),
+        ] {
+            let response = h.handle(from_the_lan(path, accept, host)).await;
+            assert_eq!(response.status(), 403, "{host:?} {path}");
+            let text = text_of(response).await;
+            assert!(
+                text.contains("allowed_hosts") && text.contains("config.toml"),
+                "{host:?} {path}: {text}"
+            );
+            assert!(!text.contains("client.js"), "{host:?} {path}: {text}");
+        }
+    }
+}
+
+/// `spec/protocol.md §8.4` — from another machine, the bootstrap set answers a `Host` that
+/// names this node: a loopback name, one of its interface addresses with or without the
+/// port, the host name of its mDNS record, or a name listed in `[node] allowed_hosts`.
+#[tokio::test]
+async fn test_spec_8_4_a_host_that_names_this_node_gets_the_bootstrap_set() {
+    let root = tempfile::tempdir().unwrap();
+    let h = handler_with_a_proxy_name(&root);
+    let id = h.node().lock().unwrap().id().as_str().to_owned();
+    let mut hosts = vec![
+        "127.0.0.1".to_owned(),
+        "127.0.0.1:8420".to_owned(),
+        "localhost:8420".to_owned(),
+        format!("{id}.local"),
+        format!("{id}.local:8420"),
+        format!("{}.LOCAL.:8420", id.to_ascii_uppercase()),
+        "proxy.example.test".to_owned(),
+        "proxy.example.test:443".to_owned(),
+        "Proxy.Example.Test.".to_owned(),
+    ];
+    for interface in if_addrs::get_if_addrs().unwrap_or_default() {
+        let ip = interface.ip();
+        if ip.is_loopback() || ip.is_unspecified() {
+            continue;
+        }
+        let (bare, with_port) = match ip {
+            std::net::IpAddr::V4(v4) => (v4.to_string(), format!("{v4}:8420")),
+            std::net::IpAddr::V6(v6) => (format!("[{v6}]"), format!("[{v6}]:8420")),
+        };
+        hosts.push(bare);
+        hosts.push(with_port);
+    }
+    for host in &hosts {
+        let page = h
+            .handle(from_the_lan("/a/hello/", "text/html", Some(host)))
+            .await;
+        assert_eq!(page.status(), 200, "{host}");
+        let html = text_of(page).await;
+        assert!(html.contains(&assets::versioned("client.js")), "{host}");
+        let manifest = h
+            .handle(from_the_lan(
+                "/api/v1/manifest",
+                "application/json",
+                Some(host),
+            ))
+            .await;
+        assert_eq!(manifest.status(), 200, "{host}");
+        for path in ["/ws", "/ws/pair"] {
+            // 426 is the upgrade itself answering: a request handed to `handle` carries
+            // no socket to upgrade. The Host rule answers 403 before it gets there.
+            let response = h.handle(from_the_lan(path, "*/*", Some(host))).await;
+            assert_eq!(response.status(), 426, "{host} {path}");
+        }
+    }
+}
+
+/// `spec/protocol.md §8.4` — the rule for other machines leaves this machine alone: a
+/// loopback request naming this machine is still the owner's, a call made in-process is
+/// too, and a loopback request naming another domain is refused as before, with the
+/// owner's refusal rather than the one about `allowed_hosts`.
+#[tokio::test]
+async fn test_spec_8_4_the_host_rule_for_other_machines_leaves_this_machine_alone() {
+    let root = tempfile::tempdir().unwrap();
+    let h = handler_with_a_proxy_name(&root);
+    let html = text_of(h.handle(loopback("GET", "/settings", "text/html")).await).await;
+    assert!(html.contains("<h2>Settings</h2>"), "{html}");
+    let in_process = axum::http::Request::builder()
+        .uri("/settings")
+        .header("accept", "text/html")
+        .body(Body::empty())
+        .unwrap();
+    let html = text_of(h.handle(in_process).await).await;
+    assert!(html.contains("<h2>Settings</h2>"), "{html}");
+    let mut rebound = loopback("GET", "/settings", "text/html");
+    rebound
+        .headers_mut()
+        .insert("host", "attacker.example:8420".parse().unwrap());
+    let response = h.handle(rebound).await;
+    assert_eq!(response.status(), 403);
+    assert!(!text_of(response).await.contains("allowed_hosts"));
 }

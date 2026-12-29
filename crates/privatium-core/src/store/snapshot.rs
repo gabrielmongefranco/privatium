@@ -259,8 +259,18 @@ pub struct Manifest {
     pub hi_seq: BTreeMap<String, u64>,
     /// `sqlite <version>` — the engine that wrote the SQLite files, as it reports itself.
     pub engine: String,
+    /// How the CSV files are written (`§5.1`): 2 on every snapshot written now, with a byte
+    /// order mark and guarded formula cells. A manifest without the key was written before
+    /// it existed, and its CSV files are plain, which reads as 1.
+    #[serde(default = "plain_csv_format")]
+    pub csv_format: u32,
     /// One entry per declared table.
     pub tables: Vec<ManifestTable>,
+}
+
+/// `csv_format` for a manifest that has none.
+fn plain_csv_format() -> u32 {
+    csv::Format::Plain.number()
 }
 
 /// One table's entry in the manifest.
@@ -701,15 +711,17 @@ impl SnapshotJob {
             let csv_path = part.join(csv_file(&table.name));
             let mut header = vec![ID_COLUMN];
             header.extend(table.columns.iter().map(|c| c.name.as_str()));
+            let kinds: Vec<Kind> = std::iter::once(Kind::Text)
+                .chain(table.columns.iter().map(|c| c.kind))
+                .collect();
             csv::write(
                 &csv_path,
                 &header,
+                &csv::guarded_columns(table),
                 rows.iter().map(|row| {
                     row.iter()
-                        .zip(
-                            std::iter::once(Kind::Text).chain(table.columns.iter().map(|c| c.kind)),
-                        )
-                        .map(|(value, kind)| csv_text(value, kind))
+                        .zip(&kinds)
+                        .map(|(value, kind)| csv_text(value, *kind))
                         .collect()
                 }),
             )
@@ -736,6 +748,7 @@ impl SnapshotJob {
             hi_lam,
             hi_seq,
             engine: self.engine.clone(),
+            csv_format: csv::Format::WRITTEN.number(),
             tables,
         };
         // Last, so a directory that has a manifest has everything the manifest names.
@@ -1058,6 +1071,7 @@ mod tests {
             hi_lam: 8830,
             hi_seq: BTreeMap::from([("k7m2q9xf".to_owned(), 1041)]),
             engine: "sqlite 3.53.2".into(),
+            csv_format: 2,
             tables: vec![ManifestTable {
                 name: "profile".into(),
                 rows: 1,
@@ -1068,7 +1082,7 @@ mod tests {
         let json = serde_json::to_string(&manifest).unwrap();
         assert_eq!(
             json,
-            r#"{"v":1,"snapshot_id":"2026-W35-k7m2q9xf-8830","app":"hello","created":"2026-08-30T03:00:00.000Z","hi_lam":8830,"hi_seq":{"k7m2q9xf":1041},"engine":"sqlite 3.53.2","tables":[{"name":"profile","rows":1,"sqlite_sha256":"a","csv_sha256":"b"}]}"#
+            r#"{"v":1,"snapshot_id":"2026-W35-k7m2q9xf-8830","app":"hello","created":"2026-08-30T03:00:00.000Z","hi_lam":8830,"hi_seq":{"k7m2q9xf":1041},"engine":"sqlite 3.53.2","csv_format":2,"tables":[{"name":"profile","rows":1,"sqlite_sha256":"a","csv_sha256":"b"}]}"#
         );
         assert_eq!(manifest.row_counts_json(), r#"{"profile":1}"#);
     }
@@ -1112,6 +1126,7 @@ mod tests {
             hi_lam: 10,
             hi_seq: BTreeMap::from([("k7m2q9xf".to_owned(), 10)]),
             engine: String::new(),
+            csv_format: 2,
             tables: Vec::new(),
         };
         let heads = BTreeMap::from([("k7m2q9xf".to_owned(), 50)]);

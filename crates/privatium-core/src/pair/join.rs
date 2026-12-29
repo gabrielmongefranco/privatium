@@ -57,6 +57,13 @@ pub(crate) const UNREACHABLE: &str =
 pub(crate) const NOT_PRIVATIUM: &str =
     "that address answered, but not as Privatium; check the address and the port number";
 
+/// Why a join failed when the other node refused the name in the address
+/// (`spec/protocol.md §8.4`): a name it does not answer to, such as a DNS name it was
+/// never told about.
+pub(crate) const NAME_REFUSED: &str = "that node does not answer to the name in this address; \
+     use the address it shows when it starts, or ask its owner to add the name to \
+     allowed_hosts under [node] in its config.toml";
+
 /// What a node's side of a join needs once the socket is open, gathered under the lock
 /// by [`Node::join_start`] so nothing on the socket holds it. `Debug` prints no key.
 pub struct JoinClient {
@@ -218,15 +225,27 @@ pub fn join_target(url: &str) -> Result<String> {
     Ok(format!("ws://{authority}/ws/pair"))
 }
 
+/// Why a join did not start: this node is already pairing (`spec/protocol.md §7.5`).
+pub(crate) const JOIN_BUSY: &str =
+    "this space is busy with another pairing; wait for it to finish and try again";
+
 impl Node {
     /// Join the cluster of the node at `url`, whose owner opened a window for a node and
     /// read out `code` (`spec/app-contract.md §6`, `spec/protocol.md §2.3.1`). Dials
     /// `<url>/ws/pair` on a runtime of its own and drives the exchange; whichever side
     /// `§2.3.1` admits, this node ends in the peer's cluster or the peer in this node's.
-    /// Refused by name when the code is wrong, the other node refuses, or nobody can
-    /// admit; the code never appears in the error.
+    /// Refused by name when the code is wrong, the other node refuses, nobody can admit,
+    /// or this node already runs a pairing operation (`§7.5`), such as an exchange that
+    /// a handler serving it began; the code never appears in the error.
     pub fn join(&mut self, url: &str, code: Code) -> Result<Joined> {
         let target = join_target(url)?;
+        // One pairing operation at a time (`§7.5`), shared with a handler serving this node.
+        let Some(_turn) = self.pairing_slot.take() else {
+            return Err(Error::Join {
+                url: url.to_owned(),
+                problem: JOIN_BUSY.to_owned(),
+            });
+        };
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -721,6 +740,12 @@ fn connect_problem(error: &tokio_tungstenite::tungstenite::Error) -> &'static st
     use tokio_tungstenite::tungstenite::Error as Socket;
     match error {
         Socket::Io(_) | Socket::Url(_) => UNREACHABLE,
+        // A node answers 403 before the upgrade only to a name it does not answer to.
+        Socket::Http(response)
+            if response.status() == tokio_tungstenite::tungstenite::http::StatusCode::FORBIDDEN =>
+        {
+            NAME_REFUSED
+        }
         _ => NOT_PRIVATIUM,
     }
 }

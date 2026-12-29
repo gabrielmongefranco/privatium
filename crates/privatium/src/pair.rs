@@ -8,8 +8,9 @@
 //          follow the window until what consumed it has ended or it closes; and `--join`, the
 //          other machine's half, which reads the code from the terminal and asks the running
 //          node to join.
-//          Both talk to the node over loopback (spec/protocol.md §9.2) and open no node of
-//          their own, and both first check that the node answering is the data folder's own.
+//          Both talk to the node over loopback (spec/protocol.md §9.2), on the port the node
+//          recorded in local/port or else the configured one, and open no node of their own,
+//          and both first check that the node answering is the data folder's own.
 // Notes: See README file for documentation and full license information.
 //
 // Copyright © 2026 Gabriel Mongefranco
@@ -195,14 +196,46 @@ pub fn join(global: &Global, url: &str) -> Result<u8> {
     Ok(0)
 }
 
-/// The running node's loopback address, from `config.toml`, once the node answering there
-/// is known to be the one whose data folder the global flags name. The node is not opened.
+/// The running node's loopback address, once the node answering there is known to be the
+/// one whose data folder the global flags name. The node is not opened.
 ///
-/// Another node can hold the configured port: a second data folder's node started with
-/// `--port`, which is never saved, leaves this folder's port to whichever node took it.
-/// Its Node ID in `/api/v1/manifest` is compared with this folder's `identity/node.pub`.
+/// The port is the one the node recorded in `local/port` as it started, or `[node] port`
+/// from `config.toml` when it recorded none. Either can lead to another program: a file
+/// left by a crash names a port someone else may hold now, and a second data folder's
+/// node started with `--port` leaves this folder's configured port to whichever node took
+/// it. So the Node ID in `/api/v1/manifest` is compared with this folder's
+/// `identity/node.pub`.
 fn loopback(global: &Global) -> Result<SocketAddr> {
     let paths = node::paths(global)?;
+    if let Some(port) = recorded_port(&paths) {
+        let node = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+        let answering = request(node, "GET", "/api/v1/manifest", "", ANSWER_TIMEOUT)
+            .ok()
+            .and_then(|manifest| manifest["id"].as_str().map(str::to_owned));
+        if let Some(own) = own_node_id(&paths)?
+            && answering.as_deref() == Some(own.as_str())
+        {
+            return Ok(node);
+        }
+        // The flags this command was given choose the same data folder and config file.
+        let mut start = "privatium".to_owned();
+        if global.data_dir.is_some() {
+            start.push_str(" --data-dir ");
+            start.push_str(&crate::run::shell_quoted(paths.root()));
+        }
+        if let Some(config) = &global.config {
+            start.push_str(" --config ");
+            start.push_str(&crate::run::shell_quoted(config));
+        }
+        bail!(
+            "the space for the data folder {} does not seem to be running. {} says it uses \
+             port {port}, but it does not answer there, so the file is probably left from a \
+             run that did not stop cleanly. Start it with `{start}` in another terminal, then \
+             run this command again",
+            paths.root().display(),
+            paths.local_port().display()
+        );
+    }
     let config = Config::load(paths.config_file())?;
     let node = SocketAddr::from((Ipv4Addr::LOCALHOST, config.node.port));
     let manifest = request(node, "GET", "/api/v1/manifest", "", ANSWER_TIMEOUT)?;
@@ -227,6 +260,43 @@ fn loopback(global: &Global) -> Result<SocketAddr> {
         );
     }
     Ok(node)
+}
+
+/// The port this data folder's node recorded in `local/port` when it started
+/// (`spec/cli.md §2`), or `None` when there is no such file. The contents are untrusted:
+/// only a port number a node could have bound is used, and anything else is reported
+/// and ignored.
+fn recorded_port(paths: &Paths) -> Option<u16> {
+    // A port is at most five digits and a line ending; anything longer is not one.
+    const MOST: usize = 8;
+    let path = paths.local_port();
+    let mut text = String::new();
+    let read = std::fs::File::open(&path)
+        .and_then(|file| file.take(MOST as u64 + 1).read_to_string(&mut text));
+    let port = match read {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(error) => {
+            eprintln!(
+                "privatium pair: could not read {}, so the port in config.toml is used: {error}",
+                path.display()
+            );
+            return None;
+        }
+        Ok(length) if length > MOST => None,
+        Ok(_) => text
+            .trim()
+            .parse::<u16>()
+            .ok()
+            .filter(|port| *port >= privatium_core::config::MIN_PORT),
+    };
+    if port.is_none() {
+        eprintln!(
+            "privatium pair: {} does not hold a port number, so the port in config.toml is \
+             used. Privatium writes the file again the next time it starts",
+            path.display()
+        );
+    }
+    port
 }
 
 /// This data folder's Node ID, from `identity/node.pub`, or `None` when no space was ever
@@ -366,4 +436,41 @@ fn request(
         );
     }
     serde_json::from_slice(body).context("reading the node's answer as JSON")
+}
+
+#[cfg(test)]
+// AGENTS.md, Style: unwrap() is permitted in tests.
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use privatium_core::Paths;
+
+    use super::recorded_port;
+
+    /// `local/port` is untrusted: only a port from 1024 to 65535 is used, and a missing
+    /// file, a low port, a number past 65535, extra text, a byte order mark, an empty file
+    /// or one too long to be a port are all ignored.
+    #[test]
+    fn only_a_port_number_a_node_could_bind_is_read_from_local_port() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = Paths::rooted(root.path());
+        std::fs::create_dir_all(paths.local_dir()).unwrap();
+        assert_eq!(recorded_port(&paths), None);
+        for (text, port) in [
+            ("8421\n", Some(8421)),
+            ("65535\r\n", Some(65535)),
+            ("1024", Some(1024)),
+            ("1023\n", None),
+            ("80\n", None),
+            ("0\n", None),
+            ("99999\n", None),
+            ("-8421\n", None),
+            ("8420; rm -rf ~\n", None),
+            ("\u{feff}8420", None),
+            ("", None),
+            ("        8421\n", None),
+        ] {
+            std::fs::write(paths.local_port(), text).unwrap();
+            assert_eq!(recorded_port(&paths), port, "{text:?}");
+        }
+    }
 }
