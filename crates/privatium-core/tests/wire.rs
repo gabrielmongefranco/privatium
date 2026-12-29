@@ -1403,6 +1403,7 @@ fn files_below(dir: &std::path::Path) -> std::collections::BTreeMap<String, Vec<
 /// What **Backup data** must answer when it could not make a complete file: the Apps
 /// page with a warning that names `path` and says no file was made, and nothing that a
 /// browser would save as a download.
+#[cfg(unix)]
 async fn assert_no_backup_was_made(handler: &Handler, path: &std::path::Path) {
     let response = handler.handle(get(BACKUP)).await;
     assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);

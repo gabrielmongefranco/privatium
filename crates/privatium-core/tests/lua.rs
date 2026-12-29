@@ -360,6 +360,7 @@ end)
 }
 
 /// The `Warning::LinkOutsideApp` files the load named for `slug`, in order.
+#[cfg(unix)]
 fn links_outside(report: &LoadReport, slug: &str) -> Vec<String> {
     report
         .warnings
