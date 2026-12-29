@@ -22,6 +22,8 @@ Current build: one node serves paired browser clients over its encrypted LAN cha
 It listens on `0.0.0.0` and, where available, `[::]`, using `[node] port` (8420 by
 default). Startup prints a LAN URL and a separate loopback URL for the owner; `--open`
 uses loopback. `--verbose` lists other interface addresses. No bind flag is needed.
+`--port` picks another port for one run. While the node runs, it keeps the port it uses
+in `local/port` inside the data folder, so `privatium pair` finds it on that port too.
 
 The node advertises itself on the local network over mDNS and answers UDP probes on port
 52525 (`spec/protocol.md §6`); `--no-discovery` turns both off for one run, and the
