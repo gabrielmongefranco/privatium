@@ -183,7 +183,7 @@ pub fn restore(global: &Global, from: &Path, app: Option<&str>, dry_run: bool) -
     // The backup is read, and every folder in it checked, before anything is created or
     // locked, so a backup that is refused leaves no data folder behind.
     let source = Backup::open(from)?;
-    let held = backup::apps_in(&source.folder).with_context(|| reading(&source))?;
+    let held = backup::apps_in(&source.folder).map_err(|error| not_read(&source, error))?;
     // A name the backup holds no folder for is refused before anything is created or
     // locked, so a mistyped name never reads as a restore that worked.
     if let Some(slug) = app
@@ -329,6 +329,21 @@ fn not_installed(paths: &Paths, slug: &str, predicted: bool) -> String {
 /// The context of an error reading `source`: the zip file or the folder `--from` named.
 fn reading(source: &Backup) -> String {
     format!("reading {}", source.given.display())
+}
+
+/// The error for a backup that could not be read. A zip file that unpacked to no app
+/// folder is named itself, since the temporary folder it was unpacked into is removed.
+fn not_read(source: &Backup, error: backup::BackupError) -> anyhow::Error {
+    if source.is_zip() && matches!(error, backup::BackupError::NotABackup { .. }) {
+        return anyhow::anyhow!(
+            "{}: this zip file holds no folder named after an app with a log or snap folder \
+             in it, such as hello/log. Nothing was copied. A zip file that Backup data made \
+             holds such a folder. If you zipped a folder yourself, unzip the file, and then \
+             run the command again with --from naming the folder that holds the app folders.",
+            source.given.display()
+        );
+    }
+    anyhow::Error::new(error).context(reading(source))
 }
 
 /// Read the backup against `paths`, print the plan, and refuse it when a log has diverged.

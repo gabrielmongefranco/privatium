@@ -2137,6 +2137,40 @@ fn test_spec_cli_7_restore_names_an_app_that_is_not_installed() {
     );
 }
 
+/// `§7` — a zip file that unpacks to no app folder, such as one made from the folder
+/// that holds the app folders rather than from the app folders themselves, is refused
+/// naming the zip file and what to do. The temporary folder it was unpacked into, which
+/// is gone by then, is never named.
+#[test]
+fn test_spec_cli_7_restore_names_the_zip_file_that_holds_no_app_folder() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = data_dir(&root);
+    let zip_bytes = privatium_core::zip::stored(&[(
+        "backup/hello/log/dev1.jsonl".to_owned(),
+        b"{\"seq\":1}\n".as_slice(),
+    )])
+    .unwrap();
+    let zip_path = root.path().join("backup.zip");
+    fs::write(&zip_path, zip_bytes).unwrap();
+
+    let (code, out, err) = privatium(
+        root.path(),
+        &[
+            "--data-dir",
+            &dir,
+            "restore",
+            "--from",
+            zip_path.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(code, 1, "{out}\n{err}");
+    assert!(err.contains(&zip_path.display().to_string()), "{err}");
+    assert!(!err.contains("privatium-restore-"), "{err}");
+    assert!(err.contains("Nothing was copied"), "{err}");
+    assert!(err.contains("unzip"), "{err}");
+    assert!(!Path::new(&dir).exists(), "the data folder was created");
+}
+
 fn copy_dir(from: &Path, to: &Path) {
     fs::create_dir_all(to).unwrap();
     for entry in fs::read_dir(from).unwrap() {
