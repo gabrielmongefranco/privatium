@@ -148,6 +148,11 @@ pub const KIND_CLOCK_SKEW: &str = "clock.skew";
 /// stopped writing to it. An `alert`.
 pub const KIND_LOG_REPLACED: &str = "log.replaced";
 
+/// This node's own log file for an app ends in the middle of a line
+/// (`spec/protocol.md §4.1`): the node serves the whole lines before it and writes nothing
+/// to that log until the owner sets the line aside. An `alert`.
+pub const KIND_LOG_UNFINISHED: &str = "log.unfinished";
+
 /// A batch in a log file has fewer lines than its first line announced
 /// (`spec/protocol.md §4.1`): a crash between the write and the disk. Its lines are
 /// skipped by every reader and stay in the file; this row is written once.
@@ -184,8 +189,8 @@ pub const KIND_LUA_LIMIT_EXCEEDED: &str = "lua.limit_exceeded";
 const ACTOR_SYSTEM: &str = "system";
 
 /// `§3.10`'s three severities. Only `key.mismatch`, `node.admitted`, `node.revoked`,
-/// `cluster.rotated`, and `restore.tier3` MUST be `alert`; inflating anything else would
-/// train the owner to ignore alerts.
+/// `cluster.rotated`, `restore.tier3`, `log.replaced` and `log.unfinished` MUST be
+/// `alert`; inflating anything else would train the owner to ignore alerts.
 const SEVERITY_INFO: &str = "info";
 const SEVERITY_WARN: &str = "warn";
 const SEVERITY_ALERT: &str = "alert";

@@ -1966,16 +1966,11 @@ fn test_spec_cli_7_restore_names_an_app_that_did_not_load() {
     drop(node);
     let backup = root.path().join("backup");
     copy_dir(&Path::new(&dir).join("data"), &backup);
-    // This node's own hello log ends in the middle of a line, so the app does not load.
-    let log = fs::read_dir(Path::new(&dir).join("data").join("hello").join("log"))
-        .unwrap()
-        .next()
-        .unwrap()
-        .unwrap()
-        .path();
-    let mut file = fs::OpenOptions::new().append(true).open(&log).unwrap();
-    std::io::Write::write_all(&mut file, b"{\"seq\":").unwrap();
-    drop(file);
+    // An app folder of the owner's own named hello, whose app.toml does not parse, is
+    // read first, so no app with hello's data loads.
+    let folder = Path::new(&dir).join("apps").join("hello");
+    fs::create_dir_all(&folder).unwrap();
+    fs::write(folder.join("app.toml"), "this is not toml").unwrap();
 
     let (code, out, err) = privatium(
         root.path(),
@@ -1993,7 +1988,7 @@ fn test_spec_cli_7_restore_names_an_app_that_did_not_load() {
         out.contains("hello: data in place, but the app did not load, so its cache is not built:"),
         "{out}"
     );
-    assert!(out.contains("incomplete line"), "{out}");
+    assert!(out.contains("app.toml"), "{out}");
     assert!(!out.contains("no app folder loaded"), "{out}");
     assert!(err.contains("1 app did not load"), "{err}");
 }

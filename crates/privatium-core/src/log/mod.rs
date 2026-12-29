@@ -43,7 +43,9 @@ mod writer;
 
 pub use envelope::Op;
 pub use lamport::Lamport;
-pub use reader::{Incomplete, Line, Lines, Malformed, Reader, Recovered, Rejected, Segment, Skew};
+pub use reader::{
+    Incomplete, Line, Lines, Malformed, Reader, Recovered, Rejected, Segment, Skew, Unfinished,
+};
 pub use writer::{Batch, Durability, Writer};
 
 /// RFC 3339 UTC with millisecond precision and a literal `Z` (`spec/protocol.md §4.1`).
@@ -119,6 +121,23 @@ pub struct AppLog {
     misfiled: bool,
     /// Whether the owner has been told that the file was replaced.
     replaced_reported: bool,
+    /// Where the unfinished line starts, while this node's own file ends in the middle of
+    /// a line (`§4.1`), as the last scan found it. Appends are refused meanwhile.
+    unfinished: Option<u64>,
+    /// The unfinished line the owner was last told about, so each is reported once.
+    unfinished_reported: Option<u64>,
+}
+
+/// What [`AppLog::set_aside_unfinished_line`] moved.
+#[derive(Debug, Clone)]
+pub struct SetAside {
+    /// The file beside the log that now holds the bytes. Its name is not a segment's
+    /// (`spec/protocol.md §3.2`), so no reader takes it for part of the log.
+    pub file: PathBuf,
+    /// How many bytes it holds.
+    pub bytes: u64,
+    /// What the scan after the move found, for the owner to hear about as at open.
+    pub recovered: Recovered,
 }
 
 impl AppLog {
@@ -158,6 +177,16 @@ impl AppLog {
             );
         }
 
+        if let Some(unfinished) = &recovered.unfinished {
+            eprintln!(
+                "privatium: {slug}: {}",
+                crate::Error::PartialLine {
+                    path: unfinished.segment.clone(),
+                    offset: unfinished.offset,
+                }
+            );
+        }
+
         // `create` where there is no log yet, `open` where there is. Routing everything
         // through `open` would work and would quietly retire a guarantee worth keeping:
         // `create` cannot append to an existing stream, so "this is the first line of a new
@@ -171,7 +200,8 @@ impl AppLog {
             Writer::create(path, slug, dev, durability)?
         };
 
-        let log = Self {
+        let unfinished = recovered.unfinished.as_ref().map(|found| found.offset);
+        let mut log = Self {
             slug: slug.to_owned(),
             dev: dev.clone(),
             log_dir,
@@ -180,7 +210,15 @@ impl AppLog {
             heads: recovered.heads.clone(),
             misfiled: recovered.misfiled > 0,
             replaced_reported: false,
+            unfinished,
+            // Reported by the caller from what comes back here.
+            unfinished_reported: unfinished,
         };
+        // The whole lines before the unfinished one are read and served; nothing is
+        // appended after it until it is finished or set aside (`§4.1`).
+        if unfinished.is_some() {
+            log.close_over_unfinished_line();
+        }
         Ok((log, recovered))
     }
 
@@ -286,6 +324,46 @@ impl AppLog {
             .close_until_reread("the file ends in the middle of a line");
     }
 
+    /// Where the unfinished line at the end of this node's own file starts, while the
+    /// file ends in the middle of a line (`§4.1`), as the last scan found it. Every
+    /// append is refused with [`Error::PartialLine`](crate::Error::PartialLine) until the
+    /// line is finished or [set aside](Self::set_aside_unfinished_line).
+    #[must_use]
+    pub fn unfinished_line(&self) -> Option<u64> {
+        self.unfinished
+    }
+
+    /// [`unfinished_line`](Self::unfinished_line), the first time it is asked after a scan
+    /// found that line, and `None` every other time, so the owner is told once.
+    pub(crate) fn newly_unfinished(&mut self) -> Option<u64> {
+        let found = self.unfinished?;
+        if self.unfinished_reported == Some(found) {
+            return None;
+        }
+        self.unfinished_reported = Some(found);
+        Some(found)
+    }
+
+    /// Move the bytes after the last newline of this node's own file into a file beside
+    /// it, then read the log again and take appends: the owner's confirmed action of
+    /// `spec/protocol.md §3.1` and `§4.1`. Nothing before the last newline changes.
+    ///
+    /// Returns `None`, changing nothing, when the file ends on a line boundary. A file
+    /// another program replaced is refused with
+    /// [`Error::LogReplaced`](crate::Error::LogReplaced), because it is not this node's
+    /// to change.
+    pub fn set_aside_unfinished_line(&mut self) -> Result<Option<SetAside>> {
+        let Some((file, bytes)) = self.writer.set_aside_tail(jiff::Timestamp::now())? else {
+            return Ok(None);
+        };
+        let recovered = self.scan()?;
+        Ok(Some(SetAside {
+            file,
+            bytes,
+            recovered,
+        }))
+    }
+
     /// A fresh view of every segment on disk.
     ///
     /// Rebuilt on each call rather than cached: another process, a restore, or a hand-run
@@ -315,6 +393,10 @@ impl AppLog {
     }
 
     /// [`rescan`](Self::rescan), leaving a replaced file unreported.
+    ///
+    /// A file of this node's own that ends in the middle of a line is
+    /// [`Error::PartialLine`](crate::Error::PartialLine), and the log takes no append
+    /// until a later scan reads the file to its end on a line boundary (`§4.1`).
     fn scan(&mut self) -> Result<Recovered> {
         let reader = Reader::open(&self.log_dir)?;
         let recovered = reader::recover(
@@ -324,9 +406,20 @@ impl AppLog {
             &self.heads,
             jiff::Timestamp::now(),
         )?;
+        // Every whole line was read, so the counters follow them even while the writer
+        // stays closed over an unfinished line.
         self.lamport = recovered.lam;
         self.heads = recovered.heads.clone();
         self.misfiled = recovered.misfiled > 0;
+        if let Some(unfinished) = recovered.unfinished {
+            self.unfinished = Some(unfinished.offset);
+            self.close_over_unfinished_line();
+            return Err(crate::Error::PartialLine {
+                path: unfinished.segment,
+                offset: unfinished.offset,
+            });
+        }
+        self.unfinished = None;
         self.writer.reconcile(recovered.own_seq)?;
         Ok(recovered)
     }

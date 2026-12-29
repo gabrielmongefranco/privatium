@@ -1165,7 +1165,20 @@ fn test_batch_is_atomic_under_kill() {
         .set_len(truncated_len)
         .unwrap();
 
-    let error = Session::try_open(root.path()).unwrap_err();
+    // The log opens over the damage (`spec/protocol.md §4.1`): it continues from the whole
+    // lines, names where the incomplete one starts, and refuses every append after it.
+    let mut session = Session::open(root.path());
+    let unfinished = session.recovered.unfinished.clone().unwrap();
+    assert_eq!(
+        unfinished.offset, last_line_starts,
+        "the wrong byte offset was named"
+    );
+    assert_eq!(unfinished.segment, path);
+    assert_eq!(session.log.unfinished_line(), Some(last_line_starts));
+    let error = session
+        .log
+        .put("note", "d", &serde_json::json!({}))
+        .unwrap_err();
     match error {
         Error::PartialLine {
             path: named,
@@ -1176,6 +1189,7 @@ fn test_batch_is_atomic_under_kill() {
         }
         other => panic!("expected a partial line, got {other}"),
     }
+    drop(session);
 
     // Nothing was repaired, and nothing was truncated further: §3.1 forbids modifying a log
     // file, and that includes tidying away the damage.

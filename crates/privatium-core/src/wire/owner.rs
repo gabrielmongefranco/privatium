@@ -6,7 +6,9 @@
 // Summary: What only the owner may do (spec/protocol.md §9.2, §7.1, §2.3.1): open and close a pairing
 //          window — for devices or for a node — over /api/v1/pair and from the devices page,
 //          join another node's cluster over /api/v1/join and from the node page, name the
-//          node, label and revoke a device or a node. The owner is the node's own standing — a
+//          node, label and revoke a device or a node, clear an app's data, and set aside the
+//          incomplete line at the end of this node's own log file (spec/protocol.md §4.1).
+//          The owner is the node's own standing — a
 //          request from this machine or an in-process call — and a channel session is refused
 //          whatever its device: physical presence is the authorization. Every form carries
 //          csrf(); every answer to a refusal names the problem and nothing else.
@@ -613,6 +615,80 @@ impl Handler {
                         text,
                     )
                 }
+                Err(error) => handler.failure(&error),
+            }
+        })
+        .await
+    }
+
+    /// `GET` and `POST /settings/apps/<slug>/incomplete-line`, and
+    /// `/settings/incomplete-line` for `_sys`: the page that confirms setting aside the
+    /// incomplete line at the end of this node's own log file, and the act itself
+    /// (`spec/protocol.md §3.1`, `§4.1`).
+    ///
+    /// The owner alone, as every act here, and the post carries `csrf()`. The act moves
+    /// only the bytes after the file's last newline into a file beside it, and the answer
+    /// says where they went.
+    pub(super) async fn set_aside(&self, slug: &str, path: &str, request: Request) -> Response {
+        if !Self::is_owner(&request) {
+            return headers::text(StatusCode::FORBIDDEN, OWNER_ONLY);
+        }
+        let method = request.method().clone();
+        let slug = slug.to_owned();
+        let page = if slug == crate::sys::SLUG {
+            SettingsPage::Node
+        } else {
+            SettingsPage::Apps
+        };
+        if method == Method::GET || method == Method::HEAD {
+            let response = self
+                .blocking(move |handler| {
+                    if slug != crate::sys::SLUG {
+                        let _ = handler.lock().refresh_app(&slug);
+                    }
+                    handler.render(true, |cx| shell::set_aside_page(cx, &slug))
+                })
+                .await;
+            return if method == Method::HEAD {
+                headers::strip_body(response)
+            } else {
+                response
+            };
+        }
+        if method != Method::POST {
+            return headers::method_not_allowed("GET, HEAD, POST");
+        }
+        if let Err(refusal) = self.form_with_token(path, request).await {
+            return refusal;
+        }
+        self.blocking(move |handler| {
+            let outcome = handler.lock().set_aside_unfinished_line(&slug);
+            match outcome {
+                Ok(Some(done)) => {
+                    let file = done
+                        .file
+                        .file_name()
+                        .map(|name| name.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    let text = format!(
+                        "Privatium moved the incomplete line, {}, into the file {file} in the \
+                         same folder as the history file. It saves new changes again.",
+                        if done.bytes == 1 {
+                            "1 byte".to_owned()
+                        } else {
+                            format!("{} bytes", done.bytes)
+                        }
+                    );
+                    handler.settings_notice(page, StatusCode::OK, NoticeKind::Ok, text)
+                }
+                Ok(None) => handler.settings_notice(
+                    page,
+                    StatusCode::OK,
+                    NoticeKind::Ok,
+                    "Nothing was moved, because the history file already ends with a whole \
+                     line."
+                        .to_owned(),
+                ),
                 Err(error) => handler.failure(&error),
             }
         })

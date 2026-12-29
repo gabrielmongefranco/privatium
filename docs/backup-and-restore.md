@@ -265,12 +265,41 @@ not load after the copy, `restore` names the app, gives the reason, and ends wit
 error. The app's data is in place, and Privatium builds the app's cache once the problem
 is fixed and Privatium starts.
 
-If Privatium stops with a message that one of this computer's own log files has an
-incomplete line, the file ends in a line that was never finished. Privatium never shortens
-its own log files. If a backup holds that file with the line finished, run
-`privatium restore --from <the backup> --app <app>`. For `<app>`, use the folder name that
-comes after `data/` in the message, such as `hello`, or `_sys` for Privatium's own records.
-`restore` adds the rest of the line. Then start Privatium.
+### An incomplete line at the end of a log file
+
+A power cut, a crash or a full disk while Privatium writes can leave one of this
+computer's own log files ending in a line that was never finished. Privatium still starts,
+and you can still read everything before that line. But it saves nothing new there until
+you deal with the line, and it says so in three places: a message when it starts, an alert
+in **Settings**, and the message any change you try to save shows.
+
+- For an app, the alert is on the **Space** page, and the app's card on the **Apps** page
+  says it too.
+- For Privatium's own records, such as settings and paired devices, the alert is on the
+  **Space** page.
+
+You can fix it in one of two ways.
+
+**Set the line aside.** This is the usual fix.
+
+1. Open **Settings**. Go to the **Apps** page for an app, or the **Space** page for
+   Privatium's own records.
+2. Choose **Set aside the incomplete line**. The page that opens says how many bytes are
+   unfinished.
+3. Choose **Set aside the incomplete line** again to confirm.
+
+Privatium moves only the unfinished bytes into a new file in the same folder as the log
+file. The new file's name is the log file's name followed by the date and time and
+`.incomplete`, such as `k7m2q9xf.jsonl.20261228T101500Z.incomplete`. Every whole line
+stays as it was, and nothing is deleted. Privatium never reads the new file, so you can
+open it in a text editor, or delete it once you are sure you do not need it. The app then
+saves new changes again.
+
+**Finish the line from a backup.** If a backup holds that log file with the line
+finished, stop Privatium and run `privatium restore --from <the backup> --app <app>`.
+For `<app>`, use the folder name that comes after `data/` in the message, such as
+`hello`, or `_sys` for Privatium's own records. `restore` adds the rest of the line.
+Then start Privatium.
 
 ### `identity/` and an older backup
 

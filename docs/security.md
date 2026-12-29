@@ -570,6 +570,13 @@ connects. The old events stay readable in
 `data/<app>/log/` to anyone who can read that folder. The confirmation page says so
 before the owner types the app's name.
 
+**Set aside the incomplete line** is the one action that changes a log file. It moves
+only the bytes after the file's last newline, which a write cut short left there and which
+are not a line of the log, into a file beside it. It runs only when the owner confirms it
+on the settings page of the computer that runs Privatium, with the form's token, and only
+on that computer's own log file (`spec/protocol.md §3.1`, `§4.1`). No whole line moves or
+changes, and the moved bytes are kept.
+
 The supported way to destroy data irrecoverably is to destroy `data/`, including every
 copy your sync tool has made. Say that plainly in the UI. Anyone whose threat model
 requires deniable deletion should not use an append-only system.

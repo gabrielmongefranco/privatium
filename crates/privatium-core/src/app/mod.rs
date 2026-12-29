@@ -41,8 +41,8 @@ use crate::log::{self, AppLog, Durability};
 use crate::lua::Host;
 use crate::store::{self, Restored, Schema, Store, StoreError};
 use crate::{
-    Error, Node, Result, audit_recovery, audit_replaced, audit_restore, boxed, io_at, new_ulid,
-    note_health, sys,
+    Error, Node, Result, audit_recovery, audit_replaced, audit_restore, audit_unfinished, boxed,
+    io_at, new_ulid, note_health, sys, unless_sys_closed,
 };
 
 pub mod csp;
@@ -1537,6 +1537,16 @@ impl Node {
         }
         let recovered = match app.log.rescan() {
             Ok(recovered) => recovered,
+            // This node's own file ends in the middle of a line. The store reads the whole
+            // lines before it, so the tables are rebuilt from them and the app stays
+            // readable; the log takes no append until the owner sets the line aside
+            // (`spec/protocol.md §4.1`), and the owner hears about it once.
+            Err(Error::PartialLine { path, offset }) if app.log.replaced().is_none() => {
+                if app.log.newly_unfinished().is_some() {
+                    audit_unfinished(&mut self.sys, slug, &path, offset)?;
+                }
+                log::Recovered::default()
+            }
             Err(error) => {
                 // A replaced file that cannot be read to its end is still reported.
                 if let Some(reason) = app.log.newly_replaced() {
@@ -1741,6 +1751,42 @@ impl Node {
             records: total,
             appended,
         })
+    }
+
+    /// Move the unfinished line at the end of this node's own log file for `slug` into a
+    /// file beside it, and take writes again, on the owner's confirmed say-so
+    /// (`spec/protocol.md §3.1`, `§4.1`). `slug` is a loaded app, or `_sys` for the
+    /// node's own records.
+    ///
+    /// Only the bytes after the file's last newline move, into a file named
+    /// `<device-id>.jsonl.<UTC time>.incomplete` that no reader takes for part of the log
+    /// (`§3.2`). Every whole line stays as it was. The log is then read again, what that
+    /// scan found is audited as at open, and the tables are brought up to date.
+    ///
+    /// Returns `None`, changing nothing, when the file ends on a line boundary.
+    pub fn set_aside_unfinished_line(&mut self, slug: &str) -> Result<Option<log::SetAside>> {
+        let cutoff = store::cutoff_now();
+        if slug == sys::SLUG {
+            let Some(done) = self.sys.set_aside_unfinished_line()? else {
+                return Ok(None);
+            };
+            audit_recovery(&mut self.sys, slug, &done.recovered)?;
+            self.refresh_sys(&cutoff)?;
+            return Ok(Some(done));
+        }
+        let app = self.apps.get_mut(slug).ok_or_else(|| Error::AppNotLoaded {
+            slug: slug.to_owned(),
+        })?;
+        let Some(done) = app.log.set_aside_unfinished_line()? else {
+            return Ok(None);
+        };
+        audit_recovery(&mut self.sys, slug, &done.recovered)?;
+        // The file is shorter than the tables recorded, so they are rebuilt from it.
+        if self.catch_up_log(slug)? {
+            self.announce_rematerialized(slug)?;
+        }
+        self.flush()?;
+        Ok(Some(done))
     }
 
     /// Whether [`Node::backup_app_files`] has something to list for `slug`: the app is
@@ -2145,7 +2191,7 @@ impl Node {
             "tier": row.tier,
             "version": row.version,
         }))?;
-        self.sys.batch(|batch| {
+        let written = self.sys.batch(|batch| {
             batch.put(sys::APP, slug, row)?;
             if installed {
                 batch.put(
@@ -2155,8 +2201,10 @@ impl Node {
                 )?;
             }
             Ok(())
-        })?;
-        Ok(true)
+        });
+        // No row while `_sys` takes no append (`spec/protocol.md §4.1`); the next load
+        // after the owner sets the line aside writes it.
+        unless_sys_closed(&self.sys, written.map(|_| true))
     }
 
     /// `app.load_failed`, bounded to transitions like `audit_restore`: written when the
@@ -2183,7 +2231,7 @@ impl Node {
             "reason": failure.reason,
         }))?;
         let at = log::now();
-        self.sys.put(
+        let written = self.sys.put(
             sys::AUDIT,
             &new_ulid(),
             &sys::AuditRow::warn(
@@ -2192,8 +2240,8 @@ impl Node {
                 Some(&failure.folder),
                 &detail,
             ),
-        )?;
-        Ok(true)
+        );
+        unless_sys_closed(&self.sys, written.map(|_| true))
     }
 
     /// `§3.4`: a folder that is gone leaves its row, with `last_error = "folder missing"`.

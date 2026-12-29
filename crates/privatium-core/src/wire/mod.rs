@@ -563,6 +563,9 @@ impl Handler {
             Route::AppClear { slug } => {
                 return self.app_clear(&slug, &path, request).await;
             }
+            Route::SetAside { slug } => {
+                return self.set_aside(&slug, &path, request).await;
+            }
             Route::AppBackup { slug } => {
                 return self.app_backup(&slug, request).await;
             }
@@ -1943,6 +1946,102 @@ mod tests {
             let allowed = handler.dispatch(ask(LINK, false)).await;
             assert_eq!(allowed.status(), StatusCode::OK);
         });
+    }
+
+    /// Setting aside the incomplete line at the end of a log is the owner's act: a paired
+    /// device is told the app saves nothing new but gets no button, and its request for
+    /// the page or with a valid token is refused, for an app and for the space, and
+    /// nothing moves.
+    #[test]
+    fn a_paired_device_cannot_set_aside_an_incomplete_line() {
+        use crate::app::AppRoot;
+        use crate::http::auth::{Session, SessionKind};
+        const PAGE: &str = "/settings/apps/notes/incomplete-line";
+        const SPACE: &str = "/settings/incomplete-line";
+        let root = tempfile::tempdir().unwrap();
+        let (apps, logs) = {
+            let mut node = Node::open(root.path()).unwrap();
+            let apps = node.paths().apps_dir();
+            std::fs::create_dir_all(apps.join("notes")).unwrap();
+            std::fs::write(
+                apps.join("notes").join("app.toml"),
+                "[app]\nslug = \"notes\"\ntitle = \"Notes\"\nversion = \"1.0.0\"\napi = 1\ntier = \"lua\"\n",
+            )
+            .unwrap();
+            std::fs::write(apps.join("notes").join("app.lua"), "").unwrap();
+            node.load_apps(&[AppRoot::local(apps.clone())]).unwrap();
+            node.append(
+                "notes",
+                crate::Event::put("note", "a", serde_json::json!({ "body": "Example" })),
+            )
+            .unwrap();
+            let logs = [
+                node.paths().app_log("notes", node.id()),
+                node.paths().app_log(crate::sys::SLUG, node.id()),
+            ];
+            (apps, logs)
+        };
+        let torn = |path: &std::path::Path| {
+            use std::io::Write as _;
+            let mut file = std::fs::OpenOptions::new().append(true).open(path).unwrap();
+            file.write_all(br#"{"seq":9,"lam":"#).unwrap();
+        };
+        for log in &logs {
+            torn(log);
+        }
+        let before: Vec<Vec<u8>> = logs.iter().map(|log| std::fs::read(log).unwrap()).collect();
+        let mut node = Node::open(root.path()).unwrap();
+        let report = node.load_apps(&[AppRoot::local(apps)]).unwrap();
+        assert!(node.app("notes").is_some(), "the app loaded");
+        let id = node.id().clone();
+        let handler = Handler::new(node, report);
+
+        let ask = |method: Method, path: &str, body: String| {
+            let mut request = axum::http::Request::builder()
+                .method(method)
+                .uri(path)
+                .header(
+                    axum::http::header::CONTENT_TYPE,
+                    "application/x-www-form-urlencoded",
+                )
+                .body(Body::from(body))
+                .unwrap();
+            request.extensions_mut().insert(Session {
+                device: id.clone(),
+                node: id.clone(),
+                x25519: String::new(),
+                kind: SessionKind::Device,
+            });
+            request
+        };
+        current_thread().block_on(async {
+            let apps_page = handler
+                .dispatch(ask(Method::GET, "/settings/apps", String::new()))
+                .await;
+            assert_eq!(apps_page.status(), StatusCode::OK);
+            let bytes = to_bytes(apps_page.into_body(), usize::MAX).await.unwrap();
+            let apps_page = String::from_utf8_lossy(&bytes).into_owned();
+            assert!(
+                apps_page.contains("ends in an incomplete line"),
+                "{apps_page}"
+            );
+            assert!(!apps_page.contains(PAGE), "{apps_page}");
+
+            for path in [PAGE, SPACE] {
+                let token = handler.csrf().token(path);
+                let page = handler
+                    .dispatch(ask(Method::GET, path, String::new()))
+                    .await;
+                assert_eq!(page.status(), StatusCode::FORBIDDEN, "{path}");
+                let post = handler
+                    .dispatch(ask(Method::POST, path, format!("_csrf={token}")))
+                    .await;
+                assert_eq!(post.status(), StatusCode::FORBIDDEN, "{path}");
+            }
+        });
+        for (log, before) in logs.iter().zip(before) {
+            assert_eq!(std::fs::read(log).unwrap(), before, "nothing moved");
+        }
     }
 
     /// A new space in the portable folder, on a computer whose platform folder holds

@@ -376,10 +376,11 @@ pub enum Error {
 
     /// A log file ends in the middle of a line.
     ///
-    /// What a crash during an append leaves behind. Reported, never repaired: `§3.1` forbids
-    /// truncating a log file, and the byte offset is what makes the damage inspectable
-    /// instead of merely fatal.
-    #[error("{path}: incomplete line at byte {offset}; the log was not modified")]
+    /// What a crash during an append leaves behind. Never repaired by the program on its
+    /// own: `§3.1` forbids truncating a log file, and the one exception is the owner's
+    /// confirmed action of `§4.1`, which the message names. The byte offset is what makes
+    /// the damage inspectable instead of merely fatal.
+    #[error("{}", partial_line_message(path, *offset))]
     PartialLine {
         /// The segment.
         path: PathBuf,
@@ -597,6 +598,29 @@ pub(crate) fn io_at(path: &Path) -> impl FnOnce(std::io::Error) -> Error {
     }
 }
 
+/// What [`Error::PartialLine`] says: where the line is, why it happens, and the settings
+/// page that sets it aside, which for `data/_sys/` is the Space page and for an app the
+/// Apps page.
+fn partial_line_message(path: &Path, offset: u64) -> String {
+    let in_sys = path
+        .parent()
+        .and_then(Path::parent)
+        .and_then(Path::file_name)
+        .is_some_and(|folder| folder == sys::SLUG);
+    let (what, page) = if in_sys {
+        ("no new settings or records of its own", "Space")
+    } else {
+        ("no new records in this app", "Apps")
+    };
+    format!(
+        "{}: this log file ends in an incomplete line at byte {offset}. A power cut, a crash \
+         or a full disk during a write leaves one behind. Privatium has not changed the file, \
+         and it saves {what} until the line is set aside. To set it aside, open Settings, go \
+         to the {page} page and choose Set aside the incomplete line",
+        path.display()
+    )
+}
+
 /// What one [`Node::maintain`] did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Maintenance {
@@ -717,7 +741,11 @@ impl Node {
         // cluster identity existed (spec/protocol.md §2.3). Caches carry no authority.
         let first_run = sys.seq() == 0;
         restore_missing_certificate(&sys, &mut identity, &paths.identity_dir())?;
-        bootstrap_sys(&mut sys, &identity)?;
+        // A `_sys` file of this node's own that ends in the middle of a line takes no
+        // append until the owner sets the line aside (§4.1); the rows are written at the
+        // first start after that.
+        let bootstrapped = bootstrap_sys(&mut sys, &identity);
+        unless_sys_closed(&sys, bootstrapped)?;
 
         // 5. Anything step 3 found that the owner is entitled to hear about. After the
         //    bootstrap, because an audit row cannot be written to a log that has no node
@@ -793,6 +821,11 @@ impl Node {
         // since no member exists that could re-admit it (spec/protocol.md §2.3.1). It reads
         // the tables, so it runs once they exist. A certificate due for renewal is one put
         // back from the node's record; any other unexpired one was renewed with the keys.
+        // Both write to `_sys`, so neither runs while it takes no append (§4.1); they run
+        // at the first start after the owner sets the unfinished line aside.
+        if node.sys.unfinished_line().is_some() {
+            return Ok(node);
+        }
         let now = jiff::Timestamp::now();
         let expired = node.identity.is_expired(now);
         match node.renew_certificate_if_due(now) {
@@ -975,8 +1008,13 @@ impl Node {
             // The store's reader stops at the unfinished line too, so the rebuild below
             // has every whole line. The counters could not follow the file, so nothing
             // is written until a scan reaches its end.
-            Err(Error::PartialLine { .. }) if self.sys.replaced().is_none() => {
+            // The owner hears about it once, here and on the Space settings page, since
+            // `_sys` cannot take the audit row (`§4.1`).
+            Err(error @ Error::PartialLine { .. }) if self.sys.replaced().is_none() => {
                 self.sys.close_over_unfinished_line();
+                if self.sys.newly_unfinished().is_some() {
+                    eprintln!("privatium: {}: {error}", sys::SLUG);
+                }
             }
             Err(error) => {
                 // A replaced file that cannot be read to its end is still reported.
@@ -1840,9 +1878,27 @@ fn bootstrap_sys(sys_log: &mut AppLog, identity: &Identity) -> Result<()> {
 /// program, none of these rows can be written, because the node appends nothing to that
 /// file again (`§3.1`). That is not an error here, as it is not in [`audit_replaced`]:
 /// the caller goes on to rebuild the tables from the file as it is.
+///
+/// While this node's own `_sys` file ends in the middle of a line, no row can be written
+/// either (`§4.1`), and that is not an error here for the same reason
+/// ([`unless_sys_closed`]).
 fn audit_recovery(sys_log: &mut AppLog, app: &str, recovered: &log::Recovered) -> Result<()> {
-    match audit_scan_findings(sys_log, app, recovered) {
+    let audited = audit_scan_findings(sys_log, app, recovered);
+    match unless_sys_closed(sys_log, audited) {
         Err(Error::LogReplaced { .. }) if app == sys::SLUG => Ok(()),
+        other => other,
+    }
+}
+
+/// `result` of a row the node writes to `_sys` about itself, with the refusal it meets
+/// while this node's own `_sys` file ends in the middle of a line taken as no row
+/// written (`spec/protocol.md §4.1`). The node goes on without the row: it reads `_sys`
+/// from the whole lines, the owner was told on standard error, and the Space settings
+/// page says so and offers to set the line aside. A write the owner asked for is not
+/// passed through here, so it fails with the message that says what to do.
+fn unless_sys_closed<T: Default>(sys_log: &AppLog, result: Result<T>) -> Result<T> {
+    match result {
+        Err(Error::PartialLine { .. }) if sys_log.unfinished_line().is_some() => Ok(T::default()),
         other => other,
     }
 }
@@ -1919,7 +1975,30 @@ fn audit_scan_findings(sys_log: &mut AppLog, app: &str, recovered: &log::Recover
         audit_replaced(sys_log, app, reason)?;
     }
 
+    if let Some(unfinished) = &recovered.unfinished {
+        audit_unfinished(sys_log, app, &unfinished.segment, unfinished.offset)?;
+    }
+
     Ok(())
+}
+
+/// Tell the owner that this node's own log file for `app` ends in the middle of a line
+/// at `offset`, and that the node writes nothing to that log until the line is set aside
+/// (`spec/protocol.md §4.1`): an `alert`, which the Space settings page shows, beside the
+/// button on the Apps page. When the file is `_sys`'s own, the row cannot be written.
+fn audit_unfinished(sys_log: &mut AppLog, app: &str, segment: &Path, offset: u64) -> Result<()> {
+    let detail = serde_json::to_string(&serde_json::json!({
+        "app": app,
+        "segment": file_name(segment),
+        "offset": offset,
+    }))?;
+    let at = log::now();
+    let written = sys_log.put(
+        sys::AUDIT,
+        &new_ulid(),
+        &sys::AuditRow::alert(&at, sys::KIND_LOG_UNFINISHED, Some(app), &detail),
+    );
+    unless_sys_closed(sys_log, written.map(|_| ()))
 }
 
 /// Tell the owner, once, that another program replaced this node's own log file for
@@ -1933,13 +2012,14 @@ fn audit_replaced(sys_log: &mut AppLog, app: &str, reason: &str) -> Result<()> {
         "reason": reason,
     }))?;
     let at = log::now();
-    match sys_log.put(
+    let written = sys_log.put(
         sys::AUDIT,
         &new_ulid(),
         &sys::AuditRow::alert(&at, sys::KIND_LOG_REPLACED, Some(app), &detail),
-    ) {
+    );
+    match unless_sys_closed(sys_log, written.map(|_| ())) {
         Err(Error::LogReplaced { .. }) if app == sys::SLUG => Ok(()),
-        other => other.map(|_| ()),
+        other => other,
     }
 }
 
@@ -1993,8 +2073,8 @@ fn audit_restore(
     } else {
         sys::AuditRow::warn(&at, kind, Some(subject), &detail)
     };
-    sys_log.put(sys::AUDIT, &new_ulid(), &row)?;
-    Ok(true)
+    let written = sys_log.put(sys::AUDIT, &new_ulid(), &row).map(|_| true);
+    unless_sys_closed(sys_log, written)
 }
 
 /// A fresh ULID, Crockford Base32, 26 characters (`spec/protocol.md §4.1`) — the default

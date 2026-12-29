@@ -353,7 +353,11 @@ write beside its executable except into such a folder the owner made.
   goes through the node — and is released when its holder exits, so a crash leaves nothing
   stale behind.
 - A node MUST NOT modify, truncate, reorder, or delete any line of any log file, including
-  its own.
+  its own. There is one exception, and nothing else is one: on the owner's confirmed
+  request, a node MAY move the bytes after the last newline of its own log file, which
+  are an unfinished line and not a line of the log, into a side file beside it (§4.1). A
+  node MUST NOT do this on its own, and MUST NOT move or change any byte before that
+  newline.
 - A node that finds its own log file replaced by one it did not write — shorter than what
   it wrote, gone, or holding other bytes where its last lines were — MUST NOT append to that
   file again until it next opens the app's log, and MUST tell the owner with a `log.replaced` audit row
@@ -456,6 +460,24 @@ stores less in one row.
 has re-read its own file: the failed line may be on disk in whole or in part, and the
 next `seq` is whatever the file now ends with. A file that then ends mid-line stays
 closed to writes until the owner resolves it — §3.1 forbids the writer to truncate.
+
+**Its own file ending mid-line.** A node that opens an app's log, `_sys` included, and
+finds its own file ending in the middle of a line, as a power cut, a crash or a full disk
+during an append leaves it, MUST still open the log. It recovers `seq` and `lam` from the
+whole lines, materializes and serves them, and MUST NOT append to that file while the
+line is unfinished. It MUST tell the owner what happened and what to do: with a
+`log.unfinished` alert (`spec/data-dictionary.md §3.10`) for an app, and, for `_sys`,
+whose file takes no row, on its error stream and on its settings page. A refused write
+says the same. While `_sys` is closed this way, the node writes none of the rows it would
+record about itself, such as audit rows, until it is resolved.
+
+The owner resolves it in one of two ways. They can finish the line, for example by
+restoring the file from a backup that holds it whole (`spec/cli.md §7`). Or they can
+confirm, on the settings page, that the node moves the bytes after the last newline into
+a side file beside the log, named `<device-id>.jsonl.<UTC time>.incomplete`. That name is
+not a segment's (§3.2), so no reader takes the side file for part of a log. This move is
+the one exception to §3.1, and the confirmation needs the owner's standing and the form's
+token, as every owner act does. The node then reads the log again and takes appends.
 
 ### 4.2 Forward compatibility
 

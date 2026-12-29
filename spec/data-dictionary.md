@@ -470,7 +470,8 @@ Security-relevant events. Replicated, so a pairing on the laptop is visible from
 `device.revoked`, `key.mismatch`, `app.installed`, `app.enabled`, `app.disabled`,
 `app.load_failed`, `lua.limit_exceeded`, `snapshot.created`, `snapshot.pruned`,
 `restore.tier2`, `restore.tier3`, `clock.skew`, `event.rejected`, `batch.incomplete`,
-`log.replaced`, `sync.peer_seen`, `sync.incomplete`, `sync.diverged`, `config.changed`.
+`log.replaced`, `log.unfinished`, `sync.peer_seen`, `sync.incomplete`, `sync.diverged`,
+`config.changed`.
 
 `lua.limit_exceeded` (`spec/lua-api.md §5`) is `warn`, its `subject` the app, and its
 `detail` names the route, which limit (`instructions` | `memory` | `seconds`), and what
@@ -494,8 +495,17 @@ its `subject` the device whose log was refused, and its `detail` names the app, 
 segment's file name and the byte offset. A node writes it once per log until a range for
 that log lands. Neither holds a line's contents.
 
-`key.mismatch`, `node.admitted`, `node.revoked`, `cluster.rotated`, `restore.tier3` and
-`log.replaced` MUST be `alert` and MUST surface in the UI, not only in the log.
+`log.unfinished` (`spec/protocol.md §4.1`) is written by a node that found its own log
+file for an app ending in the middle of a line, and so serves the whole lines and writes
+nothing more to that log until the owner resolves it, once each time it opens that app's
+log and once when a running node finds it. Its `subject` is the app, and its `detail`
+names the app, the segment and the byte offset where the unfinished line starts. When the
+file is `_sys`'s own, the row cannot be written, and the node reports it on standard error
+and on its settings page instead.
+
+`key.mismatch`, `node.admitted`, `node.revoked`, `cluster.rotated`, `restore.tier3`,
+`log.replaced` and `log.unfinished` MUST be `alert` and MUST surface in the UI, not only
+in the log.
 
 `node.admitted` (`spec/protocol.md §2.3.1`) is written by the admitting node once the
 joiner has answered `joined`; its `subject` is the joiner and its `detail` says whether

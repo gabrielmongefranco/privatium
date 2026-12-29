@@ -372,6 +372,19 @@ pub struct Recovered {
     /// program replaced this node's own file (`§3.1`): why. The log refuses appends from
     /// then on.
     pub replaced: Option<String>,
+    /// Set when this node's own file ends in the middle of a line (`§4.1`): where that
+    /// unfinished line starts. Every whole line before it was read.
+    pub unfinished: Option<Unfinished>,
+}
+
+/// This node's own file ends in the middle of a line (`§4.1`): what a power cut, a crash
+/// or a full disk during an append leaves behind.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unfinished {
+    /// The segment.
+    pub segment: PathBuf,
+    /// Where the unfinished line starts, which is just after the file's last newline.
+    pub offset: u64,
 }
 
 /// One envelope of a segment, as recovery reads it: owned, so a whole segment can be
@@ -407,6 +420,10 @@ struct Parsed {
 /// file must not decide the `seq` this node continues from, and a line in this node's
 /// file must not decide how much of a peer's log this node believes it holds. Its `lam`
 /// is still folded, because the materializer reads the line.
+///
+/// **On this node's own torn tail.** The scan reads every whole line before it and records
+/// where it starts in [`Recovered::unfinished`]; what to do about it is the caller's
+/// decision (`§4.1`).
 pub(crate) fn recover(
     reader: &Reader,
     own: &NodeId,
@@ -439,6 +456,13 @@ pub(crate) fn recover(
             // there. This node's own torn tail is its own failed append (`§4.1`).
             let line = match line {
                 Err(Error::PartialLine { .. }) if foreign => break,
+                Err(Error::PartialLine { path, offset }) => {
+                    out.unfinished = Some(Unfinished {
+                        segment: path,
+                        offset,
+                    });
+                    break;
+                }
                 other => other.map_err(named)?,
             };
             let meta: Meta<'_> = match serde_json::from_slice(line.raw()) {

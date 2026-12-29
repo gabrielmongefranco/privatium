@@ -107,6 +107,14 @@ pub enum Route {
         /// The app.
         slug: String,
     },
+    /// `GET` and `POST /settings/apps/<slug>/incomplete-line`, and
+    /// `/settings/incomplete-line` for `_sys` — the page that confirms setting aside the
+    /// incomplete line at the end of this node's own log file, and the act
+    /// (`spec/protocol.md §3.1`, `§4.1`).
+    SetAside {
+        /// The app, or `_sys`.
+        slug: String,
+    },
     /// `POST /settings/name` — the owner's display name (`spec/protocol.md §6.1`).
     NodeName,
     /// `POST /settings/devices/pair` — open a pairing window from the settings page
@@ -226,6 +234,9 @@ impl Router {
                 "/data" | "/data/" => Route::Settings(SettingsPage::Data),
                 "/devices" | "/devices/" => Route::Settings(SettingsPage::Devices),
                 "/name" => Route::NodeName,
+                "/incomplete-line" => Route::SetAside {
+                    slug: crate::sys::SLUG.to_owned(),
+                },
                 "/join" => Route::Join,
                 "/welcome" => Route::Welcome,
                 "/devices/pair" => Route::PairOpen,
@@ -255,6 +266,14 @@ impl Router {
                             .filter(|slug| crate::app::manifest::is_valid_slug(slug))
                         {
                             return Route::AppClear {
+                                slug: slug.to_owned(),
+                            };
+                        }
+                        if let Some(slug) = rest_slug
+                            .strip_suffix("/incomplete-line")
+                            .filter(|slug| crate::app::manifest::is_valid_slug(slug))
+                        {
+                            return Route::SetAside {
                                 slug: slug.to_owned(),
                             };
                         }
